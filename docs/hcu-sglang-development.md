@@ -1028,6 +1028,7 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 
 - `bdf9de0` 在共享 external-KV 清理入口按 PD 角色处理待发送 chunk 和 metadata。普通部署会释放请求自身的 KV，跳过 PD 专用字段。
 - `f7d8b68` 将 chunked abort 的 KV 释放状态限定为请求对象上的 `external_kv_cache_released`。接入官方调度器现有的 pending chunked abort 入口；官方的异步 linker 结果已按调度批内请求对象标记，未引入旧 fork 的失败 RID 检查路径。
+- `3f70c97` 让 Mooncake direct linker 的每个 PP stage 根据现有分片键检查所有 stage 的缓存对象，保留全前缀与 trailing window 的命中策略。首次探测后，请求准入及缓存感知调度沿用已确定的边界。PP1 和其他后端仍走宿主查找路径。
 
 ## 2026-12-07 移植 DAS ec3a793 的 Mooncake Session 刷新
 

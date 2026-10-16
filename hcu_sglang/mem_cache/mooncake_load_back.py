@@ -163,7 +163,9 @@ def register_hooks():
     if not is_hcu():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from hcu_sglang.mem_cache import mooncake_pp
 
+    mooncake_pp.register_hooks()
     HookRegistry.register(
         "sglang.srt.mem_cache.unified_cache.unified_cache_linker.UnifiedCacheLinkerWrapper.load_back",
         around_load_back,
