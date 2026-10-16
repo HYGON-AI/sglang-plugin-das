@@ -6,6 +6,7 @@ from __future__ import annotations
 import __future__
 import ast
 from collections import OrderedDict, defaultdict
+from http import HTTPStatus
 from pathlib import Path
 import sys
 from threading import Lock
@@ -273,6 +274,32 @@ class TestDrainedAbort(unittest.TestCase):
                     native.release_kv_cache.call_args_list[0].args[0],
                     native.release_kv_cache.call_args_list[1].args[0],
                 )
+
+    def test_bootstrap_failure_hands_request_to_external_cleanup(self):
+        fail = load_function(
+            "prefill", "handle_bootstrap_failure", get_parallel=lambda: NS(tp_rank=0),
+            logger=Mock(), FINISH_ABORT=Mock(), HTTPStatus=HTTPStatus,
+        )
+        req = NS(
+            rid="bootstrap-failed", bootstrap_room=1, pending_bootstrap=True,
+            disagg_kv_sender=Mock(), time_stats=NS(trace_ctx=Mock()),
+            to_finish=None, finished_reason=None,
+        )
+        scheduler = NS(
+            server_args=NS(enable_unified_cache_external_linker=True),
+            abort_external_kv_request=Mock(return_value=False),
+            prefill_abort_forward_drained=lambda req: True,
+            prefill_abort_sender_terminal=lambda req: False,
+            disagg_prefill_inflight_queue=[],
+            metrics_reporter=NS(enable_metrics=False),
+        )
+        fail(scheduler, req)
+        self.assertFalse(req.pending_bootstrap)
+        self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
+        args, kwargs = scheduler.abort_external_kv_request.call_args
+        self.assertEqual(args, (req,))
+        self.assertFalse(kwargs["sender_terminal"])
+        self.assertTrue(kwargs["emit_response"])
 
 
 if __name__ == "__main__":

@@ -63,7 +63,11 @@ class TraceTuningTests(unittest.TestCase):
                         and n.name=='event_loop_overlap_disagg_prefill')
         function.decorator_list = []
         source = ast.Module(body=[ast.ImportFrom(module='__future__',names=[ast.alias(name='annotations')],level=0),function],type_ignores=[])
-        ns = dict(deque=deque,torch=SimpleNamespace(empty=lambda *a,**k:None,int32='int32'))
+        ns = dict(
+            deque=deque,
+            torch=SimpleNamespace(empty=lambda *a, **k: None, int32="int32"),
+            envs=SimpleNamespace(SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS=SimpleNamespace(get=lambda: 0)),
+        )
         exec(compile(ast.fix_missing_locations(source),'actual-prefill-loop','exec'),ns)
         loop = ns[function.name]
         for mode, ready in [('off',True),('ready',False),('ready',True),('wait',False)]:

@@ -38,6 +38,22 @@ class CpuCacheSourcesTests(unittest.TestCase):
                                  row.get("adapted_definition_sha256", row["source_definition_sha256"]))
                 self.assertFalse(any(isinstance(n, ast.Name) and n.id == "super" for n in ast.walk(node)))
 
+    def test_wrapper_uses_effective_prefetch_capability_from_linker(self):
+        wrapper_init = FunctionType(cpu_cache_methods.UnifiedCacheLinkerWrapper.__init__.__code__, {
+            "_EXTERNAL_LINKER_SUPPORTED_COMPONENTS": set(),
+            "ComponentType": SimpleNamespace(SWA="swa"),
+        })
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                cache = SimpleNamespace(tree_components=(), tree_core=SimpleNamespace(),
+                                        components={}, _components_tuple=())
+                backend = SimpleNamespace(_hcu_waiting_queue_prefetch_enabled=enabled)
+                wrapper = SimpleNamespace()
+                wrapper_init(wrapper, cache, backend)
+                self.assertIs(wrapper._waiting_queue_prefetch_enabled, enabled)
+                self.assertFalse(wrapper.host_prefetch_hits)
+                self.assertFalse(wrapper.pending_host_prefetch_submissions)
+
     def test_dfs_registration_binds_only_the_mooncake_store_constructor(self):
         store_module = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store"
         store_init = store_module + ".MooncakeStore.__init__"
