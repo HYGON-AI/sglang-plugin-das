@@ -1017,6 +1017,7 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 - `9931f76` 相对第一父提交 `53c80cc` 合入 PR #28，主要逻辑已由插件 `f0fd2ceefd` 接入。补齐本 rank 否决时释放 Store 已申请的 arena，覆盖本地开关关闭但 Store 已申请的情况。
 - `bb502fd` 与 `9931f76` 的源文件树相同。相对主线父提交 `f64fdac` 合入的 ReadPlan 失败通知已由插件 `6090f9f1` 和 `dc8e7f1596` 实现。保留现有 drain 和 Decode 归约实现，补充迟到的 drained abort 保留成功结果、普通失败立即收敛的 CPU 协议测试。
 - `0aaa508` 相对父提交 `bb502fd` 的有效差异是 LOAD 构造共识。Mooncake 先汇总各 rank 的组件分配结果，再开始 Session 准备、键重验或排队。构造失败时回滚本 rank 已分配的组件，保留本地原始异常。关闭预取时也执行同一判定。
+- `dddbd1a` 与 `0aaa508` 的源文件树相同。将 PR #27 的 LOAD 构造共识覆盖到统一 linker 入口的其他后端，保留各后端自己的排队与错误语义。官方宿主已有前缀交集、异步 LOAD 结果判定和 offload 完成结果的 MIN 归约，继续复用这些路径。
 
 ## 2026-12-07 移植 DAS ec3a793 的 Mooncake Session 刷新
 

@@ -44,7 +44,7 @@ def _abort_load(wrapper, req, transfers, prefix_len, phase, queue, queued=False)
             wrapper._update_load(phase, req, transfers, prefix_len)
 
 
-def around_load_back(original, self, req):
+def around_load_back(_original, self, req):
     from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
         MooncakeDirectLinker,
     )
@@ -55,9 +55,8 @@ def around_load_back(original, self, req):
     )
 
     linker = self.cache_linker
-    if not isinstance(linker, MooncakeDirectLinker):
-        return original(self, req)
-    queue = getattr(linker, "_hcu_waiting_queue", None)
+    is_mooncake = isinstance(linker, MooncakeDirectLinker)
+    queue = getattr(linker, "_hcu_waiting_queue", None) if is_mooncake else None
     hit = self.hit_markers.pop(req.rid, None)
     if hit is None:
         if queue is not None:
@@ -95,10 +94,13 @@ def around_load_back(original, self, req):
         return 0, req.last_node
 
     queued = False
+    load_error = None
     prepared_keys = ()
     spans = [transfer for _, transfer in transfers]
     try:
-        if queue is None:
+        if not is_mooncake:
+            prepared = True
+        elif queue is None:
             prepared = _still_restorable(linker, spans)
         else:
             expanded = linker.pool_group.resolve_transfers(
@@ -108,12 +110,22 @@ def around_load_back(original, self, req):
             prepared = queue.prepare_load(req.rid, prepared_keys)
         if prepared:
             queued = linker.load(req.rid, spans)
-    except Exception:
-        logger.exception("Mooncake load-back could not prepare request %s", req.rid)
+    except BaseException as error:
+        if not is_mooncake or not isinstance(error, Exception):
+            load_error = error
+        else:
+            logger.exception("Mooncake load-back could not prepare request %s", req.rid)
     if not _all_ranks(cache, queued):
-        _abort_load(
-            self, req, transfers, prefix_len, ExternalLinkerLoadPhase.ABORT, queue, queued
-        )
+        try:
+            _abort_load(
+                self, req, transfers, prefix_len, ExternalLinkerLoadPhase.ABORT, queue, queued
+            )
+        except BaseException:
+            if load_error is None:
+                raise
+            logger.exception("Load rollback also failed for request %s", req.rid)
+        if load_error is not None:
+            raise load_error
         return 0, req.last_node
     try:
         self._update_load(ExternalLinkerLoadPhase.PREPARE, req, transfers, prefix_len)

@@ -131,6 +131,32 @@ class TestMooncakeLoadBack(unittest.TestCase):
         self.assertEqual(result, (0, 7))
         self.assertEqual(self.events, ["abort"])
 
+    def test_non_mooncake_backend_waits_for_peer_allocation_verdict(self):
+        self.wrapper.cache_linker = SimpleNamespace(load=Mock())
+        self.assertEqual(self.load([False]), ((0, 7), [True]))
+        self.wrapper.cache_linker.load.assert_not_called()
+        self.assertEqual(self.events, ["abort"])
+
+    def test_non_mooncake_backend_success_uses_normal_queue_and_private_indices(self):
+        self.wrapper.cache_linker = SimpleNamespace(load=Mock(return_value=True))
+        self.assertEqual(self.load([True, True]), ((2, 7), [True, True]))
+        self.wrapper.cache_linker.load.assert_called_once()
+        self.assertEqual(self.events, ["prepare"])
+        self.assertEqual(self.wrapper.private_load_indices, {"r": [1, 2]})
+
+    def test_non_mooncake_enqueue_error_propagates_after_collective_rollback(self):
+        error = RuntimeError("enqueue failed")
+        self.wrapper.cache_linker = SimpleNamespace(load=Mock(side_effect=error))
+        with (
+            patch.dict(sys.modules, self.modules),
+            patch.object(mooncake_load_back, "_all_ranks", side_effect=[True, False]) as reduce,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            mooncake_load_back.around_load_back(None, self.wrapper, self.req)
+        self.assertIs(raised.exception, error)
+        self.assertEqual([call.args[1] for call in reduce.call_args_list], [True, False])
+        self.assertEqual(self.events, ["abort"])
+
 
 class TestMooncakeEarlySend(unittest.TestCase):
     def test_prefill_waits_for_private_load_with_staging_boundary_frozen(self):
