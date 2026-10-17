@@ -54,11 +54,11 @@ class TestMooncakeLoadBack(unittest.TestCase):
         self.assertEqual(self.wrapper.private_load_indices, {})
 
     def test_peer_enqueue_failure_cancels_local_queue_before_rollback(self):
-        self.assertEqual(self.load([False]), ((0, 7), [True]))
+        self.assertEqual(self.load([True, False]), ((0, 7), [True, True]))
         self.assertEqual(self.events, ["queue", "cancel", "abort"])
 
     def test_success_keeps_official_count_and_request_private_indices(self):
-        self.assertEqual(self.load([True]), ((2, 7), [True]))
+        self.assertEqual(self.load([True, True]), ((2, 7), [True, True]))
         self.assertEqual(self.events, ["queue", "prepare"])
         self.assertEqual(self.wrapper.private_load_indices, {"r": [1, 2]})
         self.assertEqual(self.wrapper.inflight_load_rids, ["r"])
@@ -81,17 +81,37 @@ class TestMooncakeLoadBack(unittest.TestCase):
 
     def test_session_preparation_failure_degrades_to_miss(self):
         queue = self.with_prefetch(False)
-        self.assertEqual(self.load([False]), ((0, 7), [False]))
+        self.assertEqual(self.load([True, False]), ((0, 7), [True, False]))
         self.assertEqual(self.events, ["abort"])
         queue.release_request.assert_called_once_with("r")
         queue.claim.assert_not_called()
 
     def test_peer_failure_releases_local_prepared_session(self):
         queue = self.with_prefetch(True)
-        self.assertEqual(self.load([False]), ((0, 7), [True]))
+        self.assertEqual(self.load([True, False]), ((0, 7), [True, True]))
         self.assertEqual(self.events, ["queue", "cancel", "abort"])
         queue.prepare_load.assert_called_once_with("r", ("p",))
         queue.release_request.assert_called_once_with("r")
+
+    def test_peer_construction_failure_stops_before_session_or_queue(self):
+        queue = self.with_prefetch(True)
+        self.assertEqual(self.load([False]), ((0, 7), [True]))
+        self.assertEqual(self.events, ["abort"])
+        queue.prepare_load.assert_not_called()
+        queue.release_request.assert_called_once_with("r")
+
+    def test_local_construction_exception_propagates_after_consensus_and_abort(self):
+        error = RuntimeError("construction failed")
+        self.wrapper._components[1].build_external_linker_transfer = Mock(side_effect=error)
+        with (
+            patch.dict(sys.modules, self.modules),
+            patch.object(mooncake_load_back, "_all_ranks", return_value=False) as reduce,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            mooncake_load_back.around_load_back(None, self.wrapper, self.req)
+        self.assertIs(raised.exception, error)
+        reduce.assert_called_once_with(self.wrapper.cache, False)
+        self.assertEqual(self.events, ["abort"])
 
     def test_disabled_queue_still_uses_ordinary_mooncake_revalidation(self):
         linker = self.wrapper.cache_linker

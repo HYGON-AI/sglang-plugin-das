@@ -32,6 +32,18 @@ def _storage_keys(linker, expanded):
     return tuple(dict.fromkeys(keys))
 
 
+def _abort_load(wrapper, req, transfers, prefix_len, phase, queue, queued=False):
+    try:
+        if queued:
+            wrapper.cache_linker.cancel_queued_load(req.rid)
+    finally:
+        try:
+            if queue is not None:
+                queue.release_request(req.rid)
+        finally:
+            wrapper._update_load(phase, req, transfers, prefix_len)
+
+
 def around_load_back(original, self, req):
     from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
         MooncakeDirectLinker,
@@ -55,8 +67,8 @@ def around_load_back(original, self, req):
     cache = self.cache
     prefix_len = hit.device_hit_len + len(hit.tail_hashes) * cache.page_size
     transfers = []
-    queued = False
-    prepared_keys = ()
+    constructed = False
+    build_error = None
     try:
         for component in self._components:
             transfer = component.build_external_linker_transfer(
@@ -66,31 +78,42 @@ def around_load_back(original, self, req):
                 break
             transfers.append((component, transfer))
         else:
-            spans = [transfer for _, transfer in transfers]
-            if queue is None:
-                prepared = _still_restorable(linker, spans)
-            else:
-                expanded = linker.pool_group.resolve_transfers(
-                    spans, allow_partial=True, allow_missing_kv=True
-                )
-                prepared_keys = _storage_keys(linker, expanded)
-                prepared = queue.prepare_load(req.rid, prepared_keys)
-            if prepared:
-                queued = linker.load(req.rid, spans)
+            constructed = bool(transfers)
+    except BaseException as error:
+        build_error = error
+    if not _all_ranks(cache, constructed):
+        try:
+            _abort_load(
+                self, req, transfers, prefix_len, ExternalLinkerLoadPhase.ABORT, queue
+            )
+        except BaseException:
+            if build_error is None:
+                raise
+            logger.exception("Load rollback also failed for request %s", req.rid)
+        if build_error is not None:
+            raise build_error
+        return 0, req.last_node
+
+    queued = False
+    prepared_keys = ()
+    spans = [transfer for _, transfer in transfers]
+    try:
+        if queue is None:
+            prepared = _still_restorable(linker, spans)
+        else:
+            expanded = linker.pool_group.resolve_transfers(
+                spans, allow_partial=True, allow_missing_kv=True
+            )
+            prepared_keys = _storage_keys(linker, expanded)
+            prepared = queue.prepare_load(req.rid, prepared_keys)
+        if prepared:
+            queued = linker.load(req.rid, spans)
     except Exception:
         logger.exception("Mooncake load-back could not prepare request %s", req.rid)
     if not _all_ranks(cache, queued):
-        try:
-            if queued:
-                linker.cancel_queued_load(req.rid)
-        finally:
-            try:
-                if queue is not None:
-                    queue.release_request(req.rid)
-            finally:
-                self._update_load(
-                    ExternalLinkerLoadPhase.ABORT, req, transfers, prefix_len
-                )
+        _abort_load(
+            self, req, transfers, prefix_len, ExternalLinkerLoadPhase.ABORT, queue, queued
+        )
         return 0, req.last_node
     try:
         self._update_load(ExternalLinkerLoadPhase.PREPARE, req, transfers, prefix_len)
