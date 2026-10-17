@@ -257,6 +257,27 @@ class TestPackageCompatibility(unittest.TestCase):
         self.assertFalse(hasattr(linker, "_hcu_waiting_queue"))
         self.assertEqual(store.releases, 1)
 
+    def test_local_startup_veto_releases_arena_already_requested_by_storage(self):
+        store = L4Store()
+        linker = SimpleNamespace(
+            storage=SimpleNamespace(store=store, _hcu_dfs_prefetch_requested=True)
+        )
+        params = SimpleNamespace(
+            pp_size=1, attn_cp_cache_group=None, attn_tp_cache_group=None, tp_cache_group=None
+        )
+        torch = SimpleNamespace(
+            tensor=lambda value, **kwargs: SimpleNamespace(item=lambda: value),
+            int=object(),
+            distributed=SimpleNamespace(
+                is_initialized=lambda: False, ReduceOp=SimpleNamespace(MIN=object())
+            ),
+        )
+        with patch.dict("sys.modules", {"torch": torch}):
+            prefetch.initialize(linker, SimpleNamespace(), params)
+        self.assertEqual(store.releases, 1)
+        self.assertFalse(linker._hcu_waiting_queue_prefetch_enabled)
+        self.assertFalse(hasattr(linker, "_hcu_waiting_queue"))
+
     def test_standalone_without_local_arena_does_not_call_unsupported_release(self):
         store = L4Store()
         declaration = store.get_capabilities()

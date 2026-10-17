@@ -1010,6 +1010,12 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 - `99e51f6` 对照父提交 `a176d38621` 迁入 PR #26 的准入逻辑。等待队列启用时，load-back 在本地排队前准备 Session，再汇总各 rank 的准入结果。失败方回退为缓存未命中，已准备的一方释放 Session。ReadPlan 和 range/layout worker 只借用已准备的 Session。通过私有 Session 的最老 lease 时间决定是否跳过刷新，共享、分组或无可靠时间戳的 Session 继续刷新。使用插件队列承担官方基线缺少的 Session 接口，保留关闭等待队列时的宿主 load-back 路径。Mooncake L4 CPU 用例 15 项通过、7 项跳过。
 - `f64fdac` 对照父提交 `60de3979dd` 迁入 PR #28 的启动门禁和 arena 释放。Store 仅在 Mooncake direct linker、FCFS、PP1 与允许的角色上申请 arena，初始化以 rank MIN 结果同步 linker、wrapper 和调度器状态；初始化否决时释放已申请的本地 arena，显式启用且缺少释放 API 时提前报错。关闭预取时沿普通范围读取路径，在 load-back 准入时对键存在性做 fail-closed 校验；构造、Session 准备或键校验及排队共用一次 rank 判定。Mooncake 定向用例 52 项通过、7 项跳过，CPU 来源合同 4 项及 L0 通过。Windows 全量测试存在缺依赖、平台差异和既有失败。真实 HCU 多 rank、原生 Mooncake arena 和性能未验证。
 
+## 2026-12-16 DAS PD 与外部缓存共识迁移
+
+起点为插件 `f0fd2ceefd`，宿主基线为 SGLang `baa9befa`。五个来源都在本地 DAS `optimize_main` 对应的远端跟踪历史中。
+
+- `9931f76` 相对第一父提交 `53c80cc` 合入 PR #28，主要逻辑已由插件 `f0fd2ceefd` 接入。补齐本 rank 否决时释放 Store 已申请的 arena，覆盖本地开关关闭但 Store 已申请的情况。
+
 ## 2026-12-07 移植 DAS ec3a793 的 Mooncake Session 刷新
 
 从远端 `das` 仓库 `ec3a793560dbe89974fb19caa9725f621792be23`（`[Cache] Refresh reused Mooncake sessions before load admission`）移植 Mooncake 外部缓存 load admission 的 session refresh 行为。插件通过 `hcu_sglang/mem_cache/mooncake_session_refresh.py` 注册 Hook，避免直接修改官方 `sglang` 源码：

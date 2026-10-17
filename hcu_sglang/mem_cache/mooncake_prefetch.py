@@ -270,10 +270,11 @@ def initialize(linker, server_args, params):
             server_args._hcu_mooncake_waiting_queue_dfs_prefetch_workers,
             linker._hcu_l4_metrics,
         )
-    elif requested:
+    else:
         if getattr(linker.storage, "_hcu_dfs_prefetch_requested", requested):
             disable_dfs_prefetch(store)
-        logger.warning("Mooncake waiting-queue prefetch disabled by rank capability or topology")
+        if requested:
+            logger.warning("Mooncake waiting-queue prefetch disabled by rank capability or topology")
 
 
 def _matching_keys(wrapper, scheduler, req):
