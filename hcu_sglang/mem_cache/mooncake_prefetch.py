@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock, RLock
 from typing import NamedTuple
 
-from hcu_sglang.mem_cache.mooncake_compat import supports_feature
+from hcu_sglang.mem_cache.mooncake_compat import disable_dfs_prefetch, supports_feature
 from hcu_sglang.mem_cache.mooncake_dfs_integration import observe_timeout
 from hcu_sglang.mem_cache.mooncake_load_back import _all_ranks, _storage_keys
 from hcu_sglang.mem_cache.mooncake_session_refresh import session_refresh_age
@@ -230,25 +230,29 @@ def _attention_groups(cp, tp, fallback):
     )) or ((fallback,) if fallback is not None else ())
 
 
-def initialize(linker, server_args, params):
-    if not getattr(server_args, "_hcu_mooncake_enable_waiting_queue_dfs_prefetch", False):
-        return
-
-    import torch
-    from sglang.srt.runtime_context import get_schedule
-
-    maximum = server_args._hcu_mooncake_waiting_queue_dfs_prefetch_max_requests
-    workers = server_args._hcu_mooncake_waiting_queue_dfs_prefetch_workers
-    store = linker.storage.store
-    disagg_mode = getattr(params, "disaggregation_mode", None)
-    capable = (
-        params.pp_size == 1
-        and get_schedule().schedule_policy == "fcfs"
-        and disagg_mode in (None, "null", "prefill")
+def prefetch_configured(server_args, pp_size):
+    return (
+        getattr(server_args, "_hcu_mooncake_enable_waiting_queue_dfs_prefetch", False)
+        and server_args.enable_unified_cache_external_linker
+        and server_args.unified_cache_external_linker_backend == "mooncake"
+        and pp_size == 1
+        and server_args.schedule_policy == "fcfs"
+        and server_args.disaggregation_mode in ("null", "prefill")
     )
-    capable = capable and supports_feature(store, "dfs_prefetch")
+
+
+def initialize(linker, server_args, params):
+    import torch
+
+    store = linker.storage.store
+    configured = prefetch_configured(server_args, params.pp_size)
+    requested = getattr(server_args, "_hcu_mooncake_enable_waiting_queue_dfs_prefetch", False)
     try:
-        capable = capable and bool(store.dfs_prefetch_arena_available())
+        capable = (
+            configured
+            and supports_feature(store, "dfs_prefetch")
+            and bool(store.dfs_prefetch_arena_available())
+        )
     except Exception:
         logger.warning("Mooncake prefetch arena inspection failed", exc_info=True)
         capable = False
@@ -257,11 +261,18 @@ def initialize(linker, server_args, params):
     )
     flag = torch.tensor(int(capable), dtype=torch.int)
     _reduce_groups(groups, flag, torch.distributed.ReduceOp.MIN)
-    if flag.item():
+    enabled = bool(flag.item())
+    linker._hcu_waiting_queue_prefetch_enabled = enabled
+    if enabled:
         linker._hcu_waiting_queue = WaitingQueuePrefetch(
-            linker.storage, maximum, workers, linker._hcu_l4_metrics
+            linker.storage,
+            server_args._hcu_mooncake_waiting_queue_dfs_prefetch_max_requests,
+            server_args._hcu_mooncake_waiting_queue_dfs_prefetch_workers,
+            linker._hcu_l4_metrics,
         )
-    else:
+    elif requested:
+        if getattr(linker.storage, "_hcu_dfs_prefetch_requested", requested):
+            disable_dfs_prefetch(store)
         logger.warning("Mooncake waiting-queue prefetch disabled by rank capability or topology")
 
 

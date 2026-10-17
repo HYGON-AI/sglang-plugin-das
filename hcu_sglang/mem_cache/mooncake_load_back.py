@@ -45,12 +45,6 @@ def around_load_back(original, self, req):
     linker = self.cache_linker
     if not isinstance(linker, MooncakeDirectLinker):
         return original(self, req)
-    # Waiting-queue DFS prefetch changes the load-back admission contract:
-    # prefetched sessions are retained and must be claimed collectively. When
-    # it is disabled, preserve the ordinary rank-local construction path.
-    if not getattr(linker, "_hcu_waiting_queue_prefetch_enabled", True):
-        return original(self, req)
-
     queue = getattr(linker, "_hcu_waiting_queue", None)
     hit = self.hit_markers.pop(req.rid, None)
     if hit is None:
@@ -61,43 +55,28 @@ def around_load_back(original, self, req):
     cache = self.cache
     prefix_len = hit.device_hit_len + len(hit.tail_hashes) * cache.page_size
     transfers = []
-    for component in self._components:
-        transfer = None
-        error = None
-        try:
-            transfer = component.build_external_linker_transfer(
-                LinkerTransferPhase.LOAD, None, hit.tail_hashes
-            )
-        except Exception as exc:
-            error = exc
-        if transfer is not None:
-            transfers.append((component, transfer))
-        if not _all_ranks(cache, transfer is not None and error is None):
-            try:
-                if queue is not None:
-                    queue.release_request(req.rid)
-            finally:
-                self._update_load(
-                    ExternalLinkerLoadPhase.ABORT, req, transfers, prefix_len
-                )
-            if error is not None:
-                logger.error("Mooncake load-back construction failed for %s: %s", req.rid, error)
-            return 0, req.last_node
-
-    spans = [transfer for _, transfer in transfers]
     queued = False
     prepared_keys = ()
     try:
-        if queue is None:
-            prepared = _still_restorable(linker, spans)
-        else:
-            expanded = linker.pool_group.resolve_transfers(
-                spans, allow_partial=True, allow_missing_kv=True
+        for component in self._components:
+            transfer = component.build_external_linker_transfer(
+                LinkerTransferPhase.LOAD, None, hit.tail_hashes
             )
-            prepared_keys = _storage_keys(linker, expanded)
-            prepared = queue.prepare_load(req.rid, prepared_keys)
-        if prepared:
-            queued = linker.load(req.rid, spans)
+            if transfer is None:
+                break
+            transfers.append((component, transfer))
+        else:
+            spans = [transfer for _, transfer in transfers]
+            if queue is None:
+                prepared = _still_restorable(linker, spans)
+            else:
+                expanded = linker.pool_group.resolve_transfers(
+                    spans, allow_partial=True, allow_missing_kv=True
+                )
+                prepared_keys = _storage_keys(linker, expanded)
+                prepared = queue.prepare_load(req.rid, prepared_keys)
+            if prepared:
+                queued = linker.load(req.rid, spans)
     except Exception:
         logger.exception("Mooncake load-back could not prepare request %s", req.rid)
     if not _all_ranks(cache, queued):

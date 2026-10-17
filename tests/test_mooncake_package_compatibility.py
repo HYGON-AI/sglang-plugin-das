@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from hcu_sglang.mem_cache import mooncake_compat as compat
+from hcu_sglang.mem_cache import mooncake_prefetch as prefetch
 
 class CommunityStore:
     def setup(
@@ -196,6 +197,64 @@ class TestPackageCompatibility(unittest.TestCase):
         compat.disable_dfs_prefetch(L3Store())
         store = L4Store()
         compat.disable_dfs_prefetch(store)
+        self.assertEqual(store.releases, 1)
+
+    def test_requested_prefetch_requires_release_api_before_native_setup(self):
+        store = CommunityStore()
+        with self.assertRaisesRegex(RuntimeError, "disable_dfs_prefetch"):
+            compat.setup_store(store, _ARGS, {"enable_dfs_prefetch": True})
+        self.assertFalse(hasattr(store, "options"))
+
+    def test_prefetch_config_requires_fcfs_prefill_or_local_and_pp1(self):
+        args = SimpleNamespace(
+            _hcu_mooncake_enable_waiting_queue_dfs_prefetch=True,
+            enable_unified_cache_external_linker=True,
+            unified_cache_external_linker_backend="mooncake",
+            schedule_policy="fcfs",
+            disaggregation_mode="prefill",
+        )
+        self.assertTrue(prefetch.prefetch_configured(args, 1))
+        self.assertFalse(prefetch.prefetch_configured(args, 2))
+        args.disaggregation_mode = "decode"
+        self.assertFalse(prefetch.prefetch_configured(args, 1))
+        args.disaggregation_mode = "null"
+        self.assertTrue(prefetch.prefetch_configured(args, 1))
+        args.schedule_policy = "lpm"
+        self.assertFalse(prefetch.prefetch_configured(args, 1))
+        args.schedule_policy = "fcfs"
+        args.enable_unified_cache_external_linker = False
+        self.assertFalse(prefetch.prefetch_configured(args, 1))
+
+    def test_peer_startup_veto_disables_prefetch_and_releases_local_arena(self):
+        store = L4Store()
+        args = SimpleNamespace(
+            _hcu_mooncake_enable_waiting_queue_dfs_prefetch=True,
+            enable_unified_cache_external_linker=True,
+            unified_cache_external_linker_backend="mooncake",
+            schedule_policy="fcfs",
+            disaggregation_mode="prefill",
+        )
+        params = SimpleNamespace(
+            pp_size=1, attn_cp_cache_group=None, attn_tp_cache_group=None, tp_cache_group=None
+        )
+        linker = SimpleNamespace(storage=SimpleNamespace(store=store))
+        flag = Mock()
+        flag.item.return_value = 0
+        torch = SimpleNamespace(
+            tensor=Mock(return_value=flag),
+            int=object(),
+            distributed=SimpleNamespace(
+                is_initialized=lambda: False, ReduceOp=SimpleNamespace(MIN=object())
+            ),
+        )
+        with patch.dict("sys.modules", {"torch": torch}), patch.object(
+            prefetch, "_reduce_groups"
+        ) as reduce:
+            prefetch.initialize(linker, args, params)
+        torch.tensor.assert_called_once_with(1, dtype=torch.int)
+        reduce.assert_called_once_with((), flag, torch.distributed.ReduceOp.MIN)
+        self.assertFalse(linker._hcu_waiting_queue_prefetch_enabled)
+        self.assertFalse(hasattr(linker, "_hcu_waiting_queue"))
         self.assertEqual(store.releases, 1)
 
     def test_standalone_without_local_arena_does_not_call_unsupported_release(self):

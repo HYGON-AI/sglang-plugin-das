@@ -93,14 +93,10 @@ def init_disaggregation(self):
                 timeout_s,
             )
 
+    wrapper = getattr(self.tree_cache, "linker", None)
     self.enable_waiting_queue_dfs_prefetch = bool(
-        getattr(
-            self.server_args,
-            "_hcu_mooncake_enable_waiting_queue_dfs_prefetch",
-            False,
-        )
+        getattr(wrapper, "_waiting_queue_prefetch_enabled", False)
     )
-    self._init_waiting_queue_prefetch_runtime()
 
     # The external-KV abort/cleanup bookkeeping is initialised by the Hygon
     # internal fork's Scheduler.__init__; official v0.5.22 has no such state.
@@ -289,18 +285,6 @@ def register_hooks():
         return
     from sglang.srt.managers import scheduler as native
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    def _waiting_queue_prefetch_runtime_default(self):
-        import logging
-
-        logging.getLogger(__name__).warning(
-            "Scheduler._init_waiting_queue_prefetch_runtime is not provided"
-            " by this sglang build; waiting-queue prefetch stays disabled"
-        )
-
-    if not hasattr(native.Scheduler, "_init_waiting_queue_prefetch_runtime"):
-        native.Scheduler._init_waiting_queue_prefetch_runtime = (
-            _waiting_queue_prefetch_runtime_default
-        )
 
     # get_next_disagg_prefill_batch_to_run calls _begin_scheduler_iteration before
     # any mode check. That hook exists only in the Hygon-internal fork, where it

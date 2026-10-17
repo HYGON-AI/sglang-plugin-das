@@ -28,9 +28,6 @@ def around_init(original, linker, server_args, params, **kwargs):
     linker._hcu_mooncake_read_options = (
         page_wise, threshold, read_plan, reuse, supports_feature(store, "read_layout")
     )
-    linker._hcu_waiting_queue_prefetch_enabled = bool(
-        getattr(server_args, "_hcu_mooncake_enable_waiting_queue_dfs_prefetch", False)
-    )
     from hcu_sglang.mem_cache.mooncake_prefetch import initialize
     from hcu_sglang.mem_cache.mooncake_metrics import MooncakeLoadMetrics
 

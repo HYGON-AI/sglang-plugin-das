@@ -47,17 +47,18 @@ class TestMooncakeLoadBack(unittest.TestCase):
             result = mooncake_load_back.around_load_back(None, self.wrapper, self.req)
             return result, [call.args[1] for call in reduce.call_args_list]
 
-    def test_peer_allocation_failure_rolls_back_before_queue(self):
-        self.assertEqual(self.load([True, False]), ((0, 7), [True, True]))
+    def test_local_allocation_failure_rolls_back_without_queueing(self):
+        self.wrapper._components[1].build_external_linker_transfer = lambda *args: None
+        self.assertEqual(self.load([False]), ((0, 7), [False]))
         self.assertEqual(self.events, ["abort"])
         self.assertEqual(self.wrapper.private_load_indices, {})
 
     def test_peer_enqueue_failure_cancels_local_queue_before_rollback(self):
-        self.assertEqual(self.load([True, True, False]), ((0, 7), [True, True, True]))
+        self.assertEqual(self.load([False]), ((0, 7), [True]))
         self.assertEqual(self.events, ["queue", "cancel", "abort"])
 
     def test_success_keeps_official_count_and_request_private_indices(self):
-        self.assertEqual(self.load([True, True, True]), ((2, 7), [True, True, True]))
+        self.assertEqual(self.load([True]), ((2, 7), [True]))
         self.assertEqual(self.events, ["queue", "prepare"])
         self.assertEqual(self.wrapper.private_load_indices, {"r": [1, 2]})
         self.assertEqual(self.wrapper.inflight_load_rids, ["r"])
@@ -80,17 +81,35 @@ class TestMooncakeLoadBack(unittest.TestCase):
 
     def test_session_preparation_failure_degrades_to_miss(self):
         queue = self.with_prefetch(False)
-        self.assertEqual(self.load([True, True, False]), ((0, 7), [True, True, False]))
+        self.assertEqual(self.load([False]), ((0, 7), [False]))
         self.assertEqual(self.events, ["abort"])
         queue.release_request.assert_called_once_with("r")
         queue.claim.assert_not_called()
 
     def test_peer_failure_releases_local_prepared_session(self):
         queue = self.with_prefetch(True)
-        self.assertEqual(self.load([True, True, False]), ((0, 7), [True, True, True]))
+        self.assertEqual(self.load([False]), ((0, 7), [True]))
         self.assertEqual(self.events, ["queue", "cancel", "abort"])
         queue.prepare_load.assert_called_once_with("r", ("p",))
         queue.release_request.assert_called_once_with("r")
+
+    def test_disabled_queue_still_uses_ordinary_mooncake_revalidation(self):
+        linker = self.wrapper.cache_linker
+        linker._hcu_waiting_queue_prefetch_enabled = False
+        linker.storage = SimpleNamespace(
+            _get_hybrid_page_component_keys=lambda keys, transfer: (keys, 1),
+            _tag_keys=list,
+            _batch_exist=lambda keys: [],
+        )
+        linker.pool_group = SimpleNamespace(
+            resolve_transfers=lambda *args, **kw: [SimpleNamespace(keys=["p"])]
+        )
+        with patch.dict(sys.modules, self.modules), patch.object(
+            mooncake_load_back, "_all_ranks", side_effect=lambda cache, ok: ok
+        ):
+            result = mooncake_load_back.around_load_back(Mock(), self.wrapper, self.req)
+        self.assertEqual(result, (0, 7))
+        self.assertEqual(self.events, ["abort"])
 
 
 class TestMooncakeEarlySend(unittest.TestCase):

@@ -1033,17 +1033,8 @@ class UnifiedCacheLinkerWrapper:
         )
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
-        try:
-            from sglang.srt.runtime_context import get_server_args
-            server_args = get_server_args()
-        except (ImportError, ValueError):
-            server_args = None
         self._waiting_queue_prefetch_enabled = bool(
-            getattr(
-                server_args,
-                "_hcu_mooncake_enable_waiting_queue_dfs_prefetch",
-                False,
-            )
+            getattr(cache_linker, "_hcu_waiting_queue_prefetch_enabled", False)
         )
         self.host_prefetch_hits: dict[str, ExternalCacheHitMarker] = {}
         self.pending_host_prefetch_submissions: dict[
@@ -1370,13 +1361,17 @@ class MooncakeStore:
 
                 from sglang.srt.runtime_context import get_server_args
                 from hcu_sglang.mem_cache.mooncake_compat import setup_store
+                from hcu_sglang.mem_cache.mooncake_prefetch import prefetch_configured
 
                 try:
                     server_args = get_server_args()
                 except ValueError:
                     server_args = None
-                if not getattr(server_args, "_hcu_mooncake_enable_waiting_queue_dfs_prefetch", False):
-                    setup_kwargs["enable_dfs_prefetch"] = False
+                self._hcu_dfs_prefetch_requested = prefetch_configured(
+                    server_args,
+                    getattr(storage_config, "pp_size", getattr(server_args, "pp_size", 1)),
+                )
+                setup_kwargs["enable_dfs_prefetch"] = self._hcu_dfs_prefetch_requested
                 ret_code = setup_store(
                     self.store,
                     (
