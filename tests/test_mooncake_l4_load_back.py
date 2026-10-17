@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from hcu_sglang.mem_cache import mooncake_load_back
 
@@ -61,6 +61,36 @@ class TestMooncakeLoadBack(unittest.TestCase):
         self.assertEqual(self.events, ["queue", "prepare"])
         self.assertEqual(self.wrapper.private_load_indices, {"r": [1, 2]})
         self.assertEqual(self.wrapper.inflight_load_rids, ["r"])
+
+    def with_prefetch(self, prepared):
+        queue = SimpleNamespace(
+            prepare_load=Mock(return_value=prepared),
+            claim=Mock(),
+            release_request=Mock(),
+        )
+        linker = self.wrapper.cache_linker
+        linker._hcu_waiting_queue = queue
+        expanded = SimpleNamespace(keys=["p"])
+        linker.pool_group = SimpleNamespace(resolve_transfers=lambda *args, **kw: [expanded])
+        linker.storage = SimpleNamespace(
+            _get_hybrid_page_component_keys=lambda keys, transfer: (keys, 1),
+            _tag_keys=list,
+        )
+        return queue
+
+    def test_session_preparation_failure_degrades_to_miss(self):
+        queue = self.with_prefetch(False)
+        self.assertEqual(self.load([True, True, False]), ((0, 7), [True, True, False]))
+        self.assertEqual(self.events, ["abort"])
+        queue.release_request.assert_called_once_with("r")
+        queue.claim.assert_not_called()
+
+    def test_peer_failure_releases_local_prepared_session(self):
+        queue = self.with_prefetch(True)
+        self.assertEqual(self.load([True, True, False]), ((0, 7), [True, True, True]))
+        self.assertEqual(self.events, ["queue", "cancel", "abort"])
+        queue.prepare_load.assert_called_once_with("r", ("p",))
+        queue.release_request.assert_called_once_with("r")
 
 
 class TestMooncakeEarlySend(unittest.TestCase):

@@ -15,16 +15,21 @@ def _still_restorable(linker, transfers):
     expanded = linker.pool_group.resolve_transfers(
         transfers, allow_partial=True, allow_missing_kv=True
     )
+    keys = _storage_keys(linker, expanded)
+    if not keys:
+        return False
+    states = list(linker.storage._batch_exist(list(keys)))
+    return len(states) == len(keys) and all(state == 1 for state in states)
+
+
+def _storage_keys(linker, expanded):
     keys = []
     for transfer in expanded:
         component_keys, _ = linker.storage._get_hybrid_page_component_keys(
             list(transfer.keys), transfer
         )
         keys.extend(linker.storage._tag_keys(component_keys))
-    if not keys:
-        return False
-    states = list(linker.storage._batch_exist(keys))
-    return len(states) == len(keys) and all(state == 1 for state in states)
+    return tuple(dict.fromkeys(keys))
 
 
 def around_load_back(original, self, req):
@@ -46,8 +51,11 @@ def around_load_back(original, self, req):
     if not getattr(linker, "_hcu_waiting_queue_prefetch_enabled", True):
         return original(self, req)
 
+    queue = getattr(linker, "_hcu_waiting_queue", None)
     hit = self.hit_markers.pop(req.rid, None)
     if hit is None:
+        if queue is not None:
+            queue.release_request(req.rid)
         return 0, req.last_node
 
     cache = self.cache
@@ -65,28 +73,55 @@ def around_load_back(original, self, req):
         if transfer is not None:
             transfers.append((component, transfer))
         if not _all_ranks(cache, transfer is not None and error is None):
-            self._update_load(
-                ExternalLinkerLoadPhase.ABORT, req, transfers, prefix_len
-            )
+            try:
+                if queue is not None:
+                    queue.release_request(req.rid)
+            finally:
+                self._update_load(
+                    ExternalLinkerLoadPhase.ABORT, req, transfers, prefix_len
+                )
             if error is not None:
                 logger.error("Mooncake load-back construction failed for %s: %s", req.rid, error)
             return 0, req.last_node
 
     spans = [transfer for _, transfer in transfers]
     queued = False
+    prepared_keys = ()
     try:
-        if _still_restorable(linker, spans):
+        if queue is None:
+            prepared = _still_restorable(linker, spans)
+        else:
+            expanded = linker.pool_group.resolve_transfers(
+                spans, allow_partial=True, allow_missing_kv=True
+            )
+            prepared_keys = _storage_keys(linker, expanded)
+            prepared = queue.prepare_load(req.rid, prepared_keys)
+        if prepared:
             queued = linker.load(req.rid, spans)
     except Exception:
         logger.exception("Mooncake load-back could not prepare request %s", req.rid)
     if not _all_ranks(cache, queued):
-        if queued:
-            linker.cancel_queued_load(req.rid)
-        self._update_load(
-            ExternalLinkerLoadPhase.ABORT, req, transfers, prefix_len
-        )
+        try:
+            if queued:
+                linker.cancel_queued_load(req.rid)
+        finally:
+            try:
+                if queue is not None:
+                    queue.release_request(req.rid)
+            finally:
+                self._update_load(
+                    ExternalLinkerLoadPhase.ABORT, req, transfers, prefix_len
+                )
         return 0, req.last_node
-    self._update_load(ExternalLinkerLoadPhase.PREPARE, req, transfers, prefix_len)
+    try:
+        self._update_load(ExternalLinkerLoadPhase.PREPARE, req, transfers, prefix_len)
+    except BaseException:
+        try:
+            linker.cancel_queued_load(req.rid)
+        finally:
+            if queue is not None:
+                queue.release_request(req.rid)
+        raise
 
     if self._skip_swa:
         if req.kv is None:
@@ -103,9 +138,8 @@ def around_load_back(original, self, req):
     indices = transfers[0][1].device_indices
     self.private_load_indices[req.rid] = indices
     self.inflight_load_rids.append(req.rid)
-    queue = getattr(linker, "_hcu_waiting_queue", None)
     if queue is not None:
-        queue.claim(req.rid)
+        queue.claim(req.rid, prepared_keys)
     return len(indices), req.last_node
 
 

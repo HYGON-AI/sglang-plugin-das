@@ -7,7 +7,8 @@ from typing import NamedTuple
 
 from hcu_sglang.mem_cache.mooncake_compat import supports_feature
 from hcu_sglang.mem_cache.mooncake_dfs_integration import observe_timeout
-from hcu_sglang.mem_cache.mooncake_load_back import _all_ranks
+from hcu_sglang.mem_cache.mooncake_load_back import _all_ranks, _storage_keys
+from hcu_sglang.mem_cache.mooncake_session_refresh import session_refresh_age
 
 logger = logging.getLogger(__name__)
 
@@ -27,19 +28,35 @@ class WaitingQueuePrefetch:
         self.jobs = {}
         self.claimed = set()
         self.refs = Counter()
+        self.prepared_loads = {}
+        self.lease_bases = {}
+        self.refresh_age = session_refresh_age(storage)
         self.lock = RLock()
         self.jobs_lock = Lock()
 
-    def acquire(self, keys, *, with_sources=False):
+    def acquire(self, keys, *, with_sources=False, private_keys=()):
         keys = tuple(dict.fromkeys(keys))
         with self.lock:
             new = [key for key in keys if key not in self.refs]
             cached = [key for key in keys if key in self.refs]
-            if cached and list(self.store.batch_get_session_refresh(cached)) != [0] * len(cached):
-                raise RuntimeError("Mooncake session refresh failed")
+            if cached:
+                cutoff = time.monotonic() - self.refresh_age
+                young_and_private = self.refresh_age > 0 and all(
+                    key in private_keys
+                    and self.refs[key] == 1
+                    and self.lease_bases.get(key, float("-inf")) > cutoff
+                    for key in cached
+                )
+                for key in cached:
+                    self.lease_bases.pop(key, None)
+                if not young_and_private:
+                    results = list(self.store.batch_get_session_refresh(cached))
+                    if results != [0] * len(cached):
+                        raise RuntimeError("Mooncake session refresh failed")
             if not new:
                 self.refs.update(keys)
                 return keys, []
+            lease_base = time.monotonic()
             try:
                 if with_sources:
                     results, sources = self.store.batch_get_session_start_with_sources(new)
@@ -54,6 +71,7 @@ class WaitingQueuePrefetch:
                 self.store.batch_get_session_end(new)
                 raise
             self.refs.update(keys)
+            self.lease_bases.update(dict.fromkeys(new, lease_base))
             dfs_keys = [
                 key for index, key in enumerate(new)
                 if index >= len(sources) or str(sources[index]).lower() in ("dfs", "unknown")
@@ -67,6 +85,7 @@ class WaitingQueuePrefetch:
                 self.refs[key] -= 1
                 if self.refs[key] == 0:
                     del self.refs[key]
+                    self.lease_bases.pop(key, None)
                     ended.append(key)
             if ended:
                 self.store.batch_get_session_end(ended)
@@ -110,22 +129,54 @@ class WaitingQueuePrefetch:
             future = self.jobs.get(rid)
             return future is not None and not future.done()
 
-    def claim(self, rid):
+    def _ready_keys(self, rid):
+        future = self.jobs.get(rid)
+        if future is None or not future.done() or future.cancelled():
+            return ()
+        return future.result().keys if future.exception() is None else ()
+
+    def prepare_load(self, rid, keys):
+        if not keys:
+            return False
+        with self.lock:
+            if rid in self.prepared_loads:
+                raise RuntimeError(f"Mooncake load for rid={rid} is already prepared")
+            with self.jobs_lock:
+                private_keys = set(self._ready_keys(rid))
+            acquired, _ = self.acquire(keys, private_keys=private_keys)
+            self.prepared_loads[rid] = acquired
+        return True
+
+    def retain_prepared(self, keys):
+        keys = tuple(dict.fromkeys(keys))
+        with self.lock:
+            prepared = {key for keys in self.prepared_loads.values() for key in keys}
+            if not prepared.issuperset(keys):
+                raise RuntimeError("Mooncake load admitted without prepared sessions")
+            self.refs.update(keys)
+        return keys
+
+    def claim(self, rid, keys=()):
         with self.lock, self.jobs_lock:
-            future = self.jobs.get(rid)
-            if future is None or not future.done() or future.cancelled():
-                return False
-            if future.exception() is not None or rid in self.claimed:
-                return False
-            result = future.result()
-            if not result.keys or any(not self.refs[key] for key in result.keys):
+            ready_keys = self._ready_keys(rid)
+            if (
+                not ready_keys
+                or rid in self.claimed
+                or (keys and not set(ready_keys).issuperset(keys))
+                or any(not self.refs[key] for key in ready_keys)
+            ):
                 return False
             self.claimed.add(rid)
+            ready_at = self.jobs[rid].result().ready_at
         if self.metrics is not None:
-            self.metrics.claim(time.monotonic() - result.ready_at)
+            self.metrics.claim(time.monotonic() - ready_at)
         return True
 
     def release_request(self, rid):
+        with self.lock:
+            prepared = self.prepared_loads.pop(rid, ())
+            if prepared:
+                self.release(prepared)
         with self.jobs_lock:
             future = self.jobs.pop(rid, None)
             claimed = rid in self.claimed
@@ -149,8 +200,10 @@ class WaitingQueuePrefetch:
         future.add_done_callback(end_session)
 
     def reset(self):
+        with self.lock:
+            prepared_rids = set(self.prepared_loads)
         with self.jobs_lock:
-            rids = tuple(self.jobs)
+            rids = prepared_rids.union(self.jobs)
         for rid in rids:
             self.release_request(rid)
 
@@ -226,13 +279,7 @@ def _matching_keys(wrapper, scheduler, req):
     if any(item is None for item in transfers):
         return ()
     linker = wrapper.cache_linker
-    keys = []
-    for transfer in linker.pool_group.resolve_transfers(transfers):
-        components, _ = linker.storage._get_hybrid_page_component_keys(
-            list(transfer.keys), transfer
-        )
-        keys.extend(linker.storage._tag_keys(components))
-    return tuple(dict.fromkeys(keys))
+    return _storage_keys(linker, linker.pool_group.resolve_transfers(transfers))
 
 
 def around_build_prefill(original, scheduler, prefill_delayer_single_pass, running_batch):
@@ -308,25 +355,33 @@ def before_release(wrapper, rid):
         queue.release_request(rid)
 
 
+def around_release(original, wrapper, rid):
+    result = original(wrapper, rid)
+    if rid not in wrapper.inflight_load_rids:
+        before_release(wrapper, rid)
+    return result
+
+
 def around_finish(original, wrapper):
     rids = tuple(wrapper.inflight_load_rids)
-    try:
-        return original(wrapper)
-    finally:
-        for rid in rids:
-            before_release(wrapper, rid)
+    result = original(wrapper)
+    for rid in rids:
+        before_release(wrapper, rid)
+    return result
 
 
-def before_reset(linker):
+def around_reset(original, linker):
+    result = original(linker)
     queue = getattr(linker, "_hcu_waiting_queue", None)
     if queue is not None:
         queue.reset()
+    return result
 
 
 def before_close(linker):
     queue = getattr(linker, "_hcu_waiting_queue", None)
     if queue is not None:
-        queue.close()
+        queue.executor.shutdown(wait=True, cancel_futures=True)
 
 
 def register_hooks():
@@ -341,9 +396,9 @@ def register_hooks():
     for target, fn, kind in (
         ("sglang.srt.managers.scheduler.Scheduler._get_new_batch_prefill_raw",
          around_build_prefill, HookType.AROUND),
-        (wrapper + ".release_request", before_release, HookType.BEFORE),
+        (wrapper + ".release_request", around_release, HookType.AROUND),
         (wrapper + ".finish_loads", around_finish, HookType.AROUND),
-        (linker + ".reset", before_reset, HookType.BEFORE),
+        (linker + ".reset", around_reset, HookType.AROUND),
         (linker + ".close", before_close, HookType.BEFORE),
     ):
         HookRegistry.register(target, fn, kind)

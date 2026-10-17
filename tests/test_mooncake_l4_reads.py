@@ -1,6 +1,7 @@
 import threading
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from hcu_sglang.mem_cache.mooncake_prefetch import WaitingQueuePrefetch
 from hcu_sglang.mem_cache.mooncake_reads import around_load_layer_wise
@@ -117,12 +118,48 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.assertEqual(queue.jobs["r"].result(timeout=2).keys, ("p",))
         self.linker._hcu_mooncake_read_options = (False, 10, False, False, False)
         self.linker._hcu_waiting_queue = queue
+        self.assertTrue(queue.prepare_load("r", ["p"]))
         around_load_layer_wise(None, self.linker, 0, self.transfers)
         self.assertEqual([e[0] for e in self.store.events], [
             "start", "prefetch", "refresh", "read", "ready", "read", "ready",
         ])
         queue.release_request("r")
         self.assertEqual(self.store.events[-1], ("end", ("p",)))
+
+    def test_read_worker_requires_admission_session(self):
+        queue = WaitingQueuePrefetch(self.storage, 8, 2)
+        self.addCleanup(queue.close)
+        self.linker._hcu_mooncake_read_options = (False, 10, False, False, False)
+        self.linker._hcu_waiting_queue = queue
+        with self.assertRaisesRegex(RuntimeError, "without prepared sessions"):
+            around_load_layer_wise(None, self.linker, 0, self.transfers)
+        self.assertEqual(self.store.events, [])
+
+    def test_young_private_prefetch_can_skip_refresh_but_shared_key_cannot(self):
+        with patch.dict("os.environ", {
+            "SGLANG_MOONCAKE_SESSION_REFRESH_AGE_S": "3",
+            "SGLANG_MOONCAKE_LEASE_TTL_S": "10",
+        }):
+            queue = WaitingQueuePrefetch(self.storage, 8, 1)
+        self.addCleanup(queue.close)
+        self.assertTrue(queue.submit("r", ["p"]))
+        queue.jobs["r"].result(timeout=2)
+        self.assertTrue(queue.prepare_load("r", ["p"]))
+        self.assertEqual(self.store.events, [("start", ("p",)), ("prefetch", ("p",))])
+        self.assertTrue(queue.prepare_load("another", ["p", "new"]))
+        self.assertEqual(self.store.events[-2:], [("refresh", ("p",)), ("start", ("new",))])
+
+    def test_failed_refresh_preserves_other_request_session(self):
+        queue = WaitingQueuePrefetch(self.storage, 8, 1)
+        self.addCleanup(queue.close)
+        self.assertTrue(queue.prepare_load("first", ["p"]))
+        self.store.batch_get_session_refresh = lambda keys: [-1]
+        with self.assertRaisesRegex(RuntimeError, "session refresh failed"):
+            queue.prepare_load("second", ["p"])
+        queue.release_request("second")
+        self.assertEqual(queue.refs, {"p": 1})
+        queue.release_request("first")
+        self.assertEqual(self.store.events, [("start", ("p",)), ("end", ("p",))])
 
     def test_running_prefetch_cancellation_does_not_end_session_before_io(self):
         queue = WaitingQueuePrefetch(self.storage, 8, 1)

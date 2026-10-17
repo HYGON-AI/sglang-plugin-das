@@ -190,7 +190,7 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
         acquired = ()
         try:
             if prefetch_enabled and prefetch is not None:
-                acquired, _ = prefetch.acquire(
+                acquired = prefetch.retain_prepared(
                     key for keys, _ in batches.values() for key in keys
                 )
             _read_plan(linker, batches, counter_index, page_wise, reuse, bool(acquired))
@@ -211,7 +211,7 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
     try:
         for keys, _ in batches.values():
             if prefetch_enabled and prefetch is not None:
-                acquired, _ = prefetch.acquire(keys)
+                acquired = prefetch.retain_prepared(keys)
                 started.append(acquired)
                 continue
             started.append(keys)
