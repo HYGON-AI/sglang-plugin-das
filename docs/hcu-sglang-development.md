@@ -1015,6 +1015,7 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 起点为插件 `f0fd2ceefd`，宿主基线为 SGLang `baa9befa`。五个来源都在本地 DAS `optimize_main` 对应的远端跟踪历史中。
 
 - `9931f76` 相对第一父提交 `53c80cc` 合入 PR #28，主要逻辑已由插件 `f0fd2ceefd` 接入。补齐本 rank 否决时释放 Store 已申请的 arena，覆盖本地开关关闭但 Store 已申请的情况。
+- `bb502fd` 与 `9931f76` 的源文件树相同。相对主线父提交 `f64fdac` 合入的 ReadPlan 失败通知已由插件 `6090f9f1` 和 `dc8e7f1596` 实现。保留现有 drain 和 Decode 归约实现，补充迟到的 drained abort 保留成功结果、普通失败立即收敛的 CPU 协议测试。
 
 ## 2026-12-07 移植 DAS ec3a793 的 Mooncake Session 刷新
 

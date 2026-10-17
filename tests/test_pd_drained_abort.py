@@ -80,6 +80,36 @@ class TestDrainedAbort(unittest.TestCase):
         is_ready.return_value = False
         self.assertEqual(reduce([POLL.Failed], requests, POLL.Transferring), [POLL.Failed])
 
+    def test_late_drained_abort_preserves_success_and_legacy_failed_is_immediate(self):
+        handle = load_function("transport_mooncake", "_handle_prefill_status_message")
+        mgr = NS(
+            _prefill_status_lock=Lock(),
+            request_status={7: POLL.Success, 8: POLL.Transferring},
+            prefill_drained_abort_rooms=set(),
+            prefill_response_tracker=defaultdict(set),
+            required_prefill_response_num_table={8: 2},
+            record_failure=Mock(),
+        )
+        mgr.update_status = mgr.request_status.__setitem__
+        mgr.apply_prefill_status = Mock(
+            side_effect=lambda **status: mgr.update_status(
+                status["bootstrap_room"], status["status"]
+            )
+        )
+        handle(mgr, 7, POLL.Failed, 0, DRAINED_ABORT_MARKER)
+        self.assertEqual(mgr.request_status[7], POLL.Success)
+        self.assertNotIn(7, mgr.prefill_drained_abort_rooms)
+        mgr.apply_prefill_status.assert_not_called()
+
+        handle(mgr, 8, POLL.Failed, 0, DRAINED_ABORT_MARKER)
+        self.assertEqual(mgr.request_status[8], POLL.Transferring)
+        handle(mgr, 8, POLL.Failed, 1, None)
+        self.assertEqual(mgr.request_status[8], POLL.Failed)
+        self.assertNotIn(8, mgr.prefill_drained_abort_rooms)
+        mgr.apply_prefill_status.assert_called_once_with(
+            bootstrap_room=8, status=POLL.Failed, prefill_rank=1, failure_reason=None
+        )
+
     def test_decode_clear_removes_drained_abort_state_before_room_reuse(self):
         class BaseReceiver:
             def _clear(self):
