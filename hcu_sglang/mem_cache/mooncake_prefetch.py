@@ -2,7 +2,7 @@ import logging
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from threading import RLock
+from threading import Lock, RLock
 from typing import NamedTuple
 
 from hcu_sglang.mem_cache.mooncake_compat import supports_feature
@@ -28,6 +28,7 @@ class WaitingQueuePrefetch:
         self.claimed = set()
         self.refs = Counter()
         self.lock = RLock()
+        self.jobs_lock = Lock()
 
     def acquire(self, keys, *, with_sources=False):
         keys = tuple(dict.fromkeys(keys))
@@ -96,32 +97,39 @@ class WaitingQueuePrefetch:
                 self.metrics.result(status, time.monotonic() - submitted)
 
     def submit(self, rid, keys):
-        if rid in self.jobs or len(self.jobs) >= self.max_requests or not keys:
-            return False
-        self.jobs[rid] = self.executor.submit(self._prefetch, keys, time.monotonic())
+        with self.jobs_lock:
+            if rid in self.jobs or len(self.jobs) >= self.max_requests or not keys:
+                return False
+            self.jobs[rid] = self.executor.submit(self._prefetch, keys, time.monotonic())
         if self.metrics is not None:
             self.metrics.event("submitted")
         return True
 
     def pending(self, rid):
-        future = self.jobs.get(rid)
-        return future is not None and not future.done()
+        with self.jobs_lock:
+            future = self.jobs.get(rid)
+            return future is not None and not future.done()
 
     def claim(self, rid):
-        future = self.jobs.get(rid)
-        if future is None or not future.done() or future.exception() is not None:
-            return
-        result = future.result()
-        if not result.keys or rid in self.claimed:
-            return
-        self.claimed.add(rid)
+        with self.lock, self.jobs_lock:
+            future = self.jobs.get(rid)
+            if future is None or not future.done() or future.cancelled():
+                return False
+            if future.exception() is not None or rid in self.claimed:
+                return False
+            result = future.result()
+            if not result.keys or any(not self.refs[key] for key in result.keys):
+                return False
+            self.claimed.add(rid)
         if self.metrics is not None:
             self.metrics.claim(time.monotonic() - result.ready_at)
+        return True
 
     def release_request(self, rid):
-        future = self.jobs.pop(rid, None)
-        claimed = rid in self.claimed
-        self.claimed.discard(rid)
+        with self.jobs_lock:
+            future = self.jobs.pop(rid, None)
+            claimed = rid in self.claimed
+            self.claimed.discard(rid)
         if future is None:
             return
         if future.cancel():
@@ -141,7 +149,9 @@ class WaitingQueuePrefetch:
         future.add_done_callback(end_session)
 
     def reset(self):
-        for rid in tuple(self.jobs):
+        with self.jobs_lock:
+            rids = tuple(self.jobs)
+        for rid in rids:
             self.release_request(rid)
 
     def close(self):
