@@ -1000,6 +1000,12 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 
 验证覆盖 5 项 drained-abort CPU 用例、10 项 Prefill 共识用例和 49 项 Mooncake 用例（42 项通过，7 项跳过）。PD trace tuning 的 4 个子用例因夹具缺少 `envs` 报错，在 `6090f9f1` 的 Prefill 源码上复现。真实 HCU 多 rank P/D、staging、PD hidden state 和原生 Mooncake 尚未验证。
 
+## 2026-12-16 DAS Mooncake Session 与 DFS 预取同步
+
+插件起点为 `dc8e7f1596`，宿主基线为 SGLang `baa9befa`。来源为 DAS `optimize_main` 历史。
+
+- `d755056` 的提前登记 Session 清理在插件 `mooncake_reads.py` 已覆盖。补充 CPU 用例，验证两次部分失败后结束整个 Session 批次且未发布任何层完成信号。
+
 ## 2026-12-07 移植 DAS ec3a793 的 Mooncake Session 刷新
 
 从远端 `das` 仓库 `ec3a793560dbe89974fb19caa9725f621792be23`（`[Cache] Refresh reused Mooncake sessions before load admission`）移植 Mooncake 外部缓存 load admission 的 session refresh 行为。插件通过 `hcu_sglang/mem_cache/mooncake_session_refresh.py` 注册 Hook，避免直接修改官方 `sglang` 源码：

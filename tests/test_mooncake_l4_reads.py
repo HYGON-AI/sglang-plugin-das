@@ -69,10 +69,17 @@ class MooncakeNativeReadsTest(unittest.TestCase):
 
     def test_partial_start_is_ended_and_publishes_no_layer(self):
         self.linker._hcu_mooncake_read_options = (False, 10, False, False, False)
-        self.store.batch_get_session_start = lambda keys: [-1]
+        self.transfers[0][0].keys.append("missing")
+        self.transfers[0][0].host_indices.append(1)
+        self.store.batch_get_session_start = lambda keys: self.store.events.append(
+            ("start", tuple(keys))
+        ) or [0, -1]
         with self.assertRaisesRegex(RuntimeError, "session start failed"):
             around_load_layer_wise(None, self.linker, 0, self.transfers)
-        self.assertEqual(self.store.events, [("end", ("p",))])
+        self.assertEqual(self.store.events, [
+            ("start", ("p", "missing")), ("start", ("p", "missing")),
+            ("end", ("p", "missing")),
+        ])
 
     def test_read_plan_publishes_first_layer_before_run_returns(self):
         self.linker._hcu_mooncake_read_options = (False, 10, True, False, False)
