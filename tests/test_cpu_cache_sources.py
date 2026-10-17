@@ -116,6 +116,19 @@ class CpuCacheSourcesTests(unittest.TestCase):
             config.standalone_storage = False
             constructor(receiver, storage, None, False)
             self.assertEqual(setup.call_args.args[1][3], buffer_size)
+            config.enable_ssd_offload = True
+            config.ssd_offload_path = "/unavailable-dfs"
+            with (
+                patch.dict("os.environ", {
+                    "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "distributed_storage_backend",
+                }),
+                patch("hcu_sglang.mem_cache.mooncake_dfs_integration.os.makedirs",
+                      side_effect=PermissionError) as mkdir,
+            ):
+                constructor(receiver, storage, None, False)
+            mkdir.assert_not_called()
+            self.assertEqual(setup.call_args.args[2]["ssd_offload_path"], "/unavailable-dfs")
+            self.assertTrue(setup.call_args.args[2]["enable_ssd_offload"])
             config.standalone_storage = True
             constructor(receiver, storage, SimpleNamespace(allocator=allocator_type()), False)
             native.setup_dummy.assert_called_once_with(128, buffer_size, "localhost:5678")

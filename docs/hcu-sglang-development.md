@@ -1030,6 +1030,9 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 - `f7d8b68` 将 chunked abort 的 KV 释放状态限定为请求对象上的 `external_kv_cache_released`。接入官方调度器现有的 pending chunked abort 入口；官方的异步 linker 结果已按调度批内请求对象标记，未引入旧 fork 的失败 RID 检查路径。
 - `3f70c97` 让 Mooncake direct linker 的每个 PP stage 根据现有分片键检查所有 stage 的缓存对象，保留全前缀与 trailing window 的命中策略。首次探测后，请求准入及缓存感知调度沿用已确定的边界。PP1 和其他后端仍走宿主查找路径。
 - `0d72ff5` 只迁测试。按插件实际入口补齐 bootstrap failure、关闭预取的 wrapper 和 Prefill overlap 夹具，覆盖未完成清理保留队列、有效预取状态传递及结果只消费一次。
+- `38f16f2` 传递分布式 DFS 共享路径，由原生 Mooncake 处理挂载与内存降级。插件在 warmup 前保持 DFS 关闭，启动后分别按读和写的健康结果恢复，继续沿用各 rank 策略同步及已有 25 秒默认探测预算。本地 SSD 仍使用 rank 私有目录。原生包必须支持 DFS 启动降级和健康 API，Python 保留原生 setup 的连接、配置等失败。
+
+本轮 Mooncake 定向用例 61 项通过、7 项跳过，PD 用例 27 项及 CPU 来源合同 5 项通过，L0 和 diff 检查通过。真实 PP/HCU 多 rank、原生 Mooncake 挂载故障降级和性能尚未验证。
 
 ## 2026-12-07 移植 DAS ec3a793 的 Mooncake Session 刷新
 

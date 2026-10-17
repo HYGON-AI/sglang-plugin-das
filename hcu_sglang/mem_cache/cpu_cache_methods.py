@@ -1340,22 +1340,17 @@ class MooncakeStore:
                 if self.config.enable_ssd_offload:
                     setup_kwargs["enable_ssd_offload"] = True
                 if self.config.ssd_offload_path is not None:
-                    # Each rank embeds its own Mooncake client. Sharing one
+                    # Each rank embeds its own Mooncake client. Sharing one local
                     # offload directory corrupts silently: bucket ids are
                     # generated per process and resumed from the same startup
                     # scan after a restart, and bucket files are opened with
                     # O_CREAT|O_TRUNC, so a filename collision truncates
                     # another rank's bucket. Give every rank a private subdir.
-                    ssd_offload_path = self.config.ssd_offload_path
-                    if storage_config is not None:
-                        ssd_offload_path = os.path.join(
-                            ssd_offload_path,
-                            f"rank_{storage_config.dp_rank}"
-                            f"_{storage_config.tp_rank}_{storage_config.pp_rank}"
-                            f"_{storage_config.attn_cp_rank}",
-                        )
-                    os.makedirs(ssd_offload_path, exist_ok=True)
-                    setup_kwargs["ssd_offload_path"] = ssd_offload_path
+                    from hcu_sglang.mem_cache.mooncake_dfs_integration import resolve_ssd_offload_path
+
+                    setup_kwargs["ssd_offload_path"] = resolve_ssd_offload_path(
+                        self.config.ssd_offload_path, storage_config
+                    )
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
 

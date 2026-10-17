@@ -1,9 +1,11 @@
 import os
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from hcu_sglang.mem_cache.mooncake_dfs_integration import resolve_ssd_offload_path
 from hcu_sglang.mem_cache.mooncake_dfs_health import (
     AVAILABLE,
     UNAVAILABLE,
@@ -31,6 +33,24 @@ class _FakeStore:
 
 
 class MooncakeDfsHealthManagerTest(unittest.TestCase):
+    def test_distributed_storage_keeps_mount_path_without_eager_mkdir(self):
+        config = SimpleNamespace(dp_rank=1, tp_rank=2, pp_rank=3, attn_cp_rank=4)
+        descriptor = "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR"
+        with (
+            patch.dict(os.environ, {descriptor: "distributed_storage_backend"}),
+            patch("hcu_sglang.mem_cache.mooncake_dfs_integration.os.makedirs",
+                  side_effect=PermissionError) as mkdir,
+        ):
+            self.assertEqual(resolve_ssd_offload_path("/unavailable", config), "/unavailable")
+            mkdir.assert_not_called()
+        with (
+            patch.dict(os.environ, {descriptor: "bucket_storage_backend"}),
+            patch("hcu_sglang.mem_cache.mooncake_dfs_integration.os.makedirs") as mkdir,
+        ):
+            local_path = os.path.join("/offload", "rank_1_2_3_4")
+            self.assertEqual(resolve_ssd_offload_path("/offload", config), local_path)
+            mkdir.assert_called_once_with(local_path, exist_ok=True)
+
     def test_resolver_uses_cli_then_environment_then_defaults(self):
         env = {
             "SGLANG_MOONCAKE_DFS_HEALTH_PROBE_INTERVAL_S": "4",
@@ -139,7 +159,7 @@ class MooncakeDfsHealthManagerTest(unittest.TestCase):
         store = _FakeStore(read_probes, write_probes)
         return store, MooncakeDfsHealthManager(store)
 
-    def test_write_degradation_also_disables_dfs_read(self):
+    def test_write_degradation_keeps_healthy_dfs_reads(self):
         store, manager = self._manager(
             [0, 0, 0, 0],
             [0, 0, -1, -1],
@@ -152,8 +172,8 @@ class MooncakeDfsHealthManagerTest(unittest.TestCase):
         snapshot = manager.probe_once()
         self.assertEqual(snapshot.read_state, AVAILABLE)
         self.assertEqual(snapshot.write_state, UNAVAILABLE)
-        self.assertEqual(manager.local_policy(), (False, False))
-        self.assertEqual(store.policies[-1], (False, False))
+        self.assertEqual(manager.local_policy(), (True, False))
+        self.assertEqual(store.policies[-1], (True, False))
 
     def test_real_io_timeout_updates_state_and_dependent_policy_immediately(self):
         store, manager = self._manager([0, 0], [0, 0])
@@ -183,7 +203,7 @@ class MooncakeDfsHealthManagerTest(unittest.TestCase):
         manager.report_operation_timeout("read", -1607)
         self.assertEqual(store.policies[-1], (False, False))
 
-    def test_real_write_timeout_also_disables_dfs_read_immediately(self):
+    def test_real_write_timeout_disables_only_dfs_write_immediately(self):
         store, manager = self._manager([0, 0], [0, 0])
         manager.probe_once()
         manager.probe_once()
@@ -194,8 +214,8 @@ class MooncakeDfsHealthManagerTest(unittest.TestCase):
         snapshot = manager.snapshot()
         self.assertEqual(snapshot.read_state, AVAILABLE)
         self.assertEqual(snapshot.write_state, UNAVAILABLE)
-        self.assertEqual(manager.local_policy(), (False, False))
-        self.assertEqual(store.policies[-1], (False, False))
+        self.assertEqual(manager.local_policy(), (True, False))
+        self.assertEqual(store.policies[-1], (True, False))
 
     def test_read_and_write_recover_independently(self):
         store, manager = self._manager(
@@ -210,8 +230,8 @@ class MooncakeDfsHealthManagerTest(unittest.TestCase):
         snapshot = manager.probe_once()
         self.assertEqual(snapshot.read_state, AVAILABLE)
         self.assertEqual(snapshot.write_state, UNAVAILABLE)
-        self.assertEqual(manager.local_policy(), (False, False))
-        self.assertEqual(store.policies[-1], (False, False))
+        self.assertEqual(manager.local_policy(), (True, False))
+        self.assertEqual(store.policies[-1], (True, False))
 
         manager.probe_once()
         snapshot = manager.probe_once()
@@ -239,7 +259,7 @@ class MooncakeDfsHealthManagerTest(unittest.TestCase):
 
         manager.apply_effective_policy(True, False)
         manager.apply_effective_policy(True, False)
-        self.assertEqual(store.policies, [(False, False)])
+        self.assertEqual(store.policies, [(False, False), (True, False)])
 
     def test_failed_policy_application_preserves_previous_effective_policy(self):
         class Store(_FakeStore):
@@ -336,8 +356,8 @@ class MooncakeDfsHealthManagerTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started_at, 1.5)
         self.assertEqual(snapshot.read_state, AVAILABLE)
         self.assertEqual(snapshot.write_state, UNAVAILABLE)
-        self.assertEqual(manager.local_policy(), (False, False))
-        self.assertEqual(store.policies[-1], (False, False))
+        self.assertEqual(manager.local_policy(), (True, False))
+        self.assertEqual(store.policies[-1], (True, False))
         snapshot = manager.probe_once()
         self.assertEqual(store.write_calls, 1)
         self.assertEqual(snapshot.read_state, AVAILABLE)

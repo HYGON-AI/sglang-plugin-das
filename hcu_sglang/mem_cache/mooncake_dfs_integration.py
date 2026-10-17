@@ -10,8 +10,28 @@ from hcu_sglang.mem_cache.mooncake_dfs_health import (
 logger = logging.getLogger(__name__)
 
 
+def distributed_dfs_enabled():
+    return (
+        os.environ.get("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR")
+        == "distributed_storage_backend"
+    )
+
+
+def resolve_ssd_offload_path(path, storage_config):
+    if distributed_dfs_enabled():
+        return path
+    if storage_config is not None:
+        path = os.path.join(
+            path,
+            f"rank_{storage_config.dp_rank}_{storage_config.tp_rank}"
+            f"_{storage_config.pp_rank}_{storage_config.attn_cp_rank}",
+        )
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 def around_warmup(original, store):
-    if os.environ.get("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR") != "distributed_storage_backend":
+    if not distributed_dfs_enabled():
         return original(store)
 
     import torch
