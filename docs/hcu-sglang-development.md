@@ -1006,6 +1006,7 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 
 - `d755056` 的提前登记 Session 清理在插件 `mooncake_reads.py` 已覆盖。补充 CPU 用例，验证两次部分失败后结束整个 Session 批次且未发布任何层完成信号。
 - `d47c6cf` 将插件的 Session 锁与预取任务状态锁分开。认领先取 Session 锁，再取任务状态锁，原子校验所有权和标记认领。现有 Mooncake 读取 CPU 用例通过。
+- `6bd22c0` 补充锁争用回归，验证认领等待 Session 锁时仍能提交另一项预取任务。Mooncake 读取 CPU 用例 6 项通过。
 
 ## 2026-12-07 移植 DAS ec3a793 的 Mooncake Session 刷新
 

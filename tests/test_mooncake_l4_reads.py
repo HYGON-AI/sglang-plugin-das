@@ -146,6 +146,46 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         queue.close()
         self.assertEqual(self.store.events, [("start", ("p",)), ("end", ("p",))])
 
+    def test_claim_wait_does_not_block_other_prefetch_jobs(self):
+        queue = WaitingQueuePrefetch(self.storage, 8, 2)
+        self.addCleanup(queue.close)
+        self.assertTrue(queue.submit("r", ["p"]))
+        queue.jobs["r"].result(timeout=2)
+
+        waiting = threading.Event()
+        submitted = threading.Event()
+        results = {}
+        held_lock = queue.lock
+
+        class ContendedLock:
+            def __enter__(self):
+                waiting.set()
+                held_lock.acquire()
+
+            def __exit__(self, *args):
+                held_lock.release()
+
+        def claim():
+            results["claim"] = queue.claim("r")
+
+        def submit():
+            results["submit"] = queue.submit("other", ["p2"])
+            submitted.set()
+
+        claimant = threading.Thread(target=claim, daemon=True)
+        worker = threading.Thread(target=submit, daemon=True)
+        with held_lock:
+            queue.lock = ContendedLock()
+            claimant.start()
+            claim_waited = waiting.wait(2)
+            worker.start()
+            progressed = submitted.wait(2)
+        claimant.join(2)
+        worker.join(2)
+        self.assertTrue(claim_waited)
+        self.assertTrue(progressed)
+        self.assertEqual(results, {"claim": True, "submit": True})
+
 
 if __name__ == "__main__":
     unittest.main()
