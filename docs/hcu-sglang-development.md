@@ -1027,6 +1027,7 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 插件起点为 `76b7ec955b`，宿主基线为 SGLang `baa9befa`。
 
 - `bdf9de0` 在共享 external-KV 清理入口按 PD 角色处理待发送 chunk 和 metadata。普通部署会释放请求自身的 KV，跳过 PD 专用字段。
+- `f7d8b68` 将 chunked abort 的 KV 释放状态限定为请求对象上的 `external_kv_cache_released`。接入官方调度器现有的 pending chunked abort 入口；官方的异步 linker 结果已按调度批内请求对象标记，未引入旧 fork 的失败 RID 检查路径。
 
 ## 2026-12-07 移植 DAS ec3a793 的 Mooncake Session 刷新
 

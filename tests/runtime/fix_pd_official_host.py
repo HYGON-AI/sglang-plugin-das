@@ -61,7 +61,7 @@ class OfficialHostSchedulerDefaults(unittest.TestCase):
     def test_init_disaggregation_creates_external_kv_sets(self):
         source = inspect.getsource(SC.init_disaggregation)
         self.assertIn("_external_kv_abort_rids", source)
-        self.assertIn("_external_kv_cleanup_rids", source)
+        self.assertIn("external_kv_cache_released", source)
 
 
 class ReceiverMetadataFiltering(unittest.TestCase):

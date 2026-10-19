@@ -98,14 +98,10 @@ def init_disaggregation(self):
         getattr(wrapper, "_waiting_queue_prefetch_enabled", False)
     )
 
-    # The external-KV abort/cleanup bookkeeping is initialised by the Hygon
+    # The external-KV abort bookkeeping is initialised by the Hygon
     # internal fork's Scheduler.__init__; official v0.5.22 has no such state.
-    # This module's prefill hooks add, discard and test these two sets
-    # unconditionally, so establish them here for every mode.
     if not hasattr(self, "_external_kv_abort_rids"):
         self._external_kv_abort_rids = set()
-    if not hasattr(self, "_external_kv_cleanup_rids"):
-        self._external_kv_cleanup_rids = set()
 
     # In rust-server mode the KV bootstrap registry is already serving on
     # the rust api listener (maybe_init_rust_server runs before this
@@ -279,6 +275,41 @@ def init_disaggregation(self):
 
 
 
+def process_pending_chunked_abort(self) -> None:
+    from sglang.srt.managers import scheduler as native
+
+    req = self._pending_chunked_abort_req
+    if req is None:
+        return
+    if self.chunked_req is not req:
+        self._pending_chunked_abort_req = None
+        if not req.finished() and req.kv.holds_kv:
+            self.abort_request(native.AbortReq(rid=req.rid))
+        return
+
+    reason = req.discard_output_reason or native.FINISH_ABORT("Aborted")
+    native.prepare_abort(req, reason.message, reason.status_code)
+    req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
+    req.to_finish = None
+    if self.disaggregation_mode == native.DisaggregationMode.PREFILL:
+        self.clear_pending_chunk_send(req)
+        req.disagg_kv_sender.abort()
+        native.maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
+        req.pending_bootstrap = False
+    self._release_aborted_request(req)
+    if not req.external_kv_cache_released:
+        native.release_kv_cache(req, self.tree_cache, checkpoint=False)
+        req.external_kv_cache_released = True
+
+    self.chunked_req = None
+    self._pending_chunked_abort_req = None
+    finished_reason = req.discard_output_reason and reason.to_json()
+    self.ipc_channels.send_to_tokenizer.send_output(
+        native._make_abort_req(req, finished_reason=finished_reason), req
+    )
+    native.logger.debug(f"Abort chunked prefill request. {req.rid=}")
+
+
 def register_hooks():
     from hcu_sglang.utils.detection import is_hcu
     if not is_hcu():
@@ -304,5 +335,10 @@ def register_hooks():
     HookRegistry.register(
         "sglang.srt.managers.scheduler.Scheduler.init_disaggregation",
         init_disaggregation,
+        HookType.REPLACE,
+    )
+    HookRegistry.register(
+        "sglang.srt.managers.scheduler.Scheduler.process_pending_chunked_abort",
+        process_pending_chunked_abort,
         HookType.REPLACE,
     )

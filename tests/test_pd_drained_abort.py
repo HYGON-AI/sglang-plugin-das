@@ -7,12 +7,14 @@ import __future__
 import ast
 from collections import OrderedDict, defaultdict
 from pathlib import Path
+import sys
 from threading import Lock
 import time
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from hcu_sglang.disagg.scheduler import process_pending_chunked_abort
 from hcu_sglang.disagg.drained_abort import DRAINED_ABORT_MARKER
 
 
@@ -184,7 +186,6 @@ class TestDrainedAbort(unittest.TestCase):
         scheduler = NS(
             prefill_abort_sender_terminal=Mock(return_value=False),
             _external_kv_abort_rids={req.rid},
-            _external_kv_cleanup_rids=set(),
         )
         self.assertFalse(cleanup(scheduler, req, forward_drained=False, sender_terminal=True))
         self.assertFalse(cleanup(scheduler, req, forward_drained=True, sender_terminal=True))
@@ -226,13 +227,52 @@ class TestDrainedAbort(unittest.TestCase):
             prefill_abort_sender_terminal=lambda req: True,
             tree_cache=object(),
             _external_kv_abort_rids={req.rid},
-            _external_kv_cleanup_rids=set(),
         )
         self.assertTrue(cleanup(scheduler, req, forward_drained=True, sender_terminal=True))
         self.assertTrue(req.external_kv_pending_chunk_cleared)
         self.assertTrue(req.external_kv_metadata_released)
         release_metadata.assert_not_called()
         release_cache.assert_called_once_with(req, scheduler.tree_cache, checkpoint=False)
+
+    def test_chunked_abort_releases_once_per_request_when_rid_is_reused(self):
+        mode = NS(NULL=0, PREFILL=1)
+        for role in (mode.NULL, mode.PREFILL):
+            with self.subTest(role=role):
+                native = NS(
+                    DisaggregationMode=mode,
+                    FINISH_ABORT=lambda message: NS(message=message, status_code=None),
+                    prepare_abort=Mock(),
+                    maybe_release_metadata_buffer=Mock(),
+                    release_kv_cache=Mock(),
+                    _make_abort_req=Mock(),
+                    logger=Mock(),
+                )
+                scheduler = NS(
+                    disaggregation_mode=role,
+                    clear_pending_chunk_send=Mock(),
+                    req_to_metadata_buffer_idx_allocator=object(),
+                    tree_cache=object(),
+                    _release_aborted_request=Mock(),
+                    ipc_channels=NS(send_to_tokenizer=Mock()),
+                )
+                with patch.dict(sys.modules, {"sglang.srt.managers": NS(scheduler=native)}):
+                    for _ in range(2):
+                        req = NS(
+                            rid="reused",
+                            discard_output_reason=None,
+                            time_stats=NS(trace_ctx=Mock()),
+                            disagg_kv_sender=Mock(),
+                            external_kv_cache_released=False,
+                        )
+                        for _ in range(2):
+                            scheduler._pending_chunked_abort_req = scheduler.chunked_req = req
+                            process_pending_chunked_abort(scheduler)
+                        self.assertTrue(req.external_kv_cache_released)
+                self.assertEqual(native.release_kv_cache.call_count, 2)
+                self.assertIsNot(
+                    native.release_kv_cache.call_args_list[0].args[0],
+                    native.release_kv_cache.call_args_list[1].args[0],
+                )
 
 
 if __name__ == "__main__":
