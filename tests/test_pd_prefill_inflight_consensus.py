@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+from http import HTTPStatus
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -116,17 +117,13 @@ class PDBPrefillInflightConsensusContractTests(unittest.TestCase):
         )
         self.assertIn("self.disagg_prefill_inflight_queue = undone_reqs", self.text)
 
-    def test_completed_external_kv_requests_leave_the_queue_before_polling(self):
+    def test_completed_external_kv_requests_skip_local_cleanup(self):
         fn = function_named(self.tree, INFLIGHT_FN)
-        guarded = []
-        for node in ast.walk(fn):
-            if not isinstance(node, ast.If) or not isinstance(node.test, ast.BoolOp):
-                continue
-            names = {n.attr for n in ast.walk(node.test) if isinstance(n, ast.Attribute)}
-            if names == {"external_kv_cleanup_done", "external_kv_response_sent"}:
-                guarded.append(node)
-        self.assertEqual(len(guarded), 1)
-        body = source_of(self.lines, guarded[0])
+        poll_loop = next(node for node in fn.body if isinstance(node, ast.For))
+        guard = poll_loop.body[0]
+        self.assertIsInstance(guard, ast.If)
+        self.assertEqual(ast.unparse(guard.test), "req.external_kv_cleanup_done")
+        body = source_of(self.lines, guard)
         self.assertIn("done_reqs.append(req)", body)
         self.assertIn("continue", body)
 
@@ -187,7 +184,7 @@ class PDBPrefillInflightConsensusContractTests(unittest.TestCase):
             pass
 
         poll = SimpleNamespace(Failed=0, WaitingForInput=2, Transferring=3, Success=4)
-        for mode in ("external", "failed", "pp"):
+        for mode in ("external", "failed", "pp", "external_delayed_response"):
             for local_finishes_first in (True, False):
                 with self.subTest(mode=mode, local_finishes_first=local_finishes_first):
                     req = SimpleNamespace(
@@ -201,6 +198,7 @@ class PDBPrefillInflightConsensusContractTests(unittest.TestCase):
                         external_kv_cleanup_done=False,
                         external_kv_response_sent=False,
                         external_kv_metadata_released=False,
+                        return_logprob=False,
                     )
                     local_ready = local_finishes_first
                     peer_ready = False
@@ -210,7 +208,7 @@ class PDBPrefillInflightConsensusContractTests(unittest.TestCase):
                         disagg_prefill_inflight_queue=[req],
                         attn_tp_cpu_group="tp",
                         attn_cp_cpu_group="cp",
-                        _external_kv_abort_rids={req.rid} if mode == "external" else set(),
+                        _external_kv_abort_rids={req.rid} if mode.startswith("external") else set(),
                         prefill_abort_forward_drained=lambda req: True,
                         prefill_abort_sender_terminal=lambda req: local_ready,
                         output_streamer=SimpleNamespace(stream_output=replies),
@@ -220,9 +218,10 @@ class PDBPrefillInflightConsensusContractTests(unittest.TestCase):
                         if not sender_terminal:
                             return False
                         releases(req)
-                        replies(req)
                         req.external_kv_cleanup_done = True
-                        req.external_kv_response_sent = True
+                        if mode != "external_delayed_response":
+                            replies(req)
+                            req.external_kv_response_sent = True
                         req.external_kv_metadata_released = True
                         scheduler._external_kv_abort_rids.discard(req.rid)
                         return True
@@ -242,7 +241,9 @@ class PDBPrefillInflightConsensusContractTests(unittest.TestCase):
                         "KVPoll": poll,
                         "FINISH_ABORT": FinishAbort,
                         "time": time,
-                        "poll_and_all_reduce_attn_cp_tp_group": lambda *args: [poll.Failed],
+                        "poll_and_all_reduce_attn_cp_tp_group": lambda *args: [
+                            poll.Success if mode == "external_delayed_response" else poll.Failed
+                        ],
                         "_all_reduce_polls": reduce,
                         "maybe_release_pd_hidden_rows_on_hidden_done": Mock(),
                         "rank_consensus_checker": SimpleNamespace(assert_same=Mock()),
@@ -257,15 +258,53 @@ class PDBPrefillInflightConsensusContractTests(unittest.TestCase):
                         self.assertEqual(process(scheduler, status), [])
                         self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
                         self.assertEqual(releases.call_count, int(local_finishes_first))
-                        self.assertEqual(replies.call_count, int(local_finishes_first))
+                        self.assertEqual(
+                            replies.call_count,
+                            int(local_finishes_first and mode != "external_delayed_response"),
+                        )
                     local_ready = peer_ready = True
                     self.assertEqual(process(scheduler, status), [req])
                     self.assertEqual(scheduler.disagg_prefill_inflight_queue, [])
                     releases.assert_called_once_with(req)
-                    replies.assert_called_once_with(req)
+                    if mode == "external_delayed_response":
+                        replies.assert_called_once_with([req], False, None)
+                    else:
+                        replies.assert_called_once_with(req)
                     self.assertEqual(
                         [call.args[1] for call in reduce.call_args_list], ["tp", "cp"] * 3
                     )
+
+    def test_transfer_failure_reporting_is_once_per_request_during_cleanup_retries(self):
+        fn = function_named(self.tree, "handle_inflight_transfer_failure")
+        logger = Mock()
+        env = {
+            "FINISH_ABORT": Mock(),
+            "get_parallel": lambda: SimpleNamespace(tp_rank=0),
+            "HTTPStatus": HTTPStatus,
+            "logger": logger,
+        }
+        exec(compile(
+            ast.Module(body=[self.tree.body[0], fn], type_ignores=[]),
+            str(PREFILL), "exec",
+        ), env)
+        req = SimpleNamespace(
+            rid="req", bootstrap_room=3, disagg_kv_sender=Mock(), time_stats=Mock(),
+            to_finish=None, finished_reason=None,
+        )
+        scheduler = SimpleNamespace(
+            _external_kv_abort_rids=set(),
+            abort_external_kv_request=Mock(side_effect=[False, True]),
+            prefill_abort_forward_drained=Mock(return_value=True),
+            metrics_reporter=SimpleNamespace(enable_metrics=True),
+            metrics_collector=Mock(),
+        )
+        handle_failure = env[fn.name]
+        self.assertFalse(handle_failure(scheduler, req, sender_terminal=False)[1])
+        self.assertTrue(handle_failure(scheduler, req, sender_terminal=True)[1])
+        self.assertEqual(scheduler.abort_external_kv_request.call_count, 2)
+        logger.warning.assert_called_once()
+        req.time_stats.trace_ctx.abort.assert_called_once()
+        scheduler.metrics_collector.increment_transfer_failed_reqs.assert_called_once()
 
 
 if __name__ == "__main__":
