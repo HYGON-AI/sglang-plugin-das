@@ -1022,6 +1022,10 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 
 本轮 Mooncake 定向用例 58 项通过、7 项跳过，PD drain 和 Prefill 退出共识 17 项通过，CPU 来源合同 4 项及 L0 通过。CPU 用例模拟远端归约结果，真实 Gloo/HCU 多 rank、原生 Mooncake 和性能尚未验证。
 
+## 2026-12-17 DAS DFS 健康与请求失败同步
+
+- `347eaa2` 按各探测的完成时间判断超时，覆盖先等待读探测期间写探测已迟到返回的情况。DFS health 单测覆盖已完成的按期和超时结果，原生 Mooncake 待验证。
+
 ## 2026-12-16 DAS 清理边界、PP 命中和 DFS 启动迁移
 
 插件起点为 `76b7ec955b`，宿主基线为 SGLang `baa9befa`。

@@ -33,6 +33,21 @@ class _FakeStore:
 
 
 class MooncakeDfsHealthManagerTest(unittest.TestCase):
+    def test_completed_probe_is_checked_against_its_own_deadline(self):
+        from hcu_sglang.mem_cache.mooncake_dfs_health import _NativeProbeCall
+
+        store = _FakeStore([], [])
+        manager = MooncakeDfsHealthManager(store, {"probe_timeout_s": 1})
+        for finished_at, expected in ((10.5, 0), (11.1, -1)):
+            with self.subTest(finished_at=finished_at):
+                call = _NativeProbeCall(
+                    "write", threading.Event(), 10.0, result=0, finished_at=finished_at
+                )
+                call.done.set()
+                manager._probe_calls["write"] = call
+                self.assertEqual(manager._collect_native_probe(call), expected)
+                self.assertIsNone(manager._probe_calls["write"])
+
     def test_distributed_storage_keeps_mount_path_without_eager_mkdir(self):
         config = SimpleNamespace(dp_rank=1, tp_rank=2, pp_rank=3, attn_cp_rank=4)
         descriptor = "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR"

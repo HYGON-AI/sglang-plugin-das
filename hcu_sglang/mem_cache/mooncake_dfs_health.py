@@ -102,6 +102,7 @@ class _NativeProbeCall:
     started_at: float
     thread: threading.Thread | None = None
     result: int | Exception | None = None
+    finished_at: float | None = None
     timed_out: bool = False
 
 
@@ -349,6 +350,7 @@ class MooncakeDfsHealthManager:
                 except Exception as exc:
                     call.result = exc
                 finally:
+                    call.finished_at = time.monotonic()
                     call.done.set()
                     # A timed-out result is stale: release its in-flight slot,
                     # but never let a later probe cycle count it as success.
@@ -369,10 +371,8 @@ class MooncakeDfsHealthManager:
             return call
 
     def _collect_native_probe(self, call: _NativeProbeCall) -> int:
-        remaining = max(
-            0.0,
-            self._probe_timeout_s - (time.monotonic() - call.started_at),
-        )
+        deadline = call.started_at + self._probe_timeout_s
+        remaining = max(0.0, deadline - time.monotonic())
         if not call.done.wait(remaining):
             with self._probe_lock:
                 call.timed_out = True
@@ -390,7 +390,7 @@ class MooncakeDfsHealthManager:
 
         with self._probe_lock:
             result = call.result
-            timed_out = call.timed_out
+            timed_out = call.timed_out or call.finished_at > deadline
             if self._probe_calls[call.capability] is call:
                 self._probe_calls[call.capability] = None
         if timed_out:
