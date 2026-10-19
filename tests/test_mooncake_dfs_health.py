@@ -1,11 +1,15 @@
 import os
+import sys
 import threading
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from hcu_sglang.mem_cache.mooncake_dfs_integration import resolve_ssd_offload_path
+from hcu_sglang.mem_cache.mooncake_dfs_integration import (
+    before_cache_check,
+    resolve_ssd_offload_path,
+)
 from hcu_sglang.mem_cache.mooncake_dfs_health import (
     AVAILABLE,
     UNAVAILABLE,
@@ -33,6 +37,48 @@ class _FakeStore:
 
 
 class MooncakeDfsHealthManagerTest(unittest.TestCase):
+    def test_cache_hook_applies_attention_and_pipeline_policy_minimum(self):
+        native = _FakeStore([], [])
+        manager = MooncakeDfsHealthManager(native, defer_policy_application=True)
+        store = SimpleNamespace(_hcu_dfs_health=manager)
+        group = object()
+        minimum = object()
+        candidate = [True, True]
+
+        def reduce_attention(tensor, op):
+            self.assertIs(op, minimum)
+            self.assertEqual(tensor.tolist(), [True, True])
+            candidate[0] = False
+
+        def reduce_pipeline(tensor, *, op, group):
+            self.assertIs(op, minimum)
+            self.assertIs(group, cache.pp_group)
+            self.assertEqual(tensor.tolist(), [False, True])
+            candidate[1] = False
+
+        torch = SimpleNamespace(
+            int=int,
+            tensor=lambda values, **kwargs: SimpleNamespace(tolist=lambda: candidate),
+            distributed=SimpleNamespace(
+                ReduceOp=SimpleNamespace(MIN=minimum),
+                get_world_size=lambda group: 2,
+                all_reduce=reduce_pipeline,
+            ),
+        )
+        for linker in (None, SimpleNamespace(cache_linker=SimpleNamespace(storage=store))):
+            cache = SimpleNamespace(
+                linker=linker,
+                cache_controller=SimpleNamespace(storage_backend=store),
+                pp_group=group,
+                _all_reduce_attn_groups=reduce_attention,
+            )
+            candidate[:] = (True, True)
+            manager.apply_effective_policy(True, True)
+            with patch.dict(sys.modules, {"torch": torch}):
+                before_cache_check(cache)
+            self.assertEqual(candidate, [False, False])
+            self.assertEqual(native.policies[-1], (False, False))
+
     def test_completed_probe_is_checked_against_its_own_deadline(self):
         from hcu_sglang.mem_cache.mooncake_dfs_health import _NativeProbeCall
 
