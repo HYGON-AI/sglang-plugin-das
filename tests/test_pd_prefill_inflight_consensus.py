@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFILL = ROOT / "hcu_sglang/disagg/prefill.py"
@@ -178,6 +181,91 @@ class PDBPrefillInflightConsensusContractTests(unittest.TestCase):
         self.assertTrue(rearm)
         self.assertIn("logger.warning", source_of(self.lines, fn))
         self.assertIn("> 60", source_of(self.lines, fn))
+
+    def test_early_local_cleanup_waits_for_attention_peers_before_removal(self):
+        class FinishAbort:
+            pass
+
+        poll = SimpleNamespace(Failed=0, WaitingForInput=2, Transferring=3, Success=4)
+        for mode in ("external", "failed", "pp"):
+            for local_finishes_first in (True, False):
+                with self.subTest(mode=mode, local_finishes_first=local_finishes_first):
+                    req = SimpleNamespace(
+                        rid="req",
+                        disagg_kv_sender=object(),
+                        pending_bootstrap=False,
+                        to_finish=None,
+                        finished_reason=FinishAbort(),
+                        time_stats=SimpleNamespace(set_completion_time=Mock()),
+                        external_kv_abort_requested=True,
+                        external_kv_cleanup_done=False,
+                        external_kv_response_sent=False,
+                        external_kv_metadata_released=False,
+                    )
+                    local_ready = local_finishes_first
+                    peer_ready = False
+                    releases = Mock()
+                    replies = Mock()
+                    scheduler = SimpleNamespace(
+                        disagg_prefill_inflight_queue=[req],
+                        attn_tp_cpu_group="tp",
+                        attn_cp_cpu_group="cp",
+                        _external_kv_abort_rids={req.rid} if mode == "external" else set(),
+                        prefill_abort_forward_drained=lambda req: True,
+                        prefill_abort_sender_terminal=lambda req: local_ready,
+                        output_streamer=SimpleNamespace(stream_output=replies),
+                    )
+
+                    def cleanup(req, *, sender_terminal, **kwargs):
+                        if not sender_terminal:
+                            return False
+                        releases(req)
+                        replies(req)
+                        req.external_kv_cleanup_done = True
+                        req.external_kv_response_sent = True
+                        req.external_kv_metadata_released = True
+                        scheduler._external_kv_abort_rids.discard(req.rid)
+                        return True
+
+                    scheduler.abort_external_kv_request = cleanup
+                    scheduler.handle_inflight_transfer_failure = (
+                        lambda req, **kwargs: (None, cleanup(req, **kwargs))
+                    )
+                    reduce = Mock(
+                        side_effect=lambda flags, group: (
+                            flags if group == "tp" or peer_ready else [0] * len(flags)
+                        )
+                    )
+                    fn = function_named(self.tree, INFLIGHT_FN)
+                    fn.decorator_list = []
+                    env = {
+                        "KVPoll": poll,
+                        "FINISH_ABORT": FinishAbort,
+                        "time": time,
+                        "poll_and_all_reduce_attn_cp_tp_group": lambda *args: [poll.Failed],
+                        "_all_reduce_polls": reduce,
+                        "maybe_release_pd_hidden_rows_on_hidden_done": Mock(),
+                        "rank_consensus_checker": SimpleNamespace(assert_same=Mock()),
+                    }
+                    exec(compile(
+                        ast.Module(body=[self.tree.body[0], fn], type_ignores=[]),
+                        str(PREFILL), "exec",
+                    ), env)
+                    process = env[INFLIGHT_FN]
+                    status = ([], [req.rid]) if mode == "pp" else None
+                    for _ in range(2):
+                        self.assertEqual(process(scheduler, status), [])
+                        self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
+                        self.assertEqual(releases.call_count, int(local_finishes_first))
+                        self.assertEqual(replies.call_count, int(local_finishes_first))
+                    local_ready = peer_ready = True
+                    self.assertEqual(process(scheduler, status), [req])
+                    self.assertEqual(scheduler.disagg_prefill_inflight_queue, [])
+                    releases.assert_called_once_with(req)
+                    replies.assert_called_once_with(req)
+                    self.assertEqual(
+                        [call.args[1] for call in reduce.call_args_list], ["tp", "cp"] * 3
+                    )
 
 
 if __name__ == "__main__":
