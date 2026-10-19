@@ -1022,6 +1022,12 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 
 本轮 Mooncake 定向用例 58 项通过、7 项跳过，PD drain 和 Prefill 退出共识 17 项通过，CPU 来源合同 4 项及 L0 通过。CPU 用例模拟远端归约结果，真实 Gloo/HCU 多 rank、原生 Mooncake 和性能尚未验证。
 
+## 2026-12-16 DAS 清理边界、PP 命中和 DFS 启动迁移
+
+插件起点为 `76b7ec955b`，宿主基线为 SGLang `baa9befa`。
+
+- `bdf9de0` 在共享 external-KV 清理入口按 PD 角色处理待发送 chunk 和 metadata。普通部署会释放请求自身的 KV，跳过 PD 专用字段。
+
 ## 2026-12-07 移植 DAS ec3a793 的 Mooncake Session 刷新
 
 从远端 `das` 仓库 `ec3a793560dbe89974fb19caa9725f621792be23`（`[Cache] Refresh reused Mooncake sessions before load admission`）移植 Mooncake 外部缓存 load admission 的 session refresh 行为。插件通过 `hcu_sglang/mem_cache/mooncake_session_refresh.py` 注册 Hook，避免直接修改官方 `sglang` 源码：

@@ -195,6 +195,45 @@ class TestDrainedAbort(unittest.TestCase):
         self.assertEqual(sender.notify_drained_abort.call_count, 2)
         sender.abort.assert_called_once()
 
+    def test_non_pd_cleanup_needs_no_pd_sender_or_metadata_allocator(self):
+        mode = NS(NULL=0, PREFILL=1, DECODE=2)
+        release_metadata = Mock()
+        release_cache = Mock()
+        cleanup = load_function(
+            "prefill",
+            "abort_external_kv_request",
+            CleanupOutcomeUnknown=ValueError,
+            DisaggregationMode=mode,
+            maybe_release_metadata_buffer=release_metadata,
+            release_kv_cache=release_cache,
+            logger=Mock(),
+        )
+        req = NS(
+            rid="r",
+            disagg_kv_sender=None,
+            external_kv_abort_requested=True,
+            external_kv_cleanup_done=False,
+            external_kv_pending_chunk_cleared=False,
+            external_kv_linker_released=True,
+            external_kv_sender_abort_requested=False,
+            external_kv_finish_state_applied=True,
+            external_kv_metadata_released=False,
+            external_kv_cache_released=False,
+            kv=NS(holds_kv=True),
+        )
+        scheduler = NS(
+            disaggregation_mode=mode.NULL,
+            prefill_abort_sender_terminal=lambda req: True,
+            tree_cache=object(),
+            _external_kv_abort_rids={req.rid},
+            _external_kv_cleanup_rids=set(),
+        )
+        self.assertTrue(cleanup(scheduler, req, forward_drained=True, sender_terminal=True))
+        self.assertTrue(req.external_kv_pending_chunk_cleared)
+        self.assertTrue(req.external_kv_metadata_released)
+        release_metadata.assert_not_called()
+        release_cache.assert_called_once_with(req, scheduler.tree_cache, checkpoint=False)
+
 
 if __name__ == "__main__":
     unittest.main()
