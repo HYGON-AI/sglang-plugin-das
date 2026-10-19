@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from functools import partial
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
@@ -26,6 +27,118 @@ if TYPE_CHECKING:
 
 _is_hcu = is_hcu()
 PPTransferStatus = Tuple[List[str], List[str]]
+
+
+def _sync_pp_linker_load_failures(scheduler, batch, pp_size):
+    local_failures = [
+        req.rid for req in batch.reqs if req.discard_output_reason is not None
+    ]
+    stage_failures = [None] * pp_size
+    torch.distributed.all_gather_object(
+        stage_failures, local_failures, group=scheduler.pp_group.cpu_group
+    )
+    failed_rids = {rid for failures in stage_failures for rid in failures}
+    for req in batch.reqs:
+        if req.rid not in failed_rids:
+            continue
+        req.skip_radix_cache_insert = True
+        if req.discard_output_reason is None:
+            req.discard_output_reason = FINISH_ABORT(
+                "External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE
+            )
+        if req is scheduler.chunked_req:
+            scheduler._pending_chunked_abort_req = req
+
+
+def around_event_loop_pp(original, scheduler):
+    if (
+        scheduler.disaggregation_mode != DisaggregationMode.NULL
+        or not scheduler.enable_unified_cache_external_linker
+    ):
+        return original(scheduler)
+    return _event_loop_pp_with_linker(scheduler)
+
+
+@DynamicGradMode()
+def _event_loop_pp_with_linker(self: Scheduler):
+    from sglang.srt.managers.scheduler_pp_mixin import _pp_exchange_outputs_before_forward
+
+    self.init_pp_loop_state()
+    parallel = get_parallel()
+    while True:
+        server_is_idle = True
+        for mb_id in range(self.pp_loop_size):
+            self.running_batch = self.running_mbs[mb_id]
+            self.last_batch = self.last_mbs[mb_id]
+            next_first_rank_mb_id = (mb_id + parallel.pp_size) % self.pp_loop_size
+            next_mb_id = (mb_id + 1) % self.pp_loop_size
+            with torch.profiler.record_function("recv_requests"):
+                recv_reqs = self.ingest_requests()
+            if not self.pp_group.is_last_rank:
+                self._pp_commit_comm_work(self.send_req_work)
+                with torch.profiler.record_function("send_reqs_to_next_stage"):
+                    self.send_req_work = self._pp_send_pyobj_to_next_stage(
+                        recv_reqs, async_send=True
+                    )
+            with torch.profiler.record_function("get_next_batch_to_run"):
+                plan = self.get_next_batch_to_run(
+                    running_batch=self.running_batch, last_batch=self.last_batch
+                )
+                self.running_batch = plan.running_batch
+                self.mbs[mb_id] = plan.batch_to_run
+            self.running_mbs[mb_id] = self.running_batch
+            cur_batch = self.mbs[mb_id]
+            self.cur_batch_for_debug = cur_batch
+            if cur_batch:
+                server_is_idle = False
+                pp_proxy_tensors = self._pp_recv_proxy_tensors()
+            exchange_outputs_before_forward = _pp_exchange_outputs_before_forward(
+                cur_batch=cur_batch,
+                spec_relay=self._pp_spec_relay,
+                is_last_rank=self.pp_group.is_last_rank,
+                async_batch_depth=parallel.pp_async_batch_depth,
+            )
+            if exchange_outputs_before_forward:
+                next_pp_outputs, next_batch_result, d2h_event = (
+                    self._pp_commit_send_output_work_and_preprocess_output_tensors(
+                        next_first_rank_mb_id, next_mb_id
+                    )
+                )
+            self._pp_commit_proxy_send_work()
+            if cur_batch:
+                result, self.launch_event = self._pp_launch_batch(
+                    mb_id,
+                    cur_batch,
+                    pp_proxy_tensors,
+                    self.mb_metadata,
+                    self.last_rank_comm_queue,
+                )
+            if not exchange_outputs_before_forward:
+                next_pp_outputs, next_batch_result, d2h_event = (
+                    self._pp_commit_send_output_work_and_preprocess_output_tensors(
+                        next_first_rank_mb_id, next_mb_id
+                    )
+                )
+            if cur_batch:
+                if not self.pp_group.is_last_rank:
+                    self._pp_send_proxy_to_next_stage(result)
+                if cur_batch.forward_mode.is_extend():
+                    _sync_pp_linker_load_failures(self, cur_batch, parallel.pp_size)
+            if self.mbs[next_mb_id] is not None:
+                d2h_event.synchronize()
+                process_target = self.mbs[next_mb_id]
+                next_md = self.mb_metadata[next_mb_id]
+                if next_md is not None and next_md.fwd_batch is not None:
+                    # PP+spec: process against the forward-time snapshot;
+                    # the live mb may have been recomposed since launch.
+                    process_target = next_md.fwd_batch
+                with torch.profiler.record_function("process_batch_result"):
+                    self._pp_process_batch_result(process_target, next_batch_result)
+                self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+            self.pp_outputs = next_pp_outputs
+        if server_is_idle:
+            self._sched_idled = True
+            self.on_idle()
 
 
 def _pp_ordered_union(left: List[str], right: List[str]) -> List[str]:
@@ -463,6 +576,7 @@ def register_hooks():
     SchedulerPPMixin._pp_ordered_union = staticmethod(_pp_ordered_union)
     SchedulerPPMixin._pp_ordered_intersection = staticmethod(_pp_ordered_intersection)
     prefix = "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin."
+    HookRegistry.register(prefix + "event_loop_pp", around_event_loop_pp, HookType.AROUND)
     for name in (
         "event_loop_pp_disagg_prefill",
         "process_bootstrapped_queue",

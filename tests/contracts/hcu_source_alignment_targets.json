@@ -525,6 +525,7 @@
     "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_pd_get_prefill_transferred_ids",
     "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_prep_batch_result",
     "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_prepare_tensor_dict",
+    "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin.event_loop_pp",
     "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin.event_loop_pp_disagg_prefill",
     "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin.process_bootstrapped_queue",
     "sglang.srt.managers.tokenizer_manager.TokenizerManager._dispatch_to_scheduler",
