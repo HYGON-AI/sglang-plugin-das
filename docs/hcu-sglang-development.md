@@ -1028,6 +1028,7 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 - `62caf35` 沿用插件调度器已有的 attention TP/CP 和 PP 保守归约。新增 DirectLinker 与 HiCache 两个归属路径的检查，覆盖归约后才应用读写策略。真实多 rank 运行待验证。
 
 - `4350ca9` 源日志为合入说明，Git 对象仅有一个父提交，且源树与 `62caf35` 相同。记录原提交并沿用前两项验证。
+- `365bf04` 沿用 DirectLinker 与 HiCache 共用的 Mooncake Store warmup 和配置解析。入口测试覆盖显式后端配置、插件 CLI、环境变量、内置默认值的优先顺序，保留插件已有的 5 秒间隔、2 次阈值和 25 秒超时。实际安装与原生 Mooncake 待验证。
 
 ## 2026-12-16 DAS 清理边界、PP 命中和 DFS 启动迁移
 

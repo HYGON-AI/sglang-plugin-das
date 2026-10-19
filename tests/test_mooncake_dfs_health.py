@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from hcu_sglang.mem_cache.mooncake_dfs_integration import (
+    around_warmup,
     before_cache_check,
     resolve_ssd_offload_path,
 )
@@ -37,6 +38,47 @@ class _FakeStore:
 
 
 class MooncakeDfsHealthManagerTest(unittest.TestCase):
+    def test_warmup_resolves_health_settings_for_both_store_entry_points(self):
+        from unittest.mock import Mock
+
+        args = SimpleNamespace(_hcu_mooncake_dfs_health_failure_threshold=4)
+        modules = {
+            "torch": SimpleNamespace(distributed=SimpleNamespace(is_initialized=lambda: False)),
+            "sglang.srt.runtime_context": SimpleNamespace(get_server_args=lambda: args),
+        }
+        env = {
+            "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "distributed_storage_backend",
+            "SGLANG_MOONCAKE_DFS_HEALTH_FAILURE_THRESHOLD": "8",
+            "SGLANG_MOONCAKE_DFS_HEALTH_PROBE_INTERVAL_S": "7",
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.dict(os.environ, env, clear=True),
+            patch("hcu_sglang.mem_cache.mooncake_dfs_integration.MooncakeDfsHealthManager") as manager,
+        ):
+            for extra, threshold in (
+                (None, 4),
+                ({"_mooncake_dfs_health_config": {"failure_threshold": 6}}, 6),
+            ):
+                with self.subTest(extra=extra):
+                    native = object()
+                    store = SimpleNamespace(
+                        store=native, _hcu_storage_config=SimpleNamespace(extra_config=extra)
+                    )
+                    warmup = Mock()
+                    self.assertIs(around_warmup(warmup, store), warmup.return_value)
+                    manager.assert_called_with(
+                        native,
+                        {
+                            "probe_interval_s": 7,
+                            "failure_threshold": threshold,
+                            "success_threshold": 2,
+                            "probe_timeout_s": 25,
+                        },
+                        defer_policy_application=False,
+                    )
+                    warmup.assert_called_once_with(store)
+
     def test_cache_hook_applies_attention_and_pipeline_policy_minimum(self):
         native = _FakeStore([], [])
         manager = MooncakeDfsHealthManager(native, defer_policy_application=True)
