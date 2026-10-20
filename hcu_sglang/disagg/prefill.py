@@ -1421,14 +1421,10 @@ class SchedulerDisaggregationPrefillMixin:
         checkpoint_kv_cache(req, cache)
 
     def release_aborted_prefill_waiting_req(self: Scheduler, req: Req) -> None:
-        self.clear_pending_chunk_send(req)
-        sender = getattr(req, "disagg_kv_sender", None)
-        if sender is not None and hasattr(sender, "abort"):
-            sender.abort()
-        maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
-        if req.kv.holds_kv or req.kv.holds_mamba:
-            release_kv_cache(req, self.tree_cache, checkpoint=False)
-        req.pending_bootstrap = False
+        req.external_kv_response_sent = True
+        req.external_kv_linker_released = True
+        if req not in self.disagg_prefill_inflight_queue:
+            self.disagg_prefill_inflight_queue.append(req)
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def resolve_waiting_queue_bootstrap(self: Scheduler) -> None:
@@ -1976,6 +1972,17 @@ class SchedulerDisaggregationPrefillMixin:
             return False
         self._write_pd_hidden_rows_for_batch(batch, result, send_owner_direct=True)
         return True
+
+    def abort_disagg_prefill_request(self: Scheduler, req: Req) -> None:
+        """Close publication now; the request's queue owns drained cleanup."""
+        if req.to_finish is None and req.finished_reason is None:
+            req.to_finish = FINISH_ABORT("Aborted by AbortReq.")
+        self.abort_external_kv_request(
+            req,
+            forward_drained=False,
+            sender_terminal=False,
+            emit_response=False,
+        )
 
     def prefill_abort_sender_terminal(self: Scheduler, req: Req) -> bool:
         """A failure on a peer rank does not prove the local sender stopped."""
@@ -3425,6 +3432,12 @@ def register_hooks():
     native.SchedulerDisaggregationPrefillMixin.prefill_abort_sender_terminal = SchedulerDisaggregationPrefillMixin.prefill_abort_sender_terminal
     native.SchedulerDisaggregationPrefillMixin.prefill_abort_forward_drained = SchedulerDisaggregationPrefillMixin.prefill_abort_forward_drained
     native.SchedulerDisaggregationPrefillMixin.abort_external_kv_request = SchedulerDisaggregationPrefillMixin.abort_external_kv_request
+    native.SchedulerDisaggregationPrefillMixin.abort_disagg_prefill_request = SchedulerDisaggregationPrefillMixin.abort_disagg_prefill_request
+    HookRegistry.register(
+        "sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.release_aborted_prefill_waiting_req",
+        SchedulerDisaggregationPrefillMixin.release_aborted_prefill_waiting_req,
+        HookType.REPLACE,
+    )
     HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.process_batch_result_disagg_prefill", SchedulerDisaggregationPrefillMixin.process_batch_result_disagg_prefill, HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue", SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue, HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.handle_inflight_transfer_failure", SchedulerDisaggregationPrefillMixin.handle_inflight_transfer_failure, HookType.REPLACE)

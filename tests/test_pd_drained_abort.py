@@ -15,7 +15,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
-from hcu_sglang.disagg.scheduler import process_pending_chunked_abort
+from hcu_sglang.disagg.scheduler import around_abort_request, process_pending_chunked_abort
 from hcu_sglang.disagg.drained_abort import DRAINED_ABORT_MARKER
 
 
@@ -42,6 +42,108 @@ def load_function(module, name, **globals_):
 
 
 class TestDrainedAbort(unittest.TestCase):
+    def test_client_abort_routes_waiting_running_inflight_and_chunked_prefill(self):
+        mode = NS(NULL=0, PREFILL=1, DECODE=2)
+        for owner in ("waiting", "running", "inflight", "chunked"):
+            for abort_all in (False, True):
+                with self.subTest(owner=owner, abort_all=abort_all):
+                    self.check_client_abort(owner, abort_all, mode)
+
+    def check_client_abort(self, owner, abort_all, mode):
+        release_cache = Mock()
+        release_metadata = Mock()
+        finish_abort = lambda message, **kwargs: NS(message=message)
+        functions = {}
+        for name in (
+            "abort_disagg_prefill_request", "prefill_abort_sender_terminal",
+            "prefill_abort_forward_drained", "abort_external_kv_request",
+            "release_aborted_prefill_waiting_req",
+        ):
+            functions[name] = load_function(
+                "prefill", name, DisaggregationMode=mode,
+                FINISH_ABORT=finish_abort, CleanupOutcomeUnknown=ValueError,
+                release_kv_cache=release_cache, logger=Mock(),
+                maybe_release_metadata_buffer=release_metadata,
+            )
+        scheduler = NS(
+            _pending_chunked_abort_req=None,
+            disaggregation_mode=mode.PREFILL,
+            _external_kv_abort_rids=set(),
+            _release_aborted_request=Mock(),
+            clear_pending_chunk_send=Mock(),
+            disagg_prefill_bootstrap_queue=NS(queue=[]),
+            disagg_prefill_inflight_queue=[],
+            output_streamer=NS(stream_output=Mock()),
+            req_to_metadata_buffer_idx_allocator=object(),
+            tree_cache=object(),
+        )
+        for name, method in functions.items():
+            setattr(scheduler, name, method.__get__(scheduler))
+        sender = NS(
+            abort=Mock(), notify_drained_abort=Mock(), poll=lambda: POLL.Failed,
+            is_transfer_drained=Mock(return_value=False),
+        )
+        req = NS(
+            rid="target", finished=lambda: False, to_finish=None, finished_reason=None,
+            kv=NS(holds_kv=True), disagg_kv_sender=sender, return_logprob=False,
+            inflight_middle_chunks=0, time_stats=NS(set_completion_time=Mock()),
+        )
+        for flag in (
+            "cleanup_done", "abort_requested", "pending_chunk_cleared", "linker_released",
+            "sender_abort_requested", "finish_state_applied", "metadata_released",
+            "cache_released", "response_sent",
+        ):
+            setattr(req, "external_kv_" + flag, False)
+        req.update_finish_state = lambda: setattr(req, "finished_reason", req.to_finish)
+        scheduler.chunked_req = req if owner == "chunked" else None
+        scheduler.result_queue = [(NS(reqs=[req]), object())]
+        scheduler.collect_inflight_reqs = lambda: [req] if owner == "running" else []
+        if owner == "inflight":
+            scheduler.disagg_prefill_inflight_queue.append(req)
+
+        def native_abort(scheduler, _):
+            if owner == "waiting":
+                scheduler._release_aborted_request(req)
+                scheduler.release_aborted_prefill_waiting_req(req)
+            if owner == "chunked":
+                scheduler._pending_chunked_abort_req = req
+            for candidate in scheduler.disagg_prefill_inflight_queue:
+                candidate.disagg_kv_sender.abort()
+
+        with patch.dict(sys.modules, {"sglang.srt.managers": NS(scheduler=NS(DisaggregationMode=mode))}):
+            around_abort_request(native_abort, scheduler, NS(rid=req.rid, abort_all=abort_all))
+        self.assertIsNone(scheduler.chunked_req)
+        self.assertIsNone(scheduler._pending_chunked_abort_req)
+        self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req] if owner != "running" else [])
+        self.assertTrue(req.external_kv_abort_requested)
+        self.assertTrue(req.skip_radix_cache_insert)
+        sender.abort.assert_called_once()
+        scheduler._release_aborted_request.assert_called_once_with(req)
+        if owner == "running":
+            scheduler.disagg_prefill_inflight_queue.append(req)
+
+        def cleanup():
+            return scheduler.abort_external_kv_request(
+                req, forward_drained=scheduler.prefill_abort_forward_drained(req),
+                sender_terminal=scheduler.prefill_abort_sender_terminal(req), emit_response=True,
+            )
+
+        sender.is_transfer_drained.return_value = True
+        self.assertFalse(cleanup())
+        scheduler.result_queue.clear()
+        sender.is_transfer_drained.return_value = False
+        self.assertFalse(cleanup())
+        sender.notify_drained_abort.assert_not_called()
+        release_cache.assert_not_called()
+        release_metadata.assert_not_called()
+        sender.is_transfer_drained.return_value = True
+        self.assertTrue(cleanup())
+        self.assertTrue(cleanup())
+        sender.notify_drained_abort.assert_called_once()
+        release_cache.assert_called_once()
+        release_metadata.assert_called_once()
+        self.assertEqual(scheduler.output_streamer.stream_output.call_count, int(owner != "waiting"))
+
     def test_decode_combines_abort_and_success_in_either_order(self):
         handle = load_function("transport_mooncake", "_handle_prefill_status_message")
         for order in ((0, 1), (1, 0)):

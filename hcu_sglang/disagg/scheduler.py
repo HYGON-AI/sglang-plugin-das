@@ -275,6 +275,49 @@ def init_disaggregation(self):
 
 
 
+def around_abort_request(original, self, recv_req):
+    from sglang.srt.managers import scheduler as native
+
+    result = original(self, recv_req)
+    if self.disaggregation_mode != native.DisaggregationMode.PREFILL:
+        return result
+
+    def matches(req):
+        return recv_req.abort_all or req.rid.startswith(recv_req.rid)
+
+    chunked = self.chunked_req
+    if chunked is not None and matches(chunked):
+        self.chunked_req = None
+        if self._pending_chunked_abort_req is chunked:
+            self._pending_chunked_abort_req = None
+        chunked.external_kv_abort_response_via_chunked = False
+    else:
+        chunked = None
+
+    handled = set()
+    for queues in (
+        self.disagg_prefill_bootstrap_queue.queue,
+        self.disagg_prefill_inflight_queue,
+    ):
+        for req in queues:
+            if not matches(req) or id(req) in handled:
+                continue
+            handled.add(id(req))
+            if callable(getattr(req.disagg_kv_sender, "abort", None)):
+                req.external_kv_sender_abort_requested = True
+            self.abort_disagg_prefill_request(req)
+    for req in self.collect_inflight_reqs():
+        if id(req) not in handled and matches(req) and not req.finished():
+            handled.add(id(req))
+            self.abort_disagg_prefill_request(req)
+    if chunked is not None:
+        if id(chunked) not in handled:
+            self.abort_disagg_prefill_request(chunked)
+        if chunked not in self.disagg_prefill_inflight_queue:
+            self.disagg_prefill_inflight_queue.append(chunked)
+    return result
+
+
 def process_pending_chunked_abort(self) -> None:
     from sglang.srt.managers import scheduler as native
 
@@ -336,6 +379,11 @@ def register_hooks():
         "sglang.srt.managers.scheduler.Scheduler.init_disaggregation",
         init_disaggregation,
         HookType.REPLACE,
+    )
+    HookRegistry.register(
+        "sglang.srt.managers.scheduler.Scheduler.abort_request",
+        around_abort_request,
+        HookType.AROUND,
     )
     HookRegistry.register(
         "sglang.srt.managers.scheduler.Scheduler.process_pending_chunked_abort",
