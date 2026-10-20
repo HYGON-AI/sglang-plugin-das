@@ -42,6 +42,26 @@ def load_function(module, name, **globals_):
 
 
 class TestDrainedAbort(unittest.TestCase):
+    def test_bootstrap_queue_keeps_ownership_after_native_client_abort(self):
+        mode = NS(PREFILL=1)
+        sender = NS(abort=Mock())
+        req = NS(rid="bootstrap", disagg_kv_sender=sender)
+        scheduler = NS(
+            disaggregation_mode=mode.PREFILL,
+            chunked_req=None,
+            disagg_prefill_bootstrap_queue=NS(queue=[req]),
+            disagg_prefill_inflight_queue=[],
+            collect_inflight_reqs=lambda: [],
+            abort_disagg_prefill_request=Mock(),
+        )
+        native = Mock(side_effect=lambda *_args: sender.abort())
+        with patch.dict(sys.modules, {"sglang.srt.managers": NS(scheduler=NS(DisaggregationMode=mode))}):
+            around_abort_request(native, scheduler, NS(rid=req.rid, abort_all=False))
+        sender.abort.assert_called_once()
+        scheduler.abort_disagg_prefill_request.assert_not_called()
+        self.assertEqual(scheduler.disagg_prefill_bootstrap_queue.queue, [req])
+        self.assertEqual(scheduler.disagg_prefill_inflight_queue, [])
+
     def test_client_abort_routes_waiting_running_inflight_and_chunked_prefill(self):
         mode = NS(NULL=0, PREFILL=1, DECODE=2)
         for owner in ("waiting", "running", "inflight", "chunked"):
@@ -267,6 +287,40 @@ class TestDrainedAbort(unittest.TestCase):
             "decode", 1234, 7, POLL.Failed, 3, is_drained_abort=True
         )
         self.assertNotIn(7, mgr.transfer_infos)
+
+    def test_drained_abort_remains_terminal_if_handshake_arrived_during_bootstrap_cleanup(self):
+        notify = load_function(
+            "transport_mooncake", "notify_drained_abort",
+            time=time, _MAX_DRAINED_ABORT_ROOMS=4096,
+        )
+        register = load_function("transport_mooncake", "_register_bootstrap_transfer", time=time)
+        mgr = NS(
+            _source_drain=NS(lock=Lock()),
+            _drained_abort_rooms=OrderedDict(),
+            _drained_abort_timeout=60,
+            _room_notify_targets=lambda _room: [("first", 1234)],
+            _prefill_unique_rank=lambda: 3,
+            request_status={7: POLL.WaitingForInput},
+            transfer_infos={7: {"first": object()}},
+            sync_status_to_decode_endpoint=Mock(),
+        )
+        sender = NS(
+            kv_mgr=mgr, bootstrap_room=7, conclude_state=POLL.Failed,
+            is_transfer_drained=lambda: True, _drained_abort_targets=set(),
+            _drained_abort_notified_targets=set(),
+        )
+        notify(sender)
+        late = NS(endpoint="second", dst_port=1235, is_dummy=False)
+        register(mgr, 7, "second", late, 2)
+        self.assertEqual(mgr.request_status[7], POLL.Failed)
+        self.assertNotIn("second", mgr.transfer_infos[7])
+        self.assertEqual(
+            mgr.sync_status_to_decode_endpoint.call_args_list,
+            [
+                unittest.mock.call("first", 1234, 7, POLL.Failed, 3, is_drained_abort=True),
+                unittest.mock.call("second", 1235, 7, POLL.Failed, 3, is_drained_abort=True),
+            ],
+        )
 
     def test_notification_waits_for_cleanup_gates_and_retries(self):
         cleanup = load_function(

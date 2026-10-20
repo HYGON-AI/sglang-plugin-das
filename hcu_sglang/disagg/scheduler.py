@@ -295,17 +295,13 @@ def around_abort_request(original, self, recv_req):
         chunked = None
 
     handled = set()
-    for queues in (
-        self.disagg_prefill_bootstrap_queue.queue,
-        self.disagg_prefill_inflight_queue,
-    ):
-        for req in queues:
-            if not matches(req) or id(req) in handled:
-                continue
-            handled.add(id(req))
-            if callable(getattr(req.disagg_kv_sender, "abort", None)):
-                req.external_kv_sender_abort_requested = True
-            self.abort_disagg_prefill_request(req)
+    for req in self.disagg_prefill_inflight_queue:
+        if not matches(req) or id(req) in handled:
+            continue
+        handled.add(id(req))
+        if callable(getattr(req.disagg_kv_sender, "abort", None)):
+            req.external_kv_sender_abort_requested = True
+        self.abort_disagg_prefill_request(req)
     for req in self.collect_inflight_reqs():
         if id(req) not in handled and matches(req) and not req.finished():
             handled.add(id(req))

@@ -1273,6 +1273,8 @@ class MooncakeKVSenderMethods:
         room = self.bootstrap_room
         with mgr._source_drain.lock:
             self._drained_abort_targets.update(mgr._room_notify_targets(room))
+            if mgr.request_status.get(room) == KVPoll.WaitingForInput:
+                mgr.request_status[room] = KVPoll.Failed
             rooms = mgr._drained_abort_rooms
             rooms[room] = time.monotonic() + mgr._drained_abort_timeout
             rooms.move_to_end(room)
