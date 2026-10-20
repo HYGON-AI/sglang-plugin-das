@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from http import HTTPStatus
 from pathlib import Path
 from queue import Queue
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -199,6 +200,41 @@ class _Stage:
 
 
 class PPLinkerFailureConsensusTest(unittest.TestCase):
+    def test_delayed_native_load_verdict_is_included_before_proxy_publication(self):
+        launch = _load_functions(None)["_launch_with_linker_failures"]
+        entered, ready = Event(), Event()
+        req = _Stage._request("local")
+        incoming = SimpleNamespace(tensors={FAILURES: ["upstream"]})
+        output = SimpleNamespace(tensors={"hidden_states": object()})
+        result = SimpleNamespace(pp_hidden_states_proxy_tensors=output)
+
+        def launch_and_finish_loads(*args):
+            entered.set()
+            self.assertTrue(ready.wait(3))
+            req.discard_output_reason = ABORT
+            req.skip_radix_cache_insert = True
+            return result, None
+
+        scheduler = SimpleNamespace(
+            _pending_chunked_abort_req=None,
+            _pp_launch_batch=launch_and_finish_loads,
+            mb_metadata=[],
+            last_rank_comm_queue=[],
+            pp_group=SimpleNamespace(is_last_rank=False),
+        )
+        batch = SimpleNamespace(reqs=[req])
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(launch, scheduler, 0, batch, incoming, False)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertNotIn(FAILURES, output.tensors)
+            finally:
+                ready.set()
+            self.assertEqual(future.result(timeout=3), (result, None))
+        self.assertEqual(output.tensors[FAILURES], ["local", "upstream"])
+        self.assertIsNone(req.discard_output_reason)
+        self.assertFalse(req.skip_radix_cache_insert)
+
     def test_failure_on_either_stage_is_shared_before_next_schedule_and_result(self):
         host = SimpleNamespace(
             _pp_exchange_outputs_before_forward=lambda **kwargs: kwargs["async_batch_depth"] > 0
