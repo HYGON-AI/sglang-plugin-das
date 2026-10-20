@@ -1,5 +1,6 @@
 import asyncio
 import contextvars
+import ipaddress
 import json
 import logging
 import re
@@ -76,18 +77,32 @@ class MooncakeLoadMetrics:
             _collectors()[4].labels(**self.labels).inc(tokens)
 
 
-def after_warmup(result, store):
-    from sglang.srt.utils.network import NetworkAddress
-    import torch
+def _get_service_endpoint(args):
+    from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
+    host = (getattr(args, "host", None) or "0.0.0.0").strip("[]")
+    address = ipaddress.ip_address(NetworkAddress.resolve_host(host))
+    if address.is_unspecified:
+        if getattr(args, "nnodes", 1) > 1:
+            leader = NetworkAddress.parse(getattr(args, "dist_init_addr", None)).host
+            address = ipaddress.ip_address(NetworkAddress.resolve_host(leader))
+        else:
+            address = ipaddress.ip_address(get_local_ip_auto())
+    port = int(getattr(args, "port", None))
+    if address.is_unspecified or not 1 <= port <= 65535:
+        raise ValueError("Cannot resolve a concrete SGLang service IP:business-port")
+    return NetworkAddress(str(address), port).to_host_port_str()
+
+
+def after_warmup(result, store):
     args = _server_args()
-    if not getattr(args, "enable_metrics", False):
+    if args is None:
         return result
-    dist_addr = getattr(args, "dist_init_addr", None)
-    host = NetworkAddress.parse(dist_addr).host if dist_addr else getattr(args, "host", None)
-    if host in (None, "", "0.0.0.0", "::"):
-        host = "127.0.0.1"
-    endpoint = NetworkAddress(host, args.port).to_host_port_str()
+    try:
+        endpoint = _get_service_endpoint(args)
+    except (TypeError, ValueError) as error:
+        logger.warning("Cannot identify SGLang service for Mooncake metrics: %s", error)
+        return result
     native = store.store
     register = getattr(native, "set_service_endpoint", None)
     if callable(register):
@@ -97,7 +112,11 @@ def after_warmup(result, store):
                 logger.warning("Mooncake Master service metrics registration returned %s", rc)
         except Exception:
             logger.warning("Mooncake Master service metrics registration failed", exc_info=True)
-    if not store.config.standalone_storage:
+    else:
+        logger.warning("Mooncake Master service metrics require set_service_endpoint support")
+    if getattr(args, "enable_metrics", False) and not store.config.standalone_storage:
+        import torch
+
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         store._hcu_client_metrics_reporter = start_client_metrics_reporter(native, args, endpoint, rank)
     return result

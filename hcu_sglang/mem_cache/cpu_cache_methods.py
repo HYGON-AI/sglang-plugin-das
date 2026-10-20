@@ -1054,8 +1054,20 @@ class UnifiedCacheLinkerWrapper:
 
 class MooncakeGlue:
     def _get_mooncake_client_http_port(dp_rank: Optional[int] = None) -> int:
-        """Return the OS-assigned client HTTP metrics port option."""
-        return 0
+        """Let the server bind an OS-assigned port unless a fixed base is configured."""
+        import os
+
+        base_port = int(os.environ.get("MOONCAKE_CLIENT_METRICS_PORT_BASE", "0"))
+        if base_port == 0:
+            return 0
+        import torch
+
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            global_rank = torch.distributed.get_rank()
+            if dp_rank is not None:
+                global_rank += dp_rank * torch.distributed.get_world_size()
+            return base_port + global_rank
+        return base_port
     def _get_mooncake_client_http_setup_kwargs(
         enable_client_http_server: bool, dp_rank: Optional[int] = None
     ) -> dict[str, Any]:

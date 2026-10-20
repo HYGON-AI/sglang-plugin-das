@@ -2,13 +2,74 @@ import asyncio
 import importlib.util
 import logging
 import os
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from hcu_sglang.mem_cache import mooncake_client_metrics as client
+from hcu_sglang.mem_cache import cpu_cache_methods, mooncake_client_metrics as client
 from hcu_sglang.mem_cache import mooncake_metrics as routes
+
+
+class TestMooncakeServiceIdentity(unittest.TestCase):
+    def test_client_metrics_port_defaults_to_automatic_and_honors_fixed_base(self):
+        port = cpu_cache_methods.MooncakeGlue._get_mooncake_client_http_port
+        distributed = SimpleNamespace(
+            is_available=lambda: True,
+            is_initialized=lambda: True,
+            get_rank=lambda: 2,
+            get_world_size=lambda: 4,
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(port(), 0)
+        with (
+            patch.dict(os.environ, {"MOONCAKE_CLIENT_METRICS_PORT_BASE": "9301"}),
+            patch.dict(sys.modules, {"torch": SimpleNamespace(distributed=distributed)}),
+        ):
+            self.assertEqual(port(), 9303)
+            self.assertEqual(port(1), 9307)
+
+    def test_service_endpoint_uses_bind_host_local_ip_or_shared_leader(self):
+        def format_host_port(host, port):
+            return SimpleNamespace(
+                to_host_port_str=lambda: f"[{host}]:{port}" if ":" in host else f"{host}:{port}",
+            )
+
+        address = Mock(side_effect=format_host_port)
+        address.resolve_host.side_effect = lambda host: {"leader": "192.0.2.5"}.get(host, host)
+        address.parse.return_value = SimpleNamespace(host="leader")
+        local_ip = Mock(return_value="2001:db8::2")
+        with patch.dict(sys.modules, {
+            "sglang.srt.utils.network": SimpleNamespace(
+                NetworkAddress=address, get_local_ip_auto=local_ip
+            )
+        }):
+            for host, nodes, expected in (
+                ("198.51.100.1", 2, "198.51.100.1:30000"),
+                ("[2001:db8::1]", 1, "[2001:db8::1]:30000"),
+                ("0.0.0.0", 1, "[2001:db8::2]:30000"),
+                ("::", 2, "192.0.2.5:30000"),
+            ):
+                args = SimpleNamespace(
+                    host=host, port=30000, nnodes=nodes, dist_init_addr="leader:1234"
+                )
+                self.assertEqual(routes._get_service_endpoint(args), expected)
+        local_ip.assert_called_once_with()
+        address.parse.assert_called_once_with("leader:1234")
+
+    def test_warmup_registers_native_identity_without_client_reporting(self):
+        native = SimpleNamespace(set_service_endpoint=Mock(return_value=0))
+        store = SimpleNamespace(store=native, config=SimpleNamespace(standalone_storage=False))
+        with (
+            patch.object(routes, "_server_args", return_value=SimpleNamespace(enable_metrics=False)),
+            patch.object(routes, "_get_service_endpoint", return_value="192.0.2.5:30000"),
+            patch.object(routes, "start_client_metrics_reporter") as client_reporter,
+        ):
+            result = object()
+            self.assertIs(routes.after_warmup(result, store), result)
+            native.set_service_endpoint.assert_called_once_with("192.0.2.5:30000")
+            client_reporter.assert_not_called()
 
 
 @unittest.skipUnless(importlib.util.find_spec("prometheus_client"), "Prometheus test dependency")
