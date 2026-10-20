@@ -1022,6 +1022,10 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 
 本轮 Mooncake 定向用例 58 项通过、7 项跳过，PD drain 和 Prefill 退出共识 17 项通过，CPU 来源合同 4 项及 L0 通过。CPU 用例模拟远端归约结果，真实 Gloo/HCU 多 rank、原生 Mooncake 和性能尚未验证。
 
+## 2026-12-17 DAS PP 失败传递与合入记录
+
+- `2bff1a0` 非 PD 的 PP 外部 KV 加载失败随原有 proxy 向下游累积，由尾 stage 通过输出环回传。处理结果前统一设置 503 与缓存写入限制；纯 chunk 仅传递失败元数据。首个 chunk 等待回传后才允许继续调度，避免在失败结果返回前 checkpoint。CPU 模拟覆盖 PP2/PP3、异步深度 0/1、首尾 stage 失败、纯 chunk 与健康请求继续执行，真实 PP 运行待验证。
+
 ## 2026-12-17 DAS DFS 健康与请求失败同步
 
 - `347eaa2` 按各探测的完成时间判断超时，覆盖先等待读探测期间写探测已迟到返回的情况。DFS health 单测覆盖已完成的按期和超时结果，原生 Mooncake 待验证。
