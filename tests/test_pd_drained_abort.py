@@ -41,6 +41,31 @@ def load_function(module, name, **globals_):
     return env[name]
 
 
+def drained_abort_manager(**overrides):
+    values = dict(
+        _source_drain=NS(lock=Lock()),
+        _drained_abort_rooms=OrderedDict(),
+        _drained_abort_timeout=300,
+        deferred_bootstrap=None,
+        failure_lock=Lock(),
+        failure_records={},
+        transfer_infos={},
+        request_status={},
+        req_to_decode_prefix_len={},
+        req_to_pd_hidden_meta={},
+        _prefill_unique_rank=lambda: 3,
+        _maybe_ack_drained_abort=Mock(),
+        sync_status_to_decode_endpoint=Mock(),
+    )
+    manager = NS(**(values | overrides))
+    for name in ("_prune_drained_abort_rooms", "finish_drained_abort", "_register_bootstrap_transfer"):
+        fn = load_function(
+            "transport_mooncake", name, time=time, _MAX_DRAINED_ABORT_ROOMS=4096,
+        )
+        setattr(manager, name, fn.__get__(manager))
+    return manager
+
+
 class TestDrainedAbort(unittest.TestCase):
     def test_bootstrap_queue_keeps_ownership_after_native_client_abort(self):
         mode = NS(PREFILL=1)
@@ -262,15 +287,8 @@ class TestDrainedAbort(unittest.TestCase):
             time=time, _MAX_DRAINED_ABORT_ROOMS=4096,
         )
         register = load_function("transport_mooncake", "_register_bootstrap_transfer", time=time)
-        mgr = NS(
-            _source_drain=NS(lock=Lock()),
-            _drained_abort_rooms=OrderedDict(),
-            _drained_abort_timeout=60,
+        mgr = drained_abort_manager(
             _room_notify_targets=Mock(return_value=[]),
-            _prefill_unique_rank=lambda: 3,
-            request_status={},
-            transfer_infos={},
-            sync_status_to_decode_endpoint=Mock(),
         )
         sender = NS(
             kv_mgr=mgr,
@@ -279,6 +297,7 @@ class TestDrainedAbort(unittest.TestCase):
             is_transfer_drained=lambda: True,
             _drained_abort_targets=set(),
             _drained_abort_notified_targets=set(),
+            _drained_abort_retired=False,
         )
         notify(sender)
         late = NS(endpoint="decode", dst_port=1234, is_dummy=False)
@@ -294,26 +313,28 @@ class TestDrainedAbort(unittest.TestCase):
             time=time, _MAX_DRAINED_ABORT_ROOMS=4096,
         )
         register = load_function("transport_mooncake", "_register_bootstrap_transfer", time=time)
-        mgr = NS(
-            _source_drain=NS(lock=Lock()),
-            _drained_abort_rooms=OrderedDict(),
-            _drained_abort_timeout=60,
+        mgr = drained_abort_manager(
             _room_notify_targets=lambda _room: [("first", 1234)],
-            _prefill_unique_rank=lambda: 3,
             request_status={7: POLL.WaitingForInput},
             transfer_infos={7: {"first": object()}},
-            sync_status_to_decode_endpoint=Mock(),
+            failure_records={7: "cancelled"},
+            req_to_decode_prefix_len={7: 128},
+            req_to_pd_hidden_meta={7: {"pd_hidden": True}},
         )
         sender = NS(
             kv_mgr=mgr, bootstrap_room=7, conclude_state=POLL.Failed,
             is_transfer_drained=lambda: True, _drained_abort_targets=set(),
             _drained_abort_notified_targets=set(),
+            _drained_abort_retired=False,
         )
         notify(sender)
         late = NS(endpoint="second", dst_port=1235, is_dummy=False)
         register(mgr, 7, "second", late, 2)
-        self.assertEqual(mgr.request_status[7], POLL.Failed)
-        self.assertNotIn("second", mgr.transfer_infos[7])
+        self.assertNotIn(7, mgr.request_status)
+        self.assertNotIn(7, mgr.transfer_infos)
+        self.assertNotIn(7, mgr.req_to_decode_prefix_len)
+        self.assertNotIn(7, mgr.req_to_pd_hidden_meta)
+        self.assertNotIn(7, mgr.failure_records)
         self.assertEqual(
             mgr.sync_status_to_decode_endpoint.call_args_list,
             [
@@ -321,6 +342,16 @@ class TestDrainedAbort(unittest.TestCase):
                 unittest.mock.call("second", 1235, 7, POLL.Failed, 3, is_drained_abort=True),
             ],
         )
+
+    def test_terminal_rooms_are_pruned_by_deadline_and_count(self):
+        mgr = drained_abort_manager(_room_notify_targets=lambda room: [])
+        mgr._drained_abort_rooms[-1] = time.monotonic() - 1
+        for room in range(4097):
+            mgr.finish_drained_abort(NS(bootstrap_room=room))
+        self.assertEqual(len(mgr._drained_abort_rooms), 4096)
+        self.assertNotIn(-1, mgr._drained_abort_rooms)
+        self.assertNotIn(0, mgr._drained_abort_rooms)
+        self.assertIn(4096, mgr._drained_abort_rooms)
 
     def test_notification_waits_for_cleanup_gates_and_retries(self):
         cleanup = load_function(

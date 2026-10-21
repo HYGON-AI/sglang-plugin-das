@@ -104,7 +104,7 @@ class MooncakeKVManagerMethods:
             self._source_drain = SourceDrainTracker()
             self._drained_abort_rooms = OrderedDict()
             self._drained_abort_timeout = max(
-                self.bootstrap_timeout, envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
+                300, self.bootstrap_timeout, envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
             )
             self.session_lock = threading.Lock()
             try:
@@ -826,10 +826,39 @@ class MooncakeKVManagerMethods:
         except Exception as exc:
             logger.debug("Failed to send ABORT_ACK for room %s: %s", room, exc)
 
+    def _prune_drained_abort_rooms(self):
+        now = time.monotonic()
+        while self._drained_abort_rooms:
+            oldest_deadline = next(iter(self._drained_abort_rooms.values()))
+            if oldest_deadline > now and len(self._drained_abort_rooms) <= _MAX_DRAINED_ABORT_ROOMS:
+                break
+            self._drained_abort_rooms.popitem(last=False)
+
+    def finish_drained_abort(self, sender):
+        room = sender.bootstrap_room
+        with self._source_drain.lock:
+            targets = set(self._room_notify_targets(room))
+            if self.deferred_bootstrap is not None and sender._owns_bootstrap_room:
+                notification = self.deferred_bootstrap.close(room, sender, success=False)
+                sender._owns_bootstrap_room = False
+                if notification is not None:
+                    targets.add(notification[0])
+            self._drained_abort_rooms[room] = time.monotonic() + self._drained_abort_timeout
+            self._drained_abort_rooms.move_to_end(room)
+            self._prune_drained_abort_rooms()
+            self.request_status.pop(room, None)
+            self.transfer_infos.pop(room, None)
+            self.req_to_decode_prefix_len.pop(room, None)
+            self.req_to_pd_hidden_meta.pop(room, None)
+            with self.failure_lock:
+                self.failure_records.pop(room, None)
+        return targets
+
     def _register_bootstrap_transfer(
         self, room, session_id, transfer_info, required_dst_info_num
     ):
         with self._source_drain.lock:
+            self._prune_drained_abort_rooms()
             expires = self._drained_abort_rooms.get(room, 0)
             if expires <= time.monotonic() or self.request_status.get(room) not in (
                 None,
@@ -1163,6 +1192,7 @@ class MooncakeKVSenderMethods:
         self._pd_hidden_chunk_meta = None
         self._drained_abort_targets = set()
         self._drained_abort_notified_targets = set()
+        self._drained_abort_retired = False
         self._init_trace_ctx()
 
     def set_source_event(self, source_event) -> None:
@@ -1271,15 +1301,10 @@ class MooncakeKVSenderMethods:
             return
         mgr = self.kv_mgr
         room = self.bootstrap_room
-        with mgr._source_drain.lock:
-            self._drained_abort_targets.update(mgr._room_notify_targets(room))
-            if mgr.request_status.get(room) == KVPoll.WaitingForInput:
-                mgr.request_status[room] = KVPoll.Failed
-            rooms = mgr._drained_abort_rooms
-            rooms[room] = time.monotonic() + mgr._drained_abort_timeout
-            rooms.move_to_end(room)
-            if len(rooms) > _MAX_DRAINED_ABORT_ROOMS:
-                rooms.popitem(last=False)
+        if not self._drained_abort_retired:
+            self._drained_abort_targets.update(mgr.finish_drained_abort(self))
+            self._drained_abort_retired = True
+            mgr._maybe_ack_drained_abort(room)
 
         rank = mgr._prefill_unique_rank()
         for remote, dst_port in (
@@ -1438,6 +1463,8 @@ def register_hooks():
 
     N.MooncakeKVManager.sync_status_to_decode_endpoint = MooncakeKVManagerMethods.sync_status_to_decode_endpoint
     N.MooncakeKVManager._handle_prefill_status_message = MooncakeKVManagerMethods._handle_prefill_status_message
+    N.MooncakeKVManager._prune_drained_abort_rooms = MooncakeKVManagerMethods._prune_drained_abort_rooms
+    N.MooncakeKVManager.finish_drained_abort = MooncakeKVManagerMethods.finish_drained_abort
     N.MooncakeKVManager._register_bootstrap_transfer = MooncakeKVManagerMethods._register_bootstrap_transfer
     N.MooncakeKVSender.notify_drained_abort = MooncakeKVSenderMethods.notify_drained_abort
     N.MooncakeKVReceiver._clear = MooncakeKVReceiverMethods._clear
