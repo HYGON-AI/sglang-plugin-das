@@ -68,6 +68,38 @@ def drained_abort_manager(**overrides):
 
 
 class TestDrainedAbort(unittest.TestCase):
+    def test_prefill_initialization_uses_decode_waiting_timeout_for_terminal_retention(self):
+        path = DISAGG / "transport_mooncake.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        manager = next(
+            node for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "MooncakeKVManagerMethods"
+        )
+        constructor = next(
+            node for node in manager.body
+            if isinstance(node, ast.FunctionDef) and node.name == "__init__"
+        )
+        prefill = next(
+            node for node in constructor.body
+            if isinstance(node, ast.If)
+            and ast.unparse(node.test) == "self.disaggregation_mode == DisaggregationMode.PREFILL"
+        )
+        assignments = [
+            node for node in prefill.body
+            if isinstance(node, ast.Assign)
+            and ast.unparse(node.targets[0]) in ("self.waiting_timeout", "self._drained_abort_timeout")
+        ]
+        code = compile(ast.Module(body=assignments, type_ignores=[]), str(path), "exec")
+        for bootstrap, waiting, expected in ((60, 30, 300), (450, 30, 450), (60, 600, 600)):
+            with self.subTest(bootstrap=bootstrap, waiting=waiting):
+                mgr = NS(bootstrap_timeout=bootstrap)
+                exec(code, {
+                    "self": mgr,
+                    "envs": NS(SGLANG_DISAGGREGATION_WAITING_TIMEOUT=NS(get=lambda: waiting)),
+                })
+                self.assertEqual(mgr.waiting_timeout, waiting)
+                self.assertEqual(mgr._drained_abort_timeout, expected)
+
     def test_bootstrap_queue_keeps_ownership_after_native_client_abort(self):
         mode = NS(PREFILL=1)
         sender = NS(abort=Mock())

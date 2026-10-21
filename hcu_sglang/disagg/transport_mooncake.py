@@ -89,6 +89,8 @@ class MooncakeKVManagerMethods:
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            # Abort terminal records must also cover decode's waiting timeout.
+            self.waiting_timeout = envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
             self.session_failures = defaultdict(int)
             self.failed_sessions = set()
             # Separate from failed_sessions, which _run_one_probe_pass clears
@@ -103,9 +105,7 @@ class MooncakeKVManagerMethods:
             self._staging_outstanding = defaultdict(int)
             self._source_drain = SourceDrainTracker()
             self._drained_abort_rooms = OrderedDict()
-            self._drained_abort_timeout = max(
-                300, self.bootstrap_timeout, envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
-            )
+            self._drained_abort_timeout = max(300, self.bootstrap_timeout, self.waiting_timeout)
             self.session_lock = threading.Lock()
             try:
                 self._final_poll_enabled = (
