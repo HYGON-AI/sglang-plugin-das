@@ -9,7 +9,7 @@ from collections import OrderedDict, defaultdict
 from http import HTTPStatus
 from pathlib import Path
 import sys
-from threading import Lock
+from threading import Event, Lock, Thread
 import time
 from types import SimpleNamespace as NS
 import unittest
@@ -56,6 +56,7 @@ def drained_abort_manager(**overrides):
         _prefill_unique_rank=lambda: 3,
         _maybe_ack_drained_abort=Mock(),
         sync_status_to_decode_endpoint=Mock(),
+        source_transfers_drained=lambda room: True,
     )
     manager = NS(**(values | overrides))
     for name in ("_prune_drained_abort_rooms", "finish_drained_abort", "_register_bootstrap_transfer"):
@@ -352,6 +353,79 @@ class TestDrainedAbort(unittest.TestCase):
         self.assertNotIn(-1, mgr._drained_abort_rooms)
         self.assertNotIn(0, mgr._drained_abort_rooms)
         self.assertIn(4096, mgr._drained_abort_rooms)
+
+    def test_blocked_bootstrap_notice_does_not_hold_the_room_lock(self):
+        for terminal in (False, True):
+            with self.subTest(terminal=terminal):
+                entered, release, cleaned = Event(), Event(), Event()
+
+                def send(*args, **kwargs):
+                    entered.set()
+                    release.wait(3)
+
+                mgr = drained_abort_manager(
+                    request_status={7: POLL.Failed},
+                    _room_notify_targets=lambda room: [],
+                    sync_status_to_decode_endpoint=Mock(side_effect=send),
+                )
+                if terminal:
+                    mgr.finish_drained_abort(NS(bootstrap_room=7))
+                peer = NS(endpoint="late", dst_port=1234, is_dummy=False)
+                register = Thread(target=mgr._register_bootstrap_transfer, args=(7, "late", peer, 2))
+
+                def retire():
+                    mgr.finish_drained_abort(NS(bootstrap_room=8))
+                    cleaned.set()
+
+                cleanup = Thread(target=retire)
+                register.start()
+                try:
+                    self.assertTrue(entered.wait(2))
+                    cleanup.start()
+                    self.assertTrue(cleaned.wait(2))
+                finally:
+                    release.set()
+                    register.join(3)
+                    if cleanup.ident is not None:
+                        cleanup.join(3)
+                self.assertFalse(register.is_alive())
+                self.assertFalse(cleanup.is_alive())
+                mgr.sync_status_to_decode_endpoint.assert_called_once_with(
+                    "late", 1234, 7, POLL.Failed, 3, is_drained_abort=True
+                )
+
+    def test_aborted_room_notice_retries_from_snapshot_after_room_cleanup(self):
+        notify = load_function("transport_mooncake", "notify_drained_abort")
+        client = Mock(side_effect=(RuntimeError("send failed"), None))
+        mgr = drained_abort_manager(
+            request_status={7: POLL.Failed},
+            transfer_infos={7: {"peer": object()}},
+            _room_notify_targets=lambda room: [("peer", 1234)] if room in mgr.transfer_infos else [],
+            sync_status_to_decode_endpoint=client,
+        )
+        sender = NS(
+            kv_mgr=mgr, bootstrap_room=7, conclude_state=POLL.Failed,
+            is_transfer_drained=lambda: True, _drained_abort_targets=set(),
+            _drained_abort_notified_targets=set(), _drained_abort_retired=False,
+        )
+        with self.assertRaisesRegex(RuntimeError, "send failed"):
+            notify(sender)
+        self.assertIn(7, mgr._drained_abort_rooms)
+        self.assertNotIn(7, mgr.transfer_infos)
+        notify(sender)
+        notify(sender)
+        self.assertEqual(client.call_count, 2)
+        self.assertEqual(sender._drained_abort_notified_targets, {("peer", 1234)})
+        mgr._maybe_ack_drained_abort.assert_called_once_with(7)
+
+    def test_late_bootstrap_does_not_notify_while_source_is_active(self):
+        mgr = drained_abort_manager(
+            request_status={7: POLL.Failed}, source_transfers_drained=lambda room: False
+        )
+        target = NS(endpoint="late", dst_port=1234, is_dummy=False)
+        mgr._register_bootstrap_transfer(7, "late", target, 2)
+        self.assertIs(mgr.transfer_infos[7]["late"], target)
+        mgr.sync_status_to_decode_endpoint.assert_not_called()
 
     def test_notification_waits_for_cleanup_gates_and_retries(self):
         cleanup = load_function(

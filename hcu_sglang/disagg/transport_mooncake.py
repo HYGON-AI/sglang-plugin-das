@@ -859,11 +859,11 @@ class MooncakeKVManagerMethods:
     ):
         with self._source_drain.lock:
             self._prune_drained_abort_rooms()
-            expires = self._drained_abort_rooms.get(room, 0)
-            if expires <= time.monotonic() or self.request_status.get(room) not in (
+            terminal = room in self._drained_abort_rooms and self.request_status.get(room) in (
                 None,
                 KVPoll.Failed,
-            ):
+            )
+            if not terminal:
                 self._drained_abort_rooms.pop(room, None)
                 infos = self.transfer_infos.setdefault(room, {})
                 infos[session_id] = transfer_info
@@ -888,9 +888,9 @@ class MooncakeKVManagerMethods:
                     if pd_hidden_meta:
                         self.req_to_pd_hidden_meta[room] = pd_hidden_meta
                     self.update_status(room, KVPoll.WaitingForInput)
-                return
+            failed = terminal or self.request_status.get(room) == KVPoll.Failed
 
-        if not transfer_info.is_dummy:
+        if failed and not transfer_info.is_dummy and self.source_transfers_drained(room):
             try:
                 self.sync_status_to_decode_endpoint(
                     transfer_info.endpoint,
