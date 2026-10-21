@@ -13,6 +13,20 @@ from hcu_sglang.mem_cache import mooncake_metrics as routes
 
 
 class TestMooncakeServiceIdentity(unittest.TestCase):
+    def test_native_registration_conflict_keeps_store_ready(self):
+        native = SimpleNamespace(set_service_endpoint=Mock(return_value=-1))
+        store = SimpleNamespace(store=native, config=SimpleNamespace(standalone_storage=False))
+        with (
+            patch.object(routes, "_server_args", return_value=SimpleNamespace(enable_metrics=False)),
+            patch.object(routes, "_get_service_endpoint", return_value="192.0.2.5:30000"),
+            self.assertLogs(routes.logger, level="WARNING") as captured,
+        ):
+            result = object()
+            self.assertIs(routes.after_warmup(result, store), result)
+        native.set_service_endpoint.assert_called_once_with("192.0.2.5:30000")
+        self.assertIn("192.0.2.5:30000 (code -1)", captured.output[0])
+        self.assertIn("continuing cache initialization", captured.output[0])
+
     def test_client_metrics_port_defaults_to_automatic_and_honors_fixed_base(self):
         port = cpu_cache_methods.MooncakeGlue._get_mooncake_client_http_port
         distributed = SimpleNamespace(

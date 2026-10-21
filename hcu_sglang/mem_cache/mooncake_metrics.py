@@ -109,7 +109,13 @@ def after_warmup(result, store):
         try:
             rc = register(endpoint)
             if rc:
-                logger.warning("Mooncake Master service metrics registration returned %s", rc)
+                logger.warning(
+                    "Failed to register Mooncake Master service metrics for %s (code %s); "
+                    "continuing cache initialization. A shared client daemon retains its original "
+                    "endpoint; use separate daemons per service for correct metric attribution.",
+                    endpoint,
+                    rc,
+                )
         except Exception:
             logger.warning("Mooncake Master service metrics registration failed", exc_info=True)
     else:

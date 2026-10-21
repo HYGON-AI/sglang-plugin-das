@@ -1022,6 +1022,10 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 
 本轮 Mooncake 定向用例 58 项通过、7 项跳过，PD drain 和 Prefill 退出共识 17 项通过，CPU 来源合同 4 项及 L0 通过。CPU 用例模拟远端归约结果，真实 Gloo/HCU 多 rank、原生 Mooncake 和性能尚未验证。
 
+## 2026-12-17 DAS 监控冲突与 PD 终态回收
+
+- `cef86a8` 保留 Mooncake 集中指标注册失败后的继续启动行为，告警包含服务地址和错误码。CPU 用例覆盖共享 daemon 的非零返回，原生 Mooncake 待验证。
+
 ## 2026-12-17 DAS 服务监控与 Prefill 取消
 
 - `63d6763` Mooncake 按 SGLang 服务 IP 和业务端口注册聚合指标。通配监听在单机识别本地 IP，在多机采用共享 leader 地址。Client 指标端口默认由操作系统分配，显式设置基准端口时按 rank 偏移。原生监控注册失败沿用插件的告警与降级。CPU 用例覆盖地址选择、端口及注册入口，原生 Mooncake 待验证。
