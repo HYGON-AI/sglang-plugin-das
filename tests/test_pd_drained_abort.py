@@ -568,7 +568,7 @@ class TestDrainedAbort(unittest.TestCase):
                     native.release_kv_cache.call_args_list[1].args[0],
                 )
 
-    def test_bootstrap_failure_hands_request_to_external_cleanup(self):
+    def test_bootstrap_failure_enters_inflight_even_after_local_cleanup(self):
         fail = load_function(
             "prefill", "handle_bootstrap_failure", get_parallel=lambda: NS(tp_rank=0),
             logger=Mock(), FINISH_ABORT=Mock(), HTTPStatus=HTTPStatus,
@@ -592,6 +592,11 @@ class TestDrainedAbort(unittest.TestCase):
         args, kwargs = scheduler.abort_external_kv_request.call_args
         self.assertEqual(args, (req,))
         self.assertFalse(kwargs["sender_terminal"])
+        scheduler.disagg_prefill_inflight_queue.clear()
+        scheduler.abort_external_kv_request.return_value = True
+        fail(scheduler, req)
+        fail(scheduler, req)
+        self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
         self.assertTrue(kwargs["emit_response"])
 
 
