@@ -226,6 +226,19 @@ def apply_weights(
             bias=bias,
         )
 
+    if (
+        _is_hcu and not Q._use_aiter and self.strategy == Q.QuantizationStrategy.CHANNEL
+        and self.weight_block_size is None and layer.input_scale is None
+        and input_quant_args is None and isinstance(x, torch.Tensor)
+        and x.dtype == torch.bfloat16 and x.ndim == 2 and not torch.compiler.is_compiling()
+    ):
+        from hcu_sglang.layers.glm53_das import operation
+
+        get_stash = operation("NORM_QUANT", "norm_quant_stash_get")
+        pair = get_stash(x) if get_stash is not None else None
+        if pair is not None:
+            x = (*pair, x.dtype)
+
     if isinstance(x, tuple):
         # Pre-quantized activation from a fused RMSNorm+FP8 quant kernel:
         # x = (fp8_input, per_tensor_input_scale[, orig_dtype]).

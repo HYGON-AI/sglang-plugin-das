@@ -3234,7 +3234,28 @@ def select_experts(
         if (has_per_rank_fused_shared_slots(num_fused_shared_experts) or _use_aiter)
         else num_fused_shared_experts
     )
-    if dynamic_expert_bias is not None:
+    from hcu_sglang.layers.glm53_das import operation
+
+    gate = operation("FUSED_GATE", "moe_gate_topk")
+    gate_supported = operation("FUSED_GATE", "moe_gate_supported")
+    if (
+        gate is not None and gate_supported is not None
+        and dynamic_expert_bias is None and correction_bias is not None
+        and use_grouped_topk and scoring_func == "sigmoid"
+        and num_expert_group == topk_group == 1
+        and num_fused_shared_experts == 0 and renormalize
+        and _is_hcu and _use_lightop and get_moe_a2a_backend().is_deepep()
+        and get_moe_runner_backend().is_deep_gemm()
+        and expert_location_dispatch_info is None
+        and not simulate_uniform_experts and not simulate_round_robin_experts
+        and gate_supported(router_logits, correction_bias, num_routed_topk)
+    ):
+        topk_weights, topk_ids = gate(
+            router_logits, correction_bias, num_routed_topk, routed_scaling_factor,
+            apply_routed_scaling_factor_on_output, num_token_non_padded,
+        )
+        padded_rows_masked = True
+    elif dynamic_expert_bias is not None:
         if scoring_func != "sigmoid":
             raise ValueError(
                 "Per-token expert bias is only supported with sigmoid routing"

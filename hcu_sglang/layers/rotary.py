@@ -151,6 +151,18 @@ def _launch_rotary_embedding(
     num_tokens = int(positions.numel())
     if num_tokens == 0:
         return
+    from hcu_sglang.layers.glm53_das import operation
+
+    fused = operation("FUSED_ROPE", "rope_inplace")
+    if (
+        fused is not None
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and cos_sin_cache.dtype == query.dtype
+        and query.ndim in (2, 3) and query.stride(-1) == 1
+        and (key is None or (key.ndim in (2, 3) and key.stride(-1) == 1))
+    ):
+        fused(positions, query, key, head_size, cos_sin_cache, is_neox)
+        return
     rot_dim = int(cos_sin_cache.shape[-1])
     nq = query.numel() // num_tokens // head_size
     nk = 0 if key is None else key.numel() // num_tokens // head_size

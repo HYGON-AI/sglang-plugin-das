@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import torch
 from hcu_sglang.layers.glm53_decode import fp8_gemm, try_o_proj_quant
+from hcu_sglang.layers.glm53_das import quantize_activation
 from sglang.srt.layers.quantization import fp8_utils as N
 from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.layers.quantization.fp8_fallback import _apply_fallback_scaled_mm
@@ -191,7 +192,8 @@ def apply_fp8_linear(
             )
             x_scale = input_scale
         else:
-            qinput, x_scale = N.scaled_fp8_quant(
+            qinput, x_scale = quantize_activation(
+                N.scaled_fp8_quant,
                 input_2d,
                 input_scale,
                 num_token_padding=num_token_padding,

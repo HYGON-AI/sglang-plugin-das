@@ -276,51 +276,77 @@ class DraftLMHeadVocabParallelTop1:
                 f"{(self.vocab_size, self.hidden_size)}."
             )
 
+        from hcu_sglang.layers.glm53_das import enabled, operation
+
+        uniform_rows = False
+        if enabled("SKINNY_DRAFT_VP") and self.hidden_gather is None and local_rows:
+            from sglang.srt.runtime_context import get_parallel
+
+            uniform_rows = (
+                get_parallel().attn_dp_size == 1
+                and torch.cuda.is_current_stream_capturing()
+            )
+        rows_per_rank = local_rows if uniform_rows else self.max_rows_per_rank
+        total_rows = rows_per_rank * self.vp_size
+        local_hidden = self.local_hidden[:rows_per_rank]
+        gathered_hidden = self.gathered_hidden[:total_rows]
+        local_logits = self.local_logits[:total_rows]
+        local_candidates = self.local_candidates[:total_rows]
+        all_candidates = self.gathered_candidates[: self.vp_size * total_rows]
         if local_rows:
-            self.local_hidden[:local_rows].copy_(hidden_states)
-        if local_rows < self.max_rows_per_rank:
-            self.local_hidden[local_rows:].zero_()
+            local_hidden[:local_rows].copy_(hidden_states)
+        if local_rows < rows_per_rank:
+            local_hidden[local_rows:].zero_()
         if self.hidden_gather is None:
             torch.distributed.all_gather_into_tensor(
-                self.gathered_hidden, self.local_hidden, group=self.process_group
+                gathered_hidden, local_hidden, group=self.process_group
             )
         else:
             self.hidden_gather.all_gather_unreg(
-                self.local_hidden, out=self.gathered_hidden
+                local_hidden, out=gathered_hidden
             )
 
-        torch.mm(
-            self.gathered_hidden,
-            self.weight_shard_t,
-            out=self.local_logits,
-        )
+        skinny = operation("SKINNY_DRAFT_VP", "try_skinny_nn_bf16") if uniform_rows else None
+        if skinny is None or skinny(gathered_hidden, self.weight_shard_t, local_logits) is None:
+            mm_rows = total_rows
+            if uniform_rows:
+                mm_rows = next(
+                    (min(bucket, self.total_rows) for bucket in (64, 128, 256)
+                     if total_rows <= bucket),
+                    total_rows,
+                )
+            torch.mm(
+                self.gathered_hidden[:mm_rows],
+                self.weight_shard_t,
+                out=self.local_logits[:mm_rows],
+            )
         if logit_scale is not None:
-            self.local_logits.mul_(logit_scale)
+            local_logits.mul_(logit_scale)
         if final_logit_softcapping:
-            self.local_logits.div_(final_logit_softcapping)
-            self.local_logits.tanh_()
-            self.local_logits.mul_(final_logit_softcapping)
+            local_logits.div_(final_logit_softcapping)
+            local_logits.tanh_()
+            local_logits.mul_(final_logit_softcapping)
 
-        local_scores, local_token_ids = torch.max(self.local_logits, dim=-1)
-        self.local_candidates[:, 0].copy_(local_scores)
+        local_scores, local_token_ids = torch.max(local_logits, dim=-1)
+        local_candidates[:, 0].copy_(local_scores)
         # Vocabulary shards are much smaller than FP32's exact integer range.
-        self.local_candidates[:, 1].copy_(local_token_ids)
+        local_candidates[:, 1].copy_(local_token_ids)
         torch.distributed.all_gather_into_tensor(
-            self.gathered_candidates,
-            self.local_candidates,
+            all_candidates,
+            local_candidates,
             group=self.process_group,
         )
 
-        gathered_candidates = self.gathered_candidates.view(
+        gathered_candidates = all_candidates.view(
             self.vp_size,
-            self.total_rows,
+            total_rows,
             2,
         )
         global_scores, global_token_ids = select_global_top1_from_candidates(
             gathered_candidates,
             self.shard_size,
         )
-        local_start = self.vp_rank * self.max_rows_per_rank
+        local_start = self.vp_rank * rows_per_rank
         local_end = local_start + local_rows
         return (
             global_scores[local_start:local_end],
