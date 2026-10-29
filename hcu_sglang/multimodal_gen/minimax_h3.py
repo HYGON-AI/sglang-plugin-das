@@ -3,11 +3,91 @@
 from __future__ import annotations
 
 import logging
+from contextvars import ContextVar
 from typing import Any, Callable
 
 from hcu_sglang.utils.detection import is_hcu
 
 logger = logging.getLogger(__name__)
+_loading_args = ContextVar("hcu_minimax_h3_loading_args", default=None)
+_fp32_modulation = ContextVar("hcu_minimax_h3_fp32_modulation", default=False)
+
+
+def around_transformer_load(original, loader, component_model_path, server_args, *args, **kwargs):
+    token = _loading_args.set(server_args)
+    try:
+        return original(loader, component_model_path, server_args, *args, **kwargs)
+    finally:
+        _loading_args.reset(token)
+
+
+def around_inspect_checkpoint(original, paths):
+    args = _loading_args.get()
+    if args is not None and is_hcu():
+        from hcu_sglang.multimodal_gen.minimax_h3_quant import inspect_quant_checkpoint
+
+        info = inspect_quant_checkpoint(paths, str(args.model_variant or "fl2va"))
+        if info is not None:
+            config, diffusers_layout, curve_shape = info
+            config._hcu_diffusers_layout = diffusers_layout
+            return curve_shape, config
+    return original(paths)
+
+
+def around_resolve_checkpoint_quantization(original, markers, *args, **kwargs):
+    if getattr(markers, "_hcu_diffusers_layout", None) is not None:
+        return markers
+    return original(markers, *args, **kwargs)
+
+
+def around_resolve_load_spec(original, *args, **kwargs):
+    config = kwargs.get("checkpoint_quant_config")
+    layout = getattr(config, "_hcu_diffusers_layout", None)
+    if layout is not None:
+        if kwargs["server_args"].should_use_fsdp_for_component(kwargs["component_name"]):
+            raise ValueError("MiniMax-H3 INT8/FP8 supports TP/SP, not FSDP inference")
+        kwargs["arch_config"].checkpoint_uses_diffusers_layout = layout
+    return original(*args, **kwargs)
+
+
+def around_quantized_block_init(original, layer, arch, quant_config, *args, **kwargs):
+    result = original(layer, arch, quant_config, *args, **kwargs)
+    layer._hcu_fp32_modulation = (
+        getattr(quant_config, "_hcu_diffusers_layout", None) is not None
+        and quant_config.compressed_adaln
+        and quant_config.fused
+        and arch.adaln_curve_grid is not None
+    )
+    return result
+
+
+def around_quantized_block_forward(original, layer, *args, **kwargs):
+    token = _fp32_modulation.set(getattr(layer, "_hcu_fp32_modulation", False))
+    try:
+        return original(layer, *args, **kwargs)
+    finally:
+        _fp32_modulation.reset(token)
+
+
+def around_modulate_scale_shift(original, x, shift, scale, indices, *, dtype):
+    if _fp32_modulation.get():
+        from hcu_sglang.multimodal_gen.minimax_h3_quant import affine, supports_fp32_modulation
+
+        if supports_fp32_modulation(x, (shift, scale), indices, dtype=dtype):
+            return affine(x, shift, scale, indices)
+    return original(x, shift, scale, indices, dtype=dtype)
+
+
+def around_modulate_gate(original, x, gate, other, indices, *, dtype, allow_inplace=True):
+    if _fp32_modulation.get():
+        from hcu_sglang.multimodal_gen.minimax_h3_quant import (
+            gate as fused_gate,
+            supports_fp32_modulation,
+        )
+
+        if supports_fp32_modulation(x, (gate,), indices, dtype=dtype, other=other):
+            return fused_gate(x, gate, other, indices)
+    return original(x, gate, other, indices, dtype=dtype, allow_inplace=allow_inplace)
 
 
 def after_adjust_attention_backend(result: Any, server_args: Any) -> Any:
@@ -93,6 +173,22 @@ def register_hooks(registry=None) -> None:
         HookRegistry = registry
 
     from hcu_sglang.multimodal_gen import minimax_h3_vae
+
+    loader = "sglang.multimodal_gen.runtime.loader."
+    model = "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
+    for target, hook in (
+        (loader + "component_loaders.transformer_loader.TransformerLoader.load_customized", around_transformer_load),
+        (loader + "minimax_h3_weights.inspect_minimax_h3_safetensors", around_inspect_checkpoint),
+        (loader + "minimax_h3_weights.resolve_minimax_h3_checkpoint_quantization", around_resolve_checkpoint_quantization),
+        (loader + "transformer_load_utils.resolve_transformer_quant_load_spec", around_resolve_load_spec),
+        (model + "MiniMaxH3DiTBlock.__init__", around_quantized_block_init),
+        (model + "MiniMaxH3FinalLayer.__init__", around_quantized_block_init),
+        (model + "MiniMaxH3DiTBlock.forward", around_quantized_block_forward),
+        (model + "MiniMaxH3FinalLayer.forward", around_quantized_block_forward),
+        (model + "_modulate_scale_shift", around_modulate_scale_shift),
+        (model + "_modulate_gate", around_modulate_gate),
+    ):
+        HookRegistry.register(target, hook, HookType.AROUND)
 
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages."

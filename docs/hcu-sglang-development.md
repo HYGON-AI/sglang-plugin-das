@@ -1026,6 +1026,7 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 
 - `77267ea` 插件已有 bootstrap 失败后无条件进入 inflight 队列的行为。补测本地已清理和重复回调，继续由各 rank 共同出队。
 - `b30db1a` 保留 PR #42 及两个源父提交。合入源树与 `77267ea` 一致。
+- `6369e8c` 保留六项发行版修复及各源 SHA。将 DP health probe 保留在生成路径，跳过 SlimQuant 已能推导的压缩专家形状元数据，并接入 MiniMax-H3 旧 channel-wise INT8/FP8 权重格式和 FP32 调制。沿用已有的 DSV4 paged MQA 分块、Kimi K3 packed FP8 Q 和非整除逻辑 token 的 CP 对齐路径。CPU 用例覆盖配置传递和分支选择，HCU 权重与数值待验证。
 
 ## 2026-12-17 DAS 监控冲突与 PD 终态回收
 

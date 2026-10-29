@@ -275,6 +275,12 @@ def init_disaggregation(self):
 
 
 
+def around_is_fully_idle(original, self, *args, **kwargs):
+    if kwargs.get("for_health_check", False) and self.attn_dp_enabled:
+        return True
+    return original(self, *args, **kwargs)
+
+
 def around_abort_request(original, self, recv_req):
     from sglang.srt.managers import scheduler as native
 
@@ -375,6 +381,11 @@ def register_hooks():
         "sglang.srt.managers.scheduler.Scheduler.init_disaggregation",
         init_disaggregation,
         HookType.REPLACE,
+    )
+    HookRegistry.register(
+        "sglang.srt.managers.scheduler.Scheduler.is_fully_idle",
+        around_is_fully_idle,
+        HookType.AROUND,
     )
     HookRegistry.register(
         "sglang.srt.managers.scheduler.Scheduler.abort_request",

@@ -166,6 +166,13 @@ def do_load_weights(
             weight_names = []
 
             for name, loaded_weight in weights:
+                if (
+                    getattr(self.quant_config, "compressed_tensors_packed", False)
+                    and ".mlp.experts." in name
+                    and name.endswith(".weight_shape")
+                ):
+                    # SlimQuant derives expert shapes from the model config.
+                    continue
                 use_async_loading = should_async_load(loaded_weight)
                 layer_id = get_layer_id(name)
                 if (
