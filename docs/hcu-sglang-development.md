@@ -1025,6 +1025,7 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 ## 2026-12-17 DAS Bootstrap、发行版修复与 GLM 外部缓存
 
 - DAS `ca5b95b` 的 GLM 解码优化复用插件的 FP8、DSA 和草稿词表并行入口。可选 `hcu_ops` 内核按原环境变量启用，操作不可用或输入不满足条件时沿用现有实现。草稿词表的可变行数仅用于关闭 attention DP 的图捕获。
+- DAS `d4c8aa6` 为 DSA LayerSplit 的 Mooncake direct linker 注册当前 CP rank 持有的 KV 和 Index-K 缓冲区，并按缓存布局区分存储键。该组合要求 `pp_size=1`。L3 使用 `--enable-unified-cache-external-linker --unified-cache-external-linker-backend mooncake`。
 
 - `77267ea` 插件已有 bootstrap 失败后无条件进入 inflight 队列的行为。补测本地已清理和重复回调，继续由各 rank 共同出队。
 - `b30db1a` 保留 PR #42 及两个源父提交。合入源树与 `77267ea` 一致。

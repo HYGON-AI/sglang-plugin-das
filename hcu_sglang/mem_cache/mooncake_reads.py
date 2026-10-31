@@ -8,6 +8,7 @@ from hcu_sglang.mem_cache.mooncake_compat import (
     supports_feature,
 )
 from hcu_sglang.mem_cache.mooncake_dfs_integration import observe_timeout
+from hcu_sglang.mem_cache.dsa_layer_split_linker import apply_storage_layout
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +21,7 @@ def around_init(original, linker, server_args, params, **kwargs):
     read_plan = os.environ.get("SGLANG_MOONCAKE_READ_PLAN", "0") == "1"
     reuse = os.environ.get("SGLANG_MOONCAKE_READ_PLAN_REUSE_RANGES", "0") == "1"
     result = original(linker, server_args, params, **kwargs)
+    apply_storage_layout(linker)
     store = linker.storage.store
     read_plan, reuse = resolve_read_plan_options(store, read_plan, reuse)
     if reuse and (not read_plan or page_wise):
