@@ -40,7 +40,31 @@
 | `sglang:waiting_queue_prefetch_duration_seconds{result}` | 从提交到任务结果的时间，含排队和读取，结果为 `dfs_prefetched`、`no_prefetch_needed`、`failed`、`cancelled` |
 | `sglang:waiting_queue_prefetch_ready_lead_seconds` | DFS 预取就绪到请求领取的间隔 |
 
-统计请求数时固定 TP0、PP0、CP0，保留各 DP 副本，避免重复计数。提前量与 TTFT 分开测量。
+统计请求数时固定 TP0、PP0、CP0，保留各 DP 副本，避免重复计数。`claimed` 表示领取，实际恢复完成由 Master 的消费指标记录。提前量与 TTFT 分开测量。
+
+### Mooncake Master 的 L4 指标
+
+Prometheus 分别抓取 SGLang 和配套 Mooncake Master 的指标入口。支持服务汇总的 Mooncake 客户端和 Master 使用 SGLang 自动登记的 `service_endpoint`（业务 IP 和端口）归集快照。该汇总使用后台 RPC，可独立于客户端 HTTP 指标采集运行。
+
+| Master 指标 | 口径 |
+| --- | --- |
+| `mooncake_master_service_l4_read_operations_total` | 实际 DFS BatchGet 批次数，按 `mode=prefetch/on_demand` 和 `result=success/failure` 划分 |
+| `mooncake_master_service_l4_read_bytes_total` | 成功读取的物理字节，部分失败的批次中成功读取字节仍计入该批次的结果 |
+| `mooncake_master_service_l4_read_duration_seconds` | 实际 DFS 读取耗时 |
+| `mooncake_master_service_l4_restore_ranges_total` | 成功消费的数据段数，按 `mode=prefetched/on_demand` 划分 |
+| `mooncake_master_service_l4_restore_bytes_total` | 完成 scatter 的有效恢复字节，按 `mode=prefetched/on_demand` 划分 |
+| `mooncake_master_service_reporting_clients` | 仍在有效上报窗口内的客户端数 |
+
+将服务地址替换为 Master 指标中的标签值，用成功恢复字节的速率计算预取覆盖率。
+
+```promql
+100 * (
+  sum(rate(mooncake_master_service_l4_restore_bytes_total{service_endpoint="<sglang-ip:port>",mode="prefetched"}[5m]))
+  or 0 * sum(rate(mooncake_master_service_l4_restore_bytes_total{service_endpoint="<sglang-ip:port>"}[5m]))
+) / sum(rate(mooncake_master_service_l4_restore_bytes_total{service_endpoint="<sglang-ip:port>"}[5m]))
+```
+
+窗口内没有 L4 恢复时，覆盖率无有效值。解读回源变化时结合 `reporting_clients` 检查断报，并考虑后台上报和抓取延迟。物理读取量用于观察 DFS 压力，有效恢复字节用于计算覆盖率。
 
 ## 验证情况与剩余范围
 
