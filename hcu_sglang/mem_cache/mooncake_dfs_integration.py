@@ -2,6 +2,7 @@ import logging
 import os
 import time
 
+from hcu_sglang.mem_cache.mooncake_compat import supports_feature
 from hcu_sglang.mem_cache.mooncake_dfs_health import (
     DFS_HEALTH_CONFIG_KEY,
     MooncakeDfsHealthManager,
@@ -32,6 +33,11 @@ def resolve_ssd_offload_path(path, storage_config):
 
 def around_warmup(original, store):
     if not distributed_dfs_enabled():
+        return original(store)
+    if not supports_feature(store.store, "dfs_health"):
+        logger.warning(
+            "Mooncake package lacks DFS health/policy APIs; using its existing DFS behavior"
+        )
         return original(store)
 
     import torch

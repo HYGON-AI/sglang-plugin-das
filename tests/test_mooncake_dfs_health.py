@@ -61,7 +61,7 @@ class MooncakeDfsHealthManagerTest(unittest.TestCase):
                 ({"_mooncake_dfs_health_config": {"failure_threshold": 6}}, 6),
             ):
                 with self.subTest(extra=extra):
-                    native = object()
+                    native = _FakeStore([], [])
                     store = SimpleNamespace(
                         store=native, _hcu_storage_config=SimpleNamespace(extra_config=extra)
                     )

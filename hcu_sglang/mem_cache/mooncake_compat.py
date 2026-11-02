@@ -151,14 +151,15 @@ def setup_store(store, args, kwargs):
     Unrelated TypeErrors propagate without retrying a partially executed setup.
     """
     kwargs = dict(kwargs)
-    if kwargs.get("enable_dfs_prefetch") is True and not callable(
-        getattr(store, "disable_dfs_prefetch", None)
-    ):
-        raise RuntimeError(
-            "Waiting-queue DFS prefetch requires Mooncake with "
-            "disable_dfs_prefetch to release its arena if startup agreement "
-            "disables prefetch."
-        )
+    if kwargs.get("enable_dfs_prefetch") is True:
+        if not _has_prefetch_api(store):
+            kwargs["enable_dfs_prefetch"] = False
+        elif not callable(getattr(store, "disable_dfs_prefetch", None)):
+            raise RuntimeError(
+                "Waiting-queue DFS prefetch requires Mooncake with "
+                "disable_dfs_prefetch to release its arena if startup agreement "
+                "disables prefetch."
+            )
     disable_after_setup = False
     if (
         kwargs.get("enable_client_http_server")

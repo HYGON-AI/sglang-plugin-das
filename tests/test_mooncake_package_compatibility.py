@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from hcu_sglang.mem_cache import mooncake_compat as compat
+from hcu_sglang.mem_cache import mooncake_dfs_integration as dfs
 from hcu_sglang.mem_cache import mooncake_prefetch as prefetch
 
 class CommunityStore:
@@ -98,8 +99,7 @@ class TestPackageCompatibility(unittest.TestCase):
                             "enable_client_http_server": metrics,
                             "client_http_port": 0,
                         }
-                        if not prefetch:
-                            options["enable_dfs_prefetch"] = False
+                        options["enable_dfs_prefetch"] = prefetch
                         self.assertEqual(compat.setup_store(store, _ARGS, options), 0)
                         self.assertEqual(store.options["tenant_id"], "tenant-a")
                         self.assertTrue(store.options["enable_ssd_offload"])
@@ -199,11 +199,23 @@ class TestPackageCompatibility(unittest.TestCase):
         compat.disable_dfs_prefetch(store)
         self.assertEqual(store.releases, 1)
 
-    def test_requested_prefetch_requires_release_api_before_native_setup(self):
-        store = CommunityStore()
+    def test_partial_prefetch_requires_release_api_before_native_setup(self):
+        store = L4Store()
+        store.disable_dfs_prefetch = None
         with self.assertRaisesRegex(RuntimeError, "disable_dfs_prefetch"):
             compat.setup_store(store, _ARGS, {"enable_dfs_prefetch": True})
         self.assertFalse(hasattr(store, "options"))
+
+    def test_legacy_distributed_dfs_uses_native_warmup(self):
+        store = SimpleNamespace(store=L3Store())
+        warmup = Mock(return_value="ready")
+        with (
+            patch.object(dfs, "distributed_dfs_enabled", return_value=True),
+            self.assertLogs(dfs.logger, level="WARNING"),
+        ):
+            self.assertEqual(dfs.around_warmup(warmup, store), "ready")
+        warmup.assert_called_once_with(store)
+        self.assertFalse(hasattr(store, "_hcu_dfs_health"))
 
     def test_prefetch_config_requires_fcfs_prefill_or_local_and_pp1(self):
         args = SimpleNamespace(
@@ -305,6 +317,10 @@ class TestPackageCompatibility(unittest.TestCase):
         store = OldPrefetchStore()
         self.assertEqual(
             compat.setup_store(store, _ARGS, {"enable_dfs_prefetch": False}), 0
+        )
+        self.assertEqual(store.releases, 1)
+        self.assertEqual(
+            compat.setup_store(store, _ARGS, {"enable_dfs_prefetch": True}), 0
         )
         self.assertEqual(store.releases, 1)
 

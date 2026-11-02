@@ -29,6 +29,20 @@
 - `--enable-metrics` 启用 Engine 指标。Prometheus 抓 SGLang 的 `/metrics` 或 gRPC 的 HTTP sidecar。Master 物理读和有效消费指标仍从配套 Master 采集。原 `MOONCAKE_CLIENT_METRICS_PORT_BASE` 不再用于分配端口。
 - Router 按 [迁移记录里的构建步骤](hcu-sglang-development.md#das-45-的独立-router-源码补丁) 在官方源码应用补丁并独立构建。可分开回退 Engine wheel、Router wheel 和兼容的 Mooncake 部署组合。
 
+### Mooncake 包兼容
+
+来源基线为 Community `v0.3.13.post1`、HYGON L3 `v0.3.13.post1_dev` 和 DAS L4 `v0.3.13.post1_l4`。插件根据 Store 声明和可调用接口协商功能。
+
+| 功能 | Community / HYGON L3 | 支持对应接口的 L4 |
+| --- | --- | --- |
+| Store 与会话 range 读取 | 沿用原生包路径 | 沿用原生包路径 |
+| 等待队列 DFS 预取 | 启动告警并关闭 | 各 rank 协商，要求 arena 可用 |
+| ReadPlan | 回退到兼容的会话读并关闭地址复用 | 可启用原生 ReadPlan |
+| DFS 健康与访问策略 | 沿用原生包行为 | 启用原生探测与策略同步 |
+| Client HTTP 指标 | 按包支持情况启用可选参数 | 按包支持情况启用可选参数 |
+
+非默认租户和 SSD 放置参数需要包显式支持。Standalone 的 Python wheel 与 `mooncake_client` 需配套，客户端与 Master 需使用兼容的 RPC 协议。本地协商测试可用 `python -m unittest discover -s tests -p test_mooncake_package_compatibility.py` 执行。
+
 ## 等待队列 DFS 预取指标
 
 启动 SGLang 时使用 `--enable-metrics`，从业务端口 `/metrics` 或 gRPC 的 HTTP sidecar 抓取。

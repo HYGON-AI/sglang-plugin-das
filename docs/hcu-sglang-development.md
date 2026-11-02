@@ -6949,3 +6949,5 @@ AITER MoE 默认只用于 BF16。
 ## 2026-12-17 DAS Mooncake 预取监控与包兼容
 
 - `ade1f30` 对齐已有的调度与任务指标，补齐取消耗时和指标记录失败时的任务清理。当前插件从批次准入发起预取，DAS forward ingress 的 `forward_received` 没有对应生产者。本机 22 项读取与 load-back 测试通过。
+- `6ba5c1d` 在部署文档中记录 SGLang 任务指标、Master 消费指标和覆盖率计算。
+- `934e23e` 沿用已有的包能力协商，补齐没有预取 arena 的包在请求预取时的启动回退，以及缺少 DFS 健康接口时的原生 warmup 路径。
