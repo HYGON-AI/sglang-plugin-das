@@ -1,7 +1,7 @@
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from hcu_sglang.mem_cache.mooncake_prefetch import WaitingQueuePrefetch
 from hcu_sglang.mem_cache.mooncake_reads import around_load_layer_wise
@@ -115,7 +115,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         queue = WaitingQueuePrefetch(self.storage, 8, 2)
         self.addCleanup(queue.close)
         self.assertTrue(queue.submit("r", ["p"]))
-        self.assertEqual(queue.jobs["r"].result(timeout=2).keys, ("p",))
+        self.assertEqual(queue.jobs["r"].future.result(timeout=2).keys, ("p",))
         self.linker._hcu_mooncake_read_options = (False, 10, False, False, False)
         self.linker._hcu_waiting_queue = queue
         self.assertTrue(queue.prepare_load("r", ["p"]))
@@ -143,7 +143,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
             queue = WaitingQueuePrefetch(self.storage, 8, 1)
         self.addCleanup(queue.close)
         self.assertTrue(queue.submit("r", ["p"]))
-        queue.jobs["r"].result(timeout=2)
+        queue.jobs["r"].future.result(timeout=2)
         self.assertTrue(queue.prepare_load("r", ["p"]))
         self.assertEqual(self.store.events, [("start", ("p",)), ("prefetch", ("p",))])
         self.assertTrue(queue.prepare_load("another", ["p", "new"]))
@@ -162,7 +162,8 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.assertEqual(self.store.events, [("start", ("p",)), ("end", ("p",))])
 
     def test_running_prefetch_cancellation_does_not_end_session_before_io(self):
-        queue = WaitingQueuePrefetch(self.storage, 8, 1)
+        metrics = Mock()
+        queue = WaitingQueuePrefetch(self.storage, 8, 1, metrics)
         self.addCleanup(queue.close)
         begun, proceed = threading.Event(), threading.Event()
 
@@ -182,12 +183,29 @@ class MooncakeNativeReadsTest(unittest.TestCase):
             proceed.set()
         queue.close()
         self.assertEqual(self.store.events, [("start", ("p",)), ("end", ("p",))])
+        metrics.event.assert_called_once_with("submitted")
+        status, duration = metrics.result.call_args.args
+        self.assertEqual(status, "cancelled")
+        self.assertGreater(duration, 0)
+
+    def test_metric_exception_does_not_change_prefetch_or_session_cleanup(self):
+        metrics = Mock()
+        metrics.result.side_effect = RuntimeError("metrics unavailable")
+        queue = WaitingQueuePrefetch(self.storage, 8, 1, metrics)
+        self.addCleanup(queue.close)
+        with self.assertLogs("hcu_sglang.mem_cache.mooncake_prefetch", level="WARNING"):
+            self.assertTrue(queue.submit("r", ["p"]))
+            self.assertEqual(queue.jobs["r"].future.result(timeout=2).keys, ("p",))
+            self.assertTrue(queue.claim("r"))
+            queue.close()
+        self.assertEqual(self.store.events[-1], ("end", ("p",)))
+        self.assertGreaterEqual(metrics.claim.call_args.args[0], 0)
 
     def test_claim_wait_does_not_block_other_prefetch_jobs(self):
         queue = WaitingQueuePrefetch(self.storage, 8, 2)
         self.addCleanup(queue.close)
         self.assertTrue(queue.submit("r", ["p"]))
-        queue.jobs["r"].result(timeout=2)
+        queue.jobs["r"].future.result(timeout=2)
 
         waiting = threading.Event()
         submitted = threading.Event()

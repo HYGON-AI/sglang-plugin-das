@@ -1,8 +1,8 @@
 import logging
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
-from threading import Lock, RLock
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event, Lock, RLock
 from typing import NamedTuple
 
 from hcu_sglang.mem_cache.mooncake_compat import disable_dfs_prefetch, supports_feature
@@ -16,6 +16,12 @@ logger = logging.getLogger(__name__)
 class PrefetchResult(NamedTuple):
     keys: tuple
     ready_at: float
+    status: str
+
+
+class PrefetchJob(NamedTuple):
+    future: Future
+    cancelled: Event
 
 
 class WaitingQueuePrefetch:
@@ -90,49 +96,63 @@ class WaitingQueuePrefetch:
             if ended:
                 self.store.batch_get_session_end(ended)
 
-    def _prefetch(self, keys, submitted):
+    def _metric(self, method, *args):
+        if self.metrics is not None:
+            try:
+                getattr(self.metrics, method)(*args)
+            except Exception:
+                logger.warning("Failed to record waiting-queue prefetch metrics", exc_info=True)
+
+    def _prefetch(self, keys):
         acquired = ()
         retained = False
-        status = "failed"
         try:
             acquired, dfs_keys = self.acquire(keys, with_sources=True)
             if not dfs_keys:
-                status = "no_prefetch_needed"
-                return PrefetchResult((), 0)
+                return PrefetchResult((), 0, "no_prefetch_needed")
             results = list(self.store.batch_get_session_prefetch(dfs_keys))
             observe_timeout(self.storage, results, "read")
             retained = results == [0] * len(dfs_keys)
             if retained:
-                status = "dfs_prefetched"
-                return PrefetchResult(acquired, time.monotonic())
-            return PrefetchResult((), 0)
+                return PrefetchResult(acquired, time.monotonic(), "dfs_prefetched")
+            return PrefetchResult((), 0, "failed")
         except Exception:
             logger.warning("Mooncake waiting-queue prefetch failed", exc_info=True)
-            return PrefetchResult((), 0)
+            return PrefetchResult((), 0, "failed")
         finally:
             if not retained and acquired:
                 self.release(acquired)
-            if self.metrics is not None:
-                self.metrics.result(status, time.monotonic() - submitted)
 
     def submit(self, rid, keys):
         with self.jobs_lock:
             if rid in self.jobs or len(self.jobs) >= self.max_requests or not keys:
                 return False
-            self.jobs[rid] = self.executor.submit(self._prefetch, keys, time.monotonic())
+            submitted = time.monotonic()
+            future = self.executor.submit(self._prefetch, keys)
+            job = self.jobs[rid] = PrefetchJob(future, Event())
         if self.metrics is not None:
-            self.metrics.event("submitted")
+            self._metric("event", "submitted")
+
+            def report_result(done):
+                if job.cancelled.is_set() or done.cancelled():
+                    status = "cancelled"
+                else:
+                    status = "failed" if done.exception() is not None else done.result().status
+                self._metric("result", status, time.monotonic() - submitted)
+
+            future.add_done_callback(report_result)
         return True
 
     def pending(self, rid):
         with self.jobs_lock:
-            future = self.jobs.get(rid)
-            return future is not None and not future.done()
+            job = self.jobs.get(rid)
+            return job is not None and not job.future.done()
 
     def _ready_keys(self, rid):
-        future = self.jobs.get(rid)
-        if future is None or not future.done() or future.cancelled():
+        job = self.jobs.get(rid)
+        if job is None or not job.future.done() or job.future.cancelled():
             return ()
+        future = job.future
         return future.result().keys if future.exception() is None else ()
 
     def prepare_load(self, rid, keys):
@@ -167,9 +187,8 @@ class WaitingQueuePrefetch:
             ):
                 return False
             self.claimed.add(rid)
-            ready_at = self.jobs[rid].result().ready_at
-        if self.metrics is not None:
-            self.metrics.claim(time.monotonic() - ready_at)
+            ready_at = self.jobs[rid].future.result().ready_at
+        self._metric("claim", time.monotonic() - ready_at)
         return True
 
     def release_request(self, rid):
@@ -178,21 +197,23 @@ class WaitingQueuePrefetch:
             if prepared:
                 self.release(prepared)
         with self.jobs_lock:
-            future = self.jobs.pop(rid, None)
+            job = self.jobs.pop(rid, None)
             claimed = rid in self.claimed
             self.claimed.discard(rid)
-        if future is None:
-            return
+            if job is None:
+                return
+            future = job.future
+            was_ready = future.done()
+            if not was_ready:
+                job.cancelled.set()
         if future.cancel():
-            if self.metrics is not None:
-                self.metrics.result("cancelled", 0)
             return
 
         def end_session(done):
             try:
                 keys = done.result().keys
-                if keys and not claimed and self.metrics is not None:
-                    self.metrics.event("discarded_ready")
+                if keys and was_ready and not claimed:
+                    self._metric("event", "discarded_ready")
                 self.release(keys)
             except Exception:
                 logger.exception("Mooncake prefetched session cleanup failed for %s", rid)
@@ -327,8 +348,7 @@ def around_build_prefill(original, scheduler, prefill_delayer_single_pass, runni
         rid = req.rid
         if rid not in queue.jobs and not getattr(req, "_hcu_l4_prefetch_attempted", False):
             req._hcu_l4_prefetch_attempted = True
-            if queue.metrics is not None:
-                queue.metrics.scheduler("enqueued")
+            queue._metric("scheduler", "enqueued")
             eligible = len(queue.jobs) < queue.max_requests
             accepted = False
             if _all_ranks(wrapper.cache, eligible):
@@ -342,8 +362,7 @@ def around_build_prefill(original, scheduler, prefill_delayer_single_pass, runni
                     accepted = _all_ranks(wrapper.cache, submitted)
                     if not accepted:
                         queue.release_request(rid)
-            if queue.metrics is not None:
-                queue.metrics.scheduler("submitted" if accepted else "skipped")
+            queue._metric("scheduler", "submitted" if accepted else "skipped")
         if not _all_ranks(wrapper.cache, not queue.pending(rid)):
             withheld.add(id(req))
 

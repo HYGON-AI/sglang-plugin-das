@@ -29,6 +29,19 @@
 - `--enable-metrics` 启用 Engine 指标。Prometheus 抓 SGLang 的 `/metrics` 或 gRPC 的 HTTP sidecar。Master 物理读和有效消费指标仍从配套 Master 采集。原 `MOONCAKE_CLIENT_METRICS_PORT_BASE` 不再用于分配端口。
 - Router 按 [迁移记录里的构建步骤](hcu-sglang-development.md#das-45-的独立-router-源码补丁) 在官方源码应用补丁并独立构建。可分开回退 Engine wheel、Router wheel 和兼容的 Mooncake 部署组合。
 
+## 等待队列 DFS 预取指标
+
+启动 SGLang 时使用 `--enable-metrics`，从业务端口 `/metrics` 或 gRPC 的 HTTP sidecar 抓取。
+
+| 指标 | 口径 |
+| --- | --- |
+| `sglang:waiting_queue_prefetch_scheduler_events_total{event}` | 批次准入尝试 `enqueued`、各 rank 均成功提交 `submitted`、跳过 `skipped` |
+| `sglang:waiting_queue_prefetch_events_total{event}` | 本 rank 的任务提交 `submitted`、领取 `claimed`、就绪未领取即释放 `discarded_ready` |
+| `sglang:waiting_queue_prefetch_duration_seconds{result}` | 从提交到任务结果的时间，含排队和读取，结果为 `dfs_prefetched`、`no_prefetch_needed`、`failed`、`cancelled` |
+| `sglang:waiting_queue_prefetch_ready_lead_seconds` | DFS 预取就绪到请求领取的间隔 |
+
+统计请求数时固定 TP0、PP0、CP0，保留各 DP 副本，避免重复计数。提前量与 TTFT 分开测量。
+
 ## 验证情况与剩余范围
 
 本机 Windows Python 3.13 上跑了 49 项 Mooncake 相关 CPU 测试及 9 项已有 PD 退队契约测试。HTTP/gRPC 认证用例基于固定的官方 auth 模块。Rust 补丁通过官方源码应用检查，6 个 Rust 文件通过语法解析。
