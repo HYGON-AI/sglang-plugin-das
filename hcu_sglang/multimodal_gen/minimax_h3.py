@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 from contextvars import ContextVar
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable
 
 from hcu_sglang.utils.detection import is_hcu
@@ -128,21 +130,61 @@ def after_post_load_weights(result: Any, model: Any) -> Any:
     return result
 
 
+@lru_cache(maxsize=1)
+def _minimax_h3_rotary():
+    import torch
+
+    rotary = getattr(torch.ops.sgl_kernel, "minimax_h3_rotary_embedding", None)
+    if rotary is not None:
+        return rotary
+    try:
+        from sgl_kernel import minimax_h3_rotary_embedding
+    except ImportError:
+        from torch.utils.cpp_extension import load
+
+        return load(
+            name="hcu_minimax_h3_rope",
+            sources=[str(Path(__file__).with_name("csrc") / "minimax_h3_rope.cu")],
+            extra_cuda_cflags=["-O3"],
+        ).minimax_h3_rotary_embedding
+    return minimax_h3_rotary_embedding
+
+
 def around_apply_rope_qk(original, q, k, cos_sin_cache, positions):
     if not is_hcu() or not q.is_cuda:
         return original(q, k, cos_sin_cache, positions)
-    import torch
-    rotary = getattr(torch.ops.sgl_kernel, "minimax_h3_rotary_embedding", None)
-    if rotary is None:
-        try:
-            from sgl_kernel import minimax_h3_rotary_embedding as rotary
-        except ImportError as exc:
-            raise RuntimeError(
-                "MiniMax-H3 on HCU requires a sgl_kernel build with its dedicated RoPE operator"
-            ) from exc
-    rotary(positions, q.view(q.shape[0], -1), k.view(k.shape[0], -1),
-           q.shape[-1], cos_sin_cache, True)
+    if q.shape[0] == 0:
+        return q, k
+    _minimax_h3_rotary()(
+        positions, q.view(q.shape[0], -1), k.view(k.shape[0], -1),
+        q.shape[-1], cos_sin_cache, True,
+    )
     return q, k
+
+
+def around_vae_apply_rotary_pos_emb_qk(original, query, key, rotary_pos_emb):
+    if not is_hcu() or not query.is_cuda or len(rotary_pos_emb) != 4:
+        return original(query, key, rotary_pos_emb)
+    import torch
+
+    _, _, cache, positions = rotary_pos_emb
+    if (
+        query.ndim != 4 or query.shape[0] != 1 or query.shape[1] == 0
+        or query.shape != key.shape or query.dtype != key.dtype
+        or query.device != key.device or query.dtype not in (torch.float16, torch.bfloat16)
+        or cache.device != query.device or cache.dtype != query.dtype
+        or cache.ndim != 2 or cache.shape[0] != query.shape[1]
+        or not 0 < cache.shape[1] <= query.shape[-1] or cache.shape[1] % 2
+        or positions.device != query.device or positions.dtype != torch.int64
+        or positions.shape != (query.shape[1],) or torch.compiler.is_compiling()
+    ):
+        return original(query, key, rotary_pos_emb)
+    query, key = query.contiguous(), key.contiguous()
+    _minimax_h3_rotary()(
+        positions.contiguous(), query[0].flatten(1), key[0].flatten(1),
+        query.shape[-1], cache.contiguous(), True,
+    )
+    return query, key
 
 
 def around_denoising_full_loop(original, stage, batch, server_args):
@@ -211,6 +253,12 @@ def register_hooks(registry=None) -> None:
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_rope_qk",
         around_apply_rope_qk,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.vit_utils."
+        "apply_rotary_pos_emb_qk",
+        around_vae_apply_rotary_pos_emb_qk,
         HookType.AROUND,
     )
     HookRegistry.register(

@@ -4,7 +4,7 @@ import importlib.util
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from hcu_sglang.disagg.scheduler import around_is_fully_idle
 
@@ -78,3 +78,38 @@ class TestDASReleaseAdapters(unittest.TestCase):
                 ("model.layers.0.mlp.up_proj.weight_shape", False),
             ):
                 self.assertEqual(eval(expr, {"self": model, "name": name}), expected)
+
+    def test_minimax_video_rotary_selects_dedicated_operator_for_packed_qk(self):
+        device, fp16, bf16, int64 = object(), object(), object(), object()
+        original = Mock()
+        rotary = Mock()
+        dtype_module = SimpleNamespace(
+            float16=fp16, bfloat16=bf16, int64=int64,
+            compiler=SimpleNamespace(is_compiling=lambda: False),
+        )
+        query, key = (
+            MagicMock(is_cuda=True, device=device, dtype=bf16, ndim=4, shape=(1, 4, 2, 8))
+            for _ in range(2)
+        )
+        for tensor in (query, key):
+            tensor.contiguous.return_value = tensor
+        cache = Mock(device=device, dtype=bf16, ndim=2, shape=(4, 8))
+        positions = Mock(device=device, dtype=int64, shape=(4,))
+        embedding = (None, None, cache, positions)
+        with (
+            patch.dict(sys.modules, {"torch": dtype_module}),
+            patch.object(minimax_h3, "_minimax_h3_rotary", return_value=rotary),
+        ):
+            self.assertEqual(
+                minimax_h3.around_vae_apply_rotary_pos_emb_qk(original, query, key, embedding),
+                (query, key),
+            )
+            rotary.assert_called_once_with(
+                positions.contiguous(), query[0].flatten(1), key[0].flatten(1),
+                8, cache.contiguous(), True,
+            )
+            query.is_cuda = False
+            self.assertIs(
+                minimax_h3.around_vae_apply_rotary_pos_emb_qk(original, query, key, embedding),
+                original.return_value,
+            )
