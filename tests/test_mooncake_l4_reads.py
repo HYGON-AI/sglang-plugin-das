@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from hcu_sglang.mem_cache.mooncake_prefetch import WaitingQueuePrefetch
-from hcu_sglang.mem_cache.mooncake_reads import around_load_layer_wise
+from hcu_sglang.mem_cache.mooncake_reads import around_init, around_load_layer_wise
 
 
 class Store:
@@ -110,6 +110,42 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.store.create_read_plan = lambda *args, **kwargs: SimpleNamespace(run=run, wait=wait)
         around_load_layer_wise(None, self.linker, 8, self.transfers)
         self.assertEqual(self.store.events, [("ready", 8, 0), ("run_done",), ("ready", 8, 1)])
+
+    def test_unavailable_read_plan_selects_native_layout_during_package_swap(self):
+        pool = self.linker.pools["kv"]
+        pool.packed = True
+        pool.get_layer_range_components = lambda layer: [(100 + layer * 4, 8, 4, layer * 4)]
+
+        def read_layouts(layouts):
+            layout, = layouts
+            component, = layout.components
+            self.store.events.append(
+                ("layout", layout.keys, layout.rows, layout.key_mapping, component.source_offset)
+            )
+            return [[component.byte_count]]
+
+        self.store.batch_get_into_layouts = read_layouts
+        native = SimpleNamespace(
+            ReadComponent=SimpleNamespace,
+            ReadKeyMapping=SimpleNamespace(PER_ROW="packed"),
+            ReadLayout=SimpleNamespace,
+        )
+        with (
+            patch.dict("sys.modules", {"mooncake.store": native}),
+            patch.dict("os.environ", {
+                "SGLANG_MOONCAKE_READ_PLAN": "1",
+                "SGLANG_MOONCAKE_READ_PLAN_REUSE_RANGES": "1",
+            }),
+            patch("hcu_sglang.mem_cache.mooncake_prefetch.initialize"),
+        ):
+            around_init(Mock(), self.linker, SimpleNamespace(), SimpleNamespace())
+            around_load_layer_wise(None, self.linker, 8, self.transfers)
+
+        self.assertEqual(self.linker._hcu_mooncake_read_options[2:], (False, False, True))
+        self.assertEqual(self.store.events, [
+            ("start", ("p",)), ("layout", ["p"], [0], "packed", 0), ("ready", 8, 0),
+            ("layout", ["p"], [0], "packed", 4), ("end", ("p",)), ("ready", 8, 1),
+        ])
 
     def test_prefetch_session_shared_with_formal_load_until_both_release(self):
         queue = WaitingQueuePrefetch(self.storage, 8, 2)

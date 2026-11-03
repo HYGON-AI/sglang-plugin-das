@@ -22,7 +22,7 @@
 沿用原 adapter + plugin 启动参数和普通 Mooncake 配置。确认 SGLang wheel、Mooncake wheel、Master 及 standalone daemon 的构建版本与哈希。旧包具备 range session 时可以保留 L3 路径。L4 健康、预取、ReadPlan、ReadLayout 和 client 指标各自依赖原生能力。
 
 - 设备整页读由 `--mooncake-enable-page-wise-load` 开启。Python range 路径使用 `--mooncake-page-wise-load-threshold`，默认为 10 个 key。
-- `SGLANG_MOONCAKE_READ_PLAN=1` 请求原生计划。地址复用需逐层 ReadPlan。缺原生能力时告警并回到会话 range 读。若有完整 ReadLayout 描述符与 API，可使用原生逐层布局读。
+- `SGLANG_MOONCAKE_READ_PLAN=1` 请求原生计划。地址复用需逐层 ReadPlan。包不支持 ReadPlan 时，逐层加载优先用原生 ReadLayout，缺少 ReadLayout 接口或公开描述符时使用会话 range 读。
 - `--mooncake-enable-waiting-queue-dfs-prefetch` 默认关闭。适用 FCFS、PP=1、普通服务或 PD Prefill，并需支持原生会话预取和 arena。默认每 rank 8 个任务、2 个 worker，分别由 `--mooncake-waiting-queue-dfs-prefetch-max-requests` 和 `--mooncake-waiting-queue-dfs-prefetch-workers` 控制。先接受原生 on-demand L4，再打开预取。
 - 使用分布式 DFS 后端描述符 `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend` 时接入健康探测。可用 `--mooncake-dfs-health-probe-timeout-s` 设置探测预算。嵌套显式配置优先，其次 CLI、环境变量和默认值。在生产回退探测预算时可显式使用 5 秒。
 - 分布式 DFS 的共享路径交给原生 Mooncake，插件启动时跳过本地建目录。内存降级启动及后续恢复依赖支持这些能力的原生包。DFS 读写分别按各 rank 的探测结果恢复。
@@ -37,11 +37,14 @@
 | --- | --- | --- |
 | Store 与会话 range 读取 | 沿用原生包路径 | 沿用原生包路径 |
 | 等待队列 DFS 预取 | 启动告警并关闭 | 各 rank 协商，要求 arena 可用 |
-| ReadPlan | 回退到兼容的会话读并关闭地址复用 | 可启用原生 ReadPlan |
+| ReadPlan | 关闭地址复用并回退到原生 ReadLayout 或会话 range 读 | 可启用原生 ReadPlan |
+| 原生 ReadLayout | 逐层加载发现完整接口时自动使用 | 逐层加载未选择 ReadPlan 时自动使用 |
 | DFS 健康与访问策略 | 沿用原生包行为 | 启用原生探测与策略同步 |
 | Client HTTP 指标 | 包未声明支持自动端口时，端口 0 会关闭可选 HTTP 端点并告警。可用非零 `MOONCAKE_CLIENT_METRICS_PORT_BASE` 指定固定基址 | 包声明支持时可用端口 0 自动分配，也可指定固定基址 |
 
 非默认租户和 SSD 放置参数需要包显式支持。Standalone 的 Python wheel 与 `mooncake_client` 需配套，客户端与 Master 需使用兼容的 RPC 协议。本地协商测试可用 `python -m unittest discover -s tests -p test_mooncake_package_compatibility.py` 执行。
+
+同一插件配置可以切换兼容的 Mooncake 包。使用聚合整页读取时仍走整页路径。旧版 SGLang 调用方可以继续使用 L4 wheel 上已有的 setup、写入与会话接口；ReadPlan 和等待队列预取需要调用方接入相应 API。交付 L4 wheel 时仍须包含部署所需的原生传输修复。
 
 ## 等待队列 DFS 预取指标
 

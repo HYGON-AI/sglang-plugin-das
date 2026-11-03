@@ -86,6 +86,9 @@ def _read_pages(linker, batches):
 
 
 def _layer_components(pool, layer):
+    get_components = getattr(pool, "get_layer_range_components", None)
+    if get_components is not None:
+        return get_components(layer) or []
     mapped = pool.layer_mapping.get(layer)
     if mapped is None:
         return []
@@ -126,11 +129,14 @@ def _read_layouts(linker, batches, layer):
         )
     if layouts:
         result = linker.storage.store.batch_get_into_layouts(layouts)
-        if result is not None:
-            for status in result:
-                observe_timeout(linker.storage, status, "read")
-        if result is None or list(map(list, result)) != expected:
+        if result is None or isinstance(result, int):
+            observe_timeout(linker.storage, result, "read")
             raise RuntimeError(f"Mooncake layout get returned {result!r}, expected {expected!r}")
+        transferred = [list(status) for status in result]
+        for status in transferred:
+            observe_timeout(linker.storage, status, "read")
+        if transferred != expected:
+            raise RuntimeError(f"Mooncake layout get returned {transferred!r}, expected {expected!r}")
 
 
 def _read_plan(linker, batches, batch_id, page_wise, reuse, borrowed=False):
