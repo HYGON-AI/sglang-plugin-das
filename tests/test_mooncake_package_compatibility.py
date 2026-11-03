@@ -115,12 +115,14 @@ class TestPackageCompatibility(unittest.TestCase):
         for cls in (CommunityStore, L3Store):
             with self.subTest(package=cls.__name__):
                 store = cls()
-                with self.assertLogs(compat.logger, level="WARNING"):
-                    compat.setup_store(
+                with self.assertLogs(compat.logger, level="WARNING") as captured:
+                    result = compat.setup_store(
                         store,
                         _ARGS,
                         {"enable_client_http_server": True, "client_http_port": 0},
                     )
+                self.assertEqual(result, 0)
+                self.assertIn("MOONCAKE_CLIENT_METRICS_PORT_BASE", captured.output[0])
                 self.assertFalse(store.options["enable_client_http_server"])
                 self.assertEqual(store.options["client_http_port"], 9300)
 

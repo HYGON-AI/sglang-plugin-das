@@ -26,7 +26,7 @@
 - `--mooncake-enable-waiting-queue-dfs-prefetch` 默认关闭。适用 FCFS、PP=1、普通服务或 PD Prefill，并需支持原生会话预取和 arena。默认每 rank 8 个任务、2 个 worker，分别由 `--mooncake-waiting-queue-dfs-prefetch-max-requests` 和 `--mooncake-waiting-queue-dfs-prefetch-workers` 控制。先接受原生 on-demand L4，再打开预取。
 - 使用分布式 DFS 后端描述符 `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend` 时接入健康探测。可用 `--mooncake-dfs-health-probe-timeout-s` 设置探测预算。嵌套显式配置优先，其次 CLI、环境变量和默认值。在生产回退探测预算时可显式使用 5 秒。
 - 分布式 DFS 的共享路径交给原生 Mooncake，插件启动时跳过本地建目录。内存降级启动及后续恢复依赖支持这些能力的原生包。DFS 读写分别按各 rank 的探测结果恢复。
-- `--enable-metrics` 启用 Engine 指标。Prometheus 抓 SGLang 的 `/metrics` 或 gRPC 的 HTTP sidecar。Master 物理读和有效消费指标仍从配套 Master 采集。原 `MOONCAKE_CLIENT_METRICS_PORT_BASE` 不再用于分配端口。
+- `--enable-metrics` 启用 Engine 指标。Prometheus 抓 SGLang 的 `/metrics` 或 gRPC 的 HTTP sidecar。Master 物理读和有效消费指标从配套 Master 采集。
 - Router 按 [迁移记录里的构建步骤](hcu-sglang-development.md#das-45-的独立-router-源码补丁) 在官方源码应用补丁并独立构建。可分开回退 Engine wheel、Router wheel 和兼容的 Mooncake 部署组合。
 
 ### Mooncake 包兼容
@@ -39,7 +39,7 @@
 | 等待队列 DFS 预取 | 启动告警并关闭 | 各 rank 协商，要求 arena 可用 |
 | ReadPlan | 回退到兼容的会话读并关闭地址复用 | 可启用原生 ReadPlan |
 | DFS 健康与访问策略 | 沿用原生包行为 | 启用原生探测与策略同步 |
-| Client HTTP 指标 | 按包支持情况启用可选参数 | 按包支持情况启用可选参数 |
+| Client HTTP 指标 | 包未声明支持自动端口时，端口 0 会关闭可选 HTTP 端点并告警。可用非零 `MOONCAKE_CLIENT_METRICS_PORT_BASE` 指定固定基址 | 包声明支持时可用端口 0 自动分配，也可指定固定基址 |
 
 非默认租户和 SSD 放置参数需要包显式支持。Standalone 的 Python wheel 与 `mooncake_client` 需配套，客户端与 Master 需使用兼容的 RPC 协议。本地协商测试可用 `python -m unittest discover -s tests -p test_mooncake_package_compatibility.py` 执行。
 
