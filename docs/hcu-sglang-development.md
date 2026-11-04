@@ -6956,3 +6956,7 @@ AITER MoE 默认只用于 BF16。
 - `9b3bbfc` 的树与第二父节点 `d4c8aa6` 相同。GLM、发行版修复与 LayerSplit 复用前一批已提交的插件实现。本次补齐 MiniMax-H3 视频 VAE 的 HCU RoPE 入口，并将 DAS 的 NeoX 算子从 AOT 注册适配为插件随包提供的 HIP 扩展。DiT 与 VAE 优先使用宿主已有的专用算子，缺少时由插件在首次调用编译。扩展需要目标环境的 PyTorch HIP 构建工具链。HCU 数值、真实 Mooncake wheel 换包和多 rank DFS I/O 仍待验证。
 
 本机验证合计 107 项定向测试，100 项通过，7 项因依赖缺失跳过。覆盖 Mooncake、LayerSplit、PD Bootstrap、缓存来源合同和 MiniMax-H3 入口。L0 及 Git 差异检查通过。本机无 PyTorch 或 hipcc，未编译 HIP 扩展。
+
+## 2026-12-17 DAS Router 与 Mooncake 合并提交核对
+
+- `605f358` 修改 Rust Gateway 的普通 HTTP 和 PD 流式请求结果指标，以及 Python 绑定文档。按本轮范围仅保留源提交记录。
