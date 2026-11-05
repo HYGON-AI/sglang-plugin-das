@@ -6960,3 +6960,4 @@ AITER MoE 默认只用于 BF16。
 ## 2026-12-17 DAS Router 与 Mooncake 合并提交核对
 
 - `605f358` 修改 Rust Gateway 的普通 HTTP 和 PD 流式请求结果指标，以及 Python 绑定文档。按本轮范围仅保留源提交记录。
+- `99f6de8` 合入 `ade1f30` 和 `6ba5c1d` 的 DFS 预取监控，复用插件提交 `05a5c69870` 和 `1e681398d5`。补充「就绪后未领取」和「内存命中无需 DFS」两类结果的回归覆盖。当前批次准入路径没有 DAS forward ingress 的 `forward_received` 样本。

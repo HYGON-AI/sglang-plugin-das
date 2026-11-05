@@ -237,6 +237,38 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.assertEqual(self.store.events[-1], ("end", ("p",)))
         self.assertGreaterEqual(metrics.claim.call_args.args[0], 0)
 
+    def test_ready_prefetch_discard_is_distinct_from_io_outcome(self):
+        metrics = Mock()
+        queue = WaitingQueuePrefetch(self.storage, 8, 1, metrics)
+        self.addCleanup(queue.close)
+        self.assertTrue(queue.submit("r", ["p"]))
+        queue.jobs["r"].future.result(timeout=2)
+        queue.release_request("r")
+        queue.release_request("r")
+        queue.close()
+        self.assertEqual([call.args for call in metrics.event.call_args_list],
+                         [("submitted",), ("discarded_ready",)])
+        metrics.claim.assert_not_called()
+        metrics.result.assert_called_once()
+        self.assertEqual(metrics.result.call_args.args[0], "dfs_prefetched")
+        self.assertEqual(self.store.events[-1], ("end", ("p",)))
+
+    def test_memory_hit_needs_no_dfs_prefetch_and_cannot_be_claimed(self):
+        self.store.batch_get_session_start_with_sources = lambda keys: (
+            self.store.batch_get_session_start(keys), ["memory"] * len(keys)
+        )
+        metrics = Mock()
+        queue = WaitingQueuePrefetch(self.storage, 8, 1, metrics)
+        self.addCleanup(queue.close)
+        self.assertTrue(queue.submit("r", ["p"]))
+        queue.jobs["r"].future.result(timeout=2)
+        self.assertFalse(queue.claim("r"))
+        queue.close()
+        metrics.result.assert_called_once()
+        self.assertEqual(metrics.result.call_args.args[0], "no_prefetch_needed")
+        metrics.event.assert_called_once_with("submitted")
+        self.assertEqual(self.store.events, [("start", ("p",)), ("end", ("p",))])
+
     def test_claim_wait_does_not_block_other_prefetch_jobs(self):
         queue = WaitingQueuePrefetch(self.storage, 8, 2)
         self.addCleanup(queue.close)
