@@ -6962,3 +6962,4 @@ AITER MoE 默认只用于 BF16。
 - `605f358` 修改 Rust Gateway 的普通 HTTP 和 PD 流式请求结果指标，以及 Python 绑定文档。按本轮范围仅保留源提交记录。
 - `99f6de8` 合入 `ade1f30` 和 `6ba5c1d` 的 DFS 预取监控，复用插件提交 `05a5c69870` 和 `1e681398d5`。补充「就绪后未领取」和「内存命中无需 DFS」两类结果的回归覆盖。当前批次准入路径没有 DAS forward ingress 的 `forward_received` 样本。
 - `bc3f29c` 修改 Gateway 的 SSE 扫描器，使错误前缀可在收到换行前识别。按本轮范围仅保留源提交记录。
+- `ed4ca3b` 将 `605f358` 和 `bc3f29c` 的 Gateway 改动合入 DAS。相对第一父节点的差异均位于 `sgl-model-gateway/`，本轮仅保留源提交及源父节点记录。
