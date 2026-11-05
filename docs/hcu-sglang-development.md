@@ -6963,3 +6963,6 @@ AITER MoE 默认只用于 BF16。
 - `99f6de8` 合入 `ade1f30` 和 `6ba5c1d` 的 DFS 预取监控，复用插件提交 `05a5c69870` 和 `1e681398d5`。补充「就绪后未领取」和「内存命中无需 DFS」两类结果的回归覆盖。当前批次准入路径没有 DAS forward ingress 的 `forward_received` 样本。
 - `bc3f29c` 修改 Gateway 的 SSE 扫描器，使错误前缀可在收到换行前识别。按本轮范围仅保留源提交记录。
 - `ed4ca3b` 将 `605f358` 和 `bc3f29c` 的 Gateway 改动合入 DAS。相对第一父节点的差异均位于 `sgl-model-gateway/`，本轮仅保留源提交及源父节点记录。
+- `76ed070` 合入 Community、HYGON L3 和 L4 换包支持，复用插件提交 `168e1f1eb8`、`0e0859297a` 和 `02b113ef6c`。补充旧包缺少 ReadLayout 描述符时的逐层 range 读，以及 ReadLayout 可用时仍按需聚合整页读的验证。
+
+本轮插件基线为 `b0c582c0e4`。84 项 Mooncake 与 LayerSplit 定向测试中 77 项通过、7 项跳过，L0 和 Git 差异检查通过。换包测试使用模拟 Store 接口，实际 wheel 和多 rank DFS I/O 尚待部署环境验证。

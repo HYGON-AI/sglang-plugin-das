@@ -61,8 +61,10 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.transfers = [[SimpleNamespace(name="kv", keys=["p"], host_indices=[0])]]
 
     def test_aggregate_reads_both_layers_then_ends_session_before_ready(self):
-        self.linker._hcu_mooncake_read_options = (True, 1, False, False, False)
+        self.linker._hcu_mooncake_read_options = (True, 1, False, False, True)
+        self.store.batch_get_into_layouts = Mock()
         around_load_layer_wise(None, self.linker, 8, self.transfers)
+        self.store.batch_get_into_layouts.assert_not_called()
         self.assertEqual(self.store.events, [
             ("start", ("p",)), ("read", ("p",), [[100, 104]], [[0, 4]]),
             ("end", ("p",)), ("ready", 8, 0), ("ready", 8, 1),
@@ -145,6 +147,25 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.assertEqual(self.store.events, [
             ("start", ("p",)), ("layout", ["p"], [0], "packed", 0), ("ready", 8, 0),
             ("layout", ["p"], [0], "packed", 4), ("end", ("p",)), ("ready", 8, 1),
+        ])
+
+    def test_legacy_package_without_layout_exports_uses_layer_ranges(self):
+        self.store.batch_get_into_layouts = Mock()
+        with (
+            patch.dict("sys.modules", {"mooncake.store": SimpleNamespace()}),
+            patch.dict("os.environ", {
+                "SGLANG_MOONCAKE_READ_PLAN": "1",
+                "SGLANG_MOONCAKE_READ_PLAN_REUSE_RANGES": "1",
+            }),
+            patch("hcu_sglang.mem_cache.mooncake_prefetch.initialize"),
+        ):
+            around_init(Mock(), self.linker, SimpleNamespace(), SimpleNamespace())
+            around_load_layer_wise(None, self.linker, 8, self.transfers)
+        self.assertEqual(self.linker._hcu_mooncake_read_options[2:], (False, False, False))
+        self.store.batch_get_into_layouts.assert_not_called()
+        self.assertEqual(self.store.events, [
+            ("start", ("p",)), ("read", ("p",), [[100]], [[0]]), ("ready", 8, 0),
+            ("read", ("p",), [[104]], [[4]]), ("end", ("p",)), ("ready", 8, 1),
         ])
 
     def test_prefetch_session_shared_with_formal_load_until_both_release(self):
