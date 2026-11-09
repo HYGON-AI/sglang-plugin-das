@@ -37,6 +37,7 @@ def around_init(original, linker, server_args, params, **kwargs):
         MooncakeLoadMetrics(getattr(linker.storage, "_hcu_storage_config", None) or params)
         if getattr(server_args, "enable_metrics", False) else None
     )
+    linker._hcu_load_started = {}
     initialize(linker, server_args, params)
     return result
 
@@ -261,23 +262,69 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
         counter.complete(counter_index, last)
 
 
-def around_load_layer_wise(original, linker, counter_index, request_transfers):
+def around_load(original, linker, rid, transfers):
+    queued = original(linker, rid, transfers)
+    if queued:
+        pending = linker.pending_loads[rid]
+        tokens = len({key for transfer in pending for key in transfer.keys}) * linker.page_size
+        linker._hcu_load_started[id(pending)] = pending, tokens, time.perf_counter()
+    return queued
+
+
+def around_cancel_queued_load(original, linker, rid):
+    pending = linker.pending_loads.get(rid)
+    cancelled = original(linker, rid)
+    if pending is not None and cancelled:
+        linker._hcu_load_started.pop(id(pending), None)
+    return cancelled
+
+
+def _record_completed_loads(linker, request_transfers, success):
+    started = getattr(linker, "_hcu_load_started", {})
     metrics = getattr(linker, "_hcu_l4_metrics", None)
-    if metrics is None:
-        return _load_layer_wise(original, linker, counter_index, request_transfers)
-    start = time.monotonic()
+    collector = getattr(linker, "storage_metrics_collector", None)
+    log_load = getattr(collector, "log_l4_prefetch", None)
+    completed = time.perf_counter()
+    restored = 0
+    for transfers in request_transfers:
+        record = started.pop(id(transfers), None)
+        if record is None:
+            continue
+        _, tokens, admitted_at = record
+        if not tokens:
+            continue
+        duration = completed - admitted_at
+        try:
+            if callable(log_load):
+                log_load("mooncake", tokens, duration, success)
+            elif metrics is not None:
+                metrics.load(tokens, duration, success)
+        except Exception:
+            logger.warning("Failed to record Mooncake load metrics", exc_info=True)
+        if success:
+            restored += tokens
+    recorder = getattr(linker.storage.store, "record_prefetched_tokens", None)
+    if restored and callable(recorder):
+        try:
+            recorder(restored)
+        except Exception:
+            logger.warning("Failed to record native Mooncake restored tokens", exc_info=True)
+
+
+def around_load_layer_wise(original, linker, counter_index, request_transfers):
+    if getattr(linker, "_hcu_mooncake_read_options", None) is None:
+        return original(linker, counter_index, request_transfers)
+    transfers = [
+        item[1] if isinstance(item, tuple) and isinstance(item[0], str) else item
+        for item in request_transfers
+    ]
     success = False
     try:
-        result = _load_layer_wise(original, linker, counter_index, request_transfers)
-        success = True
+        result = _load_layer_wise(original, linker, counter_index, transfers)
+        success = result is not False
         return result
     finally:
-        tokens = sum(
-            len({key for transfer in transfers for key in transfer.keys}) * linker.page_size
-            for transfers in request_transfers
-        )
-        if tokens:
-            metrics.load(tokens, time.monotonic() - start, success)
+        _record_completed_loads(linker, transfers, success)
 
 
 def register_hooks():
@@ -289,4 +336,6 @@ def register_hooks():
 
     direct = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.MooncakeDirectLinker"
     HookRegistry.register(direct + ".__init__", around_init, HookType.AROUND)
+    HookRegistry.register(direct + ".load", around_load, HookType.AROUND)
+    HookRegistry.register(direct + ".cancel_queued_load", around_cancel_queued_load, HookType.AROUND)
     HookRegistry.register(direct + ".load_layer_wise", around_load_layer_wise, HookType.AROUND)

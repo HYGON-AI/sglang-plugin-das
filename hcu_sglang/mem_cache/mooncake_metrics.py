@@ -42,9 +42,20 @@ def _collectors():
                   (*RANK_LABELS, "result")),
         Histogram("sglang:waiting_queue_prefetch_ready_lead_seconds", "Ready-to-claim interval",
                   RANK_LABELS),
-        Counter("sglang:l4_prefetched_tokens_total", "Restored external KV tokens", RANK_LABELS),
+    )
+
+
+@lru_cache(maxsize=1)
+def _load_collectors():
+    from prometheus_client import Counter, Histogram
+
+    labels = (*RANK_LABELS, "source")
+    return (
+        Counter("sglang:l4_prefetched_tokens_total", "Restored external KV tokens", labels),
         Histogram("sglang:l4_prefetch_duration_seconds", "External KV load duration",
-                  (*RANK_LABELS, "result")),
+                  (*labels, "result")),
+        Histogram("sglang:l4_prefetched_tokens_per_request", "Restored KV tokens per request",
+                  labels, buckets=(16, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)),
     )
 
 
@@ -72,9 +83,12 @@ class MooncakeLoadMetrics:
         _collectors()[3].labels(**self.labels).observe(lead)
 
     def load(self, tokens, duration, success):
-        _collectors()[5].labels(**self.labels, result="success" if success else "failure").observe(duration)
+        token_total, elapsed, per_request = _load_collectors()
+        labels = {**self.labels, "source": "mooncake"}
+        elapsed.labels(**labels, result="success" if success else "failure").observe(duration)
         if success:
-            _collectors()[4].labels(**self.labels).inc(tokens)
+            token_total.labels(**labels).inc(tokens)
+            per_request.labels(**labels).observe(tokens)
 
 
 def _get_service_endpoint(args):

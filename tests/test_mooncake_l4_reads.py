@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from hcu_sglang.mem_cache.mooncake_prefetch import WaitingQueuePrefetch
-from hcu_sglang.mem_cache.mooncake_reads import around_init, around_load_layer_wise
+from hcu_sglang.mem_cache.mooncake_reads import around_init, around_load, around_load_layer_wise
 
 
 class Store:
@@ -83,6 +83,33 @@ class MooncakeNativeReadsTest(unittest.TestCase):
             ("start", ("p", "missing")), ("start", ("p", "missing")),
             ("end", ("p", "missing")),
         ])
+
+    def test_load_metrics_use_admission_time_and_logical_pages_per_request(self):
+        linker = self.linker
+        linker._hcu_mooncake_read_options = (False, 10, False, False, False)
+        linker._hcu_load_started = {}
+        linker.pending_loads = {}
+        linker.page_size = 16
+        log = linker.storage_metrics_collector = Mock()
+        self.store.record_prefetched_tokens = Mock()
+        first = self.transfers[0]
+        second = [SimpleNamespace(name="kv", keys=["q", "r"], host_indices=[1, 2])]
+
+        def queue(linker, rid, transfers):
+            linker.pending_loads[rid] = transfers
+            return True
+
+        clock = "hcu_sglang.mem_cache.mooncake_reads.time.perf_counter"
+        with patch(clock, side_effect=[10.0, 11.0, 15.0, 16.0]):
+            around_load(queue, linker, "first", first)
+            around_load(queue, linker, "second", second)
+            around_load_layer_wise(None, linker, 8, [("first", first), ("second", second)])
+            around_load_layer_wise(None, linker, 8, [first, second])
+        self.assertEqual(
+            [call.args for call in log.log_l4_prefetch.call_args_list],
+            [("mooncake", 16, 5.0, True), ("mooncake", 32, 4.0, True)],
+        )
+        self.store.record_prefetched_tokens.assert_called_once_with(48)
 
     def test_read_plan_publishes_first_layer_before_run_returns(self):
         self.linker._hcu_mooncake_read_options = (False, 10, True, False, False)

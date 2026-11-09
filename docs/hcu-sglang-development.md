@@ -6966,3 +6966,7 @@ AITER MoE 默认只用于 BF16。
 - `76ed070` 合入 Community、HYGON L3 和 L4 换包支持，复用插件提交 `168e1f1eb8`、`0e0859297a` 和 `02b113ef6c`。补充旧包缺少 ReadLayout 描述符时的逐层 range 读，以及 ReadLayout 可用时仍按需聚合整页读的验证。
 
 本轮插件基线为 `b0c582c0e4`。84 项 Mooncake 与 LayerSplit 定向测试中 77 项通过、7 项跳过，L0 和 Git 差异检查通过。换包测试使用模拟 Store 接口，实际 wheel 和多 rank DFS I/O 尚待部署环境验证。
+
+## 2026-12-17 DAS Mooncake 加载与内嵌客户端指标
+
+- `c9d62e9` 按请求记录从成功排队到直接存储加载完成的耗时与逻辑 token 数，成功批次只向原生 Store 汇总一次。优先使用宿主的存储指标收集器。

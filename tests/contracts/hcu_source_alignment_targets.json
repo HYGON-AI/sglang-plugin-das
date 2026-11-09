@@ -633,6 +633,8 @@
     "sglang.srt.mem_cache.unified_cache.tree_core_registry.get_tree_core_factory",
     "sglang.srt.mem_cache.unified_cache.unified_cache_linker.UnifiedCacheLinkerWrapper.load_back",
     "sglang.srt.managers.scheduler.Scheduler._get_new_batch_prefill_raw",
+    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.MooncakeDirectLinker.cancel_queued_load",
+    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.MooncakeDirectLinker.load",
     "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.MooncakeDirectLinker.load_layer_wise",
     "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store.MooncakeStore.__init__",
     "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.MooncakeDirectLinker.reset",

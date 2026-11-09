@@ -403,6 +403,9 @@ def around_finish(original, wrapper):
 
 def around_reset(original, linker):
     result = original(linker)
+    records = getattr(linker, "_hcu_load_started", None)
+    if records is not None:
+        records.clear()
     queue = getattr(linker, "_hcu_waiting_queue", None)
     if queue is not None:
         queue.reset()
