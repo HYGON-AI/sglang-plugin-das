@@ -26,7 +26,7 @@ class CpuCacheSourcesTests(unittest.TestCase):
         self.tree = ast.parse(self.source)
 
     def test_extracted_definitions_retain_source_bytes(self):
-        self.assertEqual(len(self.manifest["definitions"]), 28)
+        self.assertEqual(len(self.manifest["definitions"]), 26)
         for row in self.manifest["definitions"]:
             with self.subTest(symbol=row["owned_symbol"]):
                 cls, name = row["owned_symbol"].split(".")
@@ -87,7 +87,6 @@ class CpuCacheSourcesTests(unittest.TestCase):
             "MooncakeBaseStore": cpu_cache_methods.MooncakeBaseStore,
             "MooncakeHostTensorAllocator": allocator_type,
             "DEFAULT_TENANT_ID": "default",
-            "_get_mooncake_client_http_setup_kwargs": lambda *args: {},
             "logger": Mock(),
         })
         storage = SimpleNamespace(
@@ -116,6 +115,9 @@ class CpuCacheSourcesTests(unittest.TestCase):
             config.standalone_storage = False
             constructor(receiver, storage, None, False)
             self.assertEqual(setup.call_args.args[1][3], buffer_size)
+            with patch.dict("os.environ", {"MOONCAKE_CLIENT_METRICS_PORT_BASE": "12000"}):
+                constructor(receiver, storage, None, True)
+            self.assertEqual(setup.call_args.args[2]["client_http_port"], 0)
             config.enable_ssd_offload = True
             config.ssd_offload_path = "/unavailable-dfs"
             with (

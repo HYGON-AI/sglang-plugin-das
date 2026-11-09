@@ -56,11 +56,6 @@ _GROUPS = (('sglang.srt.mem_cache.layout.token_major',
   ('finalize_allocation',),
   ()),
  ('sglang.srt.mem_cache.storage.mooncake_store.mooncake_store',
-  '',
-  'MooncakeGlue',
-  (),
-  ('_get_mooncake_client_http_port', '_get_mooncake_client_http_setup_kwargs')),
- ('sglang.srt.mem_cache.storage.mooncake_store.mooncake_store',
   'MooncakeStoreConfig',
   'MooncakeStoreConfig',
   ('from_file', 'load_from_extra_config'),
@@ -80,24 +75,6 @@ _GROUPS = (('sglang.srt.mem_cache.layout.token_major',
   'UnifiedCacheLinkerWrapper',
   ('__init__',),
   ()))
-
-
-_MODULE_HELPERS = {
-    'sglang.srt.mem_cache.storage.mooncake_store.mooncake_store': (
-        'MooncakeGlue',
-        ('_get_mooncake_client_http_port', '_get_mooncake_client_http_setup_kwargs'),
-    ),
-}
-
-
-def _inject_module_helpers(namespace, module_name):
-    spec = _MODULE_HELPERS.get(module_name)
-    if spec is None:
-        return
-    glue_name, names = spec
-    glue = getattr(cpu_cache_methods, glue_name)
-    for name in names:
-        namespace.setdefault(name, _bind(vars(glue)[name], namespace))
 
 
 def _bind(source, namespace):
@@ -128,7 +105,6 @@ def _make_hook(module_name, class_name, donor, method, helpers):
                 native._EXTERNAL_LINKER_SUPPORTED_COMPONENTS | {native.ComponentType.MAMBA}
             )
         namespace.setdefault("replace", replace)
-        _inject_module_helpers(namespace, module_name)
         if donor is cpu_cache_methods.MambaComponent:
             from sglang.srt.mem_cache.unified_cache.components.base import ExternalLinkerLoadPhase
             namespace.setdefault("ExternalLinkerLoadPhase", ExternalLinkerLoadPhase)

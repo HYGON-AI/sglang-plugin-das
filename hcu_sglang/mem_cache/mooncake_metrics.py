@@ -4,6 +4,7 @@ import ipaddress
 import json
 import logging
 import re
+import weakref
 from functools import lru_cache
 
 from hcu_sglang.mem_cache.mooncake_client_metrics import (
@@ -94,14 +95,14 @@ class MooncakeLoadMetrics:
 def _get_service_endpoint(args):
     from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
-    host = (getattr(args, "host", None) or "0.0.0.0").strip("[]")
+    multi_node = getattr(args, "nnodes", 1) > 1
+    host = (
+        NetworkAddress.parse(args.dist_init_addr).host
+        if multi_node else (getattr(args, "host", None) or "0.0.0.0").strip("[]")
+    )
     address = ipaddress.ip_address(NetworkAddress.resolve_host(host))
-    if address.is_unspecified:
-        if getattr(args, "nnodes", 1) > 1:
-            leader = NetworkAddress.parse(getattr(args, "dist_init_addr", None)).host
-            address = ipaddress.ip_address(NetworkAddress.resolve_host(leader))
-        else:
-            address = ipaddress.ip_address(get_local_ip_auto())
+    if address.is_unspecified and not multi_node:
+        address = ipaddress.ip_address(get_local_ip_auto())
     port = int(getattr(args, "port", None))
     if address.is_unspecified or not 1 <= port <= 65535:
         raise ValueError("Cannot resolve a concrete SGLang service IP:business-port")
@@ -134,19 +135,25 @@ def after_warmup(result, store):
             logger.warning("Mooncake Master service metrics registration failed", exc_info=True)
     else:
         logger.warning("Mooncake Master service metrics require set_service_endpoint support")
-    if getattr(args, "enable_metrics", False) and not store.config.standalone_storage:
+    if (
+        getattr(args, "enable_metrics", False)
+        and not store.config.standalone_storage
+        and getattr(store, "_hcu_client_metrics_finalizer", None) is None
+    ):
         import torch
 
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        store._hcu_client_metrics_reporter = start_client_metrics_reporter(native, args, endpoint, rank)
+        reporter = start_client_metrics_reporter(native, args, endpoint, rank)
+        if reporter is not None:
+            store._hcu_client_metrics_finalizer = weakref.finalize(store, reporter.close)
     return result
 
 
 def before_close(store):
-    reporter = getattr(store, "_hcu_client_metrics_reporter", None)
-    if reporter is not None:
-        reporter.close()
-        store._hcu_client_metrics_reporter = None
+    finalize = getattr(store, "_hcu_client_metrics_finalizer", None)
+    if finalize is not None:
+        finalize()
+        store._hcu_client_metrics_finalizer = None
 
 
 def around_http_metrics(original, app):

@@ -122,7 +122,7 @@ class TestPackageCompatibility(unittest.TestCase):
                         {"enable_client_http_server": True, "client_http_port": 0},
                     )
                 self.assertEqual(result, 0)
-                self.assertIn("MOONCAKE_CLIENT_METRICS_PORT_BASE", captured.output[0])
+                self.assertIn("automatic client HTTP ports", captured.output[0])
                 self.assertFalse(store.options["enable_client_http_server"])
                 self.assertEqual(store.options["client_http_port"], 9300)
 

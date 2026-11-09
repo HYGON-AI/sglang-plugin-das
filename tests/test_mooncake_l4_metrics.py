@@ -6,9 +6,9 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
-from hcu_sglang.mem_cache import cpu_cache_methods, mooncake_client_metrics as client
+from hcu_sglang.mem_cache import mooncake_client_metrics as client
 from hcu_sglang.mem_cache import mooncake_metrics as routes
 
 
@@ -27,23 +27,6 @@ class TestMooncakeServiceIdentity(unittest.TestCase):
         self.assertIn("192.0.2.5:30000 (code -1)", captured.output[0])
         self.assertIn("continuing cache initialization", captured.output[0])
 
-    def test_client_metrics_port_defaults_to_automatic_and_honors_fixed_base(self):
-        port = cpu_cache_methods.MooncakeGlue._get_mooncake_client_http_port
-        distributed = SimpleNamespace(
-            is_available=lambda: True,
-            is_initialized=lambda: True,
-            get_rank=lambda: 2,
-            get_world_size=lambda: 4,
-        )
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(port(), 0)
-        with (
-            patch.dict(os.environ, {"MOONCAKE_CLIENT_METRICS_PORT_BASE": "9301"}),
-            patch.dict(sys.modules, {"torch": SimpleNamespace(distributed=distributed)}),
-        ):
-            self.assertEqual(port(), 9303)
-            self.assertEqual(port(1), 9307)
-
     def test_service_endpoint_uses_bind_host_local_ip_or_shared_leader(self):
         def format_host_port(host, port):
             return SimpleNamespace(
@@ -60,7 +43,7 @@ class TestMooncakeServiceIdentity(unittest.TestCase):
             )
         }):
             for host, nodes, expected in (
-                ("198.51.100.1", 2, "198.51.100.1:30000"),
+                ("198.51.100.1", 2, "192.0.2.5:30000"),
                 ("[2001:db8::1]", 1, "[2001:db8::1]:30000"),
                 ("0.0.0.0", 1, "[2001:db8::2]:30000"),
                 ("::", 2, "192.0.2.5:30000"),
@@ -70,7 +53,7 @@ class TestMooncakeServiceIdentity(unittest.TestCase):
                 )
                 self.assertEqual(routes._get_service_endpoint(args), expected)
         local_ip.assert_called_once_with()
-        address.parse.assert_called_once_with("leader:1234")
+        self.assertEqual(address.parse.call_args_list, [call("leader:1234")] * 2)
 
     def test_warmup_registers_native_identity_without_client_reporting(self):
         native = SimpleNamespace(set_service_endpoint=Mock(return_value=0))
@@ -84,6 +67,27 @@ class TestMooncakeServiceIdentity(unittest.TestCase):
             self.assertIs(routes.after_warmup(result, store), result)
             native.set_service_endpoint.assert_called_once_with("192.0.2.5:30000")
             client_reporter.assert_not_called()
+
+    def test_store_warmup_and_close_own_one_client_reporter(self):
+        class Store:
+            config = SimpleNamespace(standalone_storage=False)
+            store = SimpleNamespace(set_service_endpoint=Mock(return_value=0))
+
+        store = Store()
+        distributed = SimpleNamespace(is_initialized=lambda: True, get_rank=lambda: 3)
+        with (
+            patch.dict(sys.modules, {"torch": SimpleNamespace(distributed=distributed)}),
+            patch.object(routes, "_server_args", return_value=SimpleNamespace(enable_metrics=True)),
+            patch.object(routes, "_get_service_endpoint", return_value="192.0.2.5:30000"),
+            patch.object(routes, "start_client_metrics_reporter") as start,
+        ):
+            routes.after_warmup(None, store)
+            routes.after_warmup(None, store)
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args[2:], ("192.0.2.5:30000", 3))
+            routes.before_close(store)
+            routes.before_close(store)
+            start.return_value.close.assert_called_once()
 
 
 @unittest.skipUnless(importlib.util.find_spec("prometheus_client"), "Prometheus test dependency")

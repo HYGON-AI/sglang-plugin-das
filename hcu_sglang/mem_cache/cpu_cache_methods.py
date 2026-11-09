@@ -1052,32 +1052,6 @@ class UnifiedCacheLinkerWrapper:
         cache.tree_core.enable_external_cache_linker = True
         cache.write_through_threshold = 1
 
-class MooncakeGlue:
-    def _get_mooncake_client_http_port(dp_rank: Optional[int] = None) -> int:
-        """Let the server bind an OS-assigned port unless a fixed base is configured."""
-        import os
-
-        base_port = int(os.environ.get("MOONCAKE_CLIENT_METRICS_PORT_BASE", "0"))
-        if base_port == 0:
-            return 0
-        import torch
-
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            global_rank = torch.distributed.get_rank()
-            if dp_rank is not None:
-                global_rank += dp_rank * torch.distributed.get_world_size()
-            return base_port + global_rank
-        return base_port
-    def _get_mooncake_client_http_setup_kwargs(
-        enable_client_http_server: bool, dp_rank: Optional[int] = None
-    ) -> dict[str, Any]:
-        if not enable_client_http_server:
-            return {}
-        return {
-            "enable_client_http_server": True,
-            "client_http_port": _get_mooncake_client_http_port(dp_rank),
-        }
-
 class MooncakeStoreConfig:
     @staticmethod
     def from_file() -> "MooncakeStoreConfig":
@@ -1346,9 +1320,9 @@ class MooncakeStore:
                     client_hostname = self.config.local_hostname
                     transfer_engine = None
 
-                setup_kwargs = _get_mooncake_client_http_setup_kwargs(
-                    enable_client_http_server, getattr(storage_config, "dp_rank", None)
-                )
+                setup_kwargs = {}
+                if enable_client_http_server:
+                    setup_kwargs.update(enable_client_http_server=True, client_http_port=0)
                 if self.config.enable_ssd_offload:
                     setup_kwargs["enable_ssd_offload"] = True
                 if self.config.ssd_offload_path is not None:

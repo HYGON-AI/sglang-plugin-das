@@ -174,23 +174,6 @@
     },
     {
       "source": "python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py",
-      "source_symbol": "_get_mooncake_client_http_port",
-      "source_sha256": "3227e82a92248e7e23ec4ded7ef55f31e8555077861aaf3bf7934021816bb770",
-      "source_definition_sha256": "8b9bbbb687fe8dfed9f5f8cd3aaaf23340b257c2a2aed337c4d1bdfc47e69d20",
-      "owned_symbol": "MooncakeGlue._get_mooncake_client_http_port",
-      "adapted_definition_sha256": "8afe37b7371c07d9ba2ed617a58f69a45b6acb13cf526f5423a55cc1cdd1ebf7",
-      "helper": false
-    },
-    {
-      "source": "python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py",
-      "source_symbol": "_get_mooncake_client_http_setup_kwargs",
-      "source_sha256": "3227e82a92248e7e23ec4ded7ef55f31e8555077861aaf3bf7934021816bb770",
-      "source_definition_sha256": "6f097df61e9e62f628ddbe9c51c388354ffd1c6e596fcd402999238f453a54fb",
-      "owned_symbol": "MooncakeGlue._get_mooncake_client_http_setup_kwargs",
-      "helper": false
-    },
-    {
-      "source": "python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py",
       "source_symbol": "from_file",
       "source_sha256": "3227e82a92248e7e23ec4ded7ef55f31e8555077861aaf3bf7934021816bb770",
       "source_definition_sha256": "e634d504974d7942010a5c67ea9aeb1fb9506c0c733edf851504f7f0ec62a651",
@@ -219,7 +202,7 @@
       "source_sha256": "3227e82a92248e7e23ec4ded7ef55f31e8555077861aaf3bf7934021816bb770",
       "source_definition_sha256": "07cb8ff0f7a0174abdd35fa0733b80788339de5f430cff84c996d12379f7aa5c",
       "owned_symbol": "MooncakeStore.__init__",
-      "adapted_definition_sha256": "1dc8d694e177172509d4fe69479bc94bb6820cb18000a26cc4f6c9b70bcf2aad",
+      "adapted_definition_sha256": "93444877f48045567c43f0a875a25cde21101dc06e8002048d3d2b631e1147a8",
       "helper": false
     },
     {
@@ -327,16 +310,6 @@
         "__init__"
       ],
       "helpers": []
-    },
-    {
-      "module": "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store",
-      "class": "",
-      "donor": "MooncakeGlue",
-      "methods": [],
-      "helpers": [
-        "_get_mooncake_client_http_port",
-        "_get_mooncake_client_http_setup_kwargs"
-      ]
     },
     {
       "module": "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store",

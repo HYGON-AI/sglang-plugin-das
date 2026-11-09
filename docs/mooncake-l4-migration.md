@@ -40,11 +40,17 @@
 | ReadPlan | 关闭地址复用并回退到原生 ReadLayout 或会话 range 读 | 可启用原生 ReadPlan |
 | 原生 ReadLayout | 逐层加载发现完整接口时自动使用 | 逐层加载未选择 ReadPlan 时自动使用 |
 | DFS 健康与访问策略 | 沿用原生包行为 | 启用原生探测与策略同步 |
-| Client HTTP 指标 | 包未声明支持自动端口时，端口 0 会关闭可选 HTTP 端点并告警。可用非零 `MOONCAKE_CLIENT_METRICS_PORT_BASE` 指定固定基址 | 包声明支持时可用端口 0 自动分配，也可指定固定基址 |
+| Client HTTP 指标 | 包未声明支持自动端口时关闭可选 HTTP 端点并告警 | 包声明支持时通过端口 0 自动分配 |
 
 非默认租户和 SSD 放置参数需要包显式支持。Standalone 的 Python wheel 与 `mooncake_client` 需配套，客户端与 Master 需使用兼容的 RPC 协议。本地协商测试可用 `python -m unittest discover -s tests -p test_mooncake_package_compatibility.py` 执行。
 
 同一插件配置可以切换兼容的 Mooncake 包。使用聚合整页读取时仍走整页路径。旧版 SGLang 调用方可以继续使用 L4 wheel 上已有的 setup、写入与会话接口；ReadPlan 和等待队列预取需要调用方接入相应 API。交付 L4 wheel 时仍须包含部署所需的原生传输修复。
+
+## 内嵌 Mooncake 客户端指标
+
+启用 `--enable-metrics` 后，从 SGLang 的 `/metrics` 或 gRPC HTTP sidecar 抓取本机及远端 worker 的内嵌客户端指标。各 worker 通过 Mooncake 原生 `get_client_metrics()` 获取快照并向 SGLang 上报。多机部署使用 `dist_init_addr` 的主节点地址。HTTP 上报沿用服务的认证与 TLS 配置。
+
+可选的客户端 HTTP 端点由系统分配端口，遗留的 `MOONCAKE_CLIENT_METRICS_PORT_BASE` 环境变量不再参与分配。指标增加 `mooncake_client`、`mooncake_host`、`mooncake_pid`、`mooncake_rank` 标签。`sglang:mooncake_client_up` 与 `sglang:mooncake_client_last_report_timestamp_seconds` 用于监控上报状态。独立 daemon 与 Master 的指标仍由各自入口提供。
 
 ## 等待队列 DFS 预取指标
 
