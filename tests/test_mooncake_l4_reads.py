@@ -4,7 +4,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from hcu_sglang.mem_cache.mooncake_prefetch import WaitingQueuePrefetch
-from hcu_sglang.mem_cache.mooncake_reads import around_init, around_load, around_load_layer_wise
+from hcu_sglang.mem_cache.mooncake_reads import (
+    around_cancel_queued_load,
+    around_init,
+    around_load,
+    around_load_layer_wise,
+)
 
 
 class Store:
@@ -110,6 +115,48 @@ class MooncakeNativeReadsTest(unittest.TestCase):
             [("mooncake", 16, 5.0, True), ("mooncake", 32, 4.0, True)],
         )
         self.store.record_prefetched_tokens.assert_called_once_with(48)
+
+    def test_release_of_dispatched_load_preserves_completion_metrics(self):
+        for success in (True, False):
+            with self.subTest(success=success):
+                linker = self.linker
+                linker._hcu_mooncake_read_options = (False, 10, False, False, False)
+                linker._hcu_load_started = {}
+                linker.pending_loads = {}
+                linker.page_size = 16
+                linker.storage_metrics_collector = Mock()
+                self.store.record_prefetched_tokens = Mock()
+                transfers = self.transfers[0]
+
+                def queue(linker, rid, transfers):
+                    linker.pending_loads[rid] = transfers
+                    return True
+
+                def cancel(linker, rid):
+                    return linker.pending_loads.pop(rid, None) is not None
+
+                clock = "hcu_sglang.mem_cache.mooncake_reads.time.perf_counter"
+                with patch(clock, side_effect=[10.0, 11.0, 15.0]):
+                    around_load(queue, linker, "queued", list(transfers))
+                    queued = linker.pending_loads["queued"]
+                    self.assertTrue(around_cancel_queued_load(cancel, linker, "queued"))
+                    self.assertNotIn(id(queued), linker._hcu_load_started)
+                    around_load(queue, linker, "dispatched", transfers)
+                    linker.pending_loads.clear()
+                    self.assertFalse(around_cancel_queued_load(cancel, linker, "dispatched"))
+                    self.assertIn(id(transfers), linker._hcu_load_started)
+                    if success:
+                        around_load_layer_wise(None, linker, 8, [transfers])
+                        self.store.record_prefetched_tokens.assert_called_once_with(16)
+                    else:
+                        with patch.object(self.store, "batch_get_into_multi_buffer_ranges", return_value=[-1]):
+                            with self.assertRaisesRegex(RuntimeError, "range get returned"):
+                                around_load_layer_wise(None, linker, 8, [transfers])
+                        self.store.record_prefetched_tokens.assert_not_called()
+                linker.storage_metrics_collector.log_l4_prefetch.assert_called_once_with(
+                    "mooncake", 16, 4.0, success,
+                )
+                self.assertEqual(linker._hcu_load_started, {})
 
     def test_read_plan_publishes_first_layer_before_run_returns(self):
         self.linker._hcu_mooncake_read_options = (False, 10, True, False, False)
