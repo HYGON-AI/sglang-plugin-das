@@ -144,8 +144,106 @@ def build_qwen_pool_group(kvcache, params, page_size):
     return group
 
 
+def build_mla_mamba_pool_group(kvcache, params, page_size):
+    from hcu_sglang.mem_cache.hcu_mha_pool import HCUMHATokenToKVPool
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+    from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry, DevicePoolGroup
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    req_pool = params.req_to_token_pool
+    if (
+        params.mtp_draft_device_pools or getattr(params, "mtp_draft_mamba_pools", ())
+        or req_pool.mamba_ckpt_pool is not None or req_pool.short_conv_pool.enabled
+        or req_pool.ngram_pool.enabled or getattr(req_pool, "mamba_v2p_table", None) is not None
+    ):
+        raise ValueError("MLA/Mamba direct linker requires unquantized state without side states or packed drafts.")
+    full = kvcache.full_kv_pool
+    mamba = req_pool.mamba_pool
+    start = kvcache.start_layer
+    full_mapping = {gid - start: lid for gid, lid in kvcache.full_attention_layer_id_mapping.items()}
+    mamba_mapping = {gid - start: lid for gid, lid in req_pool.mamba_map.items()}
+    layers = set(full_mapping) | set(mamba_mapping)
+    if (
+        not layers or set(full_mapping) & set(mamba_mapping)
+        or layers != set(range(len(layers)))
+        or sorted(full_mapping.values()) != list(range(len(full.kv_buffer)))
+        or sorted(mamba_mapping.values()) != list(range(mamba.num_mamba_layers))
+        or full.page_size != page_size
+    ):
+        raise ValueError("MLA/Mamba direct linker requires compatible pages and a complete layer mapping.")
+    state = mamba.mamba_cache
+    entries = [
+        DevicePoolEntry(
+            name=PoolName.KV, indices_from_pool=PoolName.KV, device_pool=full,
+            components=[full.kv_buffer], layer_mapping=full_mapping,
+            page_size=page_size, rows_are_pages=False,
+        ),
+        DevicePoolEntry(
+            name=PoolName.MAMBA, indices_from_pool=PoolName.MAMBA, device_pool=mamba,
+            components=[
+                [tensor[layer] for layer in range(mamba.num_mamba_layers)]
+                for tensor in (state.temporal, *state.conv) if tensor.numel()
+            ],
+            layer_mapping=mamba_mapping, page_size=1, rows_are_pages=True,
+        ),
+    ]
+    drafts = getattr(params, "sidecar_draft_device_pools", ())
+    if len(drafts) > 1:
+        raise ValueError("MLA/Mamba direct linker supports one MHA draft sidecar.")
+    for draft in drafts:
+        if (
+            not isinstance(draft, MHATokenToKVPool) or draft.page_size != page_size
+            or not 0 < draft.layer_num <= len(layers)
+            or len(draft.k_buffer) != draft.layer_num or len(draft.v_buffer) != draft.layer_num
+            or any(getattr(draft, name, None) is not None for name in (
+                "k_scale_buffer", "v_scale_buffer", "native_k_scale_buffer", "native_v_scale_buffer"
+            ))
+        ):
+            raise ValueError("MLA/Mamba direct linker requires an unscaled MHA draft with matching pages.")
+        page_major = isinstance(draft, HCUMHATokenToKVPool)
+        if page_major:
+            _mha_buffers(draft, page_size)
+        entries.append(DevicePoolEntry(
+            name=PoolName.DRAFT, indices_from_pool=PoolName.KV, device_pool=draft,
+            components=[draft.k_buffer, draft.v_buffer],
+            layer_mapping={layer: layer for layer in range(draft.layer_num)},
+            page_size=page_size, rows_are_pages=page_major, packed=False,
+        ))
+    group = DevicePoolGroup(entries, len(layers), page_size)
+    layout = [
+        (str(entry.name), entry.page_size, sorted(entry.layer_mapping.items()), [
+            [(list(t.shape[1:]), list(t.stride()), str(t.dtype)) for t in component]
+            for component in entry.components
+        ])
+        for entry in entries
+    ]
+    group.hcu_mla_mamba_schema = hashlib.sha256(json.dumps(layout).encode()).hexdigest()[:24]
+    group.hcu_mla_mamba_drafts = drafts
+    return group
+
+
+def around_build_hicache_draft_plan(original, worker):
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MLATokenToKVPool, MHATokenToKVPool
+    from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode, HiCacheDraftPlan
+
+    try:
+        return original(worker)
+    except NotImplementedError as error:
+        if str(error) != "The external linker only supports packed draft KV caches.":
+            raise
+        target = worker.target_worker.model_runner.token_to_kv_pool
+        drafts = tuple(runner.token_to_kv_pool for runner in worker._draft_model_runners())
+        if (
+            type(target) is not HybridLinearKVPool
+            or type(target.full_kv_pool) is not MLATokenToKVPool
+            or len(drafts) != 1 or not isinstance(drafts[0], MHATokenToKVPool)
+        ):
+            raise
+        return HiCacheDraftPlan(mode=HiCacheDraftMode.SIDECAR, device_pools=drafts)
+
+
 def around_resolve_pool_group(original, *, kvcache, page_size, params, components):
-    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MLATokenToKVPool
     from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
     from sglang.srt.runtime_context import get_memory, get_parallel
 
@@ -156,12 +254,14 @@ def around_resolve_pool_group(original, *, kvcache, page_size, params, component
             kvcache=kvcache, page_size=page_size, params=params, components=components
         )
     if get_memory().unified_cache_external_linker_backend != "mooncake":
-        raise ValueError("Qwen direct linker currently requires the Mooncake backend.")
+        raise ValueError("HCU Mamba direct linker currently requires the Mooncake backend.")
     if (
         get_memory().enable_unified_memory
         or getattr(get_parallel(), "attn_dcp_size", 1) != 1
     ):
-        raise ValueError("Qwen direct linker does not support unified memory or DCP.")
+        raise ValueError("HCU Mamba direct linker does not support unified memory or DCP.")
+    if type(kvcache.full_kv_pool) is MLATokenToKVPool:
+        return build_mla_mamba_pool_group(kvcache, params, page_size)
     return build_qwen_pool_group(kvcache, params, page_size)
 
 
@@ -177,6 +277,15 @@ class _DraftLoadCounter:
 def around_linker_init(original, self, server_args, params, **kwargs):
     result = original(self, server_args, params, **kwargs)
     group = self.pool_group
+    if hasattr(group, "hcu_mla_mamba_schema"):
+        from sglang.srt.runtime_context import get_parallel
+
+        suffix = f"_hcu_mla_mamba_v1_tp{get_parallel().tp_size}_{group.hcu_mla_mamba_schema}"
+        self.storage.mla_suffix += suffix
+        self.storage.mha_suffix += suffix
+        counter = _DraftLoadCounter(self.layer_done_counter, group.num_layers - 1)
+        for draft in group.hcu_mla_mamba_drafts:
+            draft.register_layer_transfer_counter(counter)
     if hasattr(group, "hcu_qwen_schema"):
         from sglang.srt.runtime_context import get_parallel
 
@@ -199,9 +308,18 @@ def around_linker_init(original, self, server_args, params, **kwargs):
 def around_component_keys(original, self, page_keys, transfer):
     from sglang.srt.mem_cache.hicache_storage import PoolName
 
-    if hasattr(getattr(self, "mem_pool_host", None), "hcu_qwen_schema"):
+    group = getattr(self, "mem_pool_host", None)
+    if hasattr(group, "hcu_qwen_schema"):
         name = "k" if transfer.name == PoolName.KV else transfer.name
         return [f"{key}_{self.mla_suffix}_{name}" for key in page_keys], 1
+    if hasattr(group, "hcu_mla_mamba_schema"):
+        if transfer.name == PoolName.DRAFT:
+            return [
+                f"{key}_{self.mha_suffix}_{PoolName.DRAFT}_{part}"
+                for key in page_keys for part in ("k", "v")
+            ], 2
+        name = "k" if transfer.name == PoolName.KV else transfer.name
+        return [f"{key}_{self.mha_suffix}_{name}" for key in page_keys], 1
     return original(self, page_keys, transfer)
 
 
@@ -233,7 +351,7 @@ def around_build_transfer(original, self, phase, node, keys):
     return transfer
 
 
-def around_update_load(original, self, phase, req, full_transfer, transfer, prefix_len):
+def around_update_load(original, self, phase, req, full_transfer, transfer, prefix_len, **kwargs):
     from sglang.srt.mem_cache.unified_cache.components.base import ExternalLinkerLoadPhase
 
     pool = self.cache.req_to_token_pool
@@ -241,7 +359,7 @@ def around_update_load(original, self, phase, req, full_transfer, transfer, pref
         pool.mamba_allocator.free(transfer.device_indices)
         return None
     if phase != ExternalLinkerLoadPhase.PREPARE:
-        return original(self, phase, req, full_transfer, transfer, prefix_len)
+        return original(self, phase, req, full_transfer, transfer, prefix_len, **kwargs)
     if req.kv.holds_mamba:
         pool.mamba_allocator.free(req.kv.mamba_pool_idx.unsqueeze(0))
     req.kv.mamba_pool_idx = transfer.device_indices[0]
@@ -290,3 +408,7 @@ def register_hooks():
     )
     for target, hook in targets:
         HookRegistry.register(f"sglang.srt.mem_cache.{target}", hook, HookType.AROUND)
+    HookRegistry.register(
+        "sglang.srt.speculative.base_spec_worker.BaseSpecWorker._build_hicache_draft_plan",
+        around_build_hicache_draft_plan, HookType.AROUND,
+    )

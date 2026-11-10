@@ -544,6 +544,7 @@
     "sglang.srt.mem_cache.buffer_mode.pipeline.BufferModePipeline",
     "sglang.srt.mem_cache.buffer_mode.pipeline.validate_buffer_only_stack",
     "sglang.srt.mem_cache.cache_init_params.CacheInitParams",
+    "sglang.srt.speculative.base_spec_worker.BaseSpecWorker._build_hicache_draft_plan",
     "sglang.srt.mem_cache.common._req_radix_key",
     "sglang.srt.mem_cache.common.checkpoint_kv_cache",
     "sglang.srt.mem_cache.common.free_swa_out_of_window_slots",

@@ -213,6 +213,7 @@ class QwenDirectLinkerTests(unittest.TestCase):
             'sglang.srt.mem_cache.storage.mooncake_store.mooncake_store.MooncakeStore._get_hybrid_page_component_keys',
             'sglang.srt.mem_cache.unified_cache.components.mamba.MambaComponent.build_external_linker_transfer',
             'sglang.srt.mem_cache.unified_cache.components.mamba.MambaComponent.update_external_linker_load',
+            'sglang.srt.speculative.base_spec_worker.BaseSpecWorker._build_hicache_draft_plan',
         ]
         contract = json.loads((Path(__file__).parent / 'contracts/hcu_source_alignment_targets.json').read_text())
         self.assertTrue(set(expected).issubset(contract['expected_hook_targets']))

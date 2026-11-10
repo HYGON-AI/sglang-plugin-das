@@ -6980,3 +6980,4 @@ AITER MoE 默认只用于 BF16。
 ## 2026-12-17 DAS packed MTP、Kimi-K3 与 Mooncake 上报
 
 - `7d06c66` 复用插件已有的 unified cache 构造接口，将每个单层 draft 的 K/V 追加到 `layout_hcu` 宿主页，并将恢复的宿主尾层映射到 draft 本地第 0 层。kernel 与 direct 路径共用打包顺序。
+- `38dd738` 为 Kimi-K3 的 MLA 与 Mamba 设备池接入 Mooncake direct linker。支持一个非 packed 的 MHA draft sidecar，分别注册 K/V；Mamba 状态按 TP 分片，复用当前宿主的请求私有恢复语义。
