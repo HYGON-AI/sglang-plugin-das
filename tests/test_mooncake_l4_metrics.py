@@ -6,13 +6,31 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from hcu_sglang.mem_cache import mooncake_client_metrics as client
 from hcu_sglang.mem_cache import mooncake_metrics as routes
 
 
 class TestMooncakeServiceIdentity(unittest.TestCase):
+    def test_snapshot_upload_allows_five_seconds_for_response(self):
+        reporter = object.__new__(client.MooncakeClientMetricsReporter)
+        reporter._store = SimpleNamespace(get_client_metrics=lambda: "mooncake_reads 1")
+        reporter._url = f"http://leader:30000{client.SNAPSHOT_PATH}"
+        reporter._api_key = None
+        reporter._verify = True
+        reporter._labels = {"mooncake_client": "test"}
+        reporter._stopped = Mock()
+        reporter._stopped.is_set.side_effect = (False, True)
+        reporter._wait_for_receiver = Mock(return_value=True)
+        session = MagicMock()
+        session.__enter__.return_value = session
+        session.post.return_value.status_code = 204
+        with patch.dict(sys.modules, {"requests": SimpleNamespace(Session=lambda: session)}):
+            reporter._run()
+        session.post.assert_called_once()
+        self.assertEqual(session.post.call_args.kwargs["timeout"], (2, 5))
+
     def test_native_registration_conflict_keeps_store_ready(self):
         native = SimpleNamespace(set_service_endpoint=Mock(return_value=-1))
         store = SimpleNamespace(store=native, config=SimpleNamespace(standalone_storage=False))
