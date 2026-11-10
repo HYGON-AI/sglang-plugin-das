@@ -6976,3 +6976,7 @@ AITER MoE 默认只用于 BF16。
 - `6a876ca` 与第二父节点 `014af97` 的源码树一致，沿用已移植的内嵌客户端快照与在途加载指标。五条源提交相对第一父节点均无 Router 文件改动。
 
 插件基线为 `51d16a8a36`。91 项 Mooncake、LayerSplit 和缓存源码合同测试中 84 项通过、7 项跳过，L0 和 Git 差异检查通过。原生 Mooncake 多机上报及多 rank DFS 加载仍待实际部署环境验证。
+
+## 2026-12-17 DAS packed MTP、Kimi-K3 与 Mooncake 上报
+
+- `7d06c66` 复用插件已有的 unified cache 构造接口，将每个单层 draft 的 K/V 追加到 `layout_hcu` 宿主页，并将恢复的宿主尾层映射到 draft 本地第 0 层。kernel 与 direct 路径共用打包顺序。
