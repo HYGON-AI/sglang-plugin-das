@@ -6982,3 +6982,4 @@ AITER MoE 默认只用于 BF16。
 - `7d06c66` 复用插件已有的 unified cache 构造接口，将每个单层 draft 的 K/V 追加到 `layout_hcu` 宿主页，并将恢复的宿主尾层映射到 draft 本地第 0 层。kernel 与 direct 路径共用打包顺序。
 - `38dd738` 为 Kimi-K3 的 MLA 与 Mamba 设备池接入 Mooncake direct linker。支持一个非 packed 的 MHA draft sidecar，分别注册 K/V；Mamba 状态按 TP 分片，复用当前宿主的请求私有恢复语义。
 - `32221ea` 的 2 秒连接、5 秒响应读取超时已由现有快照上报器实现。本次补充 POST 调用回归。
+- `af87f1b` 修改 Rust Gateway 的 PD 请求对失败收敛与回归测试。按本轮范围仅保留源提交记录。
