@@ -6983,3 +6983,4 @@ AITER MoE 默认只用于 BF16。
 - `38dd738` 为 Kimi-K3 的 MLA 与 Mamba 设备池接入 Mooncake direct linker。支持一个非 packed 的 MHA draft sidecar，分别注册 K/V；Mamba 状态按 TP 分片，复用当前宿主的请求私有恢复语义。
 - `32221ea` 的 2 秒连接、5 秒响应读取超时已由现有快照上报器实现。本次补充 POST 调用回归。
 - `af87f1b` 修改 Rust Gateway 的 PD 请求对失败收敛与回归测试。按本轮范围仅保留源提交记录。
+- `e9b740b` 将上述 PD Router 改动合入 DAS。相对第一父节点的差异均位于 `sgl-model-gateway/`，本轮仅保留源提交及源父节点记录。
