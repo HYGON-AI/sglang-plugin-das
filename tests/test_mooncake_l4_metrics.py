@@ -13,6 +13,29 @@ from hcu_sglang.mem_cache import mooncake_metrics as routes
 
 
 class TestMooncakeServiceIdentity(unittest.TestCase):
+    def test_successful_report_access_logs_are_silent_without_configuration(self):
+        config = {"handlers": {"access": {}}, "loggers": {"uvicorn.access": {}}}
+        name = "sglang_uvicorn_access_path_filter"
+        routes.after_log_config(None, config)
+        routes.after_log_config(None, config)
+        self.assertEqual(config["handlers"]["access"]["filters"], [name])
+        self.assertEqual(config["loggers"]["uvicorn.access"]["filters"], [name])
+        for path, status, visible in (
+            (client.SNAPSHOT_PATH, 204, False),
+            (client.SNAPSHOT_PATH + "?rank=0", 204, False),
+            (client.SNAPSHOT_PATH + "/other", 204, True),
+            (client.SNAPSHOT_PATH, 401, True),
+            (client.SNAPSHOT_PATH, 500, True),
+            ("/generate", 204, True),
+        ):
+            with self.subTest(path=path, status=status):
+                original = Mock(return_value=True)
+                record = logging.LogRecord("uvicorn.access", 20, __file__, 1, "", (), None)
+                record.request_line = f"POST {path} HTTP/1.1"
+                record.status_code = status
+                self.assertEqual(routes.around_log_filter(original, None, record), visible)
+                self.assertEqual(original.call_count, int(visible))
+
     def test_snapshot_upload_allows_five_seconds_for_response(self):
         reporter = object.__new__(client.MooncakeClientMetricsReporter)
         reporter._store = SimpleNamespace(get_client_metrics=lambda: "mooncake_reads 1")

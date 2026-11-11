@@ -6,6 +6,7 @@ import logging
 import re
 import weakref
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 from hcu_sglang.mem_cache.mooncake_client_metrics import (
     MAX_SNAPSHOT_BYTES,
@@ -170,22 +171,35 @@ def around_http_metrics(original, app):
 
 
 def around_log_filter(original, access_filter, record):
+    path = getattr(record, "path", None)
+    status = getattr(record, "status_code", None)
     if isinstance(record.args, tuple) and len(record.args) == 5:
         _, _, path, _, status = record.args
-        if str(path).split("?", 1)[0] == SNAPSHOT_PATH and str(status) == "204":
+    request_line = getattr(record, "request_line", None)
+    if isinstance(request_line, str):
+        parts = request_line.split()
+        if len(parts) >= 2:
+            path = parts[1]
+    if str(status) == "204" and isinstance(path, str):
+        if path.startswith(("http://", "https://")):
+            try:
+                path = urlsplit(path).path
+            except ValueError:
+                return original(access_filter, record)
+        if path.split("?", 1)[0] == SNAPSHOT_PATH:
             return False
     return original(access_filter, record)
 
 
 def after_log_config(result, uvicorn_logging_config, server_args=None):
-    if getattr(server_args, "enable_metrics", False):
-        name = "sglang_uvicorn_access_path_filter"
-        uvicorn_logging_config.setdefault("filters", {}).setdefault(
-            name, {"()": "sglang.srt.utils.common.UvicornAccessLogFilter"}
-        )
-        handler = uvicorn_logging_config.get("handlers", {}).get("access")
-        if handler is not None and name not in handler.setdefault("filters", []):
-            handler["filters"].append(name)
+    name = "sglang_uvicorn_access_path_filter"
+    uvicorn_logging_config.setdefault("filters", {}).setdefault(
+        name, {"()": "sglang.srt.utils.common.UvicornAccessLogFilter"}
+    )
+    for group, target in (("handlers", "access"), ("loggers", "uvicorn.access")):
+        options = uvicorn_logging_config.get(group, {}).get(target)
+        if options is not None and name not in options.setdefault("filters", []):
+            options["filters"].append(name)
     return result
 
 
