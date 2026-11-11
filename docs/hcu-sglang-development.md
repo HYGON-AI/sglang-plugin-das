@@ -6985,3 +6985,6 @@ AITER MoE 默认只用于 BF16。
 - `af87f1b` 修改 Rust Gateway 的 PD 请求对失败收敛与回归测试。按本轮范围仅保留源提交记录。
 - `e9b740b` 将上述 PD Router 改动合入 DAS。相对第一父节点的差异均位于 `sgl-model-gateway/`，本轮仅保留源提交及源父节点记录。
 - `d3203b9` 默认静默 Mooncake 内嵌客户端快照的 204 访问日志。Uvicorn 自定义路径过滤仍由宿主处理，快照上报失败继续记录。
+- `db17438` 与第二父节点 `d3203b9` 的源码树一致，沿用上述日志过滤实现。
+
+插件基线为 `1781eb6d56`。90 项 Mooncake 和缓存定向测试中 83 项通过、7 项跳过。L0 和 Git 差异检查通过。现有 Qwen direct linker 测试因本机没有 PyTorch，无法导入；packed MTP 的设备拷贝和 Kimi-K3 的真实 Mooncake 多 rank 恢复尚待 HCU 验证。
