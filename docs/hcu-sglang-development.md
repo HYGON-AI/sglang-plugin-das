@@ -6993,3 +6993,4 @@ AITER MoE 默认只用于 BF16。
 
 - `5922343` 修改 PD Gateway 的错误收敛、流式结果指标和有界错误日志。相对第一父节点的差异均位于 `sgl-model-gateway/`，本轮仅保留源提交记录。
 - `2cc50c0` 复用插件已有的 HTTP 与 gRPC sidecar 就绪探测。补充首次采集前等待 HTTP 204、等待中关闭、启动宽限期及认证与 TLS 错误告警的回归。
+- `26a2aac` 修正 PD Decode 错误的收敛及流式结果分类。仅保留 Router 源提交记录。
