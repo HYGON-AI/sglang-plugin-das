@@ -6988,3 +6988,7 @@ AITER MoE 默认只用于 BF16。
 - `db17438` 与第二父节点 `d3203b9` 的源码树一致，沿用上述日志过滤实现。
 
 插件基线为 `1781eb6d56`。90 项 Mooncake 和缓存定向测试中 83 项通过、7 项跳过。L0 和 Git 差异检查通过。现有 Qwen direct linker 测试因本机没有 PyTorch，无法导入；packed MTP 的设备拷贝和 Kimi-K3 的真实 Mooncake 多 rank 恢复尚待 HCU 验证。
+
+## 2026-12-17 DAS Mooncake 接收端就绪与 Router 提交核对
+
+- `5922343` 修改 PD Gateway 的错误收敛、流式结果指标和有界错误日志。相对第一父节点的差异均位于 `sgl-model-gateway/`，本轮仅保留源提交记录。
