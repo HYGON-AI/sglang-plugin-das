@@ -50,6 +50,8 @@
 
 启用 `--enable-metrics` 后，从 SGLang 的 `/metrics` 或 gRPC HTTP sidecar 抓取本机及远端 worker 的内嵌客户端指标。各 worker 通过 Mooncake 原生 `get_client_metrics()` 获取快照并向 SGLang 上报。多机部署使用 `dist_init_addr` 的主节点地址。HTTP 上报沿用服务的认证与 TLS 配置。
 
+首次上报前，worker 会探测快照接收端，收到 HTTP 204 后开始采集和上报。启动阶段的连接错误会继续重试，超过 300 秒开始告警。认证、路由和 TLS 错误在首次出现时告警。
+
 可选的客户端 HTTP 端点由系统分配端口，遗留的 `MOONCAKE_CLIENT_METRICS_PORT_BASE` 环境变量不再参与分配。指标增加 `mooncake_client`、`mooncake_host`、`mooncake_pid`、`mooncake_rank` 标签。`sglang:mooncake_client_up` 与 `sglang:mooncake_client_last_report_timestamp_seconds` 用于监控上报状态。独立 daemon 与 Master 的指标仍由各自入口提供。
 
 ## 等待队列 DFS 预取指标
