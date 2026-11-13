@@ -2588,3 +2588,9 @@ DeepSeek-V4.1 的 channelwise wo_a 对连续的 token-major 输入先按每个 t
 
 
 有界 SWA replay 的 CP 尾段从 CPU 已知的每请求 extend 长度和尾段长度推导轮转归属，并把每个 rank 的起点与本 rank 的每请求有效行数合并为一次异步传输。GPU 用固定输出大小选取行，保留 gather 顺序和每 rank 的独立 padding 行。常规尾段长度可由已有设备端 extend 长度截取得到，完整隐藏状态等要求保留全段时继续使用实际尾长。稀疏索引已知的 host 长度同样异步传输。尾段请求索引的 repeat_interleave 直接传入各请求实际尾长之和，避免 PyTorch 为推导输出尺寸同步读取设备标量。
+## DeepSeek V4.1 多模态 padding（2026-11-13）
+
+插件的 padding 入口改用官方 SGLang 的多模态 token padding 类，避免依赖
+v0.5.22 的多模态数据对象没有提供的 `padding_sequence` 方法。回归用例
+`tests/runtime/test_dsv41_mm_padding.py` 覆盖多图不同填充值、闭区间边界、
+原始 token 不被修改及空输入；此用例不覆盖整模型 warmup。
