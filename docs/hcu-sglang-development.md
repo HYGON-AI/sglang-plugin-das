@@ -2626,3 +2626,22 @@ scale 与 nibble、重新加载，以及 384 专家、hidden=5120、inter=288 �
 eager / Graph 数值对照。已验证小规模 GPU 与注册链；未启动完整模型，
 整模型 warmup、生成精度与八 rank 分布式执行仍需后续验证。
 导览仅重建及快照检查，未进行浏览器视觉验收。
+
+## V4.1 直通 L3 设备池迁移（2026-11-16）
+
+将 DAS 提交 2295a552a478164fe53fbc85f8fd1f3bdca5f22d 与
+180f0f72a4ca43bd30d39e11cabea27888fbe10b 合并后的运行时代码迁入
+hcu_sglang/mem_cache/dsv41_direct_linker.py。保留 C1/C2 KV、Indexer
+payload/scale 的 FULL 页视图、CP 层归属及稀疏 SWA packed draft 映射。
+在 HCU 池注册入口增加 AROUND Hook，仅对 ratio 1/2 分流，其余池调用
+当前有效 original。packed draft 辅助逻辑为 plugin 私有，不改官方 helper。
+
+当前支持范围保持原提交的限制：paged C1/C2 与页寻址 SWA、偶数 C2
+FULL 页、连续 Indexer buffer，以及 SWA-only packed draft；拒绝 unified
+KV 布局及有压缩池的 packed draft。未连接 Mooncake、未验证端到端命中恢复，
+不将设备池组装完成解释为整模型 L3 验证通过。
+
+按本次要求不携带原提交的测试增删，也不修改 tests/ 下的目标合同清单。
+使用仓库外临时 CPU 检查验证映射和 Hook；正式 CI 目标清单及完整服务验证
+另行处理。官方、adapter 和启动脚本均不修改。导览仅重建和快照检查，
+没有进行浏览器视觉验收。
