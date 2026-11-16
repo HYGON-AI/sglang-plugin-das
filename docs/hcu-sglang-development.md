@@ -2594,3 +2594,35 @@ DeepSeek-V4.1 的 channelwise wo_a 对连续的 token-major 输入先按每个 t
 v0.5.22 的多模态数据对象没有提供的 `padding_sequence` 方法。回归用例
 `tests/runtime/test_dsv41_mm_padding.py` 覆盖多图不同填充值、闭区间边界、
 原始 token 不被修改及空输入；此用例不覆盖整模型 warmup。
+
+## Channel INT4 / Token INT8 MoE（2026-11-13）
+
+在官方 SGLang v0.5.22 与 adapter 组合下，为 compressed-tensors
+pack-quantized、对称 channel INT4 权重及动态对称 token INT8 激活新增窄
+get_moe_scheme Hook。其余方案保持原有 Hook/adapter 调用链，不改变模型的
+dense W8A8、KV 或视觉配置。当前仅接入标准 dispatch、EP=1、Triton runner，
+目标是 TP8 加 DSPARK 的现有启动配方；不宣称支持 DeepEP、CP 或 SBO。
+
+实现对照 DAS 的 HCUCompressedTensorsW4A8Int8DynamicMoE：
+DAS 基线 15192377411bf584501b85cb803d39b2b4ca8e69，源文件
+python/sglang/srt/layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a8_int8_moe.py，
+文件 Git blob 779e16dc8bd6787ef78e65a154f3e6378e7afa47。
+复用官方 packed 参数分配和 TP loader，通过参数回调补齐原实现依赖类名的
+转置入口；不修改官方源码。INT32 offset-binary、低 nibble 优先的 checkpoint
+在加载后转换为 LightOp 所需的有符号、高 nibble 优先字节格式，保留 packed
+参数名与 loader 属性。LightOp 将 INT4 扩至 INT8 高四位，因此 scale 补偿除
+以 16；重新加载前执行逆变换，不常驻展开 BF16 权重。
+
+前向复用 plugin 的 fused_experts_impl_w4a8_triton，以及 K/N 整块约束，
+GEMM1 和 GEMM2 均执行动态 INT8 激活量化。补充模型 swiglu_limit 的 clamp
+语义，保留已有未设置 limit 的行为。HCU_W4A8_MOE=heal 仍须在 adapter
+启动前设置，避免激活配置被默认 W4A16 兼容模式删除；当前脚本继续使用
+--moe-runner-backend triton，无须为此增加 EP8 或更改官方仓库。
+
+回归入口为 tests/runtime/compressed_w4a8_int8.py，在原组合环境执行，
+GPU 用例需 HCU_TEST_W4A8_GPU=1 和空闲 HCU。覆盖真实 checkpoint 的
+target/draft 配置、非目标格式回退、官方 loader 的 TP8 rank 0/7、
+scale 与 nibble、重新加载，以及 384 专家、hidden=5120、inter=288 的
+eager / Graph 数值对照。已验证小规模 GPU 与注册链；未启动完整模型，
+整模型 warmup、生成精度与八 rank 分布式执行仍需后续验证。
+导览仅重建及快照检查，未进行浏览器视觉验收。
