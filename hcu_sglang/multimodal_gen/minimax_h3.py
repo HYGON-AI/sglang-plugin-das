@@ -8,6 +8,7 @@ from typing import Any, Callable
 from hcu_sglang.utils.detection import is_hcu
 
 logger = logging.getLogger(__name__)
+_ROTARY_UNSET = object()
 
 
 def after_adjust_attention_backend(result: Any, server_args: Any) -> Any:
@@ -70,7 +71,11 @@ def after_post_load_weights(result: Any, model: Any) -> Any:
     return result
 
 
-def around_apply_rope_qk(original, q, k, cos_sin_cache, positions):
+def around_apply_rope_qk(
+    original, q, k, cos_sin_cache, positions, *, rotary_emb=_ROTARY_UNSET
+):
+    if rotary_emb is not _ROTARY_UNSET:
+        return original(q, k, cos_sin_cache, positions, rotary_emb=rotary_emb)
     if not is_hcu() or not q.is_cuda:
         return original(q, k, cos_sin_cache, positions)
     import torch
