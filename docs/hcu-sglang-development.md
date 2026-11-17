@@ -2645,3 +2645,31 @@ KV 布局及有压缩池的 packed draft。未连接 Mooncake、未验证端到�
 使用仓库外临时 CPU 检查验证映射和 Hook；正式 CI 目标清单及完整服务验证
 另行处理。官方、adapter 和启动脚本均不修改。导览仅重建和快照检查，
 没有进行浏览器视觉验收。
+
+## External linker radix-cache validation (2026-11-17)
+
+The plugin wraps the named `handle_hicache_ratio_default` and
+`handle_cache_compatibility` resolution steps in
+`hcu_sglang/server_args_hooks.py`. It rejects an effective configuration with
+both `enable_unified_cache_external_linker` and `disable_radix_cache` enabled,
+with an error asking the user to remove `--disable-radix-cache`. The first
+step runs before model path resolution and the dummy-model early return;
+the later step also checks cache-related declarations. Checks run before and
+after the current effective previous handler, without rewriting either flag
+or replacing valid baseline behavior. Official SGLang and adapter sources
+are unchanged.
+
+The initial implementation only registered a post-process pass. In this
+official version the registry is not an automatically executed pipeline, so
+the check was not reached at startup. The original 23 passing unit cases did
+not establish startup reachability. Real-pipeline and launcher regressions
+reproduced that omission before the named-step fix.
+
+Regression coverage is in `tests/runtime/external_linker_cache_validation.py`:
+the four flag combinations, conflicts introduced by resolved overrides,
+one-time named-hook registration, real CLI parsing and `resolve_once()`, the
+launcher boundary before model/service access, and previous-handler behavior.
+In the official 0.5.22 plus adapter/plugin container, these fifteen tests and
+the sixteen existing `qwen4_fa3_resolution.py` cases passed (31 total). No
+model was loaded or restarted by these tests. The guide snapshot is rebuilt
+and checked without browser visual QA.
