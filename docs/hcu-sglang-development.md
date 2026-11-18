@@ -2673,3 +2673,92 @@ In the official 0.5.22 plus adapter/plugin container, these fifteen tests and
 the sixteen existing `qwen4_fa3_resolution.py` cases passed (31 total). No
 model was loaded or restarted by these tests. The guide snapshot is rebuilt
 and checked without browser visual QA.
+
+## V4.1 HiSparse and DSPARK migration (2026-11-17)
+
+Source: DAS commits `7ead84f7f6`, `bc2b06fafa`, and `bda41d6895` on
+`feat/dpskv41-hisparse`. Target baseline: official `baa9befa38`, adapter
+`e063ac0`, and plugin `17dcb4a`. The runtime extension belongs to plugin;
+the existing adapter provides the HCU operator and platform compatibility.
+The adapter also isolates the official JIT builder's Ninja child from host
+bootstrap, after cold builds reproduced a native-library shutdown failure
+in the Python Ninja launcher. No official source changes are required, and
+deployment does not import the DAS checkout.
+
+Implementation is under `hcu_sglang/hisparse/`, with existing HCU pool,
+attention, PD decode, and DSPARK owners extended in place. C1/C2 main KV use
+smaller GPU pools and host mirrors indexed by logical FULL pages. Indexer
+payload/scales retain their full logical GPU capacity. Pool sizing prices
+only main KV by `host_to_device_ratio`. PD preserves region order, replaces
+only main-KV pointers with host addresses, and admits requests against the
+minimum C1/C2 hot-buffer plus reserved-page/scratch capacity.
+
+Single-token decode and fixed-width DSPARK share the same logical ownership.
+DSPARK prepares the verify write page, swaps the logical Top-K union per
+source pool, and backs up only accepted records before publishing the step.
+Top-K reuse is scoped to a forward, physical KV source, ratio, and indexer
+group. The LightOp candidate path publishes logical block IDs so sparse-row
+offsets never become KV indices. CUDA Graph capture masks unadmitted rows;
+replay supplies the real per-rank request count, including idle ranks.
+
+The current official coordinator frees the rotated hot/scratch union, whereas
+the migrated V4.1 transactions retain original allocation ownership. The
+V4.1 child coordinator restores its original hot locations before inherited
+cleanup; its speculative owner separately frees original scratch. This is
+covered by GPU reclamation checks over consecutive verify rounds.
+
+Supported scope remains PD decode on HCU, Mooncake, PP=1, CP=1 and DCP=1,
+with separate packed C1/C2 pools. The decode server requires radix caching,
+HiCache, and external linker to be disabled; prefill CUDA Graphs are disabled,
+while full decode Graphs or eager execution are accepted. DSPARK requires
+static, non-adaptive verify, width 2-16, `index_topk` a multiple of 64, and
+`width * index_topk <= 8192`. In this official baseline, DSPARK block size 5
+resolves to verify width 6. These are decode-side restrictions; the prefill
+server need not enable HiSparse and may independently use its supported L3
+configuration with a compatible PD layout.
+
+Activation on an otherwise compatible decode recipe:
+
+```bash
+export SGLANG_RAGGED_VERIFY_MODE=static
+# Append these arguments to the existing PD decode command:
+--enable-hisparse \
+--disable-radix-cache \
+--hisparse-config '{"host_to_device_ratio":2,"device_buffer_size":4096}' \
+--speculative-algorithm DSPARK \
+--speculative-dspark-block-size 5 \
+--cuda-graph-backend-prefill disabled \
+--cuda-graph-backend-decode full
+```
+
+Validation uses `tests/runtime/dsv41_hisparse_cpu.py`,
+`dsv41_hisparse_integration.py`, `dsv41_hisparse_gpu.py`, and
+`dsv41_hisparse_dspark_gpu.py`, with GPU tests opted in via
+`SGLANG_TEST_V41_HISPARSE_GPU=1`. Small HCU tests check byte-identical paged
+transfers, admission and release, source sharing, Graph padding/idle rows,
+and two speculative rounds with accepted/rejected records. Full-model PD
+startup, RDMA transfer between two model servers, generation accuracy, and
+throughput are not established by these tests and remain unverified. No
+production server or launch script is restarted or changed by validation.
+
+The applied online tree passed 113 focused tests (95 CPU and 18 small-GPU
+cases, plus 12 subtests), with a clean process exit. Adapter Ninja/TVM-FFI
+regressions passed 15 cases. The complete adapter bootstrap plus plugin
+also reported 8 DSPARK GPU cases passed, but its main interpreter crashed
+at shutdown in `rtnl_tc_unregister`; an import-only adapter process without
+executing HiSparse also reproduced that shutdown failure. This unresolved
+native cleanup issue is not counted as a clean combined-process pass.
+Both repositories passed their L0 structural gates (adapter retains 31
+pre-existing environment-access warnings). The generated guide passed its
+snapshot check; browser layout inspection was not performed for this
+runtime-only change.
+
+Deployment must retain the existing plugin entry-point metadata on
+`PYTHONPATH` (or an installed editable plugin). A source path alone does
+not register `hcu` with SGLang's entry-point discovery. Parameter-resolution
+probes must use the same complete bootstrap paths as the launch recipe.
+
+The V4.1 target coordinator obtains its CPU group from
+`sglang.srt.layers.dp_attention.get_dp_tp_group`, matching the official
+0.5.22 ModelRunner. The integration regression exercises the target hook
+without allocating model weights or starting a distributed job.
