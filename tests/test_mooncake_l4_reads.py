@@ -66,7 +66,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.transfers = [[SimpleNamespace(name="kv", keys=["p"], host_indices=[0])]]
 
     def test_aggregate_reads_both_layers_then_ends_session_before_ready(self):
-        self.linker._hcu_mooncake_read_options = (True, 1, False, False, True)
+        self.linker._hcu_mooncake_read_options = (True, True)
         self.store.batch_get_into_layouts = Mock()
         around_load_layer_wise(None, self.linker, 8, self.transfers)
         self.store.batch_get_into_layouts.assert_not_called()
@@ -76,7 +76,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         ])
 
     def test_partial_start_is_ended_and_publishes_no_layer(self):
-        self.linker._hcu_mooncake_read_options = (False, 10, False, False, False)
+        self.linker._hcu_mooncake_read_options = (False, False)
         self.transfers[0][0].keys.append("missing")
         self.transfers[0][0].host_indices.append(1)
         self.store.batch_get_session_start = lambda keys: self.store.events.append(
@@ -85,13 +85,12 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "session start failed"):
             around_load_layer_wise(None, self.linker, 0, self.transfers)
         self.assertEqual(self.store.events, [
-            ("start", ("p", "missing")), ("start", ("p", "missing")),
-            ("end", ("p", "missing")),
+            ("start", ("p", "missing")), ("end", ("p",)),
         ])
 
     def test_load_metrics_use_admission_time_and_logical_pages_per_request(self):
         linker = self.linker
-        linker._hcu_mooncake_read_options = (False, 10, False, False, False)
+        linker._hcu_mooncake_read_options = (False, False)
         linker._hcu_load_started = {}
         linker.pending_loads = {}
         linker.page_size = 16
@@ -120,7 +119,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         for success in (True, False):
             with self.subTest(success=success):
                 linker = self.linker
-                linker._hcu_mooncake_read_options = (False, 10, False, False, False)
+                linker._hcu_mooncake_read_options = (False, False)
                 linker._hcu_load_started = {}
                 linker.pending_loads = {}
                 linker.page_size = 16
@@ -158,36 +157,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
                 )
                 self.assertEqual(linker._hcu_load_started, {})
 
-    def test_read_plan_publishes_first_layer_before_run_returns(self):
-        self.linker._hcu_mooncake_read_options = (False, 10, True, False, False)
-        pool = self.linker.pools["kv"]
-        pool.packed = True
-        pool.layer_mapping = {0: 0, 1: 1}
-        pool.buffer_meta = [[(100, 8, 4), (104, 8, 4)]]
-        pool._component_offsets = [[0, 4]]
-        first_ready = threading.Event()
-        started = threading.Event()
-
-        def complete(batch, layer):
-            self.store.events.append(("ready", batch, layer))
-            if layer == 0:
-                first_ready.set()
-
-        def run():
-            started.set()
-            self.assertTrue(first_ready.wait(2))
-            self.store.events.append(("run_done",))
-
-        def wait(layer):
-            self.assertEqual(layer, 0)
-            self.assertTrue(started.wait(2))
-
-        self.linker.layer_done_counter.complete = complete
-        self.store.create_read_plan = lambda *args, **kwargs: SimpleNamespace(run=run, wait=wait)
-        around_load_layer_wise(None, self.linker, 8, self.transfers)
-        self.assertEqual(self.store.events, [("ready", 8, 0), ("run_done",), ("ready", 8, 1)])
-
-    def test_unavailable_read_plan_selects_native_layout_during_package_swap(self):
+    def test_session_reads_select_native_layout_when_available(self):
         pool = self.linker.pools["kv"]
         pool.packed = True
         pool.get_layer_range_components = lambda layer: [(100 + layer * 4, 8, 4, layer * 4)]
@@ -217,7 +187,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
             around_init(Mock(), self.linker, SimpleNamespace(), SimpleNamespace())
             around_load_layer_wise(None, self.linker, 8, self.transfers)
 
-        self.assertEqual(self.linker._hcu_mooncake_read_options[2:], (False, False, True))
+        self.assertEqual(self.linker._hcu_mooncake_read_options, (False, True))
         self.assertEqual(self.store.events, [
             ("start", ("p",)), ("layout", ["p"], [0], "packed", 0), ("ready", 8, 0),
             ("layout", ["p"], [0], "packed", 4), ("end", ("p",)), ("ready", 8, 1),
@@ -235,7 +205,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         ):
             around_init(Mock(), self.linker, SimpleNamespace(), SimpleNamespace())
             around_load_layer_wise(None, self.linker, 8, self.transfers)
-        self.assertEqual(self.linker._hcu_mooncake_read_options[2:], (False, False, False))
+        self.assertEqual(self.linker._hcu_mooncake_read_options, (False, False))
         self.store.batch_get_into_layouts.assert_not_called()
         self.assertEqual(self.store.events, [
             ("start", ("p",)), ("read", ("p",), [[100]], [[0]]), ("ready", 8, 0),
@@ -247,7 +217,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.addCleanup(queue.close)
         self.assertTrue(queue.submit("r", ["p"]))
         self.assertEqual(queue.jobs["r"].future.result(timeout=2).keys, ("p",))
-        self.linker._hcu_mooncake_read_options = (False, 10, False, False, False)
+        self.linker._hcu_mooncake_read_options = (False, False)
         self.linker._hcu_waiting_queue = queue
         self.assertTrue(queue.prepare_load("r", ["p"]))
         around_load_layer_wise(None, self.linker, 0, self.transfers)
@@ -260,7 +230,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
     def test_read_worker_requires_admission_session(self):
         queue = WaitingQueuePrefetch(self.storage, 8, 2)
         self.addCleanup(queue.close)
-        self.linker._hcu_mooncake_read_options = (False, 10, False, False, False)
+        self.linker._hcu_mooncake_read_options = (False, False)
         self.linker._hcu_waiting_queue = queue
         with self.assertRaisesRegex(RuntimeError, "without prepared sessions"):
             around_load_layer_wise(None, self.linker, 0, self.transfers)

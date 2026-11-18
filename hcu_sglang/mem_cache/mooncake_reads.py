@@ -1,35 +1,36 @@
 import logging
 import os
-import re
-import threading
 import time
+from collections import ChainMap
+from copy import copy
 
-from hcu_sglang.mem_cache.mooncake_compat import (
-    resolve_read_plan_options,
-    supports_feature,
-)
+from hcu_sglang.mem_cache.mooncake_compat import supports_feature
 from hcu_sglang.mem_cache.mooncake_dfs_integration import observe_timeout
 from hcu_sglang.mem_cache.dsa_layer_split_linker import apply_storage_layout
 
 logger = logging.getLogger(__name__)
 
 
+class _SessionReadOS:
+    environ = ChainMap(
+        {"SGLANG_MOONCAKE_READ_PLAN": "0", "SGLANG_MOONCAKE_READ_PLAN_REUSE_RANGES": "0"},
+        os.environ,
+    )
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+
 def around_init(original, linker, server_args, params, **kwargs):
-    page_wise = getattr(server_args, "_hcu_mooncake_enable_page_wise_load", False)
-    threshold = getattr(server_args, "_hcu_mooncake_page_wise_load_threshold", 10)
-    if threshold <= 0:
-        raise ValueError("--mooncake-page-wise-load-threshold must be positive")
-    read_plan = os.environ.get("SGLANG_MOONCAKE_READ_PLAN", "0") == "1"
-    reuse = os.environ.get("SGLANG_MOONCAKE_READ_PLAN_REUSE_RANGES", "0") == "1"
+    page_wise = getattr(server_args, "_hcu_mooncake_enable_page_wise_load",
+                        getattr(server_args, "mooncake_enable_page_wise_load", False))
+    if getattr(server_args, "mooncake_page_wise_load_threshold", 1) <= 0:
+        server_args = copy(server_args)
+        server_args.mooncake_page_wise_load_threshold = 1
     result = original(linker, server_args, params, **kwargs)
     apply_storage_layout(linker)
-    store = linker.storage.store
-    read_plan, reuse = resolve_read_plan_options(store, read_plan, reuse)
-    if reuse and (not read_plan or page_wise):
-        linker.close()
-        raise ValueError("ReadPlan address reuse requires ReadPlan and layer-wise loading")
     linker._hcu_mooncake_read_options = (
-        page_wise, threshold, read_plan, reuse, supports_feature(store, "read_layout")
+        page_wise, supports_feature(linker.storage.store, "read_layout")
     )
     from hcu_sglang.mem_cache.mooncake_prefetch import initialize
     from hcu_sglang.mem_cache.mooncake_metrics import MooncakeLoadMetrics
@@ -141,51 +142,11 @@ def _read_layouts(linker, batches, layer):
             raise RuntimeError(f"Mooncake layout get returned {transferred!r}, expected {expected!r}")
 
 
-def _read_plan(linker, batches, batch_id, page_wise, reuse, borrowed=False):
-    layouts = [
-        (
-            keys, locations, linker.pools[name].packed,
-            [_layer_components(linker.pools[name], layer)
-             for layer in range(linker.num_layers)],
-        )
-        for name, (keys, locations) in batches.items()
-    ]
-    plan = linker.storage.store.create_read_plan(
-        layouts, linker.num_layers, reuse_ranges=reuse, page_wise=page_wise,
-        borrowed_sessions=borrowed, buffer_owners=linker.pools,
-    )
-    counter = linker.layer_done_counter
-    if page_wise or linker.num_layers <= 1:
-        plan.run()
-        for layer in range(linker.num_layers - 1):
-            counter.complete(batch_id, layer)
-        return
-
-    errors = []
-
-    def publish_layers():
-        try:
-            for layer in range(linker.num_layers - 1):
-                plan.wait(layer)
-                counter.complete(batch_id, layer)
-        except BaseException as error:
-            errors.append(error)
-
-    publisher = threading.Thread(target=publish_layers, name="hcu-mooncake-read-plan")
-    publisher.start()
-    try:
-        plan.run()
-    finally:
-        publisher.join()
-    if errors:
-        raise errors[0]
-
-
 def _load_layer_wise(original, linker, counter_index, request_transfers):
     options = getattr(linker, "_hcu_mooncake_read_options", None)
     if options is None:
         return original(linker, counter_index, request_transfers)
-    page_wise, threshold, read_plan, reuse, read_layout = options
+    page_wise, read_layout = options
     counter = linker.layer_done_counter
     store = linker.storage.store
     batches = _batches(linker, request_transfers)
@@ -193,44 +154,26 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
     prefetch_enabled = getattr(
         linker, "_hcu_waiting_queue_prefetch_enabled", prefetch is not None
     )
-    if read_plan:
-        acquired = ()
-        try:
-            if prefetch_enabled and prefetch is not None:
-                acquired = prefetch.retain_prepared(
-                    key for keys, _ in batches.values() for key in keys
-                )
-                if acquired:
-                    prefetch.reselect_for_read_plan(acquired)
-            _read_plan(linker, batches, counter_index, page_wise, reuse, bool(acquired))
-        except RuntimeError as error:
-            if re.search(r"(?<!\w)rc=-1607(?!\d)", str(error)):
-                observe_timeout(linker.storage, -1607, "read")
-            raise
-        finally:
-            if acquired:
-                prefetch.release(acquired)
-        if linker.num_layers:
-            counter.complete(counter_index, linker.num_layers - 1)
-        return
-
+    session_keys = list(dict.fromkeys(key for keys, _ in batches.values() for key in keys))
+    borrowed = prefetch_enabled and prefetch is not None
     started = []
     error = None
     last = linker.num_layers - 1
     try:
-        for keys, _ in batches.values():
-            if prefetch_enabled and prefetch is not None:
-                acquired = prefetch.retain_prepared(keys)
-                started.append(acquired)
-                continue
-            started.append(keys)
-            result = list(store.batch_get_session_start(keys))
-            if result != [0] * len(keys):
-                result = list(store.batch_get_session_start(keys))
-                if result != [0] * len(keys):
-                    raise RuntimeError(f"Mooncake session start failed with {result!r}")
+        if session_keys and borrowed:
+            started = prefetch.retain_prepared(session_keys)
+        elif session_keys:
+            try:
+                result = list(store.batch_get_session_start(session_keys))
+            except BaseException:
+                started = session_keys
+                raise
+            started = [key for key, code in zip(session_keys, result) if code == 0]
+            if result != [0] * len(session_keys):
+                raise RuntimeError(f"Mooncake session start failed with {result!r}")
 
-        complete_page = page_wise and any(len(keys) >= threshold for keys, _ in batches.values())
+        all_memory = getattr(store, "all_get_sessions_memory", None)
+        complete_page = page_wise and not (callable(all_memory) and all_memory(session_keys))
         if complete_page:
             _read_pages(linker, batches)
         else:
@@ -247,12 +190,12 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
     except BaseException as caught:
         error = caught
     finally:
-        for keys in started:
+        if started:
             try:
-                if not prefetch_enabled or prefetch is None:
-                    store.batch_get_session_end(keys)
+                if borrowed:
+                    prefetch.release(started)
                 else:
-                    prefetch.release(keys)
+                    store.batch_get_session_end(started)
             except BaseException as caught:
                 error = error or caught
                 logger.exception("Mooncake read session cleanup failed")
@@ -336,6 +279,10 @@ def register_hooks():
     if not is_hcu():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.mem_cache.storage.mooncake_store import mooncake_direct_linker as native
+
+    if getattr(native, "os", None) is os:
+        native.os = _SessionReadOS()
 
     direct = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.MooncakeDirectLinker"
     HookRegistry.register(direct + ".__init__", around_init, HookType.AROUND)

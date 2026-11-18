@@ -235,7 +235,8 @@ def after_add_cli_args(result: Any, parser: Any) -> Any:
     if "--mooncake-enable-page-wise-load" not in existing:
         parser.add_argument("--mooncake-enable-page-wise-load", action="store_true")
     if "--mooncake-page-wise-load-threshold" not in existing:
-        parser.add_argument("--mooncake-page-wise-load-threshold", type=int, default=10)
+        parser.add_argument("--mooncake-page-wise-load-threshold", type=int, default=10,
+                            help="Deprecated compatibility option. Reads are selected by session source.")
     for flag, options in (
         ("--mooncake-enable-waiting-queue-dfs-prefetch", {"action": "store_true"}),
         ("--mooncake-waiting-queue-dfs-prefetch-max-requests", {"type": int, "default": 8}),

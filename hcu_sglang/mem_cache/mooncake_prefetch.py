@@ -253,19 +253,6 @@ class WaitingQueuePrefetch:
             self.refs.update(keys)
         return keys
 
-    def reselect_for_read_plan(self, keys):
-        if dfs_read_allowed(self.storage):
-            return
-        with self.lock:
-            results, sources = self.store.batch_get_session_start_with_sources(keys)
-            results, sources = list(results), list(sources)
-            observe_timeout(self.storage, results, "read")
-            if results != [0] * len(keys) or [str(s).lower() for s in sources] != ["memory"] * len(keys):
-                raise RuntimeError("Mooncake ReadPlan has no usable memory replica while DFS reads are disabled")
-            self.lease_bases.update(dict.fromkeys(keys, time.monotonic()))
-            if self.batch_read is not None:
-                self.lease_sources.update(dict.fromkeys(keys, "memory"))
-
     def claim(self, rid, keys=()):
         with self.lock, self.jobs_lock:
             ready_keys = self._ready_keys(rid)

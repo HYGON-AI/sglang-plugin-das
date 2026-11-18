@@ -7011,3 +7011,7 @@ AITER MoE 默认只用于 BF16。
 - `78e5d08` 接入 Flash-Next 的 QSA 索引页和 PLE checkpoint，在读取 QSA/DSA 索引或 n-gram 状态前等待恢复完成。Flash-Next 使用独立的存储命名空间。
 
 插件基线为 `b85fae272f`。本批七条源提交均无 Router 代码改动。101 项定向测试中 94 项通过、7 项跳过，L0 和 Git 差异检查通过。现有 Qwen direct linker 字节回环测试因缺少 PyTorch 无法导入。真实 Mooncake 原生批 I/O、多 rank DFS 策略协商和 Flash-Next 缓存恢复仍待部署环境验证。
+
+## 2026-12-17 DAS Mooncake 会话读取与 DFS-only 写入
+
+- `1acf765` 移除插件 ReadPlan 读取和地址复用，恢复会话 ReadLayout/range 读取。以会话来源选择整页读取。对旧宿主仅在 Mooncake direct linker 模块内屏蔽已移除的 ReadPlan 环境变量。

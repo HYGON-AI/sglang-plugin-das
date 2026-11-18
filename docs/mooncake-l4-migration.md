@@ -21,8 +21,8 @@
 
 沿用原 adapter + plugin 启动参数和普通 Mooncake 配置。确认 SGLang wheel、Mooncake wheel、Master 及 standalone daemon 的构建版本与哈希。旧包具备 range session 时可以保留 L3 路径。L4 健康、预取、ReadPlan、ReadLayout 和 client 指标各自依赖原生能力。
 
-- 设备整页读由 `--mooncake-enable-page-wise-load` 开启。Python range 路径使用 `--mooncake-page-wise-load-threshold`，默认为 10 个 key。
-- `SGLANG_MOONCAKE_READ_PLAN=1` 请求原生计划。地址复用需逐层 ReadPlan。包不支持 ReadPlan 时，逐层加载优先用原生 ReadLayout，缺少 ReadLayout 接口或公开描述符时使用会话 range 读。
+- 整页读由 `--mooncake-enable-page-wise-load` 开启。会话全部命中内存时仍逐层加载。旧的 `--mooncake-page-wise-load-threshold` 参数仅用于配置兼容。
+- 直连加载使用 Mooncake 会话。逐层加载优先用原生 ReadLayout，缺少相应接口或公开描述符时使用会话 range 读。原 ReadPlan 环境变量不再参与直连读取。
 - `--mooncake-enable-waiting-queue-dfs-prefetch` 默认关闭。适用 FCFS、PP=1、普通服务或 PD Prefill，并需支持原生会话预取和 arena。默认每 rank 8 个任务、2 个 worker，分别由 `--mooncake-waiting-queue-dfs-prefetch-max-requests` 和 `--mooncake-waiting-queue-dfs-prefetch-workers` 控制。先接受原生 on-demand L4，再打开预取。
 - 已启用等待队列预取时，可设置 `SGLANG_MOONCAKE_ENABLE_PREFETCH_BATCHING=1`，让支持批接口的 Store 合并已排队的请求。默认以及旧包缺少批接口时继续逐请求预取。
 - 使用分布式 DFS 后端描述符 `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend` 时接入健康探测。可用 `--mooncake-dfs-health-probe-timeout-s` 设置探测预算。嵌套显式配置优先，其次 CLI、环境变量和默认值。在生产回退探测预算时可显式使用 5 秒。
@@ -38,8 +38,7 @@
 | --- | --- | --- |
 | Store 与会话 range 读取 | 沿用原生包路径 | 沿用原生包路径 |
 | 等待队列 DFS 预取 | 启动告警并关闭 | 各 rank 协商，要求 arena 可用 |
-| ReadPlan | 关闭地址复用并回退到原生 ReadLayout 或会话 range 读 | 可启用原生 ReadPlan |
-| 原生 ReadLayout | 逐层加载发现完整接口时自动使用 | 逐层加载未选择 ReadPlan 时自动使用 |
+| 原生 ReadLayout | 逐层加载发现完整接口时自动使用 | 逐层加载发现完整接口时自动使用 |
 | DFS 健康与访问策略 | 沿用原生包行为 | 启用原生探测与策略同步 |
 | Client HTTP 指标 | 包未声明支持自动端口时关闭可选 HTTP 端点并告警 | 包声明支持时通过端口 0 自动分配 |
 
