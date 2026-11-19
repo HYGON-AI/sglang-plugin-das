@@ -2762,3 +2762,57 @@ The V4.1 target coordinator obtains its CPU group from
 `sglang.srt.layers.dp_attention.get_dp_tp_group`, matching the official
 0.5.22 ModelRunner. The integration regression exercises the target hook
 without allocating model weights or starting a distributed job.
+
+## 2026-11-19 HCU V4 HiCache Bidirectional AOT Transfers
+
+The adapter MLA transfer wrappers now delegate to the installed native AOT
+operators, matching the DAS GPU-index, pointer-table and byte-stride contract.
+Empty transfers return before launching the native kernel. The plugin hooks
+both V4 paged and state host pools on HCU with page-first layout, disables
+staged-JIT write-back and avoids allocating its staging buffer. Other layouts
+and platforms call the original initializer. Missing native schemas fail
+explicitly; there is no silent fallback to cross-device torch indexing.
+
+Validation: two adapter bridge tests and 20 GPU roundtrip combinations passed
+(page-first/layer-first, 1/3 layers, 32/40/656/17408/149760 bytes per row).
+Tests use shuffled page mappings, check untouched rows, and execute on a
+non-default stream with an event completion fence. Three plugin tests passed
+against the registered official methods and unrelated-platform/layout fallback.
+The installed binary emitted a launch-bounds warning (1024 threads versus 256)
+but all byte comparisons passed and both test processes exited successfully.
+Full-model restart, multi-round recovery, multi-GPU transfer and performance
+validation remain pending. No official source or launch script was changed.
+
+### Follow-up: Restore Official Automatic Write-back Selection
+
+The bidirectional-AOT override described above has been removed at the user's
+request. V4 paged and state host pools now use the unmodified official staging
+initializer: eligible pools select staged JIT when its module loads, and AOT
+when the eligibility/load probe returns false. The repaired adapter AOT
+wrappers remain in place, including the page-first host-to-device load path.
+This is not a fallback for errors during staging allocation or kernel execution.
+The selection regression covers successful/failed module loading and both
+official pool dispatch branches with mocks; it does not validate JIT GPU data
+movement or full-model behavior. Existing services require a restart to pick
+up this change. No official source or launch script is modified.
+
+## 2026-11-30 Upstream Rebase Verification
+
+The local plugin changes were rebased onto `ebe2977` from
+`HYGON-AI/sglang-plugin-das:proj/deepseek4.1`, alongside the adapter changes
+rebased onto `0c55b81` from `HYGON-AI/adapter-das:release/sglang_v0.5.22`.
+Graph initialization retains both the local V4.1 HiSparse coordinator setup
+and the upstream FP8 decode-gather guard on BF16 FlashMLA workspaces. The
+adapter retains native MLA AOT wrappers and their pointer/stride contract;
+official automatic staged-JIT eligibility remains unchanged in the plugin.
+Both upstream and local development notes are retained in the generated guide.
+
+CPU verification passed four extracted-wrapper argument/dispatch tests and
+the graph-initialization regression in
+`tests/runtime/test_dsv41_hisparse_graph_init.py` (12 flag combinations).
+These tests use mocks and do not execute native kernels. Changed Python
+files passed syntax parsing, and the generated guide passed its snapshot
+check. Container-based validation did not complete and was stopped. GPU
+transfers, CUDA Graph replay, full-model inference and browser rendering were
+not tested for this rebase. No running service or official SGLang source was
+modified.
