@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from hcu_sglang.mem_cache.mooncake_prefetch import WaitingQueuePrefetch
 from hcu_sglang.mem_cache.mooncake_reads import (
+    _execute_layouts,
     around_cancel_queued_load,
     around_init,
     around_load,
@@ -98,6 +99,23 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.assertEqual([layout.keys for layout in layouts], [["p-k"], ["p-v"]])
         self.assertEqual([[c.source_offset for c in layout.components] for layout in layouts],
                          [[0, 4], [0, 8]])
+
+    def test_layout_timeout_is_reported_once_per_native_batch(self):
+        linker = SimpleNamespace(storage=SimpleNamespace(
+            store=Mock(), _hcu_dfs_health=Mock()
+        ))
+        backend = linker.storage.store
+        health = linker.storage._hcu_dfs_health
+        for status, observed in (([[-1607], [-1607]], True), ([[-1608], [-1608]], False)):
+            with self.subTest(status=status):
+                health.reset_mock()
+                backend.batch_get_into_layouts.return_value = status
+                with self.assertRaises(RuntimeError):
+                    _execute_layouts(linker, [object(), object()], [[4], [4]])
+                if observed:
+                    health.report_operation_timeout.assert_called_once_with("read", -1607)
+                else:
+                    health.report_operation_timeout.assert_not_called()
 
     def test_partial_start_is_ended_and_publishes_no_layer(self):
         self.linker._hcu_mooncake_read_options = (False, False)

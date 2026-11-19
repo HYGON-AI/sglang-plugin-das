@@ -156,16 +156,19 @@ def _read_pages_with_layout(linker, batches):
 
 
 def _execute_layouts(linker, layouts, expected):
-    if layouts:
-        result = linker.storage.store.batch_get_into_layouts(layouts)
-        if result is None or isinstance(result, int):
-            observe_timeout(linker.storage, result, "read")
-            raise RuntimeError(f"Mooncake layout get returned {result!r}, expected {expected!r}")
-        transferred = [list(status) for status in result]
-        for status in transferred:
-            observe_timeout(linker.storage, status, "read")
-        if transferred != expected:
-            raise RuntimeError(f"Mooncake layout get returned {transferred!r}, expected {expected!r}")
+    if not layouts:
+        return
+    result = linker.storage.store.batch_get_into_layouts(layouts)
+    groups = result if isinstance(result, (list, tuple)) else ()
+    statuses = [
+        code for group in groups if isinstance(group, (list, tuple)) for code in group
+    ]
+    observe_timeout(linker.storage, result if isinstance(result, int) else statuses, "read")
+    if len(groups) != len(expected) or any(
+        not isinstance(group, (list, tuple)) or list(group) != sizes
+        for group, sizes in zip(groups, expected)
+    ):
+        raise RuntimeError(f"Mooncake layout get returned {result!r}, expected {expected!r}")
 
 
 def _start_sessions(storage, pending, started):

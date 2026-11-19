@@ -7019,3 +7019,4 @@ AITER MoE 默认只用于 BF16。
 - `3607735` 对启动失败的会话 key 重试一次，清理已取得的会话，并在最终失败时更新宿主失败缓存。
 - `a8188fb` 在成功读取后立即发布层就绪，再清理会话。读取失败的层不会提前发布。
 - `50d57be` 会话来源检查异常按未知来源继续读取，已确认全部内存命中时保持逐层读取。
+- `47de845` Report native Mooncake layout read timeouts once per batch and validate the returned byte counts.
