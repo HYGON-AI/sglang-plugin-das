@@ -100,21 +100,43 @@ def after_write(result, store, *args, **kwargs):
     return result
 
 
-def synchronize_policy(store, groups, reduce_attention=None):
+def dfs_read_allowed(store):
     manager = getattr(store, "_hcu_dfs_health", None)
-    if manager is None:
+    return manager is None or all(manager.local_policy())
+
+
+def synchronize_policy(store, groups, reduce_attention=None, *, owner=None):
+    manager = getattr(store, "_hcu_dfs_health", None)
+    if store is None or (manager is None and not distributed_dfs_enabled()):
         return
 
     import torch
 
+    def reduce(target):
+        if reduce_attention is not None:
+            reduce_attention(target, torch.distributed.ReduceOp.MIN)
+        for group in groups:
+            if group is not None and torch.distributed.get_world_size(group) > 1:
+                torch.distributed.all_reduce(target, op=torch.distributed.ReduceOp.MIN, group=group)
+
+    owner = store if owner is None else owner
+    agreed_store, enabled = getattr(owner, "_hcu_dfs_policy_agreement", (None, None))
+    if agreed_store is not store:
+        available = int(manager is not None)
+        agreement = torch.tensor([available, -available], dtype=torch.int, device="cpu")
+        reduce(agreement)
+        highest, negative = agreement.tolist()
+        if highest != -negative:
+            raise ValueError("Mooncake DFS health capability differs across attention/PP ranks")
+        enabled = bool(highest)
+        owner._hcu_dfs_policy_agreement = store, enabled
+    if not enabled:
+        return
+    if manager is None:
+        raise RuntimeError("Mooncake DFS health manager disappeared after startup agreement")
+
     target = torch.tensor(manager.local_policy(), dtype=torch.int, device="cpu")
-    if reduce_attention is not None:
-        reduce_attention(target, torch.distributed.ReduceOp.MIN)
-    for group in groups:
-        if group is not None and torch.distributed.get_world_size(group) > 1:
-            torch.distributed.all_reduce(
-                target, op=torch.distributed.ReduceOp.MIN, group=group
-            )
+    reduce(target)
     policy = tuple(bool(value) for value in target.tolist())
     previous, failures, retry_at = getattr(store, "_hcu_dfs_policy_retry", (None, 0, 0))
     now = time.monotonic()
@@ -141,14 +163,24 @@ def before_cache_check(cache):
         store = getattr(cache.linker.cache_linker, "storage", None)
     else:
         store = getattr(getattr(cache, "cache_controller", None), "storage_backend", None)
-    synchronize_policy(store, (cache.pp_group,), cache._all_reduce_attn_groups)
+    synchronize_policy(store, (cache.pp_group,), cache._all_reduce_attn_groups, owner=cache)
 
 
 def before_decode_check(manager):
     controller = manager.cache_controller
+    storage = controller.storage_backend
+    if getattr(storage, "_hcu_dfs_health", None) is None and not distributed_dfs_enabled():
+        return
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    cp_group = getattr(controller, "attn_cp_group", None)
+    pp_group = getattr(controller, "pp_group", None)
     synchronize_policy(
-        controller.storage_backend,
-        (manager.tp_group, getattr(controller, "attn_cp_group", None), getattr(controller, "pp_group", None)),
+        storage,
+        (manager.tp_group, cp_group or parallel.attn_cp_group.cpu_group,
+         pp_group or parallel.pp_group.cpu_group),
+        owner=manager,
     )
 
 

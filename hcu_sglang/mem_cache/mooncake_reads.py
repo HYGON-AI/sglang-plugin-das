@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import threading
 import time
 
@@ -199,9 +200,11 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
                 acquired = prefetch.retain_prepared(
                     key for keys, _ in batches.values() for key in keys
                 )
+                if acquired:
+                    prefetch.reselect_for_read_plan(acquired)
             _read_plan(linker, batches, counter_index, page_wise, reuse, bool(acquired))
         except RuntimeError as error:
-            if "rc=-1607" in str(error).split():
+            if re.search(r"(?<!\w)rc=-1607(?!\d)", str(error)):
                 observe_timeout(linker.storage, -1607, "read")
             raise
         finally:

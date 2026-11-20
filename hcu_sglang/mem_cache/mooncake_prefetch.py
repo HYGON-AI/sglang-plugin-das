@@ -6,7 +6,7 @@ from threading import Event, Lock, RLock
 from typing import NamedTuple
 
 from hcu_sglang.mem_cache.mooncake_compat import disable_dfs_prefetch, supports_feature
-from hcu_sglang.mem_cache.mooncake_dfs_integration import observe_timeout
+from hcu_sglang.mem_cache.mooncake_dfs_integration import dfs_read_allowed, observe_timeout
 from hcu_sglang.mem_cache.mooncake_load_back import _all_ranks, _storage_keys
 from hcu_sglang.mem_cache.mooncake_session_refresh import session_refresh_age
 
@@ -53,6 +53,7 @@ class WaitingQueuePrefetch:
                     and self.lease_bases.get(key, float("-inf")) > cutoff
                     for key in cached
                 )
+                young_and_private = young_and_private and dfs_read_allowed(self.storage)
                 for key in cached:
                     self.lease_bases.pop(key, None)
                 if not young_and_private:
@@ -175,6 +176,17 @@ class WaitingQueuePrefetch:
                 raise RuntimeError("Mooncake load admitted without prepared sessions")
             self.refs.update(keys)
         return keys
+
+    def reselect_for_read_plan(self, keys):
+        if dfs_read_allowed(self.storage):
+            return
+        with self.lock:
+            results, sources = self.store.batch_get_session_start_with_sources(keys)
+            results, sources = list(results), list(sources)
+            observe_timeout(self.storage, results, "read")
+            if results != [0] * len(keys) or [str(s).lower() for s in sources] != ["memory"] * len(keys):
+                raise RuntimeError("Mooncake ReadPlan has no usable memory replica while DFS reads are disabled")
+            self.lease_bases.update(dict.fromkeys(keys, time.monotonic()))
 
     def claim(self, rid, keys=()):
         with self.lock, self.jobs_lock:

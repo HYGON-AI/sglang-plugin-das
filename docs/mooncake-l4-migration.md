@@ -25,7 +25,7 @@
 - `SGLANG_MOONCAKE_READ_PLAN=1` 请求原生计划。地址复用需逐层 ReadPlan。包不支持 ReadPlan 时，逐层加载优先用原生 ReadLayout，缺少 ReadLayout 接口或公开描述符时使用会话 range 读。
 - `--mooncake-enable-waiting-queue-dfs-prefetch` 默认关闭。适用 FCFS、PP=1、普通服务或 PD Prefill，并需支持原生会话预取和 arena。默认每 rank 8 个任务、2 个 worker，分别由 `--mooncake-waiting-queue-dfs-prefetch-max-requests` 和 `--mooncake-waiting-queue-dfs-prefetch-workers` 控制。先接受原生 on-demand L4，再打开预取。
 - 使用分布式 DFS 后端描述符 `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend` 时接入健康探测。可用 `--mooncake-dfs-health-probe-timeout-s` 设置探测预算。嵌套显式配置优先，其次 CLI、环境变量和默认值。在生产回退探测预算时可显式使用 5 秒。
-- 分布式 DFS 的共享路径交给原生 Mooncake，插件启动时跳过本地建目录。内存降级启动及后续恢复依赖支持这些能力的原生包。DFS 读写分别按各 rank 的探测结果恢复。
+- 分布式 DFS 的共享路径交给原生 Mooncake，插件启动时跳过本地建目录。注意力与 PP ranks 协商健康策略，DFS 读要求读写均可用。业务读写超时会立即收紧本地状态，原生策略确认由串行后台 worker 更新。ReadPlan 借用会话在 DFS 读关闭时重新选择内存副本。
 - `--enable-metrics` 启用 Engine 指标。Prometheus 抓 SGLang 的 `/metrics` 或 gRPC 的 HTTP sidecar。Master 物理读和有效消费指标从配套 Master 采集。
 - Router 按 [迁移记录里的构建步骤](hcu-sglang-development.md#das-45-的独立-router-源码补丁) 在官方源码应用补丁并独立构建。可分开回退 Engine wheel、Router wheel 和兼容的 Mooncake 部署组合。
 
