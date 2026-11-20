@@ -103,33 +103,59 @@ def _layer_components(pool, layer):
     ]
 
 
-def _read_layouts(linker, batches, layer):
+def _read_layout(keys, locations, items, packed):
     from mooncake.store import ReadComponent, ReadKeyMapping, ReadLayout
 
+    return ReadLayout(
+        keys=keys, rows=locations,
+        key_mapping=ReadKeyMapping.PER_ROW if packed else ReadKeyMapping.PER_ROW_COMPONENT,
+        components=[
+            ReadComponent(destination_base=base, destination_stride=stride,
+                          byte_count=size, source_offset=offset)
+            for base, stride, size, offset in items
+        ],
+    )
+
+
+def _read_layouts(linker, batches, layer):
     layouts, expected = [], []
     for name, (keys, locations) in batches.items():
         pool = linker.pools[name]
         items = _layer_components(pool, layer)
         if not items:
             continue
-        layouts.append(
-            ReadLayout(
-                keys=keys,
-                rows=locations,
-                key_mapping=(
-                    ReadKeyMapping.PER_ROW if pool.packed else ReadKeyMapping.PER_ROW_COMPONENT
-                ),
-                components=[
-                    ReadComponent(destination_base=base, destination_stride=stride,
-                                  byte_count=size, source_offset=offset)
-                    for base, stride, size, offset in items
-                ],
-            )
-        )
+        layouts.append(_read_layout(keys, locations, items, pool.packed))
         expected.append(
             [sum(item[2] for item in items)] * len(keys)
             if pool.packed else [item[2] for _ in locations for item in items]
         )
+    _execute_layouts(linker, layouts, expected)
+
+
+def _read_pages_with_layout(linker, batches):
+    layouts, expected = [], []
+    for name, (keys, locations) in batches.items():
+        pool = linker.pools[name]
+        object_count = 1 if pool.packed else len(pool.buffer_meta)
+        if not object_count or len(keys) != len(locations) * object_count:
+            raise ValueError(f"Mooncake pool {name} page-wise key/row mismatch")
+        by_object = [[] for _ in range(object_count)]
+        for layer in range(linker.num_layers):
+            items = _layer_components(pool, layer)
+            width, remainder = divmod(len(items), object_count)
+            if remainder:
+                raise ValueError(f"Mooncake pool {name} page-wise component mismatch")
+            for index, components in enumerate(by_object):
+                components.extend(items[index * width : (index + 1) * width])
+        for index, items in enumerate(by_object):
+            if items:
+                object_keys = keys[index::object_count]
+                layouts.append(_read_layout(object_keys, locations, items, True))
+                expected.append([sum(item[2] for item in items)] * len(object_keys))
+    _execute_layouts(linker, layouts, expected)
+
+
+def _execute_layouts(linker, layouts, expected):
     if layouts:
         result = linker.storage.store.batch_get_into_layouts(layouts)
         if result is None or isinstance(result, int):
@@ -175,7 +201,10 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
         all_memory = getattr(store, "all_get_sessions_memory", None)
         complete_page = page_wise and not (callable(all_memory) and all_memory(session_keys))
         if complete_page:
-            _read_pages(linker, batches)
+            if read_layout:
+                _read_pages_with_layout(linker, batches)
+            else:
+                _read_pages(linker, batches)
         else:
             for layer in range(linker.num_layers):
                 if read_layout:

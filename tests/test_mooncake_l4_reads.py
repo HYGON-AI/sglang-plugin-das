@@ -66,7 +66,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.transfers = [[SimpleNamespace(name="kv", keys=["p"], host_indices=[0])]]
 
     def test_aggregate_reads_both_layers_then_ends_session_before_ready(self):
-        self.linker._hcu_mooncake_read_options = (True, True)
+        self.linker._hcu_mooncake_read_options = (True, False)
         self.store.batch_get_into_layouts = Mock()
         around_load_layer_wise(None, self.linker, 8, self.transfers)
         self.store.batch_get_into_layouts.assert_not_called()
@@ -74,6 +74,30 @@ class MooncakeNativeReadsTest(unittest.TestCase):
             ("start", ("p",)), ("read", ("p",), [[100, 104]], [[0, 4]]),
             ("end", ("p",)), ("ready", 8, 0), ("ready", 8, 1),
         ])
+
+    def test_page_wise_layout_batches_split_objects_across_layers(self):
+        pool = self.linker.pools["kv"]
+        pool.packed = False
+        pool.buffer_meta = [[], []]
+        pool.get_layer_range_components = lambda layer: [
+            (100 + layer * 4, 8, 4, layer * 4),
+            (200 + layer * 8, 16, 8, layer * 8),
+        ]
+        self.storage._get_hybrid_page_component_keys = lambda keys, transfer: (
+            [f"{key}-{part}" for key in keys for part in ("k", "v")], 2
+        )
+        self.linker._hcu_mooncake_read_options = (True, True)
+        self.store.batch_get_into_layouts = Mock(return_value=[[8], [16]])
+        with patch.dict("sys.modules", {"mooncake.store": SimpleNamespace(
+            ReadComponent=SimpleNamespace, ReadKeyMapping=SimpleNamespace(PER_ROW="row"),
+            ReadLayout=SimpleNamespace,
+        )}):
+            around_load_layer_wise(None, self.linker, 8, self.transfers)
+        self.store.batch_get_into_layouts.assert_called_once()
+        layouts, = self.store.batch_get_into_layouts.call_args.args
+        self.assertEqual([layout.keys for layout in layouts], [["p-k"], ["p-v"]])
+        self.assertEqual([[c.source_offset for c in layout.components] for layout in layouts],
+                         [[0, 4], [0, 8]])
 
     def test_partial_start_is_ended_and_publishes_no_layer(self):
         self.linker._hcu_mooncake_read_options = (False, False)
