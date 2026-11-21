@@ -105,12 +105,22 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.transfers[0][0].host_indices.append(1)
         self.store.batch_get_session_start = lambda keys: self.store.events.append(
             ("start", tuple(keys))
-        ) or [0, -1]
+        ) or [0 if key == "p" else -1 for key in keys]
         with self.assertRaisesRegex(RuntimeError, "session start failed"):
             around_load_layer_wise(None, self.linker, 0, self.transfers)
         self.assertEqual(self.store.events, [
-            ("start", ("p", "missing")), ("end", ("p",)),
+            ("start", ("p", "missing")), ("start", ("missing",)), ("end", ("p",)),
         ])
+
+    def test_only_failed_sessions_are_retried(self):
+        self.linker._hcu_mooncake_read_options = (False, False)
+        self.transfers[0][0].keys.append("q")
+        self.transfers[0][0].host_indices.append(1)
+        start = self.store.batch_get_session_start = Mock(side_effect=[[0, -1], [0]])
+        end = self.store.batch_get_session_end = Mock()
+        around_load_layer_wise(None, self.linker, 0, self.transfers)
+        self.assertEqual([entry.args for entry in start.call_args_list], [(["p", "q"],), (["q"],)])
+        end.assert_called_once_with(["p", "q"])
 
     def test_load_metrics_use_admission_time_and_logical_pages_per_request(self):
         linker = self.linker

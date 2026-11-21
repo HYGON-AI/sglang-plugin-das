@@ -168,6 +168,31 @@ def _execute_layouts(linker, layouts, expected):
             raise RuntimeError(f"Mooncake layout get returned {transferred!r}, expected {expected!r}")
 
 
+def _start_sessions(storage, pending, started):
+    store = storage.store
+    for attempt in range(2):
+        try:
+            result = list(store.batch_get_session_start(pending))
+        except BaseException:
+            started.extend(pending)
+            raise
+        started.extend(key for key, code in zip(pending, result) if code == 0)
+        failed = [
+            key for index, key in enumerate(pending)
+            if index >= len(result) or result[index] != 0
+        ]
+        if not failed and len(result) == len(pending):
+            return
+        if attempt or len(result) > len(pending):
+            break
+        logger.warning("Retrying Mooncake session start for %d failed keys", len(failed))
+        pending = failed
+    failed_cache = getattr(storage, "failed_get_cache", None)
+    if failed_cache is not None and failed:
+        failed_cache.update_batch([], failed)
+    raise RuntimeError(f"Mooncake session start failed with {result!r}")
+
+
 def _load_layer_wise(original, linker, counter_index, request_transfers):
     options = getattr(linker, "_hcu_mooncake_read_options", None)
     if options is None:
@@ -189,14 +214,7 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
         if session_keys and borrowed:
             started = prefetch.retain_prepared(session_keys)
         elif session_keys:
-            try:
-                result = list(store.batch_get_session_start(session_keys))
-            except BaseException:
-                started = session_keys
-                raise
-            started = [key for key, code in zip(session_keys, result) if code == 0]
-            if result != [0] * len(session_keys):
-                raise RuntimeError(f"Mooncake session start failed with {result!r}")
+            _start_sessions(linker.storage, session_keys, started)
 
         all_memory = getattr(store, "all_get_sessions_memory", None)
         complete_page = page_wise and not (callable(all_memory) and all_memory(session_keys))
