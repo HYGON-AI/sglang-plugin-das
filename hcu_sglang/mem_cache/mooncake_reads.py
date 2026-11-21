@@ -216,7 +216,13 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
             _start_sessions(linker.storage, session_keys, started)
 
         all_memory = getattr(store, "all_get_sessions_memory", None)
-        complete_page = page_wise and not (callable(all_memory) and all_memory(session_keys))
+        complete_page = page_wise
+        if complete_page and callable(all_memory):
+            try:
+                complete_page = not all_memory(session_keys)
+            except Exception:
+                logger.warning("Mooncake session source inspection failed; treating sources as unknown",
+                               exc_info=True)
         if complete_page:
             if read_layout:
                 _read_pages_with_layout(linker, batches)

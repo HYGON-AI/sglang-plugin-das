@@ -122,6 +122,24 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.assertEqual([entry.args for entry in start.call_args_list], [(["p", "q"],), (["q"],)])
         end.assert_called_once_with(["p", "q"])
 
+    def test_source_inspection_failure_keeps_page_wise_loading(self):
+        self.linker._hcu_mooncake_read_options = (True, False)
+        self.store.all_get_sessions_memory = Mock(side_effect=RuntimeError("inspection failed"))
+        with self.assertLogs("hcu_sglang.mem_cache.mooncake_reads", level="WARNING"):
+            around_load_layer_wise(None, self.linker, 8, self.transfers)
+        self.store.all_get_sessions_memory.assert_called_once_with(["p"])
+        self.assertEqual([event for event in self.store.events if event[0] == "read"],
+                         [("read", ("p",), [[100, 104]], [[0, 4]])])
+
+    def test_all_memory_sessions_keep_layer_wise_loading(self):
+        self.linker._hcu_mooncake_read_options = (True, False)
+        self.store.all_get_sessions_memory = Mock(return_value=True)
+        around_load_layer_wise(None, self.linker, 8, self.transfers)
+        self.assertEqual([event for event in self.store.events if event[0] == "read"], [
+            ("read", ("p",), [[100]], [[0]]),
+            ("read", ("p",), [[104]], [[4]]),
+        ])
+
     def test_load_metrics_use_admission_time_and_logical_pages_per_request(self):
         linker = self.linker
         linker._hcu_mooncake_read_options = (False, False)
