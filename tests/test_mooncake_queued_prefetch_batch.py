@@ -35,3 +35,14 @@ class PrefetchBatchTest(unittest.TestCase):
         self.assertEqual(queue.jobs["a"].future.result().keys, ("a",))
         self.assertEqual(queue.jobs["b"].future.result().status, "failed")
         self.assertEqual(queue.refs, {"a": 1})
+
+    def test_disabled_or_missing_batch_api_uses_the_single_request_worker(self):
+        for enabled, batch_api in ((False, True), (True, False)):
+            with self.subTest(enabled=enabled, batch_api=batch_api):
+                queue, store = self.make_queue(enabled=enabled, batch_api=batch_api)
+                with patch.object(queue, "_batch_worker") as batched:
+                    self.assertTrue(queue.submit("a", ["a"]))
+                    self.assertEqual(queue.jobs["a"].future.result(timeout=2).keys, ("a",))
+                batched.assert_not_called()
+                store.batch_get_session_prefetch.assert_called_once_with(["a"])
+                self.assertEqual(queue.lease_sources, {})

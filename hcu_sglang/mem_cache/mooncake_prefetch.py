@@ -87,8 +87,14 @@ class WaitingQueuePrefetch:
                 raise
             self.refs.update(keys)
             self.lease_bases.update(dict.fromkeys(new, lease_base))
-            self.lease_sources.update(zip(new, (str(source).lower() for source in sources)))
-            dfs_keys = self._dfs_keys(keys if include_cached_sources else new)
+            if self.batch_read is not None:
+                self.lease_sources.update(zip(new, (str(source).lower() for source in sources)))
+                dfs_keys = self._dfs_keys(keys if include_cached_sources else new)
+            else:
+                dfs_keys = [
+                    key for index, key in enumerate(new)
+                    if index >= len(sources) or str(sources[index]).lower() in ("dfs", "unknown")
+                ]
             return keys, dfs_keys
 
     def _dfs_keys(self, keys):
@@ -102,7 +108,8 @@ class WaitingQueuePrefetch:
                 if self.refs[key] == 0:
                     del self.refs[key]
                     self.lease_bases.pop(key, None)
-                    self.lease_sources.pop(key, None)
+                    if self.batch_read is not None:
+                        self.lease_sources.pop(key, None)
                     ended.append(key)
             if ended:
                 self.store.batch_get_session_end(ended)
@@ -247,6 +254,8 @@ class WaitingQueuePrefetch:
             if results != [0] * len(keys) or [str(s).lower() for s in sources] != ["memory"] * len(keys):
                 raise RuntimeError("Mooncake ReadPlan has no usable memory replica while DFS reads are disabled")
             self.lease_bases.update(dict.fromkeys(keys, time.monotonic()))
+            if self.batch_read is not None:
+                self.lease_sources.update(dict.fromkeys(keys, "memory"))
 
     def claim(self, rid, keys=()):
         with self.lock, self.jobs_lock:
