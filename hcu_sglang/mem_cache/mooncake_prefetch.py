@@ -1,6 +1,7 @@
 import logging
+import os
 import time
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, Lock, RLock
 from typing import NamedTuple
@@ -30,17 +31,24 @@ class WaitingQueuePrefetch:
         self.store = storage.store
         self.metrics = metrics
         self.max_requests = max_requests
-        self.executor = ThreadPoolExecutor(max_workers=min(workers, max_requests))
+        self.max_workers = min(workers, max_requests)
+        self.executor = ThreadPoolExecutor(max_workers=self.max_workers)
         self.jobs = {}
         self.claimed = set()
         self.refs = Counter()
         self.prepared_loads = {}
         self.lease_bases = {}
+        self.lease_sources = {}
         self.refresh_age = session_refresh_age(storage)
         self.lock = RLock()
         self.jobs_lock = Lock()
+        batching = os.environ.get("SGLANG_MOONCAKE_ENABLE_PREFETCH_BATCHING", "0").lower()
+        batch_read = getattr(self.store, "batch_get_session_prefetch_batch", None)
+        self.batch_read = batch_read if batching in ("1", "true") and callable(batch_read) else None
+        self.queued = deque()
+        self.batch_workers = 0
 
-    def acquire(self, keys, *, with_sources=False, private_keys=()):
+    def acquire(self, keys, *, with_sources=False, private_keys=(), include_cached_sources=False):
         keys = tuple(dict.fromkeys(keys))
         with self.lock:
             new = [key for key in keys if key not in self.refs]
@@ -62,7 +70,7 @@ class WaitingQueuePrefetch:
                         raise RuntimeError("Mooncake session refresh failed")
             if not new:
                 self.refs.update(keys)
-                return keys, []
+                return keys, self._dfs_keys(cached) if include_cached_sources else []
             lease_base = time.monotonic()
             try:
                 if with_sources:
@@ -79,11 +87,12 @@ class WaitingQueuePrefetch:
                 raise
             self.refs.update(keys)
             self.lease_bases.update(dict.fromkeys(new, lease_base))
-            dfs_keys = [
-                key for index, key in enumerate(new)
-                if index >= len(sources) or str(sources[index]).lower() in ("dfs", "unknown")
-            ]
+            self.lease_sources.update(zip(new, (str(source).lower() for source in sources)))
+            dfs_keys = self._dfs_keys(keys if include_cached_sources else new)
             return keys, dfs_keys
+
+    def _dfs_keys(self, keys):
+        return [key for key in keys if self.lease_sources.get(key, "unknown") in ("dfs", "unknown")]
 
     def release(self, keys):
         with self.lock:
@@ -93,6 +102,7 @@ class WaitingQueuePrefetch:
                 if self.refs[key] == 0:
                     del self.refs[key]
                     self.lease_bases.pop(key, None)
+                    self.lease_sources.pop(key, None)
                     ended.append(key)
             if ended:
                 self.store.batch_get_session_end(ended)
@@ -124,13 +134,63 @@ class WaitingQueuePrefetch:
             if not retained and acquired:
                 self.release(acquired)
 
+    def _batch_worker(self):
+        while True:
+            with self.jobs_lock:
+                if not self.queued:
+                    self.batch_workers -= 1
+                    return
+                jobs = list(self.queued)
+                self.queued.clear()
+            self._prefetch_batch(jobs)
+
+    def _prefetch_batch(self, jobs):
+        reading = []
+        for job, keys in jobs:
+            if not job.future.set_running_or_notify_cancel():
+                continue
+            acquired = ()
+            try:
+                acquired, dfs_keys = self.acquire(keys, with_sources=True, include_cached_sources=True)
+                if dfs_keys:
+                    reading.append((job, acquired, dfs_keys))
+                    continue
+                self.release(acquired)
+                job.future.set_result(PrefetchResult((), 0, "no_prefetch_needed"))
+            except Exception as error:
+                job.future.set_exception(error)
+        if not reading:
+            return
+        try:
+            results = [list(result) for result in self.batch_read([item[2] for item in reading])]
+            for result in results:
+                observe_timeout(self.storage, result, "read")
+        except Exception:
+            logger.warning("Mooncake queued prefetch batch failed", exc_info=True)
+            results = []
+        for index, (job, acquired, dfs_keys) in enumerate(reading):
+            if len(results) == len(reading) and results[index] == [0] * len(dfs_keys):
+                job.future.set_result(PrefetchResult(acquired, time.monotonic(), "dfs_prefetched"))
+            else:
+                try:
+                    self.release(acquired)
+                except Exception as error:
+                    job.future.set_exception(error)
+                else:
+                    job.future.set_result(PrefetchResult((), 0, "failed"))
+
     def submit(self, rid, keys):
         with self.jobs_lock:
             if rid in self.jobs or len(self.jobs) >= self.max_requests or not keys:
                 return False
             submitted = time.monotonic()
-            future = self.executor.submit(self._prefetch, keys)
+            future = self.executor.submit(self._prefetch, keys) if self.batch_read is None else Future()
             job = self.jobs[rid] = PrefetchJob(future, Event())
+            if self.batch_read is not None:
+                self.queued.append((job, keys))
+                if self.batch_workers < self.max_workers:
+                    self.executor.submit(self._batch_worker)
+                    self.batch_workers += 1
         if self.metrics is not None:
             self._metric("event", "submitted")
 

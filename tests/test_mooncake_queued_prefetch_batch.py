@@ -1,0 +1,37 @@
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from hcu_sglang.mem_cache.mooncake_prefetch import WaitingQueuePrefetch
+
+
+class PrefetchBatchTest(unittest.TestCase):
+    def make_queue(self, *, enabled=True, batch_api=True):
+        store = SimpleNamespace(
+            batch_get_session_start_with_sources=lambda keys: ([0] * len(keys), ["dfs"] * len(keys)),
+            batch_get_session_prefetch=Mock(side_effect=lambda keys: [0] * len(keys)),
+            batch_get_session_end=Mock(),
+        )
+        if batch_api:
+            store.batch_get_session_prefetch_batch = Mock(
+                side_effect=lambda groups: [[0] * len(keys) for keys in groups]
+            )
+        with patch.dict("os.environ", {
+            "SGLANG_MOONCAKE_ENABLE_PREFETCH_BATCHING": str(int(enabled))
+        }):
+            queue = WaitingQueuePrefetch(SimpleNamespace(store=store), 8, 1)
+        self.addCleanup(queue.close)
+        return queue, store
+
+    def test_queued_requests_share_one_native_batch_with_independent_results(self):
+        queue, store = self.make_queue()
+        store.batch_get_session_prefetch_batch.side_effect = None
+        store.batch_get_session_prefetch_batch.return_value = [[0], [-1]]
+        with patch.object(queue.executor, "submit"):
+            self.assertTrue(queue.submit("a", ["a"]))
+            self.assertTrue(queue.submit("b", ["b"]))
+            queue._batch_worker()
+        store.batch_get_session_prefetch_batch.assert_called_once_with([["a"], ["b"]])
+        self.assertEqual(queue.jobs["a"].future.result().keys, ("a",))
+        self.assertEqual(queue.jobs["b"].future.result().status, "failed")
+        self.assertEqual(queue.refs, {"a": 1})
