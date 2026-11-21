@@ -65,14 +65,14 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         )
         self.transfers = [[SimpleNamespace(name="kv", keys=["p"], host_indices=[0])]]
 
-    def test_aggregate_reads_both_layers_then_ends_session_before_ready(self):
+    def test_aggregate_reads_publish_all_layers_before_ending_session(self):
         self.linker._hcu_mooncake_read_options = (True, False)
         self.store.batch_get_into_layouts = Mock()
         around_load_layer_wise(None, self.linker, 8, self.transfers)
         self.store.batch_get_into_layouts.assert_not_called()
         self.assertEqual(self.store.events, [
             ("start", ("p",)), ("read", ("p",), [[100, 104]], [[0, 4]]),
-            ("end", ("p",)), ("ready", 8, 0), ("ready", 8, 1),
+            ("ready", 8, 0), ("ready", 8, 1), ("end", ("p",)),
         ])
 
     def test_page_wise_layout_batches_split_objects_across_layers(self):
@@ -224,7 +224,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.assertEqual(self.linker._hcu_mooncake_read_options, (False, True))
         self.assertEqual(self.store.events, [
             ("start", ("p",)), ("layout", ["p"], [0], "packed", 0), ("ready", 8, 0),
-            ("layout", ["p"], [0], "packed", 4), ("end", ("p",)), ("ready", 8, 1),
+            ("layout", ["p"], [0], "packed", 4), ("ready", 8, 1), ("end", ("p",)),
         ])
 
     def test_legacy_package_without_layout_exports_uses_layer_ranges(self):
@@ -243,7 +243,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         self.store.batch_get_into_layouts.assert_not_called()
         self.assertEqual(self.store.events, [
             ("start", ("p",)), ("read", ("p",), [[100]], [[0]]), ("ready", 8, 0),
-            ("read", ("p",), [[104]], [[4]]), ("end", ("p",)), ("ready", 8, 1),
+            ("read", ("p",), [[104]], [[4]]), ("ready", 8, 1), ("end", ("p",)),
         ])
 
     def test_prefetch_session_shared_with_formal_load_until_both_release(self):

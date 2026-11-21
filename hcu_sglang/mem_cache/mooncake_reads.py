@@ -209,7 +209,6 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
     borrowed = prefetch_enabled and prefetch is not None
     started = []
     error = None
-    last = linker.num_layers - 1
     try:
         if session_keys and borrowed:
             started = prefetch.retain_prepared(session_keys)
@@ -223,6 +222,8 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
                 _read_pages_with_layout(linker, batches)
             else:
                 _read_pages(linker, batches)
+            for layer in range(linker.num_layers):
+                counter.complete(counter_index, layer)
         else:
             for layer in range(linker.num_layers):
                 if read_layout:
@@ -232,8 +233,7 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
                         meta = linker.pools[name].get_prepared_layer_range_meta(locations, layer)
                         if meta is not None:
                             _read_ranges(linker, keys, *meta)
-                if layer != last:
-                    counter.complete(counter_index, layer)
+                counter.complete(counter_index, layer)
     except BaseException as caught:
         error = caught
     finally:
@@ -248,11 +248,6 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
                 logger.exception("Mooncake read session cleanup failed")
     if error is not None:
         raise error
-    if complete_page:
-        for layer in range(last):
-            counter.complete(counter_index, layer)
-    if last >= 0:
-        counter.complete(counter_index, last)
 
 
 def around_load(original, linker, rid, transfers):
