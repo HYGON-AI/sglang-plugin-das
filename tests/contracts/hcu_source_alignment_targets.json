@@ -892,5 +892,11 @@
     "DeepseekV41ImageProcessor._expand_image_spans",
     "DeepseekV4ForCausalLM instance.prepare_cp_inputs",
     "FastAPI route.endpoint and route.dependant.call before launch_server"
+  ],
+  "w4a8_decode_source_sha": "ee0cfdbdd553f036c89a3492deddb831493e002e",
+  "w4a8_decode_helper_surfaces": [
+    "TopK.forward_hcu_mega_gate",
+    "TopK._hcu_mega_gate_routing_supported",
+    "TopK.record_mega_gate_output"
   ]
 }

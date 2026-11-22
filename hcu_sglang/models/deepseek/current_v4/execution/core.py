@@ -1594,6 +1594,17 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                 input_ids = cp_round_robin_input_ids(input_ids)
             input_ids_global = input_ids
 
+        forward_batch.hcu_moe_valid_token_mask = None
+        if _is_hcu and envs.SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE.get() and (
+            forward_batch.forward_mode.is_decode() or forward_batch.forward_mode.is_target_verify()
+        ):
+            count = forward_batch.moe_num_token_non_padded()
+            rows = hidden_states.shape[0]
+            forward_batch.hcu_moe_valid_token_mask = (
+                torch.arange(rows, device=hidden_states.device) < count
+                if count is not None else torch.ones(rows, device=hidden_states.device, dtype=torch.bool)
+            )
+
         # Reset Compressor's per-step freqs_cis cache from any previous step.
         for _attr in ("freqs_cis_c4", "freqs_cis_c128"):
             if hasattr(forward_batch, _attr):

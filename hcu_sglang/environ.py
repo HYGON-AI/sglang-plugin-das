@@ -55,6 +55,18 @@ def apply_qwen36_serve_defaults() -> None:
 
 
 _ENV_SPECS: dict[str, tuple[type, Any]] = {
+    "SGLANG_HCU_FUSED_MHC_BOUNDARY": (EnvBool, False),
+    "SGLANG_HCU_OPT_INDEXER_PREP": (EnvBool, True),
+    "SGLANG_HCU_FUSE_INDEX_Q_ROPE_PACK": (EnvBool, False),
+    "SGLANG_DSV41_INT8_SERVICE_OPT": (EnvBool, False),
+    "SGLANG_OPT_DSV41_SMALL_OP_FUSION": (EnvBool, False),
+    "SGLANG_HCU_OPT_QNORM_STRIDED": (EnvBool, True),
+    "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP": (EnvBool, True),
+    "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP_MAX_QUERIES": (EnvInt, 8192),
+    "SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE": (EnvBool, False),
+    "SGLANG_HCU_OPT_ENGRAM_GATE": (EnvBool, True),
+    "SGLANG_DSV4_HC_BF16X3_MIN_ROWS": (EnvInt, 128),
+
     "SGLANG_MOE_C_NATIVE_SORT": (EnvBool, False),
     "SGLANG_HCU_QWEN_SILU_INT8_FUSION": (EnvBool, False),
     "SGLANG_HCU_QWEN38_TP2_GLUON_AR_RMS_QUANT": (EnvBool, True),

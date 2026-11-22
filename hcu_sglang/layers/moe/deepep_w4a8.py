@@ -129,6 +129,18 @@ def run_masked_moe_core(layer, dispatch):
     x, scales, topk_ids, topk_weights, masked_m, expected_m = dispatch
     if x.dtype != torch.int8 or scales is None or scales.dtype != torch.float32:
         raise RuntimeError("SlimQuant W4A8 masked HIPC requires INT8 activations and FP32 scales")
+    if layer.moe_runner_config.activation != "silu":
+        raise ValueError("W4A8 masked HIPC requires SiLU")
+    if (
+        x.ndim != 3 or scales.shape != (*x.shape[:-1], 1)
+        or not x.is_contiguous() or not scales.is_contiguous()
+        or masked_m.dtype != torch.int32 or masked_m.shape != (x.shape[0],)
+        or masked_m.device != x.device or scales.device != x.device
+        or not masked_m.is_contiguous()
+    ):
+        raise ValueError("Invalid W4A8 masked dispatch layout, scales or expert counts")
+    w13 = getattr(layer, "w13_weight_low_latency", layer.w13_weight)
+    w2 = getattr(layer, "w2_weight_low_latency", layer.w2_weight)
 
     num_experts, capacity, _ = x.shape
     expected_m = min(capacity, expected_m)
@@ -142,7 +154,7 @@ def run_masked_moe_core(layer, dispatch):
             )
         m_grouped_w4a8_gemm_nt_masked_hipc(
             (x, scales),
-            (layer.w13_weight, layer.w13_weight_scale),
+            (w13, layer.w13_weight_scale),
             gateup,
             masked_m,
             expected_m,
@@ -154,12 +166,18 @@ def run_masked_moe_core(layer, dispatch):
 
         limit = layer.moe_runner_config.swiglu_limit
         if limit is None:
-            quantized = fuse_silu_mul_quant_ep(gateup, masked_m)
+            quantized = fuse_silu_mul_quant_ep(
+                gateup, tokens_per_expert=masked_m, expect_m=expected_m
+            )
         else:
             quantized = _fuse_silu_mul_clamp_quant(
                 gateup, limit, mask_m=masked_m, expect_m=expected_m
             )
         del gateup
+    padded = getattr(layer, "w4a8_ll_padded_intermediate_size", None)
+    if padded is None:
+        padded = getattr(layer, "w4a8_padded_intermediate_size", quantized[0].shape[-1])
+    quantized = _pad_intermediate(quantized, padded)
 
     output = x.new_empty(
         (num_experts, capacity, layer.w2_weight_scale.size(1)),
@@ -167,7 +185,7 @@ def run_masked_moe_core(layer, dispatch):
     )
     m_grouped_w4a8_gemm_nt_masked_hipc(
         quantized,
-        (layer.w2_weight, layer.w2_weight_scale),
+        (w2, layer.w2_weight_scale),
         output,
         masked_m,
         expected_m,
@@ -176,6 +194,17 @@ def run_masked_moe_core(layer, dispatch):
     if widths is not None:
         output = output[..., : widths[1]].contiguous()
     return DeepEPLLCombineInput(output, topk_ids, topk_weights)
+
+
+def _pad_intermediate(quantized, width):
+    q, scales = quantized
+    if q.dtype != torch.int8 or scales.dtype != torch.float32:
+        raise ValueError("W4A8 activation requires INT8 values and FP32 scales")
+    if q.shape[-1] > width:
+        raise ValueError("W4A8 activation exceeds packed intermediate width")
+    if q.shape[-1] == width:
+        return quantized
+    return torch.nn.functional.pad(q, (0, width - q.shape[-1])), scales
 
 
 def run_contiguous_moe_core(layer, dispatch):
@@ -246,6 +275,9 @@ def run_contiguous_moe_core(layer, dispatch):
             else _fuse_silu_mul_clamp_quant(gateup, limit)
         )
         del gateup
+        quantized = _pad_intermediate(
+            quantized, getattr(layer, "w4a8_padded_intermediate_size", quantized[0].shape[-1])
+        )
 
         if workspace is None:
             down = x.new_empty((total_rows, layer.w2_weight_scale.size(1)), dtype=torch.bfloat16)
