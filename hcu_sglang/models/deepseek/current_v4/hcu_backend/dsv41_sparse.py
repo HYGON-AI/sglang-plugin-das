@@ -6,6 +6,7 @@ share that storage.
 from __future__ import annotations
 from functools import lru_cache
 import logging
+from functools import lru_cache
 from typing import Optional, Tuple
 import torch
 from torch import nn
@@ -20,6 +21,21 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils import add_prefix, is_gfx95_supported
 from hcu_sglang.utils.detection import is_hcu as is_hcu
 _is_hcu = is_hcu()
+
+
+@lru_cache(maxsize=1)
+def _load_indexer_prep_op():
+    try:
+        from lightop.attention import dsv41_indexer_rope_fake_quant
+    except (ImportError, OSError):
+        return None
+    return dsv41_indexer_rope_fake_quant
+
+
+def _indexer_prep_op():
+    if torch.cuda.is_current_stream_capturing() and not _load_indexer_prep_op.cache_info().currsize:
+        return None
+    return _load_indexer_prep_op()
 
 def _fused_dsv41_kernels(x: torch.Tensor) -> bool:
     return x.is_cuda and (torch.version.cuda is not None or is_gfx95_supported())
