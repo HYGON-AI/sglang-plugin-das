@@ -7,6 +7,35 @@ from hcu_sglang.mem_cache import qwen_direct_linker as linker
 
 
 class MLAMambaDirectLinkerTest(unittest.TestCase):
+    def test_qwen_page_layout_accepts_hnd_and_hcu_fa_values(self):
+        class MHAPool:
+            pass
+
+        class HCUPool(MHAPool):
+            pass
+
+        def tensor(shape):
+            return NS(shape=shape, is_contiguous=lambda: True)
+
+        with patch.dict(sys.modules, {
+            "hcu_sglang.mem_cache.hcu_mha_pool": NS(HCUMHATokenToKVPool=HCUPool),
+            "sglang.srt.mem_cache.memory_pool": NS(MHATokenToKVPool=MHAPool),
+        }):
+            for pool, hnd, shape in (
+                (HCUPool(), False, (8, 2, 4, 16)),
+                (MHAPool(), True, (8, 2, 4, 16)),
+                (MHAPool(), False, (8, 2, 16, 4)),
+            ):
+                pool.page_size = 4
+                pool.head_num, pool.head_dim, pool.v_head_dim = 2, 16, 16
+                pool.use_hnd = hnd
+                pool.k_buffer = [tensor((8, 2, 4, 16))]
+                pool.v_buffer = [tensor(shape)]
+                self.assertEqual(linker._mha_buffers(pool, 4), pool.k_buffer + pool.v_buffer)
+                pool.v_buffer = [tensor((32, 2, 16))]
+                with self.assertRaisesRegex(ValueError, "page-major"):
+                    linker._mha_buffers(pool, 4)
+
     def test_mla_and_mamba_layers_and_split_draft_storage(self):
         class MHAPool:
             pass

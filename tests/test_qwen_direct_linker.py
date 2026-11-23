@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 def mha(layers=2, pages=5):
     pool = object.__new__(HCUMHATokenToKVPool)
     pool.page_size = 4
+    pool.head_num, pool.head_dim, pool.v_head_dim = 2, 3, 3
     pool.quant_method = UnquantizedKVCacheMethod()
     pool.k_buffer = [torch.arange(pages * 2 * 4 * 3, dtype=torch.float32).reshape(pages, 2, 4, 3) + i * 1000 for i in range(layers)]
     pool.v_buffer = [buffer.clone() + 500 for buffer in pool.k_buffer]

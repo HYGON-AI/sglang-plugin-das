@@ -12,9 +12,10 @@ logger = logging.getLogger(__name__)
 
 def _mha_buffers(pool, page_size):
     from hcu_sglang.mem_cache.hcu_mha_pool import HCUMHATokenToKVPool
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 
-    if not isinstance(pool, HCUMHATokenToKVPool):
-        raise ValueError("Qwen direct linker requires HCU page-major MHA pools.")
+    if type(pool) not in (HCUMHATokenToKVPool, MHATokenToKVPool):
+        raise ValueError("Qwen direct linker requires a standard page-major MHA pool.")
     if pool.page_size != page_size or page_size <= 0:
         raise ValueError("Qwen direct linker requires matching tree and KV pages.")
     if any(
@@ -29,15 +30,19 @@ def _mha_buffers(pool, page_size):
         raise ValueError("Qwen direct linker does not support scaled KV storage.")
     if not pool.k_buffer or len(pool.k_buffer) != len(pool.v_buffer):
         raise ValueError("Qwen direct linker requires paired K/V buffers.")
-    buffers = [*pool.k_buffer, *pool.v_buffer]
-    if any(
-        buffer.ndim != 4
-        or buffer.shape[2] != page_size
-        or not buffer.is_contiguous()
-        for buffer in buffers
-    ):
-        raise ValueError("Qwen direct linker requires contiguous BHSD pages.")
-    return buffers
+    value_shape = (
+        (page_size, pool.v_head_dim)
+        if type(pool) is HCUMHATokenToKVPool or getattr(pool, "use_hnd", False)
+        else (pool.v_head_dim, page_size)
+    )
+    for key, value in zip(pool.k_buffer, pool.v_buffer, strict=True):
+        if (
+            key.shape[1:] != (pool.head_num, page_size, pool.head_dim)
+            or value.shape != (key.shape[0], pool.head_num, *value_shape)
+            or not key.is_contiguous() or not value.is_contiguous()
+        ):
+            raise ValueError("Qwen direct linker requires contiguous BHSD keys and page-major values.")
+    return [*pool.k_buffer, *pool.v_buffer]
 
 
 def build_qwen_pool_group(kvcache, params, page_size):
@@ -52,6 +57,8 @@ def build_qwen_pool_group(kvcache, params, page_size):
         raise ValueError("Qwen direct linker currently supports TP without PP/CP.")
     if params.mtp_draft_mamba_pools:
         raise ValueError("Qwen direct linker does not support separate draft GDN state.")
+    if getattr(params, "sidecar_draft_device_pools", ()):
+        raise ValueError("Qwen GQA/GDN direct linker requires packed MTP draft KV.")
     req_pool = params.req_to_token_pool
     if (
         req_pool.mamba_ckpt_pool is not None
@@ -72,6 +79,11 @@ def build_qwen_pool_group(kvcache, params, page_size):
     if sorted(kvcache.full_attention_layer_id_mapping.values()) != list(range(n)):
         raise ValueError("Qwen full-attention mapping does not cover its physical buffers.")
     mamba_pool = req_pool.mamba_pool
+    if (
+        getattr(mamba_pool, "enable_linear_replayssm", False)
+        or getattr(mamba_pool, "enable_linear_replayssm_spec", False)
+    ):
+        raise ValueError("Qwen direct linker does not support ReplaySSM.")
     mamba_mapping = {
         gid - kvcache.start_layer: lid for gid, lid in req_pool.mamba_map.items()
     }
@@ -87,6 +99,7 @@ def build_qwen_pool_group(kvcache, params, page_size):
             "Qwen direct linker requires a complete disjoint GQA/GDN layer mapping."
         )
     final_layer = max(layers)
+    mha_pools = [kvcache.full_kv_pool]
     for draft in params.mtp_draft_device_pools:
         draft_kv = draft
         if isinstance(draft, HybridLinearKVPool):
@@ -94,6 +107,7 @@ def build_qwen_pool_group(kvcache, params, page_size):
                 raise ValueError("Qwen direct linker requires shared target/draft GDN state.")
             draft_kv = draft.full_kv_pool
         draft_buffers = _mha_buffers(draft_kv, page_size)
+        mha_pools.append(draft_kv)
         indices = tuple(range(len(buffers), len(buffers) + len(draft_buffers)))
         full_mapping[final_layer] = (*full_mapping.get(final_layer, ()), *indices)
         buffers.extend(draft_buffers)
@@ -125,7 +139,8 @@ def build_qwen_pool_group(kvcache, params, page_size):
     )
     group = DevicePoolGroup([kv_entry, mamba_entry], final_layer + 1, page_size)
     schema = [
-        str(getattr(kvcache.full_kv_pool, "dtype", None)),
+        [(str(getattr(pool, "dtype", None)), type(pool).__name__, getattr(pool, "use_hnd", False))
+         for pool in mha_pools],
         [
             (
                 str(entry.name), entry.page_size, sorted(entry.layer_mapping.items()),
