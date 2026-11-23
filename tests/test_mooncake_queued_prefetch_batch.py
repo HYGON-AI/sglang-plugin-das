@@ -46,3 +46,22 @@ class PrefetchBatchTest(unittest.TestCase):
                 batched.assert_not_called()
                 store.batch_get_session_prefetch.assert_called_once_with(["a"])
                 self.assertEqual(queue.lease_sources, {})
+
+    def test_cancelled_prepared_request_is_omitted_from_native_batch(self):
+        queue, store = self.make_queue()
+        acquire = queue.acquire
+
+        def prepare(keys, **kwargs):
+            if keys == ["b"]:
+                queue.release_request("a")
+            return acquire(keys, **kwargs)
+
+        with patch.object(queue.executor, "submit"), patch.object(queue, "acquire", side_effect=prepare):
+            queue.submit("a", ["a"])
+            cancelled = queue.jobs["a"].future
+            queue.submit("b", ["b"])
+            queue._batch_worker()
+        store.batch_get_session_prefetch_batch.assert_called_once_with([["b"]])
+        store.batch_get_session_end.assert_called_once_with(["a"])
+        self.assertEqual(cancelled.result().status, "cancelled")
+        self.assertEqual(queue.refs, {"b": 1})

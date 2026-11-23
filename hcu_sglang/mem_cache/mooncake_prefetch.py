@@ -166,25 +166,34 @@ class WaitingQueuePrefetch:
                 job.future.set_result(PrefetchResult((), 0, "no_prefetch_needed"))
             except Exception as error:
                 job.future.set_exception(error)
-        if not reading:
+        active = []
+        for job, acquired, dfs_keys in reading:
+            if job.cancelled.is_set():
+                self._finish_batch_job(job, acquired, "cancelled")
+            else:
+                active.append((job, acquired, dfs_keys))
+        if not active:
             return
         try:
-            results = [list(result) for result in self.batch_read([item[2] for item in reading])]
+            results = [list(result) for result in self.batch_read([item[2] for item in active])]
             for result in results:
                 observe_timeout(self.storage, result, "read")
         except Exception:
             logger.warning("Mooncake queued prefetch batch failed", exc_info=True)
             results = []
-        for index, (job, acquired, dfs_keys) in enumerate(reading):
-            if len(results) == len(reading) and results[index] == [0] * len(dfs_keys):
+        for index, (job, acquired, dfs_keys) in enumerate(active):
+            if len(results) == len(active) and results[index] == [0] * len(dfs_keys):
                 job.future.set_result(PrefetchResult(acquired, time.monotonic(), "dfs_prefetched"))
             else:
-                try:
-                    self.release(acquired)
-                except Exception as error:
-                    job.future.set_exception(error)
-                else:
-                    job.future.set_result(PrefetchResult((), 0, "failed"))
+                self._finish_batch_job(job, acquired, "failed")
+
+    def _finish_batch_job(self, job, acquired, status):
+        try:
+            self.release(acquired)
+        except Exception as error:
+            job.future.set_exception(error)
+        else:
+            job.future.set_result(PrefetchResult((), 0, status))
 
     def submit(self, rid, keys):
         with self.jobs_lock:
