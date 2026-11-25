@@ -50,7 +50,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
     def test_diffusion_callback_uses_only_its_owned_registry(self):
         multimodal_gen.register()
         self.assertEqual(self.srt_calls, [])
-        self.assertEqual(len(self.diffusion_calls), 36)
+        self.assertEqual(len(self.diffusion_calls), 43)
         targets = {call[0] for call in self.diffusion_calls}
         self.assertEqual(targets, {
             'sglang.kernels.ops.diffusion.rope.qknorm_rope_jit.can_use_fused_inplace_qknorm_rope',
@@ -64,6 +64,9 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.layers.attention.backends.aiter.AITerImpl.forward_varlen',
             'sglang.multimodal_gen.runtime.layers.attention.backends.sparse_linear_attn.SparseLinearAttentionImpl.forward',
             'sglang.multimodal_gen.runtime.layers.attention.backends.sparse_linear_attn._initialize_linear_attention',
+            'sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn.SubBlockSparseAttentionImpl._build_dense_impl',
+            'sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn._get_subblock_sparse_attention_runner',
+            'sglang.multimodal_gen.runtime.layers.attention.layer.USPAttention._forward_with_replicated_kv_prefix_split',
             'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.__init__',
             'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward',
             'sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader.TransformerLoader.load_state_dict_model',
@@ -82,9 +85,13 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_gate',
             'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_rmsnorm_scale_shift',
             'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_scale_shift',
+            'sglang.multimodal_gen.runtime.models.dits.qwen_image21.QwenImage21Attention.__init__',
             'sglang.multimodal_gen.runtime.models.dits.wanvideo.WanTransformer3DModel.__init__',
+            'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae.AutoencoderKL.setup_forward',
+            'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.processor.VAEProcessor.convert_numpy_to_tensor',
             'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.vit_utils.apply_rotary_pos_emb_qk',
             'sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor.PipelineExecutor.profile_execution',
+            'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._run_full_loop',
             'sglang.multimodal_gen.runtime.platforms.cuda.CudaPlatformBase.get_attn_backend_cls_str',
             'sglang.multimodal_gen.runtime.platforms.rocm.RocmPlatform.get_attn_backend_cls_str',
             'sglang.multimodal_gen.runtime.platforms.rocm_platform_plugin',
@@ -130,10 +137,62 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
                             {'transformer': {'self': 'fa', 'cross': 'torch_sdpa'}},
                         )
 
+    def test_h3_qknorm_probe_is_scoped_to_gfx936_constructor(self):
+        qknorm_rope.register_hooks(self.diffusion.HookRegistry)
+        probe, attention_init = (
+            hook for _, hook, _ in self.diffusion_calls
+        )
+
+        def construct(attention):
+            attention._use_fused_qknorm_rope = probe(lambda: True)
+
+        with (
+            patch.object(qknorm_rope, "is_hcu", return_value=True),
+            patch.object(qknorm_rope.torch.cuda, "current_device", return_value=2),
+            patch.object(qknorm_rope, "get_gcn_arch") as arch,
+        ):
+            for name, expected in (("gfx936:sramecc+", True), ("gfx938", False)):
+                with self.subTest(arch=name):
+                    arch.return_value = name
+                    attention = SimpleNamespace()
+                    attention_init(construct, attention)
+                    self.assertIs(attention._use_fused_qknorm_rope, expected)
+                    arch.assert_called_with(2)
+                    self.assertFalse(probe(lambda: True))
+
+            arch.return_value = "gfx936"
+            attention = SimpleNamespace()
+            attention_init(
+                lambda obj: setattr(obj, "_use_fused_qknorm_rope", probe(lambda: False)),
+                attention,
+            )
+            self.assertFalse(attention._use_fused_qknorm_rope)
+
+            def failed_constructor(attention):
+                construct(attention)
+                raise ValueError("constructor failed")
+
+            with self.assertRaisesRegex(ValueError, "constructor failed"):
+                attention_init(failed_constructor, SimpleNamespace())
+            self.assertFalse(probe(lambda: True))
+
+        with patch.object(qknorm_rope, "is_hcu", return_value=False):
+            attention = SimpleNamespace()
+            attention_init(construct, attention)
+            self.assertTrue(attention._use_fused_qknorm_rope)
+
     def test_existing_srt_registration_stays_in_the_srt_registry(self):
         minimax_h3.register_hooks()
         qknorm_rope.register_hooks()
-        self.assertEqual(len(self.srt_calls), 16)
+        self.assertEqual(len(self.srt_calls), 19)
+        self.assertLessEqual(
+            {
+                'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae.AutoencoderKL.setup_forward',
+                'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.processor.VAEProcessor.convert_numpy_to_tensor',
+                'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._run_full_loop',
+            },
+            {call[0] for call in self.srt_calls},
+        )
         self.assertEqual(self.diffusion_calls, [])
 
     def test_registration_failure_is_not_hidden(self):
@@ -167,7 +226,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward',
             targets,
         )
-        self.assertEqual(len(targets), 34)
+        self.assertEqual(len(targets), 41)
         self.assertEqual(self.srt_calls, [])
 
     def test_registry_reset_allows_registration_again(self):
@@ -175,7 +234,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         self.diffusion.HookRegistry._hooks.clear()
         self.diffusion_calls.clear()
         multimodal_gen.register()
-        self.assertEqual(len(self.diffusion_calls), 36)
+        self.assertEqual(len(self.diffusion_calls), 43)
 
     def test_foreign_hooks_on_the_same_target_are_preserved(self):
         target = 'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_rope_qk'
