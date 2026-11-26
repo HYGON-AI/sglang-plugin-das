@@ -7,6 +7,33 @@ from hcu_sglang.mem_cache import qwen_direct_linker as linker
 
 
 class MLAMambaDirectLinkerTest(unittest.TestCase):
+    def test_qsa_indices_align_to_kv_pages_and_ple_to_checkpoint_slots(self):
+        compressed = NS(shape=(16, 2, 8), is_contiguous=lambda: True, view=Mock())
+        kv = NS(k_buffer=[NS(shape=(8, 2, 4, 8))])
+        qsa = NS(qsa_compress_ratio=2, qsa_compressed_k_buffer_pool=[compressed])
+        self.assertEqual(linker._qsa_index_pages(qsa, kv, 4), [compressed.view.return_value])
+        compressed.view.assert_called_once_with(8, 2, 2, 8)
+        with self.assertRaisesRegex(ValueError, "compression groups"):
+            linker._qsa_index_pages(qsa, kv, 5)
+
+        gdn = NS(shape=(6, 2), is_contiguous=lambda: True)
+        conv = NS(shape=(6, 3), is_contiguous=lambda: True)
+        ngram = NS(shape=(6, 4), is_contiguous=lambda: True)
+        req_pool = NS(
+            mamba_pool=NS(num_mamba_layers=1),
+            short_conv_pool=NS(enabled=True, layer_map={11: 0}, conv_state=[conv]),
+            ngram_pool=NS(enabled=True, context=ngram),
+        )
+        components, mapping = linker._qsa_checkpoint_components([[gdn]], {1: 0}, req_pool, 10, 2)
+        self.assertEqual(components, [[gdn, conv, ngram]])
+        self.assertEqual(mapping, {1: [0, 1], 0: [2]})
+        counter = Mock()
+        linker.before_ngram_context(NS(layer_transfer_counter=counter), "slot")
+        counter.wait_until.assert_called_once_with(0)
+        pool = NS(_wait_for_layer=Mock())
+        linker.before_qsa_index_read(pool, 11)
+        pool._wait_for_layer.assert_called_once_with(11)
+
     def test_qwen_page_layout_accepts_hnd_and_hcu_fa_values(self):
         class MHAPool:
             pass

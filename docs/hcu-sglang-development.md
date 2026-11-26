@@ -7008,3 +7008,6 @@ AITER MoE 默认只用于 BF16。
 - `50e4bf9` 在原生批 I/O 前过滤已经准备好会话但随后取消的请求，并释放对应会话引用。
 - `be531e4` 与第二父节点 `50e4bf9` 的源码树一致，保留预取批处理合并记录并补充部署开关说明。
 - `07e961f` 复用现有 GQA/GDN packed draft 及末层完成计数，补齐标准 HCU FA 和 HND 的页面布局校验、ReplaySSM 检查，以及按目标和 draft 的物理布局生成存储命名空间。
+- `78e5d08` 接入 Flash-Next 的 QSA 索引页和 PLE checkpoint，在读取 QSA/DSA 索引或 n-gram 状态前等待恢复完成。Flash-Next 使用独立的存储命名空间。
+
+插件基线为 `b85fae272f`。本批七条源提交均无 Router 代码改动。101 项定向测试中 94 项通过、7 项跳过，L0 和 Git 差异检查通过。现有 Qwen direct linker 字节回环测试因缺少 PyTorch 无法导入。真实 Mooncake 原生批 I/O、多 rank DFS 策略协商和 Flash-Next 缓存恢复仍待部署环境验证。

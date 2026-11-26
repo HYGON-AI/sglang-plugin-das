@@ -45,6 +45,56 @@ def _mha_buffers(pool, page_size):
     return [*pool.k_buffer, *pool.v_buffer]
 
 
+def _qsa_index_pages(pool, full, page_size):
+    if hasattr(pool, "qsa_compressed_k_buffer_pool"):
+        ratio = pool.qsa_compress_ratio
+        if ratio <= 0 or page_size % ratio:
+            raise ValueError("Mooncake QSA pages must align with compression groups.")
+        rows = page_size // ratio
+        buffers = pool.qsa_compressed_k_buffer_pool
+    else:
+        rows = page_size
+        buffers = pool.dsa_index_k_buffer_pool
+    if len(buffers) != len(full.k_buffer):
+        raise ValueError("Mooncake QSA requires an index buffer for each KV layer.")
+    pages = []
+    for index, key in zip(buffers, full.k_buffer, strict=True):
+        if not index.is_contiguous() or index.shape[0] != key.shape[0] * rows:
+            raise ValueError("Mooncake QSA index buffers must match the target KV pages.")
+        pages.append(index.view(key.shape[0], rows, *index.shape[1:]))
+    return pages
+
+
+def _qsa_checkpoint_components(components, mapping, req_pool, start, num_layers):
+    short_conv, ngram = req_pool.short_conv_pool, req_pool.ngram_pool
+    if not (short_conv.enabled or ngram.enabled):
+        return components, mapping
+    if not components:
+        raise ValueError("Mooncake QSA requires a GDN checkpoint allocation.")
+    buffers = [tensor for component in components for tensor in component]
+    stride = req_pool.mamba_pool.num_mamba_layers
+    packed_mapping = {
+        layer: [lid + component * stride for component in range(len(components))]
+        for layer, lid in mapping.items()
+    }
+
+    def add(layer, tensor):
+        if (
+            not 0 <= layer < num_layers or tensor.shape[0] != buffers[0].shape[0]
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError("Mooncake QSA requires contiguous PLE checkpoint slots.")
+        packed_mapping.setdefault(layer, []).append(len(buffers))
+        buffers.append(tensor)
+
+    if short_conv.enabled:
+        for layer, lid in sorted(short_conv.layer_map.items()):
+            add(layer - start, short_conv.conv_state[lid])
+    if ngram.enabled:
+        add(0, ngram.context)
+    return [buffers], packed_mapping
+
+
 def build_qwen_pool_group(kvcache, params, page_size):
     from sglang.srt.mem_cache.hicache_storage import PoolName
     from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
@@ -59,11 +109,13 @@ def build_qwen_pool_group(kvcache, params, page_size):
         raise ValueError("Qwen direct linker does not support separate draft GDN state.")
     if getattr(params, "sidecar_draft_device_pools", ()):
         raise ValueError("Qwen GQA/GDN direct linker requires packed MTP draft KV.")
+    qsa = hasattr(kvcache, "qsa_compressed_k_buffer_pool") or hasattr(kvcache, "dsa_index_k_buffer_pool")
+    if qsa and params.mtp_draft_device_pools:
+        raise ValueError("Mooncake QSA/GDN direct linking does not support MTP.")
     req_pool = params.req_to_token_pool
     if (
         req_pool.mamba_ckpt_pool is not None
-        or req_pool.short_conv_pool.enabled
-        or req_pool.ngram_pool.enabled
+        or (not qsa and (req_pool.short_conv_pool.enabled or req_pool.ngram_pool.enabled))
         or req_pool.mamba_v2p_table is not None
     ):
         raise ValueError(
@@ -99,6 +151,13 @@ def build_qwen_pool_group(kvcache, params, page_size):
             "Qwen direct linker requires a complete disjoint GQA/GDN layer mapping."
         )
     final_layer = max(layers)
+    if qsa:
+        full = kvcache.full_kv_pool
+        index_pages = _qsa_index_pages(kvcache, full, page_size)
+        full_mapping = {
+            layer: (key, value, 2 * n + key) for layer, (key, value) in full_mapping.items()
+        }
+        buffers.extend(index_pages)
     mha_pools = [kvcache.full_kv_pool]
     for draft in params.mtp_draft_device_pools:
         draft_kv = draft
@@ -128,6 +187,10 @@ def build_qwen_pool_group(kvcache, params, page_size):
     ]
     if any(not tensor.is_contiguous() for group in components for tensor in group):
         raise ValueError("Qwen direct linker requires contiguous GDN state slots.")
+    if qsa:
+        components, mamba_mapping = _qsa_checkpoint_components(
+            components, mamba_mapping, req_pool, kvcache.start_layer, len(layers)
+        )
     mamba_entry = DevicePoolEntry(
         name=PoolName.MAMBA,
         indices_from_pool=PoolName.MAMBA,
@@ -156,6 +219,8 @@ def build_qwen_pool_group(kvcache, params, page_size):
         json.dumps(schema, sort_keys=True).encode()
     ).hexdigest()[:24]
     group.hcu_qwen_drafts = params.mtp_draft_device_pools
+    if qsa:
+        group.hcu_qwen_qsa = True
     return group
 
 
@@ -304,7 +369,8 @@ def around_linker_init(original, self, server_args, params, **kwargs):
     if hasattr(group, "hcu_qwen_schema"):
         from sglang.srt.runtime_context import get_parallel
 
-        suffix = f"_hcu_qwen_v1_tp{get_parallel().tp_size}_{group.hcu_qwen_schema}"
+        namespace = "qsa_gdn" if getattr(group, "hcu_qwen_qsa", False) else "qwen"
+        suffix = f"_hcu_{namespace}_v1_tp{get_parallel().tp_size}_{group.hcu_qwen_schema}"
         self.storage.mla_suffix += suffix
         self.storage.mha_suffix += suffix
         counter = _DraftLoadCounter(self.layer_done_counter, group.num_layers - 1)
@@ -386,6 +452,16 @@ def around_update_load(original, self, phase, req, full_transfer, transfer, pref
     return transfer
 
 
+def before_qsa_index_read(pool, layer_id):
+    pool._wait_for_layer(layer_id)
+
+
+def before_ngram_context(pool, *args, **kwargs):
+    counter = getattr(pool, "layer_transfer_counter", None)
+    if counter is not None:
+        counter.wait_until(0)
+
+
 def register_hooks():
     from hcu_sglang.utils.detection import is_hcu
 
@@ -427,3 +503,18 @@ def register_hooks():
         "sglang.srt.speculative.base_spec_worker.BaseSpecWorker._build_hicache_draft_plan",
         around_build_hicache_draft_plan, HookType.AROUND,
     )
+    HookRegistry.register(
+        "sglang.srt.mem_cache.qsa_kv_pool.QSATokenToKVPool.get_qsa_compressed_k_buffer",
+        before_qsa_index_read, HookType.BEFORE,
+    )
+    HookRegistry.register(
+        "sglang.srt.mem_cache.memory_pool.HybridReqToTokenPool.get_ngram_context",
+        before_ngram_context, HookType.BEFORE,
+    )
+    from sglang.srt.mem_cache import qsa_kv_pool
+
+    if hasattr(qsa_kv_pool, "QwenDSATokenToKVPool"):
+        HookRegistry.register(
+            "sglang.srt.mem_cache.qsa_kv_pool.QwenDSATokenToKVPool.get_dsa_index_k_buffer",
+            before_qsa_index_read, HookType.BEFORE,
+        )

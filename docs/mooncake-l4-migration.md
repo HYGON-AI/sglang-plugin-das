@@ -47,6 +47,12 @@
 
 同一插件配置可以切换兼容的 Mooncake 包。使用聚合整页读取时仍走整页路径。旧版 SGLang 调用方可以继续使用 L4 wheel 上已有的 setup、写入与会话接口；ReadPlan 和等待队列预取需要调用方接入相应 API。交付 L4 wheel 时仍须包含部署所需的原生传输修复。
 
+## Qwen GQA/GDN 与 Flash-Next 直连布局
+
+GQA/GDN 的 Mooncake direct linker 使用连续的 page-major K/V，支持 HCU FA 和 HND 布局，packed MTP draft 的页面在目标末层发布。Flash-Next 的 QSA/GDN 路径把索引与 K/V 存入同一对象，PLE short-conv 和 n-gram 与 GDN checkpoint 共用对象。Flash-Next 使用 PP、CP 和 DCP 均为 1 的 TP 拓扑，并关闭 MTP、ReplaySSM 与 INT8 Mamba checkpoint。
+
+Qwen 存储键包含设备池布局摘要。新命名空间中的读写需要同一套池布局，之前命名空间写入的对象不会在新键下命中。
+
 ## 内嵌 Mooncake 客户端指标
 
 启用 `--enable-metrics` 后，从 SGLang 的 `/metrics` 或 gRPC HTTP sidecar 抓取本机及远端 worker 的内嵌客户端指标。各 worker 通过 Mooncake 原生 `get_client_metrics()` 获取快照并向 SGLang 上报。多机部署使用 `dist_init_addr` 的主节点地址。HTTP 上报沿用服务的认证与 TLS 配置。
