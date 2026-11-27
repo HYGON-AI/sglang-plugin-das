@@ -2816,3 +2816,23 @@ check. Container-based validation did not complete and was stopped. GPU
 transfers, CUDA Graph replay, full-model inference and browser rendering were
 not tested for this rebase. No running service or official SGLang source was
 modified.
+
+## 2026-11-26 DeepSeek V4.1 Prefill CP 迁移
+
+参考 DAS 分支 `migration/dsv41-prefill-20261125` 的 `d1a52e3903091f0d1319cd2045c2198b62201b23`。用户提供的 32K trace 在 rank 4 的五步 GPU 时间包络中位数为 446.739 ms，实际全流未覆盖的步间时间为 0.272–0.295 ms。五步中 LightOp `short_cycles<5>` 原地重排 20 次，累计 5.380 ms。参考脚本采用 DeepEP Normal、Unified Prefill 与 tail low-latency，历史 Plugin P20 的 MegaMoE 样本仅作背景。当前参考源码的 CP aux arena 借用在提交中可见，附带 trace 中未观察到该调用。
+
+- `hcu_cp_utils.py` 接入参考实现的 LightOp CP 原地重排。设置 `SGLANG_DSV4_CP_OUTPUT_INPLACE=1` 后，HCU CP8 的完整 32768×5120 BF16 eager gather 在原通信完成后重排行。兼容原 `gather_index`、Graph capture、provider 缺失和其他形状。
+- `backend.py` 迁移 `cee1fd5e0` 的 CP 局部投影。设置 `SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION=1` 后，受限于单请求、32K 完整块、CP8 round-robin、C1 或融合 C2 的 HCU eager 路径，每个 rank 先投影本地数据，再汇聚投影结果。跨 rank 行序和后续 KV pooling、store 沿用原 consumer。两项开关默认关闭，可分别复测。
+- CPU 路由与数据流检查分别通过 14 项和 19 项。Plugin 测试镜像 Python 3.12 / Torch 2.13 在 8 张 gfx936 上运行真实 RCCL all-gather，原地重排的结果逐位一致。跨 rank 取中位数的 gather 加重排耗时为 3.818 → 3.348 ms，GPU 分配峰值增量每 rank 为 640 → 320 MiB。
+- 在原地重排已开启的条件下，以合成数据、真实 CP8 和 Torch BF16 GEMM 路径比较局部投影。C1 的 gather 输出为 320 → 32 MiB，耗时中位数为 4.030 → 0.649 ms。融合 C2 为 320 → 128 MiB，耗时为 4.512 → 1.680 ms。两个投影的最大绝对误差均为 0。CPU 覆盖后续 pooling 与写入，8 卡数据覆盖投影输出和通信。启动脚本的 Unified Prefill Normal/Tail MoE 调度、CP aux workspace 借用与整模型同负载指标仍需验证。
+- Plugin 全局注册需要导入 PLE。当前 adapter `e7ff3f2b` 将 `mapped_host_dtk` 移至 `hcu_adapter.infra`。PLE 优先使用该路径，在模块缺失时保留旧路径兼容，模块内部依赖错误继续向上报告。
+- 完整 P/D 和 32K Prefill 复测已完成。Plugin 环境的 shared Engram 在注册 101377628352 字节时失败，复测采用已有实跑记录的 `per_rank` 布局。P/D 原生算子检查保持启用。五步 rank 4 GPU 时间包络为 822.921 ms，对照 DAS 446.739 ms；八个 rank 的步中位数为 822.033–823.415 ms。每步实际命中 C2 本地投影三次、C1 一次，trace 中相应 BF16 gather 输出为 64 MiB 和 32 MiB。完整 trace 未出现满足原地重排条件的宽 gather。
+- Plugin 五步 Normal dispatch 200 次，DAS 105 次。DAS 的 19 个尾层走 Low Latency Graph，Plugin 在尾层仍用 Normal。主线程 30 次 `hipStreamSynchronize` 合计 0.510 ms。关闭 profiler 后，同组 128 个 32K→1 请求全部完成，输入吞吐为 46,675.33 token/s，三个单请求 TTFT 中位 734.418 ms。DAS 附件与本次使用不同的 HIP runtime 和 Engram host 路径，整模性能尚未对齐，本次未重跑精度数据集。
+
+## 2026-11-26 DeepSeek V4.1 Unified Prefill Graph
+
+- 对照 DAS `f3a73695a`、`b4b0692d9`、`a8f200634`，使用原 `SGLANG_HCU_DSV41_UNIFIED_PREFILL=1` 开关接入单请求 32K、CP8/EP8 的 MoE Graph。层 0–20 走固定容量 Normal Graph，层 21–39 在 bounded replay 的全 rank 16 行边界走 Low Latency Graph。两种 Graph 捕获的是 MoE 内部路径，和 runner 的整模型 Graph 是不同配置。
+- Normal 路径在 KV 规划前预留 arena，使用 64 行对齐的 `dispatch_scatter`、DeepGEMM HIPC MODE 1002 和 `combine_gather`。尾层恢复 LL16 通信布局后回放，通过已有 masked HIPC 权重布局调用 MODE 1162。保留原有路由和 shared expert，首次捕获在 8 rank 校验 Graph 与对应 eager 输出逐位一致。
+- Normal arena 通过实际 `DeepseekV4ForCausalLM.precompile_kernels_after_loading` 入口注册，原预编译完成后执行。路由、容量、异常与实际 loader 接线等 5 项回归通过。当前候选覆盖完整 32K 单请求，其他形状保留既有行为。DAS 的额外 bucket 与跨 target/draft CP aux 借用待迁移。
+- 8 张 gfx936 实测，全部 168 组 Normal 和 152 组 Low Latency 的 rank/layer 组合首次回放与对应 eager 输出逐位一致。每个 rank 的五步 trace 均记录 105 次 Normal Graph、95 次 Low Latency Graph。rank 4 GPU step 中位数为 822.921 → 579.440 ms，较上一版下降 29.59%，较 DAS 参考 446.739 ms 仍高 29.70%。同组 128 请求关闭 profiler 全部成功，输入吞吐 46,675.33 → 56,147.31 token/s，三次单请求 TTFT 中位 734.418 → 638.066 ms。未重跑整模型精度数据集。
+- Normal arena 使主模型加载后的单卡显存约增加 2.94 GiB。Rank 4 在无 profiler 压测中记录 allocator 分配失败警告，服务和压测正常完成。GPU 步间仍有 51.334 ms 的最长未覆盖区间，显存告警与空泡原因待进一步定位。

@@ -608,6 +608,7 @@
     "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM.load_weights",
     "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM.pad_input_ids",
     "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM.post_load_weights",
+    "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM.precompile_kernels_after_loading",
     "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM.prepare_language_model_inputs",
     "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM.set_dspark_layers_to_capture",
     "sglang.srt.models.deepseek_v4.DeepseekV4Model.__init__",

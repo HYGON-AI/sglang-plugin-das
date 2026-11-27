@@ -99,6 +99,11 @@ def run_masked_moe_core(layer, dispatch):
 
     num_experts, capacity, _ = x.shape
     expected_m = min(capacity, expected_m)
+    gemm_kwargs = (
+        {"config": {"MODE": 1162, "PERSISTENT_MULTIPLIER": 0}}
+        if getattr(layer, "_dsv41_tail_graph", False)
+        else {}
+    )
     gateup = x.new_empty(
         (num_experts, capacity, layer.w13_weight_scale.size(1)),
         dtype=torch.bfloat16,
@@ -109,6 +114,7 @@ def run_masked_moe_core(layer, dispatch):
         gateup,
         masked_m,
         expected_m,
+        **gemm_kwargs,
     )
 
     limit = layer.moe_runner_config.swiglu_limit
@@ -130,11 +136,17 @@ def run_masked_moe_core(layer, dispatch):
         output,
         masked_m,
         expected_m,
+        **gemm_kwargs,
     )
     return DeepEPLLCombineInput(output, topk_ids, topk_weights)
 
 
 def run_contiguous_moe_core(layer, dispatch):
+    context = getattr(layer, "_dsv41_fixed_graph", None)
+    if context is not None:
+        return DeepEPNormalCombineInput(
+            context.experts(layer), dispatch.topk_ids, dispatch.topk_weights
+        )
     from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
     from lightop.activation import fuse_silu_mul_quant
     from hcu_sglang.layers.moe.deepep_fp8 import (
