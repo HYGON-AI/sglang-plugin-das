@@ -24,6 +24,7 @@
 - 设备整页读由 `--mooncake-enable-page-wise-load` 开启。Python range 路径使用 `--mooncake-page-wise-load-threshold`，默认为 10 个 key。
 - `SGLANG_MOONCAKE_READ_PLAN=1` 请求原生计划。地址复用需逐层 ReadPlan。包不支持 ReadPlan 时，逐层加载优先用原生 ReadLayout，缺少 ReadLayout 接口或公开描述符时使用会话 range 读。
 - `--mooncake-enable-waiting-queue-dfs-prefetch` 默认关闭。适用 FCFS、PP=1、普通服务或 PD Prefill，并需支持原生会话预取和 arena。默认每 rank 8 个任务、2 个 worker，分别由 `--mooncake-waiting-queue-dfs-prefetch-max-requests` 和 `--mooncake-waiting-queue-dfs-prefetch-workers` 控制。先接受原生 on-demand L4，再打开预取。
+- 已启用等待队列预取时，可设置 `SGLANG_MOONCAKE_ENABLE_PREFETCH_BATCHING=1`，让支持批接口的 Store 合并已排队的请求。默认以及旧包缺少批接口时继续逐请求预取。
 - 使用分布式 DFS 后端描述符 `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend` 时接入健康探测。可用 `--mooncake-dfs-health-probe-timeout-s` 设置探测预算。嵌套显式配置优先，其次 CLI、环境变量和默认值。在生产回退探测预算时可显式使用 5 秒。
 - 分布式 DFS 的共享路径交给原生 Mooncake，插件启动时跳过本地建目录。注意力与 PP ranks 协商健康策略，DFS 读要求读写均可用。业务读写超时会立即收紧本地状态，原生策略确认由串行后台 worker 更新。ReadPlan 借用会话在 DFS 读关闭时重新选择内存副本。
 - `--enable-metrics` 启用 Engine 指标。Prometheus 抓 SGLang 的 `/metrics` 或 gRPC 的 HTTP sidecar。Master 物理读和有效消费指标从配套 Master 采集。
