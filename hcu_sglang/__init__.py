@@ -90,6 +90,8 @@ def register() -> None:
     from hcu_sglang.models.qwen import qwen2, qwen3, qwen3_5, qwen3_moe, silu_int8
 
 
+    from hcu_sglang import weight_cache
+    weight_cache.register_hooks()
     jit_overlay_loader.register_hooks()
     configs.register_hooks()
     from hcu_sglang import configs_mamba
