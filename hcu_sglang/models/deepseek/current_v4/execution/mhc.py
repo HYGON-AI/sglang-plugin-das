@@ -79,9 +79,7 @@ class HcConfig(NamedTuple):
     cp_prefill: bool
 
 
-class HcSubLayer(NamedTuple):
-    """One hyper-connection's fixed material. Holds the layer's Parameters by
-    reference; a plain tuple registers nothing, so checkpoint keys stay put."""
+
 
     cfg: HcConfig
     fn: torch.Tensor
@@ -90,6 +88,7 @@ class HcSubLayer(NamedTuple):
     norm: RMSNorm
     tf32_parts: Optional[Any] = None
     bf16_parts: Optional[Any] = None
+    fn_packed: Optional[torch.Tensor] = None
 
 
 # ---------------------------------------------------------------------------

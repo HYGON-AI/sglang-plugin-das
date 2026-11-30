@@ -442,7 +442,8 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         """(Re)bind the two hyper-connections to the current mixing weights."""
         if not self.hc_pre_from_prev_sublayer:
             return
-        self.attn_hc = mhc.HcSubLayer(
+        hc_type = mhc.HcSubLayer
+        self.attn_hc = hc_type(
             self.hc_cfg,
             self.hc_attn_fn,
             self.hc_attn_scale,
@@ -451,7 +452,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             self._hc_attn_tf32_parts,
             self._hc_attn_bf16_parts,
         )
-        self.ffn_hc = mhc.HcSubLayer(
+        self.ffn_hc = hc_type(
             self.hc_cfg,
             self.hc_ffn_fn,
             self.hc_ffn_scale,
@@ -920,7 +921,8 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                 self.engram_layout,
                 image_token_id=(
                     config.image_token_id
-                    if supports_mm(config)
+                    if config.model_type == "deepseek_v41"
+                    and not getattr(config, "language_model_only", False)
                     else None
                 ),
             )
@@ -2628,6 +2630,9 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
+        reason = getattr(self, "_dspark_vp_weight_update_error", None)
+        if reason is not None:
+            raise RuntimeError(reason)
         if self.encoder_only:
             if is_nextn:
                 raise ValueError("Encoder-only cannot load speculative weights")
@@ -3101,6 +3106,9 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         return self.model.embed_tokens.weight, self.lm_head.weight
 
     def set_embed_and_head(self, embed, head):
+        reason = getattr(self, "_dspark_vp_weight_update_error", None)
+        if reason is not None:
+            raise RuntimeError(reason)
         del self.model.embed_tokens.weight
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed

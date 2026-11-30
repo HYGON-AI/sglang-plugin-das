@@ -310,7 +310,8 @@ class DSparkAttention(MqaAttentionBase):
                                  and not get_forward().sp_active),
             )
         elif self._use_fast_kernel:
-            o = _apply_wo_a_bf16_matmul(
+            from .execution.wo_a import apply_wo_a_bf16_matmul
+            o = apply_wo_a_bf16_matmul(
                 o,
                 wo_a,
                 is_decode=forward_batch.forward_mode.is_decode(),
