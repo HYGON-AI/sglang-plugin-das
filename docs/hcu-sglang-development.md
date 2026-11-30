@@ -2867,3 +2867,9 @@ modified.
 
 - 新的 P 端调用栈在 D-Spark 辅助输出之前，于 `pre_hc_head` 的 CP 重排再分配 1.25 GiB 时失败。32K×4×5120 BF16 下，旧路径的 rank-major 汇集缓冲和 token-major 重排缓冲各占约 1.25 GiB。
 - 参照 DAS，HCU 上已开启模型级 D-Spark aux 层捕获时省去 `pre_hc_head` 的跨 rank 汇集。保留 mHC 本地计算和归一化输出，让 logits 与 draft KV 继续消费已有的 aux。其余需要 pre-HC 的请求保留该输出，并复用现有大张量分块汇集。
+
+## 2026-11-30 DeepSeek V4.1 D-Spark Decode top-p 归一化
+
+- D 端随机采样验证经过 `dflash_utils._dflash_top_p_renorm_prob` 时，调用当前进程绑定的 FlashInfer 占位函数并抛出 `NotImplementedError`。
+- 由 [speculative_compat.py](../hcu_sglang/speculative_compat.py) 注册 AROUND Hook。HCU 设备张量使用 SGLang 的 `top_p_renorm_probs_triton`，原样传入概率与每行阈值。CPU 张量和其他平台委托当前原函数。
+- 本地以封存的官方 HookRegistry 和采样验证函数执行 14 项 CPU 合同，覆盖原故障、实际注册和预导入引用、随机采样分发与回退。另外两项定向单测通过。Triton provider、Torch 张量运算和设备检测使用替身。实际 HCU 数值、Graph 回放及 D 端原请求重放待验证。
