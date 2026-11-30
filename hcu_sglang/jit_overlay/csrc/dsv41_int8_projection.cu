@@ -39,11 +39,32 @@ static void batch(hipblasLtMatrixLayout_t layout, int32_t groups, int64_t stride
 __device__ float max_nan(float x, float y) {
     return isnan(y) || y > x ? y : x;
 }
+__device__ __forceinline__ int8_t quantize_value(float value, float inverse) {
+    value *= inverse;
+    value = copysignf(floorf(fabsf(value) + 0.5f), value);
+    return isfinite(value) ? int8_t(fminf(127.0f, fmaxf(-127.0f, value))) : int8_t(0);
+}
+
+template <int K>
 __global__ __launch_bounds__(512) void quantize_fixed_kernel(const hip_bfloat16* x, int8_t* q, float* scales, int64_t k) {
+    constexpr int threads = 512;
+    static_assert(K % threads == 0);
+    constexpr int chunks = K ? K / threads : 1;
     const int64_t row = blockIdx.x;
+    const int64_t offset = row * K;
+    float values[chunks];
     float peak = 0.0f;
-    for (int64_t col = threadIdx.x; col < k; col += blockDim.x)
-        peak = max_nan(peak, fabsf(float(x[row * k + col])));
+    if constexpr (K) {
+        #pragma unroll
+        for (int i = 0; i < chunks; ++i) {
+            const int col = threadIdx.x + i * threads;
+            values[i] = float(x[offset + col]);
+            peak = max_nan(peak, fabsf(values[i]));
+        }
+    } else {
+        for (int64_t col = threadIdx.x; col < k; col += blockDim.x)
+            peak = max_nan(peak, fabsf(float(x[row * k + col])));
+    }
     for (int delta = warpSize / 2; delta; delta /= 2)
         peak = max_nan(peak, __shfl_down(peak, delta, warpSize));
     __shared__ float partial[16];
@@ -64,10 +85,15 @@ __global__ __launch_bounds__(512) void quantize_fixed_kernel(const hip_bfloat16*
         }
     }
     __syncthreads();
-    for (int64_t col = threadIdx.x; col < k; col += blockDim.x) {
-        float value = float(x[row * k + col]) * inverse;
-        value = copysignf(floorf(fabsf(value) + 0.5f), value);
-        q[row * k + col] = isfinite(value) ? int8_t(fminf(127.0f, fmaxf(-127.0f, value))) : int8_t(0);
+    if constexpr (K) {
+        #pragma unroll
+        for (int i = 0; i < chunks; ++i) {
+            const int col = threadIdx.x + i * threads;
+            q[offset + col] = quantize_value(values[i], inverse);
+        }
+    } else {
+        for (int64_t col = threadIdx.x; col < k; col += blockDim.x)
+            q[row * k + col] = quantize_value(float(x[row * k + col]), inverse);
     }
 }
 __global__ void scale_kernel(const int32_t* raw, const float* xs, const float* ws,
@@ -140,7 +166,14 @@ extern "C" int woa_run(void* plan, const void* x, void* q, void* xs, const void*
     auto* p = static_cast<Plan*>(plan);
     auto s = static_cast<hipStream_t>(stream);
     try {
-        quantize_fixed_kernel<<<p->m * p->groups, 512, 0, s>>>(static_cast<const hip_bfloat16*>(x), static_cast<int8_t*>(q), static_cast<float*>(xs), p->k);
+        auto* input = static_cast<const hip_bfloat16*>(x);
+        auto* quantized = static_cast<int8_t*>(q);
+        auto* scales = static_cast<float*>(xs);
+        if (p->k == 4096) {
+            quantize_fixed_kernel<4096><<<p->m * p->groups, 512, 0, s>>>(input, quantized, scales, p->k);
+        } else {
+            quantize_fixed_kernel<0><<<p->m * p->groups, 512, 0, s>>>(input, quantized, scales, p->k);
+        }
         if (hipGetLastError() != hipSuccess) throw std::runtime_error("INT8 quantize launch failed");
         int32_t alpha = 1, beta = 0;
         check(hipblasLtMatmul(p->handle, p->op, &alpha, w, p->a, q, p->b, &beta, raw, p->c, raw, p->c, &p->algo, workspace, p->workspace, s), "grouped_gemm");

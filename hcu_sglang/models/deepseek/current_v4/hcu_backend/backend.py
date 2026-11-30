@@ -89,6 +89,15 @@ def _has_native_hcu_rope_fake_quant() -> bool:
         return False
     return callable(rope_fp4_fake_quant)
 
+def _lightop_pool_pairs_norm():
+    try:
+        from lightop import dsv41_pool_pairs_norm, op
+    except ImportError:
+        return None
+    if callable(getattr(op, 'dsv41_pool_pairs_norm', None)):
+        return dsv41_pool_pairs_norm
+    return None
+
 def _supports_index_q_rope_pack() -> bool:
     """Whether the fused C++ index-Q packer can be JIT compiled safely.
 
@@ -2038,13 +2047,30 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 and kv.is_cuda and kv.dtype == torch.float32 and kv.shape[-1] == 512
                 and kv.stride(-1) == 1 and layer.compressor.norm.weight.is_contiguous()
                 and layer.compressor.norm.weight.dtype in (torch.float32, torch.bfloat16)):
-            import lightop
-            op = getattr(lightop, "dsv41_pool_pairs_norm", None)
-            if op is not None:
-                norm = layer.compressor.norm
-                normalized = op(partner_kv, kv, partner_score, score, norm.weight, norm.eps)
+            norm = layer.compressor.norm
+            weight = norm.weight
+            operands = (partner_kv, kv, partner_score, score)
+            if (
+                weight.shape == (512,) and weight.device == kv.device
+                and all(t.shape == kv.shape and t.device == kv.device
+                        and t.dtype == torch.float32 and t.stride(-1) == 1 for t in operands)
+            ):
+                pool_norm = _lightop_pool_pairs_norm()
+                if pool_norm is not None:
+                    normalized = pool_norm(*operands, weight, norm.eps)
         if normalized is None:
-            pooled = layer.compressor.pool_pairs(torch.stack([partner_kv, kv], dim=1), torch.stack([partner_score, score], dim=1))
+            pool_pairs = layer.compressor.pool_pairs
+            rows_per_pool = 4096
+            if _is_hcu and num_tokens > rows_per_pool:
+                pooled = kv.new_empty(kv.shape)
+                for start in range(0, num_tokens, rows_per_pool):
+                    rows = slice(start, start + rows_per_pool)
+                    pooled[rows] = pool_pairs(
+                        torch.stack([partner_kv[rows], kv[rows]], dim=1),
+                        torch.stack([partner_score[rows], score[rows]], dim=1),
+                    )
+            else:
+                pooled = pool_pairs(torch.stack([partner_kv, kv], dim=1), torch.stack([partner_score, score], dim=1))
         group_pos = torch.where(pos % 2 == 1, pos - 1, pos)
         out_loc = core.c2_out_loc[:num_tokens]
         slots = torch.where(out_loc >= 0, out_loc, torch.zeros_like(out_loc))

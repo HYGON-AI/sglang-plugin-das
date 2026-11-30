@@ -2836,3 +2836,17 @@ modified.
 - Normal arena 通过实际 `DeepseekV4ForCausalLM.precompile_kernels_after_loading` 入口注册，原预编译完成后执行。路由、容量、异常与实际 loader 接线等 5 项回归通过。当前候选覆盖完整 32K 单请求，其他形状保留既有行为。DAS 的额外 bucket 与跨 target/draft CP aux 借用待迁移。
 - 8 张 gfx936 实测，全部 168 组 Normal 和 152 组 Low Latency 的 rank/layer 组合首次回放与对应 eager 输出逐位一致。每个 rank 的五步 trace 均记录 105 次 Normal Graph、95 次 Low Latency Graph。rank 4 GPU step 中位数为 822.921 → 579.440 ms，较上一版下降 29.59%，较 DAS 参考 446.739 ms 仍高 29.70%。同组 128 请求关闭 profiler 全部成功，输入吞吐 46,675.33 → 56,147.31 token/s，三次单请求 TTFT 中位 734.418 → 638.066 ms。未重跑整模型精度数据集。
 - Normal arena 使主模型加载后的单卡显存约增加 2.94 GiB。Rank 4 在无 profiler 压测中记录 allocator 分配失败警告，服务和压测正常完成。GPU 步间仍有 51.334 ms 的最长未覆盖区间，显存告警与空泡原因待进一步定位。
+
+## 2026-11-29 DeepSeek V4.1 32K C2 pooling
+
+- `hcu_backend/backend.py` 将 HCU 大块 PyTorch C2 pooling 按 4096 行分块。BW 上的 32768×512 和带尾块的 4097×512 与原实现逐位一致。分块恢复了此前因 128 MiB 分配失败而中断的 32K 请求。
+- 在现有 CP8 单请求 32K 局部投影分支调用容器自带的 LightOp `dsv41_pool_pairs_norm`。复用配对张量并传递归一化后、RoPE 前的 latent，保持索引计算和 KV 写入顺序。缺少可用 native 符号或不支持输入时走 PyTorch 路径。
+- Python 3.12／Torch 2.13／DTK 2610 下，实际 32768×512 FP32 行间隔输入的 BF16 输出逐位一致，单算子中位数 2.852 → 0.325 ms。两条完整 32K 请求在分块和融合版之间首 token 与 logprob 一致。
+- 同一组 128 个 32K→1 请求在两个版本均完成。融合版 8 个 rank 每步各命中三次融合算子。Rank 4 五步 GPU 中位数 569.574 → 556.733 ms，DAS 历史参考 446.739 ms。本次以带 profiler 的窗口比较，未测同条件下关闭 profiler 的吞吐。
+
+## 2026-11-30 DeepSeek V4.1 `wo_a` K4096 固定量化
+
+- `dsv41_int8_projection.cu` 在已有的 gfx936 `wo_a` 路径为 K4096 选择 512 线程的专用模板。每线程保存 8 个转换后的 FP32 激活值，归约完成后复用这 8 个值写 INT8。原 NaN 检测、饱和与舍入、FP32 scale、hipBLASLt GEMM 和输出缩放沿用现有计算。
+- 使用服务容器中的 dcc 26.04 在隐藏设备的进程编译两版 gfx936。新模板的 8 条 BF16 全局读取指令位于首个 block barrier 前，归约后直接复用寄存器。旧版有两段循环各读一次。VGPR 用量由 11 增至 23，同为 0 字节 private segment。通用 K 分支的指令流在归一化局部跳转标签后与原版一致。
+- 在同一张 gfx936 上，INT8 输出、FP32 scale、Graph 回放、非默认 stream 和完整 `woa_run` BF16 输出等 9 项与原实现逐位一致。M4096 单次量化中位数从 948.228 降到 486.739 μs，M16 从 7.941 降到 4.977 μs。
+- 私有 P 运行同一量化源码，8 个 rank 均加载对应的 `projection.so`。同一组 128 条 32K→1 请求全部完成，8 个 rank 各采集 5 个 step，每步命中 21 次大形状和 19 次尾层 K4096 量化。两条固定请求的首 token 和 logprob 逐位一致。Rank 4 `wo_a` 量化累计从 20.153 降到 10.335 ms/step（−48.72%），GPU step 中位数从 557.242 降到 548.401 ms（−1.59%）。本轮验证覆盖单算子数值、固定请求和 profiler 窗口。
