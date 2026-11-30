@@ -56,6 +56,11 @@ def register() -> None:
             gdn_int8.around_forward,
             HookType.AROUND,
         )
+    from hcu_sglang.layers.attention.linear.gdn_ssm_replay import integration
+
+    HookRegistry.register(
+        _MODULE + ".Qwen3_5GatedDeltaNet.forward", integration.around_forward, HookType.AROUND
+    )
     for fusion in (qwen_rms_int8, qwen_rms_fp8):
         if fusion.enabled:
             for target in (
