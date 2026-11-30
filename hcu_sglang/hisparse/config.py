@@ -45,8 +45,18 @@ def validate(server_args):
     if not isinstance(values, dict):
         raise ValueError("V4.1 hisparse_config must be a JSON object")
     ratio = values.get("host_to_device_ratio", 2)
-    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not math.isfinite(ratio) or ratio < 1:
-        raise ValueError("V4.1 HiSparse host_to_device_ratio must be finite and >= 1")
+    ratio_error = "V4.1 HiSparse host_to_device_ratio must be finite and >= 1"
+
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+        raise ValueError(ratio_error)
+
+    try:
+        finite = math.isfinite(ratio)
+    except OverflowError as error:
+        raise ValueError(ratio_error) from error
+
+    if not finite or ratio < 1:
+        raise ValueError(ratio_error)
     buffer_size = values.get("device_buffer_size", 2 * values.get("top_k", 2048))
     top_k = model.hf_config.index_topk
     if (

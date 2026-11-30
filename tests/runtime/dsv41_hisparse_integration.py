@@ -68,6 +68,10 @@ def test_invalid_modes_fail_before_allocation(validation, name, value):
     with pytest.raises(ValueError):
         C.validate(args(**{name: value}))
 
+def test_rejects_oversized_host_to_device_ratio(validation):
+    cfg = args(hisparse_config='{"host_to_device_ratio":' + str(10**309) + "}")
+    with pytest.raises(ValueError, match="host_to_device_ratio"):
+        C.validate(cfg)
 
 def test_registered_validation_is_reached(validation):
     from sglang.srt.arg_groups import hisparse_hook
