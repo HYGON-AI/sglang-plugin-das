@@ -5180,3 +5180,8 @@ running deployment uses its earlier plugin checkout with the equivalent INT8
 repair and separately installed native packages; it is not an end-to-end
 validation of all intervening release changes. gfx938 execution, multi-node
 DeepEP transport, broad model accuracy and performance are unvalidated here.
+## HCU SageAttention 公共后端
+
+HCU 显式选择 Sage 时复用 SGLang 的 `SageAttentionBackend` 和定长 `forward`，
+变长调用使用 `sageattn_varlen`，按调用方的尾部 padding 标志清零。
+安装与组件配置见[安装说明](installation.md#hcu-sageattention-可选依赖)。
