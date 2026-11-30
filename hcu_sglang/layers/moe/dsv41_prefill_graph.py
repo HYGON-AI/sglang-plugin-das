@@ -172,6 +172,50 @@ def reserve_for_model(model):
         return
 
 
+@contextmanager
+def reusable_cp_aux_workspace(x, cp_size):
+    arena = _arenas.get(x.device.index)
+    rows = x.shape[0] * cp_size
+    if (
+        arena is None
+        or arena.active
+        or cp_size != WORLD
+        or x.shape != (FULL_ROWS, 3 * H)
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or x.requires_grad
+        or arena.down.device != x.device
+        or rows * 3 > arena.down.shape[0]
+        or x.untyped_storage().data_ptr() == arena.down.untyped_storage().data_ptr()
+        or is_capturing()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        yield None
+        return
+    parallel = get_parallel()
+    if (
+        parallel.attn_cp_size != WORLD
+        or parallel.moe_ep_size != WORLD
+        or parallel.tp_group.ranks != parallel.attn_cp_group.ranks
+        or parallel.tp_group.ranks != parallel.moe_ep_group.ranks
+    ):
+        yield None
+        return
+    stream = torch.cuda.current_stream(x.device)
+    if arena.stream is not None and arena.stream != stream.cuda_stream:
+        stream.wait_event(arena.event)
+    arena.active = True
+    try:
+        yield arena.down[: rows * 3].view(rows, 3 * H)
+    finally:
+        try:
+            stream = torch.cuda.current_stream(x.device)
+            arena.event.record(stream)
+            arena.stream = stream.cuda_stream
+        finally:
+            arena.active = False
+
+
 def _warmup_capture(run, pool, result=None):
     run()
     reference = run().clone()

@@ -2850,3 +2850,20 @@ modified.
 - 使用服务容器中的 dcc 26.04 在隐藏设备的进程编译两版 gfx936。新模板的 8 条 BF16 全局读取指令位于首个 block barrier 前，归约后直接复用寄存器。旧版有两段循环各读一次。VGPR 用量由 11 增至 23，同为 0 字节 private segment。通用 K 分支的指令流在归一化局部跳转标签后与原版一致。
 - 在同一张 gfx936 上，INT8 输出、FP32 scale、Graph 回放、非默认 stream 和完整 `woa_run` BF16 输出等 9 项与原实现逐位一致。M4096 单次量化中位数从 948.228 降到 486.739 μs，M16 从 7.941 降到 4.977 μs。
 - 私有 P 运行同一量化源码，8 个 rank 均加载对应的 `projection.so`。同一组 128 条 32K→1 请求全部完成，8 个 rank 各采集 5 个 step，每步命中 21 次大形状和 19 次尾层 K4096 量化。两条固定请求的首 token 和 logprob 逐位一致。Rank 4 `wo_a` 量化累计从 20.153 降到 10.335 ms/step（−48.72%），GPU step 中位数从 557.242 降到 548.401 ms（−1.59%）。本轮验证覆盖单算子数值、固定请求和 profiler 窗口。
+
+## 2026-11-30 DeepSeek V4.1 D-Spark 输出分块汇集
+
+- P 端调用栈显示，打包的 D-Spark 辅助 hidden state 经 CP all-gather 后，行重排的 `reshape` 再申请 960 MiB 时失败。现有 LightOp 快路径的形状条件为 32768×5120。32K、三层、5120 hidden 的 BF16 辅助输出宽度为 15360。
+- 对 HCU 的 round-robin packed 输出，将 512 MiB 及以上的等长分片接入已有分块 all-gather。每块直接写到按 token 排序的最终位置。32K CP8 的最终输出仍为 960 MiB，重排临时区为 63.98 MiB。带 `gather_index` 的尾段继续使用原索引。
+- 本地对四种形状验证了分块及尾块的行顺序，对十二个分支用例验证了回退。测试使用 NumPy 模拟 rank 输入和通信。实际节点部署、八卡压测和峰值显存复测待执行。
+
+### 复用 Normal MoE Graph 输出缓冲
+
+- 参照 DAS 的 `reusable_cp_aux_workspace`，32K CP8/EP8、PP1 的 D-Spark packed 输出可借用同设备已预留的 `arena.down`。保持借用到 worker 完成 draft KV 注入，并用 stream event 排定与下次 Normal Graph 之间的顺序。
+- 继续分块写入最终顺序。借用命中时，原 960 MiB 输出使用已有存储，另外需要约 64 MiB 临时区。Graph 捕获中、arena 正使用、输入和 arena 别名或运行条件不符时，使用独立输出缓冲。带索引的尾段仍使用原路径。
+- 本地以 NumPy 通信对拍和显式 stream peer 验证了输出别名、分块行序、异常释放、跨 stream 等待和 PP2 回退。节点尚未部署或执行八卡复现。
+
+### 省去 D-Spark 不消费的 pre-HC 汇集
+
+- 新的 P 端调用栈在 D-Spark 辅助输出之前，于 `pre_hc_head` 的 CP 重排再分配 1.25 GiB 时失败。32K×4×5120 BF16 下，旧路径的 rank-major 汇集缓冲和 token-major 重排缓冲各占约 1.25 GiB。
+- 参照 DAS，HCU 上已开启模型级 D-Spark aux 层捕获时省去 `pre_hc_head` 的跨 rank 汇集。保留 mHC 本地计算和归一化输出，让 logits 与 draft KV 继续消费已有的 aux。其余需要 pre-HC 的请求保留该输出，并复用现有大张量分块汇集。

@@ -233,7 +233,9 @@ def cp_all_gather_rerange_finish(handle):
     torch.cuda.current_stream().wait_event(event)
     return _interleave_cp_output(output_tensor, cp_size)
 
-def cp_all_gather_rerange_output(input_tensor, cp_size, forward_batch, stream, *, chunk_large_output=False):
+def cp_all_gather_rerange_output(
+    input_tensor, cp_size, forward_batch, stream, *, chunk_large_output=False, aux_workspace_scope=None
+):
     """
     # for in-seq-split
     |   +-----------before allgather------------+|
@@ -267,9 +269,6 @@ def cp_all_gather_rerange_output(input_tensor, cp_size, forward_batch, stream, *
             chunk_large_output
             and input_tensor.ndim == 2
             and gather_index is None
-            and not _use_inplace_cp_output(
-                input_tensor, input_tensor.shape[0] * cp_size, cp_size
-            )
         ):
             from .interleave import (
                 _gather_interleaved_tensor_chunked,
@@ -280,10 +279,20 @@ def cp_all_gather_rerange_output(input_tensor, cp_size, forward_batch, stream, *
             if input_tensor.numel() * cp_size * input_tensor.element_size() >= (
                 _HCU_GATHER_CHUNK_THRESHOLD_BYTES
             ):
-                # Legacy shards already include CP padding; preserve every row.
-                return _gather_interleaved_tensor_chunked(
-                    input_tensor, cp_size, rows, rows, rows * cp_size
-                )
+                output_buffer = None
+                if aux_workspace_scope is not None and input_tensor.is_cuda:
+                    from hcu_sglang.layers.moe.dsv41_prefill_graph import reusable_cp_aux_workspace
+
+                    output_buffer = aux_workspace_scope.enter_context(
+                        reusable_cp_aux_workspace(input_tensor, cp_size)
+                    )
+                if output_buffer is not None or not _use_inplace_cp_output(
+                    input_tensor, rows * cp_size, cp_size
+                ):
+                    # Legacy shards already include CP padding; preserve every row.
+                    return _gather_interleaved_tensor_chunked(
+                        input_tensor, cp_size, rows, rows, rows * cp_size, output_buffer=output_buffer
+                    )
         with use_symmetric_memory(get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()):
             output_tensor = input_tensor.new_empty((input_tensor.shape[0] * cp_size, *input_tensor.shape[1:]))
         attn_cp_all_gather_into_tensor(output_tensor, input_tensor)
