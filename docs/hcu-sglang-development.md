@@ -5185,3 +5185,33 @@ DeepEP transport, broad model accuracy and performance are unvalidated here.
 HCU 显式选择 Sage 时复用 SGLang 的 `SageAttentionBackend` 和定长 `forward`，
 变长调用使用 `sageattn_varlen`，按调用方的尾部 padding 标志清零。
 安装与组件配置见[安装说明](installation.md#hcu-sageattention-可选依赖)。
+
+## GDN SSM Replay
+
+在 HCU gfx936 的 Qwen GDN TP2、PP1 路径使用
+`--mamba-radix-cache-strategy gdn_ssm_replay`。启动检查要求开启 EAGLE/NEXTN 投机解码，
+采用固定的四位置线性 VERIFY 链（`--speculative-num-draft-tokens 4` 和 `--speculative-eagle-topk 1`）。
+页大小为 64，状态布局要求每 rank 8 个 Q/K head、24 个 V head、维度 128，
+FP32 SSM 和 BF16 Conv。该策略拥有 VERIFY 工作区，和已有 ReplaySSM 开关互斥。
+
+三个 Triton 算子随插件打包，依次完成前处理、VERIFY 和融合提交。
+同步调度沿用 extra_buffer 跟踪策略，overlap 调度沿用 extra_buffer_lazy。
+关闭 Radix 时融合提交选择 TRACK=False，只写本轮接受前缀的 live 状态。
+
+显存预算计入两部分及各自的一个 padding 槽。每个常驻槽每层
+1,603,584 字节，每个 VERIFY 请求每层 127,360 字节，后者涵盖 FP32 K、δ、γ 和
+六值 BF16 Conv 窗口。取消四步完整 SSM 快照。自动选择 Mamba 池容量时联合求解这两部分，
+并发上限从每 worker 的 Mamba 槽位和 KV 容量共同确定。显式指定缓存槽位时仍检查预算。
+预算使用 KV 上限生效前的请求上界，实际分配使用最终并发上限。
+
+以 SGLang v0.5.22 的 `baa9bef` 和 plugin 的 `7c2e4db` 为验证基线。
+使用真实 CLI 与运行时 Hook，覆盖 Radix 开启的 overlap 和同步调度、Radix 关闭、
+无效 VERIFY 宽度、预算到池分配的字节对账及 KV 并发上限。
+三个算子在 BW46 gfx936 上对冻结的 HIP/Triton 参考链通过 16 项逐位验证，
+Radix 开关各 8 项。专项 unittest 覆盖已有策略的 CLI 默认值以及 160 槽折算为
+40 并发的预算。Linux 全量 unittest 与 release 基线有相同的 5 项错误。
+
+清理前的 `13c69e9` 已在 BW47 的 Qwen3.8-27B INT8 TP2 Graph 服务完成六套
+EvalScope 测试。KV 压测的 40 个请求各输入 40,320 token 并生成 7,168 token。
+两次满池回退各涉及一个请求，两个请求都恢复，40 个请求全部完成。
+清理后的算子验证在独立环境运行，整模型评测与回退压测沿用上述服务版本的记录。
