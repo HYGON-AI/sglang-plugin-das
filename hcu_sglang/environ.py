@@ -87,6 +87,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_GLM_OPT_DECODE": (EnvBool, False),
     "SGLANG_GLM_HCU_GEMM": (EnvBool, False),
     "SGLANG_GLM_LIGHTOP_FUSIONS": (EnvBool, False),
+    "SGLANG_HISPARSE_HOST_REGISTER_CHUNK_MIB": (EnvInt, None),
     "SGLANG_LIGHTOP_FUSION_PHASES": (EnvStr, "verify"),
     "SGLANG_LIGHTOP_NORM_QUANT": (EnvBool, True),
     "SGLANG_LIGHTOP_MLA_KV_FUSED": (EnvBool, True),
