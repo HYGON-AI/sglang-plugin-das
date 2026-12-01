@@ -1,6 +1,7 @@
 import argparse
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from hcu_sglang.mem_cache import gdn_ssm_replay as replay
 
@@ -46,12 +47,12 @@ class GdnSsmReplayTest(unittest.TestCase):
             {"speculative_num_steps": None}, {"speculative_eagle_topk": None},
             {"speculative_num_draft_tokens": 5}, {"mamba_radix_cache_strategy": "auto"},
         ):
-            with self.subTest(overrides=overrides), self.assertRaises(AssertionError):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 raw = parser.parse_args([replay.CLI_FLAG], namespace=config(**overrides))
                 replay.configure_from_cli(ordinary, raw)
         self.assertFalse(replay.selected(ordinary))
 
-    def test_verify_and_layout_assertions(self):
+    def test_invalid_verify_and_parallel_config(self):
         for names in (
             {"speculative_algorithm": None}, {"speculative_algorithm": "EAGLE3"},
             {"speculative_num_steps": 2}, {"speculative_num_draft_tokens": 3},
@@ -59,7 +60,7 @@ class GdnSsmReplayTest(unittest.TestCase):
             {"tp_size": 4}, {"pp_size": 2}, {"page_size": 32},
             {"enable_linear_replayssm_spec": True}, {"enable_int8_mamba_checkpoint": True},
         ):
-            with self.subTest(overrides=names), self.assertRaises(AssertionError):
+            with self.subTest(overrides=names), self.assertRaises(ValueError):
                 replay.validate_config(config(**names))
         replay.validate_config(config())
         replay.validate_config(config(speculative_algorithm="EAGLE"))
@@ -71,13 +72,73 @@ class GdnSsmReplayTest(unittest.TestCase):
             {"disable_overlap_schedule": True},
             {"disable_radix_cache": True},
         ):
-            with self.subTest(overrides=overrides), self.assertRaises(AssertionError):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 replay.validate_config(config(**overrides))
         for strategy in ("auto", "no_buffer"):
             with self.subTest(strategy=strategy):
                 cfg = config(disable_radix_cache=True, mamba_radix_cache_strategy=strategy)
                 replay.validate_config(cfg)
                 self.assertEqual(cfg.mamba_radix_cache_strategy, strategy)
+
+    def test_resolution_rejects_unsupported_model_or_device(self):
+        parser = argparse.ArgumentParser()
+        replay.add_cli_flag(parser)
+        cfg = config()
+        replay.configure_from_cli(cfg, parser.parse_args([replay.CLI_FLAG], namespace=config()))
+        hf_config = SimpleNamespace(
+            architectures=["Qwen3_5ForCausalLM"],
+            linear_num_key_heads=16,
+            linear_num_value_heads=48,
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+            linear_conv_kernel_dim=4,
+        )
+        device = SimpleNamespace(gcnArchName="gfx936:sramecc+")
+        torch = SimpleNamespace(
+            version=SimpleNamespace(hip="6.3"),
+            cuda=SimpleNamespace(
+                is_available=lambda: True,
+                device_count=lambda: 2,
+                get_device_properties=lambda index: device,
+            ),
+        )
+        environment = SimpleNamespace(gdn_fusion=False)
+        modules = {
+            "torch": torch,
+            "sglang.srt.arg_groups.model_override_base": SimpleNamespace(
+                model_config_of=lambda args: SimpleNamespace(hf_config=hf_config),
+            ),
+            "sglang.srt.arg_groups.overrides": SimpleNamespace(resolving_view=lambda args: args),
+            "sglang.srt.utils": SimpleNamespace(get_bool_env_var=lambda name: environment.gdn_fusion),
+        }
+        previous = Mock()
+        with patch.dict("sys.modules", modules):
+            replay.validate_resolution(cfg, previous)
+            previous.assert_called_once_with(cfg)
+            for target, attr, value, error, message in (
+                (hf_config, "architectures", [], ValueError, "Qwen GDN only"),
+                (hf_config, "linear_num_value_heads", 32, ValueError, "unsupported GDN layout"),
+                (environment, "gdn_fusion", True, ValueError, "forward overlays off"),
+                (torch.version, "hip", None, RuntimeError, "requires HIP"),
+                (device, "gcnArchName", "gfx938", RuntimeError, "requires gfx936"),
+            ):
+                with self.subTest(attr=attr), patch.object(target, attr, value):
+                    with self.assertRaisesRegex(error, message):
+                        replay.validate_resolution(cfg, previous)
+
+    def test_pool_geometry_rejects_unsupported_state_layout(self):
+        fp32, bf16 = object(), object()
+        torch = SimpleNamespace(float32=fp32, bfloat16=bf16)
+        params = SimpleNamespace(
+            is_kda=False,
+            shape=SimpleNamespace(temporal=(24, 128, 128), conv=((5120, 3),), num_k_heads_per_tp=8),
+            dtype=SimpleNamespace(temporal=fp32, conv=bf16),
+        )
+        with patch.dict("sys.modules", {"torch": torch}):
+            replay.check_geometry(params)
+            with patch.object(params.dtype, "temporal", bf16):
+                with self.assertRaisesRegex(ValueError, "FP32 SSM"):
+                    replay.check_geometry(params)
 
     def test_budget_charges_live_and_verify_padding_slots(self):
         available = 16 * (1 << 30)
@@ -95,8 +156,10 @@ class GdnSsmReplayTest(unittest.TestCase):
         self.assertEqual(requests, slots // ratio)
         self.assertLessEqual(charged, budget)
         self.assertGreater(replay.state_bytes(slots + 1, (slots + 1) // ratio, layers), budget)
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(RuntimeError, "insufficient Mamba/KV memory"):
             replay.plan_budget(available, .9, 1, 48, ratio, layers)
+        with self.assertRaisesRegex(RuntimeError, "insufficient Mamba/KV memory"):
+            replay.plan_budget(1, .9, 160, 48, 4, layers)
 
 
 if __name__ == "__main__":

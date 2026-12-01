@@ -41,49 +41,49 @@ def configure_from_cli(server_args, args):
 
 
 def _validate_replay_mode(cfg):
-    assert cfg.speculative_algorithm in ("EAGLE", "NEXTN"), (
-        f"{CLI_FLAG} requires EAGLE/NEXTN speculative decoding"
-    )
-    assert (
+    if cfg.speculative_algorithm not in ("EAGLE", "NEXTN"):
+        raise ValueError(f"{CLI_FLAG} requires EAGLE/NEXTN speculative decoding")
+    if (
         cfg.speculative_num_steps,
         cfg.speculative_eagle_topk,
         cfg.speculative_num_draft_tokens,
-    ) == (3, 1, VERIFY_TOKENS), (
-        f"{CLI_FLAG} requires --speculative-num-steps 3, --speculative-eagle-topk 1 "
-        f"and --speculative-num-draft-tokens {VERIFY_TOKENS}"
-    )
-    assert not cfg.speculative_adaptive, f"{CLI_FLAG} requires a fixed VERIFY width"
-    if cfg.disable_radix_cache:
-        assert cfg.mamba_radix_cache_strategy in ("auto", "no_buffer"), (
-            f"{CLI_FLAG} with --disable-radix-cache requires the default cache strategy or no_buffer"
+    ) != (3, 1, VERIFY_TOKENS):
+        raise ValueError(
+            f"{CLI_FLAG} requires --speculative-num-steps 3, --speculative-eagle-topk 1 "
+            f"and --speculative-num-draft-tokens {VERIFY_TOKENS}"
         )
-    else:
-        assert (
-            cfg.mamba_radix_cache_strategy == "extra_buffer_lazy" and not cfg.disable_overlap_schedule
-        ), f"{CLI_FLAG} with Radix requires --mamba-radix-cache-strategy extra_buffer_lazy and overlap scheduling"
+    if cfg.speculative_adaptive:
+        raise ValueError(f"{CLI_FLAG} requires a fixed VERIFY width")
+    if cfg.disable_radix_cache:
+        if cfg.mamba_radix_cache_strategy not in ("auto", "no_buffer"):
+            raise ValueError(
+                f"{CLI_FLAG} with --disable-radix-cache requires the default cache strategy or no_buffer"
+            )
+    elif cfg.mamba_radix_cache_strategy != "extra_buffer_lazy" or cfg.disable_overlap_schedule:
+        raise ValueError(
+            f"{CLI_FLAG} with Radix requires --mamba-radix-cache-strategy extra_buffer_lazy and overlap scheduling"
+        )
 
 
 def validate_config(cfg):
     _validate_replay_mode(cfg)
-    assert (
-        cfg.tp_size == 2 and cfg.pp_size == 1 and cfg.attn_cp_size == 1
-        and not cfg.enable_dp_attention
-    ), (
-        f"{STRATEGY} requires TP2, PP1 and no DP attention"
-    )
-    assert cfg.page_size == 64, f"{STRATEGY} requires --page-size 64"
-    assert (
-        not cfg.enable_linear_replayssm and not cfg.enable_linear_replayssm_spec
-    ), f"{STRATEGY} owns the VERIFY work area and requires other ReplaySSM flags off"
-    assert (
-        cfg.disaggregation_mode == "null"
-        and not cfg.enable_hierarchical_cache
-        and not cfg.enable_int8_mamba_checkpoint
-        and not cfg.enable_unified_memory
-        and not cfg.enable_mixed_chunk
-        and not cfg.enable_mis
-    ), f"{STRATEGY} requires local FP32 state pools and unmixed VERIFY batches"
-    assert cfg.mamba_ssm_dtype in (None, "float32"), f"{STRATEGY} requires FP32 SSM"
+    if cfg.tp_size != 2 or cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.enable_dp_attention:
+        raise ValueError(f"{STRATEGY} requires TP2, PP1, attention CP1 and no DP attention")
+    if cfg.page_size != 64:
+        raise ValueError(f"{STRATEGY} requires --page-size 64")
+    if cfg.enable_linear_replayssm or cfg.enable_linear_replayssm_spec:
+        raise ValueError(f"{STRATEGY} owns the VERIFY work area and requires other ReplaySSM flags off")
+    if (
+        cfg.disaggregation_mode != "null"
+        or cfg.enable_hierarchical_cache
+        or cfg.enable_int8_mamba_checkpoint
+        or cfg.enable_unified_memory
+        or cfg.enable_mixed_chunk
+        or cfg.enable_mis
+    ):
+        raise ValueError(f"{STRATEGY} requires local FP32 state pools and unmixed VERIFY batches")
+    if cfg.mamba_ssm_dtype not in (None, "float32"):
+        raise ValueError(f"{STRATEGY} requires FP32 SSM")
 
 
 def validate_resolution(server_args, previous):
@@ -99,39 +99,46 @@ def validate_resolution(server_args, previous):
     cfg = resolving_view(server_args)
     validate_config(cfg)
     hf_config = model_config_of(cfg).hf_config
-    assert hf_config.architectures[0] in (
-        "Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration"
-    ), f"{STRATEGY} currently supports Qwen GDN only"
+    architectures = getattr(hf_config, "architectures", None)
+    if not architectures or architectures[0] not in (
+        "Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration",
+    ):
+        raise ValueError(f"{STRATEGY} currently supports Qwen GDN only")
     text = getattr(hf_config, "text_config", hf_config)
     shape = (
         text.linear_num_key_heads, text.linear_num_value_heads,
         text.linear_key_head_dim, text.linear_value_head_dim,
         text.linear_conv_kernel_dim,
     )
-    assert shape == (16, 48, 128, 128, 4), f"{STRATEGY} has unsupported GDN layout: {shape}"
-    assert not (
+    if shape != (16, 48, 128, 128, 4):
+        raise ValueError(f"{STRATEGY} has unsupported GDN layout: {shape}")
+    if (
         get_bool_env_var("SGLANG_HCU_QWEN_GDN_RMS_INT8_FUSION")
         or get_bool_env_var("SGLANG_HCU_QWEN_GDN_RMS_FP8_FUSION")
-    ), f"{STRATEGY} requires the other GDN forward overlays off"
-    assert torch.version.hip and torch.cuda.is_available(), f"{STRATEGY} requires HIP"
-    assert all(
-        torch.cuda.get_device_properties(i).gcnArchName.split(":")[0] == "gfx936"
+    ):
+        raise ValueError(f"{STRATEGY} requires the other GDN forward overlays off")
+    if not torch.version.hip or not torch.cuda.is_available():
+        raise RuntimeError(f"{STRATEGY} requires HIP")
+    if any(
+        torch.cuda.get_device_properties(i).gcnArchName.split(":")[0] != "gfx936"
         for i in range(torch.cuda.device_count())
-    ), f"{STRATEGY} requires gfx936 devices"
+    ):
+        raise RuntimeError(f"{STRATEGY} requires gfx936 devices")
 
 
 def check_geometry(params):
     import torch
 
     shape = params.shape
-    assert (
-        not params.is_kda
-        and tuple(shape.temporal) == (24, 128, 128)
-        and tuple(shape.conv) == ((5120, 3),)
-        and getattr(shape, "num_k_heads_per_tp", None) == 8
-        and params.dtype.temporal == torch.float32
-        and params.dtype.conv == torch.bfloat16
-    ), f"{STRATEGY} requires 8 Q/K heads, 24 V heads, D128, FP32 SSM and BF16 Conv"
+    if (
+        params.is_kda
+        or tuple(shape.temporal) != (24, 128, 128)
+        or tuple(shape.conv) != ((5120, 3),)
+        or getattr(shape, "num_k_heads_per_tp", None) != 8
+        or params.dtype.temporal != torch.float32
+        or params.dtype.conv != torch.bfloat16
+    ):
+        raise ValueError(f"{STRATEGY} requires 8 Q/K heads, 24 V heads, D128, FP32 SSM and BF16 Conv")
 
 
 def state_bytes(slots, requests, layers, extra_per_slot=0):
@@ -160,10 +167,11 @@ def plan_budget(available, fraction, slots, requested, ratio, layers, extra_per_
 
     running = min(slots // ratio, limit)
     charged = cost(slots)
-    assert running > 0 and charged < available, (
-        f"{STRATEGY} has insufficient Mamba/KV memory: {slots=} {running=} "
-        f"{charged=} {available=}"
-    )
+    if running <= 0 or charged >= available:
+        raise RuntimeError(
+            f"{STRATEGY} has insufficient Mamba/KV memory: {slots=} {running=} "
+            f"{charged=} {available=}"
+        )
     return slots, running, charged
 
 
@@ -172,9 +180,9 @@ def around_memory_budget(original, config, total_rest_memory):
         return original(config, total_rest_memory)
     from sglang.srt.runtime_context import get_context, get_schedule
 
-    assert config.hybrid_gdn_config is not None and config.pp_size == 1
+    if config.hybrid_gdn_config is None or config.pp_size != 1 or config.attn_dp_size != 1:
+        raise ValueError(f"{STRATEGY} requires a GDN cache, PP1 and attention DP1")
     check_geometry(config.mambaish_config.mamba2_cache_params)
-    assert config.attn_dp_size == 1
     schedule = get_schedule()
     slots, running, charged = plan_budget(
         int(total_rest_memory * _GIB), schedule.mamba_full_memory_ratio,
