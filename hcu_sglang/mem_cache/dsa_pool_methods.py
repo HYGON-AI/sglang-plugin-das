@@ -143,6 +143,8 @@ def __init__(
         from hcu_sglang.layers.attention.hisparse import enabled
         if enabled():
             index_buf_size = int(index_buf_size) // self.page_size * self.page_size
+    if hcu_sharded_draft and index_kpool == 1:
+        index_buf_size += self.page_size - self.index_page_size
     self.index_buf_size = index_buf_size
     # num head == 1 and head dim == 128 for index_k in DSA
     assert index_head_dim == 128

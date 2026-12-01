@@ -54,7 +54,9 @@
 
 在 CPU 上用 0.5.22 宿主的模型配置入口复现了两种权重格式的旧版拒绝。新 Hook 通过了两种格式、P/D 两种角色、DCP2/4/8 和 AG/RS、A2A 的 24 组配置检查。Bootstrap 的 PUT/GET 在缺少 rank 时返回未就绪，重复注册更新同一 rank 的地址和能力。传输检查覆盖 560 组 rank、前缀和分块尾页的 target/draft 地址，以及 10 个逻辑容量边界。
 
-容器实装、各 rank 调用、Graph 换输入重放、性能和真实请求精度待复验。独立 gfx938 MegaMoE 的 Graph 容量参数和 EPLB 归并仍需与可用的运行库 ABI 核对。
+NextN draft 使用 DCP 时，未压缩的 index-K 以 64 个 token 为一页。gfx936 的 INT8 页含 8192 字节 K 和 256 字节 FP32 scale。分配器为填充保留整个虚拟页 0，因此 index-K 的持久缓冲区与反量化工作区也须覆盖这段空间。实测 DCP2 下，可用容量为 256 个 token 的分配器返回位置 128 至 383，需要 6 个物理页。局部验证覆盖跨页读写、LightOp paged MQA 和同址换输入的 Graph 重放。
+
+完整模型的各 rank 调用、Graph 换输入重放、性能和真实请求精度待复验。独立 gfx938 MegaMoE 的 Graph 容量参数和 EPLB 归并仍需与可用的运行库 ABI 核对。
 
 ## 2026-11-26 GLM-5.3 IFB Draft seed 槽位转换
 
