@@ -79,6 +79,8 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     'SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE': (EnvBool, False),
     'SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS': (EnvFloat, 0.0),
     'SGLANG_PD_HIDDEN_RECV_POOL_TOKENS': (EnvInt, -1),
+    "SGLANG_DCP_PACKED_TRANSFER": (EnvBool, False),
+    "SGLANG_DCP_PACK_BUFFER_MB": (EnvInt, 32),
     "SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP": (EnvBool, False),
     "SGLANG_ENABLE_CP_V2": (EnvBool, False),
     "SGLANG_GLM_PREFILL_GATE_K1_VECTOR": (EnvBool, False),
