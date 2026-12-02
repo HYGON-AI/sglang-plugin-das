@@ -18,6 +18,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from copy import copy
 from typing import Optional, Union
 
 import numpy as np
@@ -97,6 +98,70 @@ class Glm5nextProcessor(ProcessorMixin):
             return
         return super().check_argument_for_proper_class(argument_name, argument)
 
+    def to_dict(self):
+        config = super().to_dict()
+        if self.video_processor is None:
+            config.pop("video_processor", None)
+        return config
+
+    def save_pretrained(self, save_directory, push_to_hub=False, **kwargs):
+        if self.video_processor is not None:
+            return super().save_pretrained(
+                save_directory, push_to_hub=push_to_hub, **kwargs
+            )
+        processor = copy(self)
+        attributes = [name for name in self.get_attributes() if name != "video_processor"]
+        processor.get_attributes = lambda: attributes
+        return super(Glm5nextProcessor, processor).save_pretrained(
+            save_directory, push_to_hub=push_to_hub, **kwargs
+        )
+
+    @classmethod
+    def _get_arguments_from_pretrained(
+        cls, pretrained_model_name_or_path, processor_dict=None, **kwargs
+    ):
+        from .image_processing_glm5next import (
+            Glm5nextImageProcessor,
+            Glm5nextImageProcessorFast,
+        )
+        from .video_processing_glm5next import Glm5nextVideoProcessor
+        from ..glm5next_processor import adapt_glm5next_image_processor
+
+        config = processor_dict or {}
+        image_config = config.get("image_processor")
+        video_config = config.get("video_processor")
+        image_classes = {
+            Glm5nextImageProcessor.__name__: Glm5nextImageProcessor,
+            Glm5nextImageProcessorFast.__name__: Glm5nextImageProcessorFast,
+        }
+        image_class = (
+            image_classes.get(image_config.get("image_processor_type"))
+            if isinstance(image_config, dict)
+            else None
+        )
+        if image_class is None or (
+            video_config is not None
+            and (
+                not isinstance(video_config, dict)
+                or video_config.get("video_processor_type") != Glm5nextVideoProcessor.__name__
+            )
+        ):
+            return super()._get_arguments_from_pretrained(
+                pretrained_model_name_or_path, processor_dict, **kwargs
+            )
+
+        image_processor = image_class.from_dict(image_config)
+        adapt_glm5next_image_processor(image_processor)
+        video_processor = (
+            Glm5nextVideoProcessor.from_dict(video_config)
+            if video_config is not None
+            else None
+        )
+        tokenizer = cls._load_tokenizer_from_pretrained(
+            "tokenizer", pretrained_model_name_or_path, **kwargs
+        )
+        return [image_processor, tokenizer, video_processor]
+
     def __call__(
         self,
         images: Optional[ImageInput] = None,
@@ -139,6 +204,9 @@ class Glm5nextProcessor(ProcessorMixin):
             - **image_grid_thw** -- List of image 3D grid in LLM. Returned when `images` is not `None`.
             - **video_grid_thw** -- List of video 3D grid in LLM. Returned when `videos` is not `None`.
         """
+        if videos is not None and self.video_processor is None:
+            raise ValueError("Video input requires a video_processor.")
+
         output_kwargs = self._merge_kwargs(
             Glm5nextProcessorKwargs,
             tokenizer_init_kwargs=self.tokenizer.init_kwargs,

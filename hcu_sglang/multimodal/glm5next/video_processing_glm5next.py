@@ -118,7 +118,7 @@ class Glm5nextVideoProcessor(BaseVideoProcessor):
         target_height: int,
         target_width: int,
         resize_mode: ResizeMode,
-        interpolation,
+        resample,
         allow_upscale: bool = False,
     ) -> "torch.Tensor":
         height, width = stacked_images.shape[-2:]
@@ -127,7 +127,7 @@ class Glm5nextVideoProcessor(BaseVideoProcessor):
             return self.resize(
                 stacked_images,
                 size=SizeDict(height=target_height, width=target_width),
-                interpolation=interpolation,
+                resample=resample,
             )
 
         if resize_mode != "pad":
@@ -145,7 +145,7 @@ class Glm5nextVideoProcessor(BaseVideoProcessor):
             stacked_images = self.resize(
                 stacked_images,
                 size=SizeDict(height=content_height, width=content_width),
-                interpolation=interpolation,
+                resample=resample,
             )
 
         # torchvision padding order: [left, top, right, bottom] -> pad only right and bottom.
@@ -233,7 +233,7 @@ class Glm5nextVideoProcessor(BaseVideoProcessor):
         videos: list[torch.Tensor],
         do_convert_rgb: bool = True,
         do_resize: bool = True,
-        interpolation: PILImageResampling = PILImageResampling.BICUBIC,
+        resample: "Optional[Union[PILImageResampling, F.InterpolationMode, int]]" = None,
         do_rescale: bool = True,
         rescale_factor: float = 1 / 255.0,
         do_normalize: bool = True,
@@ -280,7 +280,7 @@ class Glm5nextVideoProcessor(BaseVideoProcessor):
                     target_height=resized_height,
                     target_width=resized_width,
                     resize_mode=resize_mode,
-                    interpolation=interpolation,
+                    resample=self.resample if resample is None else resample,
                     allow_upscale=(num_frames * height * width < min_pixels),
                 )
                 stacked_videos = stacked_videos.view(B, T, C, resized_height, resized_width)

@@ -19,9 +19,8 @@ from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import (
 )
 
 
-SOURCE = Path(__file__).resolve().parents[1] / (
-    "hcu_sglang/layers/attention/current_dsa/backend.py"
-)
+PLUGIN = Path(__file__).resolve().parents[1] / "hcu_sglang"
+SOURCE = PLUGIN / "layers/attention/current_dsa/backend.py"
 WIDTH = 2051
 PADDED_WIDTH = 2112
 
@@ -34,6 +33,7 @@ class ForwardMode(Enum):
         return self is self.EXTEND
 
     is_extend_without_speculative = is_extend
+    is_context_parallel_extend = is_extend
 
     def is_decode_or_idle(self):
         return self is self.DECODE
@@ -104,6 +104,23 @@ def cpu_backend(**dependencies):
 
 def cu_seqlens(lengths):
     return torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+
+
+def load_function(path, name, *, owner=None, **dependencies):
+    source = PLUGIN / path
+    nodes = ast.parse(source.read_text()).body
+    if owner is not None:
+        nodes = next(node.body for node in nodes if getattr(node, "name", "") == owner)
+    method = next(node for node in nodes if getattr(node, "name", "") == name)
+    future = ast.parse("from __future__ import annotations").body
+    scope = {**globals(), **dependencies}
+    exec(
+        compile(
+            ast.Module(body=[*future, method], type_ignores=[]), str(source), "exec"
+        ),
+        scope,
+    )
+    return scope[name]
 
 
 def cp_shard(request_lengths, rank=4, size=8):
@@ -347,6 +364,140 @@ class FlashFP8KPoolPrefillTests(unittest.TestCase):
     def test_sparse_prefill_with_sharded_heads_aligns_to_two_blocks(self):
         self.layer.tp_q_head_num = 32
         self.assert_sparse_call(prefixes=(0, 0, 0), use_fused_topk=True)
+
+    def assert_short_prefill_rows(self, *, tokens, min_tokens, cp_v2, expected_cp):
+        backend = self.backend
+        backend.use_fused_topk = False
+        batch = self.batch((0,), lengths=(tokens,))
+        batch.input_ids = torch.arange(tokens)
+        strategy = SimpleNamespace(cp_size=8)
+        strategy.can_apply = load_function(
+            "models/deepseek/current_v4/hcu_backend/interleave.py",
+            "can_apply",
+            owner="InterleaveCPStrategy",
+        ).__get__(strategy)
+        is_cp_active = load_function(
+            "cp_runtime.py",
+            "is_cp_active",
+            C=SimpleNamespace(get_cp_strategy=lambda: strategy),
+            enable_cp_v2=lambda: cp_v2,
+        )
+        runtime = SimpleNamespace(
+            enable_cp_v2=lambda: cp_v2,
+            is_cp_active=is_cp_active,
+            is_cp_v2_active=is_cp_active,
+        )
+        env = SimpleNamespace(
+            SGLANG_PREFILL_CP_MIN_TOKENS_PER_SEQUENCE=SimpleNamespace(
+                get=lambda: min_tokens
+            )
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                "sglang.srt.environ": SimpleNamespace(envs=env),
+                "sglang.srt.layers.cp.utils": runtime,
+                "hcu_sglang.cp_token_counts": runtime,
+            },
+        ):
+            self.assertEqual(is_cp_active(batch), expected_cp and cp_v2)
+            for rank in range(8):
+                with self.subTest(rank=rank, tokens=tokens, cp_v2=cp_v2):
+                    local = lambda x: x[rank::8]
+                    request_rows = lambda lengths, lens: cp_shard(lengths, rank)
+                    strategy.shard_local_tokens = Mock(side_effect=local)
+                    strategy.shard_per_request = request_rows
+                    legacy_shard = Mock(side_effect=local)
+                    scope = {
+                        "is_dsa_prefill_cp_round_robin_split": lambda: True,
+                        "get_parallel": lambda: SimpleNamespace(
+                            attn_cp_size=8, attn_cp_rank=rank
+                        ),
+                    }
+                    helper = load_function(
+                        "layers/attention/current_dsa/cp_helpers.py",
+                        "can_dsa_prefill_cp_round_robin_split",
+                        **scope,
+                    )
+                    padding_gate = load_function(
+                        "dsa_utils.py", "can_dsa_prefill_cp_round_robin_split"
+                    )
+                    with patch.dict(
+                        sys.modules,
+                        {
+                            "hcu_sglang.layers.attention.current_dsa.cp_helpers": SimpleNamespace(
+                                can_dsa_prefill_cp_round_robin_split=helper
+                            )
+                        },
+                    ):
+                        self.assertEqual(padding_gate(batch), expected_cp)
+                    with patch.dict(
+                        backend.init_forward_metadata.__func__.__globals__,
+                        {
+                            "can_dsa_prefill_cp_round_robin_split": helper,
+                            "is_cp_active": is_cp_active,
+                            "get_cp_strategy": lambda: strategy,
+                            "dsa_cp_round_robin_split_data": legacy_shard,
+                            "dsa_cp_round_robin_split_q_seqs": request_rows,
+                        },
+                    ):
+                        backend.init_forward_metadata(batch)
+                    lengths = backend.forward_metadata.dsa_seqlens_expanded
+                    master_rows = torch.arange(1, tokens + 1, dtype=torch.int32)
+                    expected = local(master_rows) if expected_cp else master_rows
+                    q = torch.zeros((expected.numel(), 64, 512), dtype=torch.bfloat16)
+                    fresh_k = torch.zeros((tokens, 1, 512), dtype=torch.bfloat16)
+                    indices = torch.arange(WIDTH, dtype=torch.int32).expand(
+                        lengths.numel(), -1
+                    )
+                    self.sparse.reset_mock()
+                    backend.forward_extend(
+                        q,
+                        fresh_k,
+                        fresh_k,
+                        self.layer,
+                        batch,
+                        save_kv_cache=False,
+                        k_rope=fresh_k[..., :0],
+                        topk_indices=indices.masked_fill(
+                            indices >= lengths[:, None], -1
+                        ),
+                    )
+                    sent = self.sparse.call_args.kwargs["indices"][:, 0]
+                    visible = (sent >= 0).sum(dim=-1).tolist()
+                    self.assertEqual(visible, expected.tolist())
+                    if rank == 4:
+                        print(f"rank=4 tokens={tokens} cp_v2={cp_v2} visible={visible}")
+                    self.assertTrue(
+                        torch.equal(
+                            sent[:, :tokens],
+                            torch.where(
+                                torch.arange(tokens) < expected[:, None],
+                                torch.arange(tokens),
+                                -1,
+                            ).to(torch.int32),
+                        )
+                    )
+                    self.assertEqual(lengths.tolist(), expected.tolist())
+                    self.assertEqual(
+                        strategy.shard_local_tokens.called, expected_cp and cp_v2
+                    )
+                    self.assertEqual(legacy_shard.called, expected_cp and not cp_v2)
+
+    def test_cp_v2_threshold_rejects_sixteen_token_batch_on_cp8(self):
+        self.assert_short_prefill_rows(
+            tokens=16, min_tokens=32, cp_v2=True, expected_cp=False
+        )
+
+    def test_cp_v2_admits_uneven_batch_on_cp8(self):
+        self.assert_short_prefill_rows(
+            tokens=35, min_tokens=32, cp_v2=True, expected_cp=True
+        )
+
+    def test_legacy_admits_divisible_batch_without_strategy(self):
+        self.assert_short_prefill_rows(
+            tokens=16, min_tokens=32, cp_v2=False, expected_cp=True
+        )
 
     def test_ifb_and_decode_keep_lightop_gather_contract(self):
         backend = self.backend

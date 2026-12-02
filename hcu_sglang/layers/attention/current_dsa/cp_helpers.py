@@ -15,27 +15,23 @@ from hcu_sglang.models.deepseek.current_v4.hcu_backend.compat import is_dsa_pref
 from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import effective_forward_mode
 
 
-def _can_dsa_cp_v2_split_uneven(forward_batch: "ForwardBatch") -> bool:
-    # Import lazily: CP strategy initialization loads the DSA metadata helper.
-    from sglang.srt.layers.cp.utils import is_cp_v2_active
-
-    return is_cp_v2_active(forward_batch)
-
 def can_dsa_prefill_cp_round_robin_split(forward_batch: "ForwardBatch"):
-    if not effective_forward_mode(forward_batch).is_context_parallel_extend():
+    if (
+        not effective_forward_mode(forward_batch).is_context_parallel_extend()
+        or not is_dsa_prefill_cp_round_robin_split()
+    ):
         return False
     cp_size = get_parallel().attn_cp_size
+    if cp_size <= 1:
+        return False
+
+    from hcu_sglang.cp_token_counts import enable_cp_v2
+    from sglang.srt.layers.cp.utils import is_cp_active
+
+    if enable_cp_v2():
+        return is_cp_active(forward_batch)
     seq_len = sum(forward_batch.extend_seq_lens_cpu)
-    return (
-        is_dsa_prefill_cp_round_robin_split()
-        and seq_len > 0
-        and seq_len >= cp_size
-        # CP-v2 interleave shards uneven batches and the DSA indexer metadata
-        # must follow that same layout. The divisibility guard only protects
-        # the legacy model-level split, which requires equal rank lengths.
-        and (seq_len % cp_size == 0 or _can_dsa_cp_v2_split_uneven(forward_batch))
-        and cp_size > 1
-    )
+    return seq_len >= cp_size and seq_len % cp_size == 0
 
 def dsa_cp_round_robin_split_q_seqs_cpu(extend_seqs):
     cp_size = get_parallel().attn_cp_size

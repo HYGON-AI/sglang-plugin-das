@@ -5352,8 +5352,23 @@ Transformers 5.12.1 和 5.19.0 均已用实装 CPU 依赖构建单图及图像�
 processor。视频模块对可选文档常量做缺省处理，组合类允许缺省视频组件，
 并继续校验非空组件类型。TopK 源码仅清理 PR 新增或替换行的八处 CRLF。
 
-宿主默认的 breakable prefill graph 兼容规则未接纳 DSA interleave CP。
-其 pooled indexer 桥以整批新增 token 数检查重放结果，CP-local Q 行数
-需要在显式 Graph 配置下单独验证。
-本轮覆盖本地调用参数。容器实装 FlashMLA ABI、八个 P rank 的完整 profile、
-显式 prefill graph 的同址换输入重放，以及性能和端到端精度仍待设备验证。
+独立审查返工以 `638b421` 为起点。CP-v2 的 attention 元数据与长度 padding
+使用同一门控，跟随 eager runner 的 `is_cp_active`。在阈值为 32 的 CP8
+冷请求上，16 token 的各 rank 都保留因果长度 1 到 16。35 token 的批次
+按实际 interleave 分片，legacy CP 继续以整批长度能否整除 CP size 判定。
+短请求和长请求的 KPool indexer 均向普通 sparse 消费者返回索引张量。
+零行张量可以补成全 `-1`，`None` 用于无需生成索引的调用，未作为
+普通 sparse 输入处理。
+
+单图 processor 保存时跳过缺省的视频组件。两版 Transformers 都通过实际
+`save_pretrained` 与本地重载，图像输出逐元素一致。配置视频组件时，保存和
+重载均保留视频配置及类型校验。视频直接缩放及 pad 前缩放均传入
+`resample`，两版的 bicubic 输出与 torchvision 参考逐元素一致，并与 bilinear
+输出存在差异。
+
+目标 GLM CP P/D 配置 hook 显式将 prefill graph 设为 `DISABLED`。
+锁定宿主的 `bcg.py` 在 interleave 分支只接纳 `dsv4`，目标 DSA CP8
+走 eager。将来若启用该 graph，pooled indexer 桥仍需核对按整批新增
+token 数校验的 CP-local 行数，并验证同址换输入重放。容器实装
+FlashMLA 与 LightOp ABI、八个 P rank 的完整 profile、性能和端到端精度
+仍待设备验证。

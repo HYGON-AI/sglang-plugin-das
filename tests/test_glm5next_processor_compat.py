@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib.util
+import json
 import logging
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import TypedDict, Unpack
 import unittest
@@ -123,6 +125,8 @@ def transformers_modules(docstring_present):
 class Glm5nextProcessorCompatTests(unittest.TestCase):
     def check_legacy_processor(self, docstring_present):
         with patch.dict(sys.modules, transformers_modules(docstring_present)):
+            for name in ("processing_glm5next", "video_processing_glm5next"):
+                sys.modules.pop(f"{PACKAGE}.{name}", None)
             spec = importlib.util.spec_from_file_location(
                 PACKAGE, SOURCE / "__init__.py"
             )
@@ -168,3 +172,152 @@ class Glm5nextProcessorCompatTests(unittest.TestCase):
 
     def test_5_19_0_without_video_docstring_export(self):
         self.check_legacy_processor(docstring_present=False)
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("transformers")
+    and importlib.util.find_spec("torchvision"),
+    "requires real Transformers and torchvision",
+)
+class Glm5nextInstalledTransformersTests(unittest.TestCase):
+    media_settings = {
+        "patch_size": 14,
+        "merge_size": 2,
+        "temporal_patch_size": 2,
+        "patch_expand_factor": 1,
+        "min_image_tokens": 4,
+        "max_image_tokens": 16,
+    }
+
+    def build_processor(self, *, video=False):
+        from tokenizers import Tokenizer as BackendTokenizer
+        from tokenizers.models import WordLevel
+        from transformers import PreTrainedTokenizerFast
+
+        from hcu_sglang.multimodal.glm5next import Glm5nextProcessor
+
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=BackendTokenizer(
+                WordLevel(
+                    {"[UNK]": 0, "<|image|>": 1, "<|video|>": 2, "hello": 3},
+                    unk_token="[UNK]",
+                )
+            ),
+            unk_token="[UNK]",
+        )
+        config = {"image_processor": self.media_settings}
+        if video:
+            config["video_processor"] = self.media_settings
+        image_processor, video_processor = _build_media_processors("local test", config)
+        return Glm5nextProcessor(
+            image_processor, tokenizer, video_processor, "{{ messages[0].content }}"
+        )
+
+    def test_image_only_save_and_reload(self):
+        import torch
+
+        processor = self.build_processor()
+        with TemporaryDirectory() as folder:
+            saved = processor.save_pretrained(folder)
+            config_path = Path(folder) / "processor_config.json"
+            self.assertIn(str(config_path), saved)
+            self.assertTrue((Path(folder) / "tokenizer.json").is_file())
+            self.assertTrue((Path(folder) / "chat_template.jinja").is_file())
+            self.assertNotIn("video_processor", json.loads(config_path.read_text()))
+            restored = type(processor).from_pretrained(folder, local_files_only=True)
+        self.assertIsNone(processor.video_processor)
+        self.assertIsNone(restored.video_processor)
+        self.assertEqual(restored.to_dict(), processor.to_dict())
+        self.assertIn("pixel_values", restored.model_input_names)
+        self.assertEqual(restored.chat_template, processor.chat_template)
+        self.assertEqual(restored(text="hello")["input_ids"], [[3]])
+        image = torch.zeros((3, 56, 56), dtype=torch.uint8)
+        image_options = {
+            "return_tensors": "pt",
+            "images_kwargs": {"do_normalize": False},
+        }
+        original_pixels = processor(text="hello", images=image, **image_options)[
+            "pixel_values"
+        ]
+        restored_pixels = restored(text="hello", images=image, **image_options)[
+            "pixel_values"
+        ]
+        self.assertTrue(torch.equal(restored_pixels, original_pixels))
+        self.assertEqual(
+            restored.apply_chat_template(
+                [{"role": "user", "content": "hello"}], tokenize=False
+            ),
+            "hello",
+        )
+        with self.assertRaisesRegex(ValueError, "video_processor"):
+            restored(text="hello", videos=object())
+
+    def test_configured_video_is_saved_and_types_are_checked(self):
+        import torch
+
+        processor = self.build_processor(video=True)
+        with TemporaryDirectory() as folder:
+            processor.save_pretrained(folder)
+            saved = json.loads((Path(folder) / "processor_config.json").read_text())
+            self.assertEqual(
+                saved["video_processor"], processor.video_processor.to_dict()
+            )
+            restored = type(processor).from_pretrained(folder, local_files_only=True)
+        self.assertEqual(restored.to_dict(), processor.to_dict())
+        frames = torch.zeros((2, 3, 31, 37), dtype=torch.uint8)
+        output = restored(
+            text="hello",
+            videos=frames,
+            return_tensors="pt",
+            videos_kwargs={"do_normalize": False, "do_sample_frames": False},
+        )
+        self.assertEqual(output["video_grid_thw"].tolist(), [[1, 4, 4]])
+        with self.assertRaisesRegex(TypeError, "video_processor"):
+            type(processor)(processor.image_processor, processor.tokenizer, object())
+
+    def test_video_resize_modes_use_the_configured_resample(self):
+        import torch
+        from torchvision.transforms.v2 import functional as F
+        from transformers.image_utils import PILImageResampling
+
+        from hcu_sglang.multimodal.glm5next import Glm5nextVideoProcessor
+
+        frames = (
+            (torch.arange(2 * 3 * 31 * 37) % 251).to(torch.uint8).view(2, 3, 31, 37)
+        )
+        for mode, content_size in (("resize", (56, 56)), ("pad", (46, 56))):
+            with self.subTest(mode=mode):
+                processor = Glm5nextVideoProcessor(
+                    **self.media_settings,
+                    resize_mode=mode,
+                    resample=PILImageResampling.BICUBIC,
+                    do_normalize=False,
+                    do_sample_frames=False,
+                )
+                options = {
+                    "return_tensors": "pt",
+                    "input_data_format": "channels_first",
+                }
+                configured = processor(frames, **options)
+                bicubic = processor(
+                    frames, resample=PILImageResampling.BICUBIC, **options
+                )
+                bilinear = processor(
+                    frames, resample=PILImageResampling.BILINEAR, **options
+                )
+                reference_frames = F.resize(
+                    frames, content_size, F.InterpolationMode.BICUBIC
+                )
+                if mode == "pad":
+                    reference_frames = F.pad(reference_frames, [0, 0, 0, 10])
+                reference = processor(reference_frames, do_resize=False, **options)
+                pixels = configured["pixel_values_videos"]
+                self.assertEqual(configured["video_grid_thw"].tolist(), [[1, 4, 4]])
+                self.assertEqual(pixels.numel(), 18816)
+                self.assertTrue(torch.equal(pixels, reference["pixel_values_videos"]))
+                self.assertTrue(torch.equal(pixels, bicubic["pixel_values_videos"]))
+                delta = (pixels - bilinear["pixel_values_videos"]).abs()
+                self.assertGreater(delta.count_nonzero().item(), 0)
+                print(
+                    f"{mode}: {delta.count_nonzero().item()}/{delta.numel()} changed, max={delta.max().item():.8f}"
+                )
