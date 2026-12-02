@@ -5344,3 +5344,12 @@ FA 仍使用 FP32 logits workspace。同分 cutoff 成员与块顺序由 FA 决�
 6P1D 两档正式压测全部通过。250k/1250、并发12，36请求、实际缓存85.760%，TTFT P90 6.980s、TPOT P90 15.30ms、614.57输出token/s。60k/6000、并发32，96请求、实际缓存85.331%，TTFT P90 3.841s、TPOT P90 17.92ms、1472.38输出token/s。132次正式请求零失败且逐条命中预期前缀。12个P rank 和4个D rank 的日志均确认命中，文本和原始图片返回 `ok` 和 `5`。仅D开启的250k并发12同配置测得TTFT P90 10.341s。以上为单轮结果。同分集合和更广泛精度仍需独立验收。
 
 Router 的 Rust 回移补丁、哈希清单和独立故障回归归档在部署工作目录。双端融合也在镜像原版 Router 0.3.2 上完成测试，精度 smoke 10/10，250k/C12 与 60k/C32 均通过约定的 P90 SLA。拆分前的实测 plugin 提交为 `f293097f787f2defc7668ce6605156da0d517d83`，评审版运行时代码与它一致。
+
+HCU Qwen4 BF16 W4A8 启动配方通过 `serve_defaults.py` 缺省启用
+`SGLANG_HCU_QSA_FUSED_SELECT=1`，覆盖部署指南中 Prefill 和 Decode 的
+`sglang serve` 命令。显式设 `0` 可恢复原 selector。融合入口继续检查
+gfx936、布局和 HCU FA 的导出，镜像缺少选点导出时走原 selector。
+在 `cc621a098268` 容器内用部署指南两种角色的模型、量化和 dtype 参数
+加载插件，确认两种角色均采用 `1` 和 native-paged reader，并能找到 FA
+选点导出。8 项启动配方测试与 17 项 fused selector 测试通过。本次验证
+范围为插件启动阶段与分派测试，模型和性能数据沿用前述显式开启的结果。
