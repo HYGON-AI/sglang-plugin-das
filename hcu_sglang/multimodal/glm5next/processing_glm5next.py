@@ -44,10 +44,25 @@ _HUB_LOAD_KWARGS = {
 }
 
 
-def _media_fields(component_class, config, default_kwargs):
-    fields = set(
-        getattr(component_class, "valid_kwargs", default_kwargs).__annotations__
+def _read_media_config(model_path, filename, hub_kwargs):
+    from transformers.utils import cached_file, safe_load_json_file
+
+    path = cached_file(
+        model_path, filename, _raise_exceptions_for_missing_entries=False, **hub_kwargs
     )
+    return safe_load_json_file(path) if path is not None else None
+
+
+def _declares_video(config):
+    return isinstance(config, dict) and (
+        config.get("video_processor_type")
+        or (config.get("auto_map") or {}).get("AutoVideoProcessor")
+    )
+
+
+def _media_fields(component_class, config, default_kwargs):
+    schema = getattr(component_class, "valid_kwargs", None) or default_kwargs
+    fields = set(schema.__annotations__)
     if isinstance(config, dict):
         fields.update(
             config.keys() - {"image_processor_type", "video_processor_type", "auto_map"}
@@ -142,11 +157,14 @@ class Glm5nextProcessor(ProcessorMixin):
         cls, pretrained_model_name_or_path, processor_dict=None, **kwargs
     ):
         from transformers import AutoImageProcessor, AutoVideoProcessor
-        from transformers.utils import (
-            VIDEO_PROCESSOR_NAME,
-            cached_file,
-            safe_load_json_file,
+        from transformers.models.auto.image_processing_auto import (
+            _load_backend_class,
+            _resolve_backend,
         )
+        from transformers.models.auto.video_processing_auto import (
+            video_processor_class_from_name,
+        )
+        from transformers.utils import IMAGE_PROCESSOR_NAME, VIDEO_PROCESSOR_NAME
 
         from .image_processing_glm5next import (
             Glm5nextImageProcessor,
@@ -160,32 +178,60 @@ class Glm5nextProcessor(ProcessorMixin):
         hub_kwargs = {
             key: value for key, value in kwargs.items() if key in _HUB_LOAD_KWARGS
         }
-        if "image_processor" not in config and "video_processor" not in config:
-            video_file = cached_file(
-                pretrained_model_name_or_path,
-                VIDEO_PROCESSOR_NAME,
-                _raise_exceptions_for_missing_entries=False,
-                **hub_kwargs,
+        model_path = pretrained_model_name_or_path
+        image_filename = kwargs.get("image_processor_filename", IMAGE_PROCESSOR_NAME)
+        standalone_image = image_config is None
+        if standalone_image:
+            image_config = _read_media_config(model_path, image_filename, hub_kwargs)
+        video_is_shared = False
+        if video_config is None:
+            video_config = _read_media_config(model_path, VIDEO_PROCESSOR_NAME, hub_kwargs)
+        if video_config is None:
+            shared_config = (
+                image_config
+                if standalone_image and image_filename == IMAGE_PROCESSOR_NAME
+                else _read_media_config(model_path, IMAGE_PROCESSOR_NAME, hub_kwargs)
             )
-            if video_file is not None:
-                video_config = safe_load_json_file(video_file)
+            if _declares_video(shared_config):
+                video_config = shared_config
+                video_is_shared = True
+
         image_classes = {
             Glm5nextImageProcessor.__name__: Glm5nextImageProcessor,
             Glm5nextImageProcessorFast.__name__: Glm5nextImageProcessorFast,
         }
-        image_class = (
-            image_classes.get(image_config.get("image_processor_type"))
-            if isinstance(image_config, dict)
-            else None
-        )
+        image_type = (image_config or {}).get("image_processor_type")
+        video_type = (video_config or {}).get("video_processor_type")
+        image_class = image_classes.get(image_type)
         video_class = (
             Glm5nextVideoProcessor
-            if isinstance(video_config, dict)
-            and video_config.get("video_processor_type") == Glm5nextVideoProcessor.__name__
+            if video_type == Glm5nextVideoProcessor.__name__
             else None
         )
-        image_fields = _media_fields(image_class, image_config, ImagesKwargs)
-        video_fields = _media_fields(video_class, video_config, VideosKwargs)
+        backend = kwargs.get("backend")
+        image_schema_class = image_class
+        if image_schema_class is None and image_type:
+            is_legacy_fast = image_type.endswith("Fast")
+            base_class_name = image_type[:-4] if is_legacy_fast else image_type
+            image_backend = _resolve_backend(
+                backend if backend in ("pil", "torchvision") else None,
+                kwargs.get("use_fast"),
+                base_class_name,
+            )
+            image_schema_class = _load_backend_class(
+                base_class_name, image_backend, is_legacy_fast
+            )
+        video_schema_class = video_class
+        if video_schema_class is None and video_type:
+            video_schema_class = video_processor_class_from_name(video_type)
+        image_fields = _media_fields(
+            image_schema_class,
+            None if standalone_image and _declares_video(image_config) else image_config,
+            ImagesKwargs,
+        )
+        video_fields = _media_fields(
+            video_schema_class, None if video_is_shared else video_config, VideosKwargs
+        )
         load_kwargs = hub_kwargs | {
             key: kwargs[key]
             for key in ("code_revision", "config", "trust_remote_code")
@@ -198,7 +244,6 @@ class Glm5nextProcessor(ProcessorMixin):
         for key in ("image_processor_filename", "use_fast"):
             if key in kwargs:
                 image_load_kwargs[key] = kwargs[key]
-        backend = kwargs.get("backend")
         if backend in ("pil", "torchvision"):
             image_load_kwargs["backend"] = backend
 

@@ -462,6 +462,101 @@ class Glm5nextInstalledTransformersTests(unittest.TestCase):
                 else:
                     self.assertIsNone(restored.video_processor)
 
+    def test_legacy_video_is_detected_independently_from_image_layout(self):
+        from transformers import (
+            CLIPImageProcessor,
+            PreTrainedConfig,
+            Qwen2VLImageProcessor,
+            Qwen2VLVideoProcessor,
+        )
+
+        for layout in ("nested_image", "shared_file"):
+            for cached_repo in (False, True):
+                with (
+                    self.subTest(layout=layout, cached_repo=cached_repo),
+                    TemporaryDirectory() as folder,
+                ):
+                    directory = Path(folder)
+                    load_kwargs = {"local_files_only": True}
+                    model_id = directory
+                    if cached_repo:
+                        revision = "a" * 40
+                        directory = (
+                            directory / "models--plugin-tests--glm5next" / "snapshots" / revision / "media"
+                        )
+                        directory.mkdir(parents=True)
+                        PreTrainedConfig().save_pretrained(directory)
+                        load_kwargs.update(
+                            cache_dir=folder, revision=revision, subfolder="media"
+                        )
+                        model_id = "plugin-tests/glm5next"
+
+                    processor = self.build_processor()
+                    if layout == "nested_image":
+                        processor.image_processor = CLIPImageProcessor()
+                        processor.save_pretrained(directory)
+                    else:
+                        processor.tokenizer.save_pretrained(directory)
+                        Qwen2VLImageProcessor().save_pretrained(directory)
+
+                    image_only = type(processor).from_pretrained(model_id, **load_kwargs)
+                    self.assertIsNone(image_only.video_processor)
+
+                    video = Qwen2VLVideoProcessor()
+                    if layout == "nested_image":
+                        video.save_pretrained(directory)
+                    else:
+                        shared = directory / "preprocessor_config.json"
+                        config = json.loads(shared.read_text())
+                        config.update(video.to_dict())
+                        shared.write_text(json.dumps(config))
+
+                    restored = type(processor).from_pretrained(
+                        model_id, fps=8, **load_kwargs
+                    )
+                    self.assertIsInstance(restored.video_processor, Qwen2VLVideoProcessor)
+                    self.assertEqual(restored.video_processor.fps, 8)
+                    self.assertNotIn("fps", restored.tokenizer.init_kwargs)
+                    if layout == "nested_image":
+                        self.assertIsInstance(restored.image_processor, CLIPImageProcessor)
+                    else:
+                        self.assertIsInstance(restored.image_processor, Qwen2VLImageProcessor)
+                        self.assertNotEqual(getattr(restored.image_processor, "fps", None), 8)
+
+    def test_standalone_image_override_applies_component_patch_size(self):
+        import torch
+        from transformers import Qwen2VLImageProcessor
+
+        image = torch.zeros((3, 56, 56), dtype=torch.uint8)
+        for use_minimal_config in (False, True):
+            with (
+                self.subTest(use_minimal_config=use_minimal_config),
+                TemporaryDirectory() as folder,
+            ):
+                processor = self.build_processor()
+                processor.tokenizer.save_pretrained(folder)
+                Qwen2VLImageProcessor().save_pretrained(folder)
+                if use_minimal_config:
+                    (Path(folder) / "preprocessor_config.json").write_text(
+                        json.dumps({"image_processor_type": "Qwen2VLImageProcessor"})
+                    )
+
+                restored = type(processor).from_pretrained(
+                    folder,
+                    local_files_only=True,
+                    do_resize=False,
+                    patch_size=28,
+                    padding_side="left",
+                )
+                output = restored(text="hello", images=image, return_tensors="pt")
+                self.assertEqual(output["image_grid_thw"].tolist(), [[1, 2, 2]])
+                self.assertEqual(output["pixel_values"].shape, (4, 4704))
+                self.assertFalse(restored.image_processor.do_resize)
+                self.assertEqual(restored.image_processor.patch_size, 28)
+                self.assertEqual(restored.tokenizer.padding_side, "left")
+                self.assertNotIn("patch_size", restored.tokenizer.init_kwargs)
+                self.assertIsNone(restored.video_processor)
+
     def test_video_resize_modes_use_the_configured_resample(self):
         import torch
         from torchvision.transforms.v2 import functional as F

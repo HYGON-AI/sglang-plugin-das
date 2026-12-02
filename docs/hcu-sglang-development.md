@@ -5373,6 +5373,14 @@ Auto 加载器。两版均对单图及带视频配置验证了按组件覆盖 `d
 `resample`，两版的 bicubic 输出与 torchvision 参考逐元素一致。外部
 checkpoint 的图像兼容适配继续用于其原有入口。
 
+旧式目录中的视频配置独立于图像配置查找。加载顺序为 `processor_config.json`
+内嵌视频、`video_preprocessor_config.json`、明确声明视频组件的共享
+`preprocessor_config.json`。两版实装测试覆盖本地目录和离线 Hub 快照中的
+分文件及共享布局，并确认单图目录仍保留 `video_processor=None`。媒体参数
+使用实际组件类和独立组件配置筛选。Qwen2VL 独立图像配置在关闭缩放、覆盖
+`patch_size=28` 时，56×56 图像得到 `image_grid_thw=[[1,2,2]]` 和
+`pixel_values.shape=(4,4704)`。在线 Hub 下载未在本机复验。
+
 目标 GLM CP P/D 配置 hook 显式将 prefill graph 设为 `DISABLED`。
 锁定宿主的 `bcg.py` 在 interleave 分支只接纳 `dsv4`，目标 DSA CP8
 走 eager。将来若启用该 graph，pooled indexer 桥仍需核对按整批新增
