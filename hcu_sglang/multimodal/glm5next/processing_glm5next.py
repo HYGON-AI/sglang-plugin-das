@@ -18,8 +18,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import json
 from copy import copy
+from inspect import Parameter, signature
 from typing import Optional, Union
 
 import numpy as np
@@ -31,6 +31,7 @@ from transformers.tokenization_utils_base import PreTokenizedInput, TextInput
 from transformers.utils import logging
 from transformers.video_utils import VideoInput
 
+from .config_loading_glm5next import GLM5NEXT_MODEL_TYPES, read_config
 
 logger = logging.get_logger(__name__)
 
@@ -48,24 +49,6 @@ _AUTO_LOAD_KWARGS = _HUB_LOAD_KWARGS | {"code_revision", "config", "trust_remote
 _GLM5NEXT_VIDEO_MAX_FRAME_COUNT = 2048
 
 
-def _read_media_config(model_path, filename, hub_kwargs):
-    from transformers.utils import cached_file
-
-    path = cached_file(
-        model_path, filename, _raise_exceptions_for_missing_entries=False, **hub_kwargs
-    )
-    if path is None:
-        return None
-    with open(path, encoding="utf-8") as file:
-        try:
-            config = json.load(file)
-        except ValueError as error:
-            raise ValueError(f"Invalid JSON in {path}") from error
-    if not isinstance(config, dict):
-        raise ValueError(f"Expected a JSON object in {path}")
-    return config
-
-
 def _nested_media_config(config, attribute):
     component = config.get(attribute)
     if component is not None and not isinstance(component, dict):
@@ -73,13 +56,6 @@ def _nested_media_config(config, attribute):
             f"Expected a JSON object for {attribute} in processor_config.json"
         )
     return component
-
-
-def _declares_video(config):
-    return config is not None and (
-        config.get("video_processor_type")
-        or "AutoVideoProcessor" in (config.get("auto_map") or {})
-    )
 
 
 def _component_type(config, modality):
@@ -90,16 +66,78 @@ def _component_type(config, modality):
     return config.get(f"{modality}_processor_type")
 
 
-def _apply_media_overrides(component, overrides, *, shared):
-    config = component.to_dict()
-    fields = set(component.valid_kwargs.__annotations__)
+def _declares_component(config, modality):
+    if not config:
+        return False
+    auto_map = config.get("auto_map") or {}
+    return (
+        config.get(f"{modality}_processor_type")
+        or f"Auto{modality.title()}Processor" in auto_map
+        or (
+            modality == "image"
+            and (
+                config.get("feature_extractor_type")
+                or "AutoFeatureExtractor" in auto_map
+            )
+        )
+    )
+
+
+def _media_fields(component_class, config, *, shared):
+    fields = set(component_class.valid_kwargs.__annotations__)
     if not shared:
         fields.update(
             config.keys() - {"image_processor_type", "video_processor_type", "auto_map"}
         )
-    matched = {key: value for key, value in overrides.items() if key in fields}
-    if matched:
-        component = component.from_dict(config, **matched)
+    return fields
+
+
+def _load_bundled_media(component_class, config, overrides, *, shared):
+    fields = _media_fields(component_class, config, shared=shared)
+    fields.update(
+        name
+        for name, param in signature(component_class).parameters.items()
+        if param.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+    )
+    config = config | {key: overrides[key] for key in fields & overrides.keys()}
+    return component_class.from_dict(config), fields
+
+
+def _load_auto_media(
+    loader, modality, model_path, config, load_kwargs, overrides, *, shared
+):
+    if shared and overrides.keys() & config.keys():
+        from transformers.models.auto.image_processing_auto import (
+            get_image_processor_class_from_name,
+        )
+        from transformers.models.auto.video_processing_auto import (
+            video_processor_class_from_name,
+        )
+
+        if modality == "image":
+            get_class = get_image_processor_class_from_name
+            schema = ImagesKwargs
+            peer_schema = VideosKwargs
+        else:
+            get_class = video_processor_class_from_name
+            schema = VideosKwargs
+            peer_schema = ImagesKwargs
+        name = _component_type(config, modality)
+        component_class = get_class(name) if name else None
+        if component_class is not None:
+            excluded = (
+                config.keys() - component_class.valid_kwargs.__annotations__.keys()
+            )
+        else:
+            excluded = (
+                peer_schema.__annotations__.keys() - schema.__annotations__.keys()
+            )
+        overrides = {
+            key: value for key, value in overrides.items() if key not in excluded
+        }
+
+    component = loader.from_pretrained(model_path, **(load_kwargs | overrides))
+    fields = _media_fields(type(component), component.to_dict(), shared=shared)
     return component, fields
 
 
@@ -116,21 +154,31 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
     hub_kwargs = {key: kwargs[key] for key in _HUB_LOAD_KWARGS & kwargs.keys()}
     image_config = _nested_media_config(processor_dict, "image_processor")
     video_config = _nested_media_config(processor_dict, "video_processor")
+    legacy_image = bool(image_config) and not _declares_component(image_config, "image")
+    legacy_video = bool(video_config) and not _declares_component(video_config, "video")
+    model_config = {}
+    if legacy_image or legacy_video:
+        config = kwargs.get("config")
+        if getattr(config, "model_type", None):
+            model_config = config.to_dict()
+        else:
+            model_config = read_config(model_path, "config.json", **hub_kwargs) or {}
+    can_default = model_config.get("model_type") in GLM5NEXT_MODEL_TYPES | {None, ""}
     image_filename = kwargs.get("image_processor_filename", IMAGE_PROCESSOR_NAME)
     standalone_image = image_config is None
     if standalone_image:
-        image_config = _read_media_config(model_path, image_filename, hub_kwargs)
-    image_is_shared = standalone_image and _declares_video(image_config)
+        image_config = read_config(model_path, image_filename, **hub_kwargs)
+    image_is_shared = standalone_image and _declares_component(image_config, "video")
     video_is_shared = False
     if video_config is None:
-        video_config = _read_media_config(model_path, VIDEO_PROCESSOR_NAME, hub_kwargs)
+        video_config = read_config(model_path, VIDEO_PROCESSOR_NAME, **hub_kwargs)
     if video_config is None:
         shared_config = (
             image_config
             if standalone_image and image_filename == IMAGE_PROCESSOR_NAME
-            else _read_media_config(model_path, IMAGE_PROCESSOR_NAME, hub_kwargs)
+            else read_config(model_path, IMAGE_PROCESSOR_NAME, **hub_kwargs)
         )
-        if _declares_video(shared_config):
+        if _declares_component(shared_config, "video"):
             video_config = shared_config
             video_is_shared = True
 
@@ -153,20 +201,32 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
         "Glm5NextImageProcessor": Glm5nextImageProcessorFast,
         "Glm5NextImageProcessorFast": Glm5nextImageProcessorFast,
     }.get(_component_type(image_config, "image"))
-    if image_class is None:
-        image_processor = AutoImageProcessor.from_pretrained(
-            model_path, **image_load_kwargs
+    if legacy_image and can_default and not _declares_component(model_config, "image"):
+        image_class = Glm5nextImageProcessorFast
+    if image_class is not None:
+        image_processor, image_fields = _load_bundled_media(
+            image_class, image_config, overrides, shared=image_is_shared
         )
     else:
-        image_processor = image_class.from_dict(image_config)
-    image_processor, image_fields = _apply_media_overrides(
-        image_processor, overrides, shared=image_is_shared
-    )
+        image_processor, image_fields = _load_auto_media(
+            AutoImageProcessor,
+            "image",
+            model_path,
+            image_config,
+            image_load_kwargs,
+            overrides,
+            shared=image_is_shared,
+        )
 
     video_processor = None
     video_fields = set()
     if video_config is not None:
-        if _component_type(video_config, "video") in {
+        use_default_video = (
+            legacy_video
+            and can_default
+            and not _declares_component(model_config, "video")
+        )
+        if use_default_video or _component_type(video_config, "video") in {
             Glm5nextVideoProcessor.__name__,
             "Glm5NextVideoProcessor",
         }:
@@ -180,14 +240,19 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
             video_config.setdefault(
                 "max_frame_count_dynamic", _GLM5NEXT_VIDEO_MAX_FRAME_COUNT
             )
-            video_processor = Glm5nextVideoProcessor.from_dict(video_config)
-        else:
-            video_processor = AutoVideoProcessor.from_pretrained(
-                model_path, **load_kwargs
+            video_processor, video_fields = _load_bundled_media(
+                Glm5nextVideoProcessor, video_config, overrides, shared=video_is_shared
             )
-        video_processor, video_fields = _apply_media_overrides(
-            video_processor, overrides, shared=video_is_shared
-        )
+        else:
+            video_processor, video_fields = _load_auto_media(
+                AutoVideoProcessor,
+                "video",
+                model_path,
+                video_config,
+                load_kwargs,
+                overrides,
+                shared=video_is_shared,
+            )
 
     tokenizer_excluded = (
         image_fields

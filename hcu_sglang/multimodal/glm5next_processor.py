@@ -3,41 +3,29 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import inspect
-import json
 import logging
 from functools import wraps
 from pathlib import Path
 
+from .glm5next.config_loading_glm5next import GLM5NEXT_MODEL_TYPES, read_config
+
 logger = logging.getLogger(__name__)
 
-_GLM5NEXT_MODEL_TYPES = frozenset({"glm5_next", "glm5v_next"})
 _GLM5NEXT_PROCESSOR_CLASSES = {"Glm5NextProcessor", "Glm5nextProcessor"}
 
 
-def _read_processor_config(path, filename, revision):
-    from sglang.srt.utils.hf_transformers.common import _resolve_local_or_cached_file
-
-    try:
-        filename = _resolve_local_or_cached_file(path, filename, revision)
-        with open(filename) as file:
-            config = json.load(file)
-            return config if isinstance(config, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
 def _find_glm5next_processor_config(
-    *, tokenizer_name, model_name, revision, known_model=False
+    *, tokenizer_name, model_name, revision, known_model=False, **hub_kwargs
 ):
-    from sglang.srt.utils.hf_transformers.common import _cached_file_exists
+    probe_kwargs = dict(hub_kwargs, revision=revision, local_files_only=True)
 
     candidates = []
     for candidate in (tokenizer_name, model_name):
         if candidate is not None and candidate not in candidates:
             candidates.append(candidate)
     for candidate in candidates:
-        processor_config = _read_processor_config(
-            candidate, "processor_config.json", revision
+        processor_config = (
+            read_config(candidate, "processor_config.json", **probe_kwargs) or {}
         )
         if "AutoProcessor" in (processor_config.get("auto_map") or {}):
             return None, None
@@ -47,10 +35,8 @@ def _find_glm5next_processor_config(
             return candidate, processor_config
         if isinstance(processor_config.get("image_processor"), dict):
             return None, None
-        if _cached_file_exists(candidate, "preprocessor_config.json", revision):
-            standalone = _read_processor_config(
-                candidate, "preprocessor_config.json", revision
-            )
+        standalone = read_config(candidate, "preprocessor_config.json", **probe_kwargs)
+        if standalone is not None:
             if "AutoProcessor" not in (standalone.get("auto_map") or {}) and (
                 known_model
                 or standalone.get("processor_class") in _GLM5NEXT_PROCESSOR_CLASSES
@@ -116,7 +102,7 @@ def adapt_glm5next_image_processor(processor):
 def _load_encoder_processors(original, preprocessor, server_args):
     from sglang.srt.runtime_context import get_mm, get_model, get_serving
 
-    if preprocessor.model_type not in _GLM5NEXT_MODEL_TYPES:
+    if preprocessor.model_type not in GLM5NEXT_MODEL_TYPES:
         return original(preprocessor, server_args)
 
     model = get_model()
@@ -203,7 +189,14 @@ def _get_processor(
     tokenizer_path = resolve_runai_obj_uri(tokenizer_name)
     model_path = resolve_runai_obj_uri(model_name) if model_name is not None else None
     path, config = _find_glm5next_processor_config(
-        tokenizer_name=tokenizer_path, model_name=model_path, revision=revision
+        tokenizer_name=tokenizer_path,
+        model_name=model_path,
+        revision=revision,
+        **{
+            key: kwargs[key]
+            for key in ("cache_dir", "subfolder", "token")
+            if key in kwargs
+        },
     )
     if config is None:
         return fallback()
@@ -213,7 +206,7 @@ def _get_processor(
         trust_remote_code=trust_remote_code,
         revision=revision,
     )
-    if hf_config.model_type not in _GLM5NEXT_MODEL_TYPES or getattr(
+    if hf_config.model_type not in GLM5NEXT_MODEL_TYPES or getattr(
         hf_config, "language_model_only", False
     ):
         return fallback()
