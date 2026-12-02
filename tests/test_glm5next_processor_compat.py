@@ -1579,6 +1579,363 @@ class ClashingImage(CLIPImageProcessor):
                                 loader.call_args.kwargs["config"].model_type, "bert"
                             )
 
+    def write_tokenizer_selection_checkpoint(
+        self, directory, *, config_field=None, dynamic_tokenizer=False
+    ):
+        from transformers import BertTokenizer
+
+        processor = self.build_processor()
+        processor.save_pretrained(directory)
+        config_path = directory / "processor_config.json"
+        metadata = json.loads(config_path.read_text())
+        metadata.pop("image_processor")
+        config_path.write_text(json.dumps(metadata))
+        BertTokenizer(
+            vocab={
+                "[PAD]": 0,
+                "[UNK]": 1,
+                "[CLS]": 2,
+                "[SEP]": 3,
+                "[MASK]": 4,
+                "中文": 5,
+                "中": 6,
+                "文": 7,
+            }
+        ).save_pretrained(directory)
+        (directory / "preprocessor_config.json").write_text(
+            json.dumps(
+                {
+                    "image_processor_type": "SharedImage",
+                    "auto_map": {"AutoImageProcessor": "shared_image.SharedImage"},
+                }
+            )
+        )
+        (
+            directory / "shared_image.py"
+        ).write_text("""from transformers import CLIPImageProcessor
+
+class SharedImage(CLIPImageProcessor):
+    @classmethod
+    def from_pretrained(cls, path, tokenize_chinese_chars=None, model_type=None, **kwargs):
+        result = super().from_pretrained(path, **kwargs)
+        image = result[0] if isinstance(result, tuple) else result
+        image.selected_options = (model_type, tokenize_chinese_chars)
+        return result
+""")
+        model_config = {"model_type": "plugin_test_unregistered"}
+        if config_field:
+            model_config["auto_map"] = {"AutoConfig": "selection_config.BertConfig"}
+            name, expected = config_field
+            (directory / "selection_config.py").write_text(
+                "from transformers import BertConfig as BaseBertConfig, PreTrainedConfig\n"
+                "class BertConfig(BaseBertConfig):\n"
+                "    @classmethod\n"
+                "    def from_pretrained(cls, path, **kwargs):\n"
+                "        assert 'use_fast' not in kwargs\n"
+                "        assert kwargs.get('model_type') != 'clip'\n"
+                f"        if kwargs.get({name!r}) is {expected!r}:\n"
+                "            return super().from_pretrained(path, **kwargs)\n"
+                "        return PreTrainedConfig.from_pretrained(path, **kwargs)\n"
+            )
+        (directory / "config.json").write_text(json.dumps(model_config))
+        tokenizer_path = directory / "tokenizer_config.json"
+        tokenizer_config = json.loads(tokenizer_path.read_text())
+        tokenizer_config.pop("tokenizer_class")
+        if dynamic_tokenizer:
+            tokenizer_config["auto_map"] = {
+                "AutoTokenizer": [None, "selection_tokenizer.CheckpointTokenizer"]
+            }
+            (directory / "selection_tokenizer.py").write_text(
+                "from transformers import BertTokenizer\n"
+                "from tokenizers.normalizers import BertNormalizer\n"
+                "class CheckpointTokenizer(BertTokenizer):\n"
+                "    def __init__(self, **kwargs):\n"
+                "        super().__init__(**kwargs)\n"
+                "        self.backend_tokenizer.normalizer = BertNormalizer(\n"
+                "            handle_chinese_chars=self.tokenize_chinese_chars\n"
+                "        )\n"
+            )
+        tokenizer_path.write_text(json.dumps(tokenizer_config))
+        return type(processor).from_pretrained
+
+    def test_dynamic_config_keeps_shared_tokenizer_override(self):
+        from transformers import AutoTokenizer, BertTokenizer
+
+        with TemporaryDirectory() as folder:
+            load = self.write_tokenizer_selection_checkpoint(
+                Path(folder), config_field=("tokenize_chinese_chars", False)
+            )
+            native = AutoTokenizer.from_pretrained(
+                folder,
+                local_files_only=True,
+                trust_remote_code=True,
+                tokenize_chinese_chars=False,
+            )
+            restored = load(
+                folder,
+                local_files_only=True,
+                trust_remote_code=True,
+                tokenize_chinese_chars=False,
+                model_type="clip",
+            )
+            self.assertEqual(restored.image_processor.selected_options, ("clip", False))
+            self.assertIs(type(native), BertTokenizer)
+            self.assertIs(type(restored.tokenizer), type(native))
+            self.assertEqual(native("中文", add_special_tokens=False)["input_ids"], [5])
+            self.assertEqual(
+                restored.tokenizer("中文", add_special_tokens=False)["input_ids"], [5]
+            )
+
+    def test_tokenizer_mistral_format_respects_installed_version(self):
+        from transformers import AutoConfig, AutoTokenizer, BertTokenizer
+        from transformers.models.auto import tokenization_auto as auto
+
+        with TemporaryDirectory() as folder:
+            load = self.write_tokenizer_selection_checkpoint(
+                Path(folder), config_field=("mistral_format", True)
+            )
+            for use_fast in (True, False):
+                with self.subTest(use_fast=use_fast):
+                    options = {
+                        "mistral_format": True,
+                        "tokenize_chinese_chars": False,
+                        "use_fast": use_fast,
+                        "trust_remote_code": True,
+                        "local_files_only": True,
+                    }
+                    if hasattr(auto, "_use_mistral_format"):
+                        sentinel = BertTokenizer.from_pretrained(
+                            folder, local_files_only=True
+                        )
+                        forced = type(
+                            "ForcedMistralTokenizer",
+                            (BertTokenizer,),
+                            {"from_pretrained": Mock(return_value=sentinel)},
+                        )
+                        class_from_name = auto.tokenizer_class_from_name
+                        with (
+                            patch.object(
+                                auto, "_use_mistral_format", return_value=True
+                            ) as probe,
+                            patch.object(
+                                auto,
+                                "tokenizer_class_from_name",
+                                side_effect=lambda name: forced
+                                if name == "MistralCommonBackend"
+                                else class_from_name(name),
+                            ),
+                            patch.object(AutoConfig, "from_pretrained") as parse,
+                        ):
+                            self.assertIs(
+                                AutoTokenizer.from_pretrained(folder, **options),
+                                sentinel,
+                            )
+                            self.assertIs(
+                                load(
+                                    folder,
+                                    trust_remote_code=True,
+                                    tokenizer_kwargs=options,
+                                ).tokenizer,
+                                sentinel,
+                            )
+                        parse.assert_not_called()
+                        self.assertEqual(probe.call_count, 2)
+                        self.assertTrue(
+                            all(
+                                call.kwargs["mistral_format"]
+                                for call in probe.call_args_list
+                            )
+                        )
+                        self.assertEqual(forced.from_pretrained.call_count, 2)
+                        self.assertTrue(
+                            all(
+                                "use_fast" not in call.kwargs
+                                for call in forced.from_pretrained.call_args_list
+                            )
+                        )
+                    else:
+                        native = AutoTokenizer.from_pretrained(folder, **options)
+                        restored = load(
+                            folder, trust_remote_code=True, tokenizer_kwargs=options
+                        )
+                        self.assertIs(type(native), BertTokenizer)
+                        self.assertIs(type(restored.tokenizer), type(native))
+                        self.assertEqual(
+                            native("中文", add_special_tokens=False)["input_ids"], [5]
+                        )
+                        self.assertEqual(
+                            restored.tokenizer("中文", add_special_tokens=False)[
+                                "input_ids"
+                            ],
+                            [5],
+                        )
+            if hasattr(auto, "_use_mistral_format"):
+                with self.assertRaises((ImportError, OSError)) as native_error:
+                    AutoTokenizer.from_pretrained(
+                        folder,
+                        mistral_format=True,
+                        local_files_only=True,
+                        tokenize_chinese_chars=False,
+                    )
+                with self.assertRaises(type(native_error.exception)) as plugin_error:
+                    load(
+                        folder, local_files_only=True, trust_remote_code=True,
+                        tokenizer_kwargs={"mistral_format": True},
+                        tokenize_chinese_chars=False,
+                    )
+                self.assertEqual(str(plugin_error.exception), str(native_error.exception))
+
+    def test_dynamic_tokenizer_trust_preserves_media_collision(self):
+        from io import StringIO
+
+        from transformers import AutoTokenizer
+
+        for config_field, answer, count, allowed in (
+            (None, "y\n", 1, True),
+            (None, "n\n", 1, False),
+            (None, "", 1, False),
+            (("mistral_format", True), "n\ny\n", 2, True),
+            (("mistral_format", True), "y\nn\n", 2, False),
+        ):
+            with (
+                self.subTest(answer=answer, config_field=config_field),
+                TemporaryDirectory() as folder,
+            ):
+                load = self.write_tokenizer_selection_checkpoint(
+                    Path(folder), config_field=config_field, dynamic_tokenizer=True
+                )
+                for native in (True, False):
+                    with (
+                        patch("sys.stdin", StringIO(answer)),
+                        redirect_stdout(StringIO()),
+                        patch("builtins.input", wraps=input) as prompt,
+                    ):
+
+                        def load_tokenizer():
+                            if native:
+                                return AutoTokenizer.from_pretrained(
+                                    folder,
+                                    local_files_only=True,
+                                    trust_remote_code=None,
+                                    tokenize_chinese_chars=False,
+                                )
+                            return load(
+                                folder,
+                                local_files_only=True,
+                                trust_remote_code=True,
+                                tokenizer_kwargs={"trust_remote_code": None},
+                                tokenize_chinese_chars=False,
+                            ).tokenizer
+
+                        if allowed:
+                            tokenizer = load_tokenizer()
+                            self.assertEqual(
+                                type(tokenizer).__name__, "CheckpointTokenizer"
+                            )
+                            self.assertEqual(
+                                tokenizer("中文", add_special_tokens=False)[
+                                    "input_ids"
+                                ],
+                                [5],
+                            )
+                        else:
+                            with self.assertRaises(ValueError):
+                                load_tokenizer()
+                        self.assertEqual(prompt.call_count, count)
+
+    def write_gguf_tokenizer_checkpoint(self, directory):
+        from struct import pack
+
+        from transformers import Qwen3_5Tokenizer
+
+        processor = self.build_processor()
+        processor.save_pretrained(directory)
+        Qwen3_5Tokenizer(vocab={"a": 0, "<|endoftext|>": 1}, merges=[]).save_pretrained(
+            directory
+        )
+        tokenizer_path = directory / "tokenizer_config.json"
+        tokenizer_config = json.loads(tokenizer_path.read_text())
+        tokenizer_config.pop("tokenizer_class")
+        tokenizer_path.write_text(json.dumps(tokenizer_config))
+        metadata = {
+            "general.architecture": "qwen35",
+            "qwen35.context_length": 128,
+            "qwen35.embedding_length": 32,
+            "qwen35.attention.head_count": 4,
+            "qwen35.attention.head_count_kv": 2,
+            "qwen35.attention.key_length": 8,
+            "qwen35.attention.layer_norm_rms_epsilon": 1e-6,
+            "qwen35.full_attention_interval": 4,
+            "qwen35.ssm.conv_kernel": 4,
+            "qwen35.ssm.state_size": 8,
+            "qwen35.ssm.group_count": 2,
+            "qwen35.ssm.time_step_rank": 4,
+            "qwen35.ssm.inner_size": 32,
+            "qwen35.block_count": 4,
+            "qwen35.rope.freq_base": 10000.0,
+            "qwen35.rope.dimension_sections": [2, 1, 1, 0],
+            "qwen35.rope.dimension_count": 8,
+            "tokenizer.ggml.model": "gpt2",
+            "tokenizer.ggml.pre": "qwen35",
+            "tokenizer.ggml.tokens": ["a", "<|endoftext|>"],
+            "tokenizer.ggml.merges": [],
+            "tokenizer.ggml.eos_token_id": 1,
+        }
+
+        def string(value):
+            data = value.encode()
+            return pack("<Q", len(data)) + data
+
+        data = bytearray(b"GGUF" + pack("<IQQ", 3, 0, len(metadata)))
+        for key, value in metadata.items():
+            data += string(key)
+            if isinstance(value, str):
+                data += pack("<I", 8) + string(value)
+            elif isinstance(value, int):
+                data += pack("<II", 4, value)
+            elif isinstance(value, float):
+                data += pack("<If", 6, value)
+            elif value and isinstance(value[0], int):
+                data += pack("<IIQ", 9, 4, len(value)) + pack(f"<{len(value)}I", *value)
+            else:
+                data += pack("<IIQ", 9, 8, len(value)) + b"".join(map(string, value))
+        (directory / "model.gguf").write_bytes(data)
+        return type(processor).from_pretrained
+
+    def test_gguf_tokenizer_config_uses_metadata_model_type(self):
+        from transformers import AutoTokenizer, Qwen3_5Tokenizer
+        from transformers.models.auto import tokenization_auto as auto
+
+        with TemporaryDirectory() as folder:
+            load = self.write_gguf_tokenizer_checkpoint(Path(folder))
+            for config_kwargs in ({}, {"model_type": "encoder-decoder"}):
+                with self.subTest(config_kwargs=config_kwargs):
+                    options = {
+                        "gguf_file": "model.gguf",
+                        "local_files_only": True,
+                        **config_kwargs,
+                    }
+                    if hasattr(auto, "_use_mistral_format"):
+                        native = AutoTokenizer.from_pretrained(folder, **options)
+                        self.assertIs(type(native), Qwen3_5Tokenizer)
+                        self.assertEqual(native("a")["input_ids"], [0])
+                        for routed in (options, {"tokenizer_kwargs": options}):
+                            restored = load(folder, **routed)
+                            self.assertIs(type(restored.tokenizer), type(native))
+                            self.assertEqual(restored.tokenizer("a")["input_ids"], [0])
+                    else:
+                        with self.assertRaises(
+                            (ImportError, ValueError)
+                        ) as native_error:
+                            AutoTokenizer.from_pretrained(folder, **options)
+                        with self.assertRaises(
+                            type(native_error.exception)
+                        ) as plugin_error:
+                            load(folder, tokenizer_kwargs=options)
+                        self.assertEqual(
+                            str(plugin_error.exception), str(native_error.exception)
+                        )
+
     def test_dynamic_tokenizer_config_prompts_once(self):
         from io import StringIO
 

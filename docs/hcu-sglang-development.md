@@ -5393,8 +5393,13 @@ Transformers 均验证 tokenizer 配置中的 BERT 类和 encoder-decoder 的 en
 模型配置里的 `AutoTokenizer` 映射不参与此选类。覆盖参数保护使用
 原生 `AutoConfig` 或其 `PreTrainedConfig` 回退解析出的实际配置，
 两版的版本化配置和可信 `AutoConfig` 用例均保留 BERT 的 `中文 → [5]`。
-配置解析前排除媒体独占的覆盖参数。Tokenizer 复用实际解析出的配置，
-动态 `AutoConfig` 每次加载只询问信任一次。5.19.0 的配置和词表使用
+配置解析前保留 tokenizer 构造参数并排除媒体独占的覆盖。冲突字段
+按本机安装的 tokenizer 声明和实际选中的类保护。Tokenizer 复用实际
+解析出的配置。动态 `AutoConfig` 与 `AutoTokenizer` 各自作信任决定，
+同一组件每次加载至多询问一次。5.12.1 保留向动态配置传递
+`mistral_format` 的行为，5.19.0 使用原生强制 Mistral 入口。
+Qwen3.5 GGUF 最小文件按原生元数据选类，5.19.0 实测 `a → [0]`。
+5.19.0 的配置和词表使用
 同一份已解析的 tokenizer revision。真实 encoder-decoder 配置只解包一层。
 空子配置兼容回退要求 encoder 和 decoder 均为对象或 null。可用
 `image_processor_kwargs`、`video_processor_kwargs`、

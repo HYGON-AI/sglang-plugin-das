@@ -20,6 +20,7 @@
 # limitations under the License.
 from copy import copy
 from fnmatch import fnmatch
+from functools import lru_cache
 from inspect import Parameter, signature
 from os.path import isfile
 from typing import Optional, Union
@@ -187,8 +188,9 @@ def _tokenizer_model_config(model_path, options):
     from transformers.models.auto import tokenization_auto as auto
 
     config = options.get("config")
+    handles_mistral_format = hasattr(auto, "_use_mistral_format")
     if options.get("tokenizer_type") is not None or (
-        options.get("mistral_format") is True and hasattr(auto, "_use_mistral_format")
+        handles_mistral_format and options.get("mistral_format") is True
     ):
         return config, False
     if config is not None and not options.get("gguf_file"):
@@ -197,22 +199,20 @@ def _tokenizer_model_config(model_path, options):
         "config",
         "tokenizer_type",
         "trust_remote_code",
-        "mistral_format",
         "return_unused_kwargs",
         "use_fast",
     }
+    if handles_mistral_format:
+        control_keys.add("mistral_format")
     config_kwargs = {
         key: value for key, value in options.items() if key not in control_keys
     }
     config_kwargs["_from_auto"] = True
     if options.get("gguf_file"):
-        try:
-            config_dict, _ = PreTrainedConfig.get_config_dict(
-                model_path, **config_kwargs
-            )
-        except ImportError:
-            return None, False
-        return AutoConfig.for_model(**config_dict), False
+        gguf_path = auto.cached_file(
+            model_path, options["gguf_file"], **hub_options(options)
+        )
+        return AutoConfig.for_model(**_gguf_tokenizer_config(gguf_path)), False
 
     trust = options.get("trust_remote_code")
     try:
@@ -245,6 +245,24 @@ def _tokenizer_model_config(model_path, options):
         ):
             raise
         return PreTrainedConfig.from_pretrained(model_path, **config_kwargs), True
+
+
+def _gguf_tokenizer_config(path):
+    from transformers.modeling_gguf_pytorch_utils import load_gguf_checkpoint
+
+    try:
+        from transformers.integrations.gguf import (
+            GGUF_CONFIG_ARCHS,
+            get_gguf_config,
+            read_gguf_metadata,
+        )
+    except ImportError:
+        return load_gguf_checkpoint(path, return_tensors=False)["config"]
+
+    metadata, tensor_names = read_gguf_metadata(path)
+    if metadata["general.architecture"] in GGUF_CONFIG_ARCHS:
+        return get_gguf_config(metadata, tensor_names)
+    return load_gguf_checkpoint(path, return_tensors=False)["config"]
 
 
 def _null_encoder_decoder_error(error):
@@ -326,15 +344,24 @@ def _tokenizer_class(model_path, options, tokenizer_config, config):
             and config_class not in mapping
             and not local_class.__module__.startswith("transformers.")
         )
-        if (
-            has_remote_code
-            and options.get("trust_remote_code") is True
-            and not explicit_local_code
-        ):
-            reference = tokenizer_auto_map
-            if isinstance(reference, (list, tuple)):
-                reference = reference[1] if reference[1] is not None else reference[0]
-            if reference:
+        trust = options.get("trust_remote_code")
+        if has_remote_code and (model_type not in incorrect_models or trust is True):
+            if not explicit_local_code or use_mistral_format is None:
+                reference = tokenizer_auto_map[1]
+                if reference is None:
+                    reference = tokenizer_auto_map[0]
+                upstream_repo = (
+                    reference.split("--", 1)[0] if "--" in reference else None
+                )
+                trust = auto.resolve_trust_remote_code(
+                    trust,
+                    model_path,
+                    config_class in mapping or local_class is not None,
+                    has_remote_code,
+                    upstream_repo,
+                )
+                options["trust_remote_code"] = trust
+            if trust and not explicit_local_code:
                 return _dynamic_class(reference, model_path, options)
         if tokenizer_name is not None:
             if local_class is None or local_class.__name__ == "PythonBackend":
@@ -398,14 +425,96 @@ def _base_tokenizer_fields(collisions):
     }
 
 
-def _tokenizer_fields(model_path, options, collisions, config=_UNRESOLVED_CONFIG):
+def _tokenizer_constructor_fields(tokenizer_class):
+    classes = (
+        tokenizer_class if isinstance(tokenizer_class, tuple) else (tokenizer_class,)
+    )
+    fields = set()
+    for candidate in classes:
+        if isinstance(candidate, type) and issubclass(
+            candidate, PreTrainedTokenizerBase
+        ):
+            for base in candidate.__mro__:
+                fields |= _keyword_parameters(base.__init__)
+            fields |= set(candidate.SPECIAL_TOKENS_ATTRIBUTES)
+    return fields
+
+
+@lru_cache(maxsize=1)
+def _installed_tokenizer_fields():
+    import ast
+    from pathlib import Path
+
+    from transformers.models.auto import tokenization_auto as auto
+
+    names = set(auto.TOKENIZER_MAPPING_NAMES.values())
+    fields = set()
+    for path in Path(auto.__file__).resolve().parents[1].glob("*/tokenization_*.py"):
+        for node in ast.parse(path.read_bytes()).body:
+            if not isinstance(node, ast.ClassDef) or node.name not in names:
+                continue
+            for member in node.body:
+                if isinstance(member, ast.FunctionDef) and member.name == "__init__":
+                    fields.update(
+                        arg.arg for arg in member.args.args + member.args.kwonlyargs
+                    )
+                elif (
+                    isinstance(member, (ast.Assign, ast.AnnAssign))
+                    and member.value is not None
+                    and any(
+                        isinstance(target, ast.Name)
+                        and target.id == "SPECIAL_TOKENS_ATTRIBUTES"
+                        for target in (
+                            member.targets
+                            if isinstance(member, ast.Assign)
+                            else [member.target]
+                        )
+                    )
+                ):
+                    fields.update(
+                        item.value
+                        for item in ast.walk(member.value)
+                        if isinstance(item, ast.Constant)
+                        and isinstance(item.value, str)
+                    )
+    return fields
+
+
+def _declared_tokenizer_fields(options, tokenizer_config):
+    from transformers.models.auto import tokenization_auto as auto
+
+    classes = set(auto.REGISTERED_TOKENIZER_CLASSES.values())
+    installed_names = set(auto.TOKENIZER_MAPPING_NAMES.values())
+    for name in (
+        tokenizer_config.get("tokenizer_class"),
+        options.get("tokenizer_class"),
+    ):
+        if name and name.removesuffix("Fast") not in installed_names:
+            try:
+                candidate = auto.tokenizer_class_from_name(name)
+            except ImportError:
+                continue
+            if isinstance(candidate, type) and issubclass(
+                candidate, PreTrainedTokenizerBase
+            ):
+                classes.add(candidate)
+    return _installed_tokenizer_fields().union(
+        *(_tokenizer_constructor_fields(candidate) for candidate in classes)
+    )
+
+
+def _tokenizer_fields(
+    model_path, options, collisions, config=_UNRESOLVED_CONFIG, tokenizer_config=None
+):
     fields = _base_tokenizer_fields(collisions)
     if not collisions.keys() - fields:
         return fields
 
-    tokenizer_config = (
-        read_config(model_path, "tokenizer_config.json", **hub_options(options)) or {}
-    )
+    if tokenizer_config is None:
+        tokenizer_config = (
+            read_config(model_path, "tokenizer_config.json", **hub_options(options))
+            or {}
+        )
     if config is _UNRESOLVED_CONFIG:
         config, _ = _tokenizer_model_config(model_path, options)
     model_config = config.to_dict() if config is not None else {}
@@ -415,16 +524,9 @@ def _tokenizer_fields(model_path, options, collisions, config=_UNRESOLVED_CONFIG
         for key in metadata
         if key.endswith("_token")
     }
-    tokenizer_class = _tokenizer_class(model_path, options, tokenizer_config, config)
-    classes = (
-        tokenizer_class if isinstance(tokenizer_class, tuple) else (tokenizer_class,)
+    return fields | _tokenizer_constructor_fields(
+        _tokenizer_class(model_path, options, tokenizer_config, config)
     )
-    for candidate in classes:
-        if candidate is not None:
-            for base in candidate.__mro__:
-                fields |= _keyword_parameters(base.__init__)
-            fields |= set(candidate.SPECIAL_TOKENS_ATTRIBUTES)
-    return fields
 
 
 def _pop_component_kwargs(kwargs, name):
@@ -806,6 +908,19 @@ def _load_media_processors(
     media_overrides = (
         consumed - _base_tokenizer_fields(collisions) - tokenizer_scoped.keys()
     )
+    tokenizer_config = None
+    if media_overrides:
+        tokenizer_config = (
+            read_config(
+                tokenizer_path,
+                "tokenizer_config.json",
+                **hub_options(tokenizer_options),
+            )
+            or {}
+        )
+        media_overrides -= _declared_tokenizer_fields(
+            tokenizer_options, tokenizer_config
+        )
     config_options = {
         key: value
         for key, value in tokenizer_options.items()
@@ -819,6 +934,7 @@ def _load_media_processors(
         config_options,
         collisions,
         config=model_config,
+        tokenizer_config=tokenizer_config,
     )
     tokenizer_excluded = consumed - protected - tokenizer_scoped.keys()
     tokenizer_kwargs = {
@@ -828,6 +944,8 @@ def _load_media_processors(
     }
     if reuse_model_config and model_config is not None:
         tokenizer_kwargs["config"] = model_config
+    if "trust_remote_code" in config_options:
+        tokenizer_kwargs["trust_remote_code"] = config_options["trust_remote_code"]
     return image_processor, video_processor, tokenizer_kwargs
 
 
