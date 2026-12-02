@@ -5293,3 +5293,38 @@ checkpoint 两种模式的 FP32 SSM 与 BF16 Conv 写回均逐位一致。每种
 
 提交前确认两份 kernel 源码分别与实测版本逐字节一致。Windows 上普通与 `python -O` 模式各通过
 10 项 replay 专项，覆盖设备准入、VERIFY 分派和不同 batch 的 COMMIT grid 与编译参数。
+
+## 2026-12-02 QSA paged 选点融合
+
+容器 FlashAttention 提供 `qsa_paged_select_tokens_func`。它在一次调用里完成
+paged MQA 打分、top-k 选块、索引展开和可见尾块补齐，取代上游
+`QSAIndexer.select_decode_tokens` 中「打分 → top-k → 展开」三趟带 HBM 往返的链。
+本轮只做静态分析与适配，未起服务，也没有 GPU 实测。
+
+- 新增 `hcu_sglang/models/qwen/qsa_select.py`，在
+  `sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_decode_tokens`
+  上注册 AROUND Hook；开关 `SGLANG_HCU_QSA_FUSED_SELECT` 默认关闭。
+- 契约按容器内 FA 2.8.4 的 Python 文档核对：输入为 BF16 `q [rows, heads, dim]`、
+  compressed `k_cache [pages, compressed_page_size, 1, dim]`、页表、行请求映射、
+  零基 int64 位置和 int32 序列长度；输出 int32 `[rows, token_topk + compress_ratio - 1]`，
+  请求内相对位置，未用槽 `-1`，块内升序。文档只承诺「未用槽为 -1、同分块的顺序未定义」，
+  不保证有效项前缀紧凑。
+- 因此接入点限定 `SGLANG_HCU_QSA_DECODE_IMPL=native-paged`。compact 路径按
+  `cu_k` valid count 打包，依赖前缀紧凑；FA 分页 sparse attention 逐列屏蔽负值并保留重复，
+  可直接消费融合结果。`defer_expansion` 的语义就是推迟展开，融合结果已展开，故在其生效时接管；
+  若显式关闭 fused select，仍按原样透传 `defer_expansion`。
+- Prefill 不接：`select_prefill_tokens` 走 packed ragged 的 `qsa_mqa_prefill`，
+  不吃压缩页表。当前 Qwen3.8-Flash-Next 配方 `block_topk=512` 且 `compress_ratio=4`
+  满足融合内核的 `select512` / `select_expand_ratio4` 特化，`gfx936` 才准入。
+- gate 覆盖 gfx936、BF16 Q 与 compressed cache、`indexer_kv_heads=1`、page 内单头、
+  head_dim 一致、行数一致、`max_model_len >= indexer_budget`。任一不满足回退上游三段式；
+  返回契约不符（dtype/形状）直接报错，不回退。
+
+新增 `tests/test_qsa_fused_select.py` 的 16 项 CPU 测试：10 项 gate 正反例、开关关闭与
+`native-paged` 之外的透传、`defer_expansion` 关键字原样转交、契约不符报错、源码级约束。
+`python3 ci/l0_gate.py` 通过（770 个 Python 文件）。全量
+`python3 -m unittest discover -s tests` 为 267 项、14 个错误、37 skipped；与未改代码的
+基线 251 项、14 个错误、37 skipped 的错误集相同，均为宿主缺 torch 的导入错误，本轮未新增失败。
+
+未验证：融合内核与上游三段式的数值/索引对拍、真实池与 Graph 重放、端到端吞吐与精度、
+`eagle`/`target_verify` 路径、非 gfx936 设备。首次上机需先做行级索引集合比对，再谈性能收益。
