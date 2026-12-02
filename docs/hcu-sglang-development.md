@@ -5393,12 +5393,14 @@ Transformers 均验证 tokenizer 配置中的 BERT 类和 encoder-decoder 的 en
 模型配置里的 `AutoTokenizer` 映射不参与此选类。覆盖参数保护使用
 原生 `AutoConfig` 或其 `PreTrainedConfig` 回退解析出的实际配置，
 两版的版本化配置和可信 `AutoConfig` 用例均保留 BERT 的 `中文 → [5]`。
-配置解析前排除媒体独占的覆盖。获准的动态配置先接收自身声明的参数
-及其配置基类对应的 tokenizer 参数。实际配置构造完成后，再按原生
-规则选出的 tokenizer 保护共用参数，补齐新增字段后才刷新配置。
-Tokenizer 复用实际
-解析出的配置。动态 `AutoConfig` 与 `AutoTokenizer` 各自作信任决定，
-同一组件每次加载至多询问一次。5.12.1 保留向动态配置传递
+配置解析前排除媒体独占的覆盖。获准的动态配置先接收配置方法和 mixin
+声明的字段，包括当前词法作用域对参数字典及其局部副本的访问。
+每次发现新增共用字段并刷新配置后，按新配置重新选择 tokenizer。
+先用无交互的本地候选完成可做的配置刷新，再决定是否需要动态 tokenizer
+授权。动态 `AutoConfig` 与 `AutoTokenizer` 各自作信任决定，每次加载各至多
+询问一次。两版直载及离线导出回归覆盖一次配置询问后得到 BERT
+`中文 → [5]`，以及重新选中 MarkupLM 后将 `/div[123]` 的下标限制为 64。
+5.12.1 保留向动态配置传递
 `mistral_format` 的行为，5.19.0 使用原生强制 Mistral 入口。
 Qwen3.5 GGUF 最小文件按原生元数据选类，5.19.0 实测 `a → [0]`。
 GGUF 预查沿用原生缓存定位参数。离线对照覆盖 5.12.1 仅在指定

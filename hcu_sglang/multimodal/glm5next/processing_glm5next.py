@@ -297,7 +297,13 @@ def _null_encoder_decoder_error(error):
 
 
 def _tokenizer_class(
-    model_path, options, tokenizer_config, config, *, config_class=None
+    model_path,
+    options,
+    tokenizer_config,
+    config,
+    *,
+    resolve_trust=True,
+    resolved_trust=None,
 ):
     from transformers.models.auto import tokenization_auto as auto
     from transformers.models.encoder_decoder import EncoderDecoderConfig
@@ -316,8 +322,7 @@ def _tokenizer_class(
         return class_from_name(name) if name is not None else None
 
     model_type = getattr(config, "model_type", None)
-    if config_class is None and config is not None:
-        config_class = type(config)
+    config_class = type(config) if config is not None else None
     config_name = getattr(config, "_name_or_path", None)
     tokenizer_name = tokenizer_config.get("tokenizer_class")
     config_tokenizer = getattr(config, "tokenizer_class", None)
@@ -376,16 +381,21 @@ def _tokenizer_class(
                     reference.split("--", 1)[0] if "--" in reference else None
                 )
                 has_local_code = config_class in mapping or local_class is not None
-                resolved_trust = auto.resolve_trust_remote_code(
-                    trust,
-                    model_path,
-                    has_local_code,
-                    has_remote_code,
-                    upstream_repo,
-                )
-                if trust is not None or not has_local_code:
-                    options["trust_remote_code"] = resolved_trust
-                trust = resolved_trust
+                if trust is None and not has_local_code and not resolve_trust:
+                    decision = False
+                elif trust is None and not has_local_code and resolved_trust is not None:
+                    decision = resolved_trust
+                else:
+                    decision = auto.resolve_trust_remote_code(
+                        trust,
+                        model_path,
+                        has_local_code,
+                        has_remote_code,
+                        upstream_repo,
+                    )
+                if resolve_trust and (trust is not None or not has_local_code):
+                    options["trust_remote_code"] = decision
+                trust = decision
             if trust and not explicit_local_code:
                 code_options = options
                 if "_commit_hash" in tokenizer_config:
@@ -460,12 +470,19 @@ def _tokenizer_constructor_fields(tokenizer_class):
         tokenizer_class if isinstance(tokenizer_class, tuple) else (tokenizer_class,)
     )
     fields = set()
+    base_load_fields = _keyword_parameters(PreTrainedTokenizerBase.from_pretrained)
     for candidate in classes:
         if isinstance(candidate, type) and issubclass(
             candidate, PreTrainedTokenizerBase
         ):
             for base in candidate.__mro__:
+                if base is object:
+                    continue
                 fields |= _keyword_parameters(base.__init__)
+                if "from_pretrained" in vars(base):
+                    fields |= (
+                        _keyword_parameters(base.from_pretrained) - base_load_fields
+                    )
                 fields |= _custom_kwargs_fields(base)
             fields |= set(candidate.SPECIAL_TOKENS_ATTRIBUTES)
     return fields
@@ -482,33 +499,90 @@ def _kwargs_lookup_keys(method):
         tree = ast.parse(dedent(getsource(unwrap(method))))
     except (OSError, TypeError, SyntaxError):
         return set()
-    if not tree.body or not isinstance(tree.body[0], ast.FunctionDef):
+    if not tree.body or not isinstance(
+        tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
+    ):
         return set()
     definition = tree.body[0]
     if definition.args.kwarg is None:
         return set()
-    kwargs_name = definition.args.kwarg.arg
+    aliases = {definition.args.kwarg.arg}
     fields = set()
-    for node in ast.walk(definition):
+
+    def is_alias(node):
+        return isinstance(node, ast.Name) and node.id in aliases
+
+    def copies_alias(node):
+        if isinstance(node, ast.Call):
+            return (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "dict"
+                and len(node.args) == 1
+                and is_alias(node.args[0])
+            ) or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "copy"
+                and is_alias(node.func.value)
+                and not node.args
+                and not node.keywords
+            )
+        if isinstance(node, ast.Dict):
+            return any(
+                key is None and is_alias(value)
+                for key, value in zip(node.keys, node.values)
+            )
+        return (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.BitOr)
+            and (
+                is_alias(node.left)
+                and isinstance(node.right, ast.Dict)
+                or is_alias(node.right)
+                and isinstance(node.left, ast.Dict)
+            )
+        )
+
+    def add_key(key):
+        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+            fields.add(key.value)
+
+    def visit(node):
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            return
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == kwargs_name
+            and is_alias(node.func.value)
             and node.func.attr in {"get", "pop", "setdefault"}
             and node.args
         ):
-            key = node.args[0]
+            add_key(node.args[0])
         elif (
             isinstance(node, ast.Subscript)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == kwargs_name
+            and isinstance(node.ctx, ast.Load)
+            and is_alias(node.value)
         ):
-            key = node.slice
-        else:
-            continue
-        if isinstance(key, ast.Constant) and isinstance(key.value, str):
-            fields.add(key.value)
+            add_key(node.slice)
+        elif isinstance(node, ast.Compare):
+            for key, operator, value in zip(
+                (node.left, *node.comparators), node.ops, node.comparators
+            ):
+                if isinstance(operator, (ast.In, ast.NotIn)) and is_alias(value):
+                    add_key(key)
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name):
+                if is_alias(node.value) or copies_alias(node.value):
+                    aliases.add(target.id)
+                else:
+                    aliases.discard(target.id)
+
+    for statement in definition.body:
+        visit(statement)
     return fields
 
 
@@ -523,24 +597,16 @@ def _custom_kwargs_fields(base):
 
 def _dynamic_config_fields(config_class):
     from transformers import PreTrainedConfig
-    from transformers.models.auto import tokenization_auto as auto
 
     config_fields = _keyword_parameters(config_class.from_pretrained)
     config_fields -= _keyword_parameters(PreTrainedConfig.from_pretrained)
-    tokenizer_fields = set()
     for base in config_class.__mro__:
-        if base is PreTrainedConfig or not issubclass(base, PreTrainedConfig):
+        if base in (PreTrainedConfig, object):
             continue
         if "__init__" in vars(base):
             config_fields |= _keyword_parameters(base.__init__)
         config_fields |= _custom_kwargs_fields(base)
-        if base in auto.TOKENIZER_MAPPING:
-            tokenizer_fields |= _tokenizer_constructor_fields(
-                auto.TOKENIZER_MAPPING[base]
-            )
-    return config_fields - vars(PreTrainedConfig).keys() - {
-        "model_type"
-    }, tokenizer_fields
+    return config_fields - vars(PreTrainedConfig).keys() - {"model_type"}
 
 
 _UNRESOLVED_TOKENIZER = object()
@@ -605,20 +671,52 @@ def _checkpoint_tokenizer_config(model_path, options, excluded):
             except (ValueError, OSError):
                 pass
 
-    config_fields = set()
     if config_class is not None:
-        config_fields, mro_tokenizer_fields = _dynamic_config_fields(config_class)
-        config_fields |= mro_tokenizer_fields
-    initial_shared = excluded & config_fields
-    config_options.update({key: options[key] for key in initial_shared})
+        config_options.update(
+            {
+                key: options[key]
+                for key in excluded & _dynamic_config_fields(config_class)
+            }
+        )
     config, reuse_config = _tokenizer_model_config(model_path, config_options)
     tokenizer_config = _read_tokenizer_config(model_path, options)
-    selected_tokenizer = _tokenizer_class(model_path, options, tokenizer_config, config)
-    shared = excluded & _tokenizer_constructor_fields(selected_tokenizer)
-    additional_shared = shared - initial_shared
-    if additional_shared and reuse_config:
-        config_options.update({key: options[key] for key in additional_shared})
+
+    def refresh_config(selected):
+        nonlocal config, reuse_config
+        if not reuse_config:
+            return False
+        shared = excluded & _tokenizer_constructor_fields(selected)
+        shared -= config_options.keys()
+        if not shared:
+            return False
+        config_options.update({key: options[key] for key in shared})
         config, reuse_config = _tokenizer_model_config(model_path, config_options)
+        return True
+
+    probe_options = dict(options)
+    while True:
+        selected_tokenizer = _tokenizer_class(
+            model_path, probe_options, tokenizer_config, config, resolve_trust=False
+        )
+        if not refresh_config(selected_tokenizer):
+            break
+
+    if trust is None:
+        decision = None
+        while True:
+            final_options = dict(options)
+            selected_tokenizer = _tokenizer_class(
+                model_path,
+                final_options,
+                tokenizer_config,
+                config,
+                resolved_trust=decision,
+            )
+            decision = final_options.get("trust_remote_code")
+            if not refresh_config(selected_tokenizer):
+                if decision is not None:
+                    options["trust_remote_code"] = decision
+                break
     return config, reuse_config, tokenizer_config, selected_tokenizer
 
 

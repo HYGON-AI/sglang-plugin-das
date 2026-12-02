@@ -2049,6 +2049,9 @@ class ImageWidthTokenizer(BertTokenizer):
     def __init__(self, checkpoint_image_crop_width=None, **kwargs):
         super().__init__(**kwargs)
 
+def check_media_isolation(options):
+    assert "checkpoint_image_crop_width" not in options
+
 class BudgetConfig(PreTrainedConfig):
     model_type = "plugin_test_budget"
 
@@ -2057,7 +2060,7 @@ class BudgetConfig(PreTrainedConfig):
         budget = kwargs.pop("checkpoint_text_budget")
         if kwargs.get("use_alternate_tokenizer", False):
             return cls(tokenizer_class=ImageWidthTokenizer.__name__)
-        assert "checkpoint_image_crop_width" not in kwargs
+        check_media_isolation(kwargs)
         return cls(checkpoint_text_budget=budget)
 """)
         code = "from transformers import BertTokenizer\nfrom tokenizers.normalizers import BertNormalizer\n\n"
@@ -2166,8 +2169,13 @@ class CheckpointTokenizer(BudgetTokenizer):
         config_path = directory / "selection_config.py"
         config_path.write_text(
             config_path.read_text().replace(
+                "class BertConfig(BaseBertConfig):",
+                "def check_media_isolation(options):\n"
+                "    assert 'max_width' not in options\n\n"
+                "class BertConfig(BaseBertConfig):",
+            ).replace(
                 "        assert 'use_fast' not in kwargs",
-                "        assert 'max_width' not in kwargs",
+                "        check_media_isolation(kwargs)",
             )
         )
         return load
@@ -2226,6 +2234,294 @@ class CheckpointTokenizer(BudgetTokenizer):
             with self.assertRaisesRegex(OSError, "missing.gguf"):
                 type(processor).from_pretrained(checkpoint, resample=0, **options)
 
+    def write_trust_convergence_checkpoint(self, directory, variant):
+        from transformers import BertConfig
+
+        load = self.write_tokenizer_selection_checkpoint(
+            directory, dynamic_tokenizer=True
+        )
+        if variant == "static":
+            BertConfig().save_pretrained(directory)
+            return load
+
+        fallback = "PreTrainedConfig()"
+        if variant == "copied":
+            check = 'options = dict(kwargs)\n        matched = "tokenize_chinese_chars" in options'
+        elif variant == "fallback":
+            check = "matched = has_chinese_override(kwargs)"
+            fallback = 'PreTrainedConfig(tokenizer_class="BertTokenizer")'
+        else:
+            check = 'matched = "tokenize_chinese_chars" in kwargs'
+        (directory / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "plugin_test_unregistered",
+                    "auto_map": {"AutoConfig": "trust_config.CheckpointConfig"},
+                }
+            )
+        )
+        (
+            directory / "trust_config.py"
+        ).write_text(f"""from transformers import BertConfig, PreTrainedConfig
+
+def has_chinese_override(options):
+    return "tokenize_chinese_chars" in options
+
+class CheckpointConfig(PreTrainedConfig):
+    @classmethod
+    def from_pretrained(cls, path, **kwargs):
+        {check}
+        if matched:
+            return BertConfig()
+        return {fallback}
+""")
+        return load
+
+    def test_tokenizer_prompt_waits_for_config_convergence(self):
+        from transformers import AutoTokenizer, BertTokenizer
+
+        for variant in ("direct", "copied", "fallback", "static"):
+            with self.subTest(variant=variant), TemporaryDirectory() as folder:
+                load = self.write_trust_convergence_checkpoint(Path(folder), variant)
+                options = {
+                    "local_files_only": True,
+                    "tokenize_chinese_chars": False,
+                }
+                answers = [] if variant == "static" else ["y"]
+                with patch("builtins.input", side_effect=answers) as native_prompt:
+                    native = AutoTokenizer.from_pretrained(folder, **options)
+                with patch("builtins.input", side_effect=answers) as prompt:
+                    processor = load(
+                        folder,
+                        trust_remote_code=True,
+                        tokenizer_kwargs={"trust_remote_code": None},
+                        **options,
+                    )
+                self.assertEqual(native_prompt.call_count, len(answers))
+                self.assertEqual(prompt.call_args_list, native_prompt.call_args_list)
+                self.assertEqual(
+                    processor.image_processor.selected_options, (None, False)
+                )
+                for tokenizer in (native, processor.tokenizer):
+                    self.assertIs(type(tokenizer), BertTokenizer)
+                    self.assertEqual(
+                        tokenizer("中文", add_special_tokens=False)["input_ids"], [5]
+                    )
+
+    def write_tokenizer_reselection_checkpoint(self, directory):
+        from transformers import MarkupLMTokenizer
+
+        load = self.write_tokenizer_selection_checkpoint(directory)
+        MarkupLMTokenizer(
+            tags_dict={"div": 0},
+            vocab={"<pad>": 0, "<unk>": 1, "<s>": 2, "</s>": 3, "<mask>": 4, "a": 5},
+        ).save_pretrained(directory)
+        tokenizer_path = directory / "tokenizer_config.json"
+        metadata = json.loads(tokenizer_path.read_text())
+        metadata.pop("tokenizer_class")
+        tokenizer_path.write_text(json.dumps(metadata))
+        (directory / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "plugin_test_unregistered",
+                    "auto_map": {"AutoConfig": "reselection_config.CheckpointConfig"},
+                }
+            )
+        )
+        (
+            directory / "reselection_config.py"
+        ).write_text("""from transformers import BertConfig, MarkupLMConfig, PreTrainedConfig
+
+def select_config(options):
+    if options.get("tokenize_chinese_chars") is False:
+        return MarkupLMConfig()
+    return BertConfig()
+
+class CheckpointConfig(PreTrainedConfig):
+    @classmethod
+    def from_pretrained(cls, path, **kwargs):
+        return select_config(kwargs)
+""")
+        return load
+
+    def test_refreshed_config_reselects_tokenizer_fields(self):
+        from transformers import AutoTokenizer, MarkupLMTokenizer
+
+        with TemporaryDirectory() as folder:
+            load = self.write_tokenizer_reselection_checkpoint(Path(folder))
+            options = {
+                "local_files_only": True,
+                "trust_remote_code": True,
+                "tokenize_chinese_chars": False,
+                "max_width": 64,
+            }
+            native = AutoTokenizer.from_pretrained(folder, **options)
+            processor = load(folder, **options)
+            self.assertEqual(processor.image_processor.max_width, 64)
+            for tokenizer in (native, processor.tokenizer):
+                self.assertIs(type(tokenizer), MarkupLMTokenizer)
+                encoded = tokenizer(
+                    ["a"], xpaths=["/div[123]"], add_special_tokens=False
+                )
+                self.assertEqual(encoded["xpath_subs_seq"][0][0], 64)
+
+    def write_budget_signatures_checkpoint(self, directory, variant):
+        load, checkpoint, _ = self.write_two_stage_budget_checkpoint(
+            directory, "kwargs"
+        )
+        if variant == "mixin":
+            (
+                checkpoint / "budget_config.py"
+            ).write_text("""from transformers import PreTrainedConfig
+
+class BudgetMixin:
+    def __init__(self, *, checkpoint_text_budget, **kwargs):
+        super().__init__(**kwargs)
+        self.checkpoint_text_budget = checkpoint_text_budget
+
+class BudgetConfig(BudgetMixin, PreTrainedConfig):
+    @classmethod
+    def from_pretrained(cls, path, **kwargs):
+        return cls(**kwargs)
+""")
+        elif variant == "loader":
+            (
+                checkpoint / "selection_tokenizer.py"
+            ).write_text("""from tokenizers.normalizers import BertNormalizer
+from transformers import BertTokenizer
+
+class CheckpointTokenizer(BertTokenizer):
+    @classmethod
+    def from_pretrained(cls, path, *, checkpoint_text_budget, **kwargs):
+        tokenizer = super().from_pretrained(path, **kwargs)
+        tokenizer.checkpoint_text_budget = checkpoint_text_budget
+        tokenizer.backend_tokenizer.normalizer = BertNormalizer(handle_chinese_chars=tokenizer.tokenize_chinese_chars)
+        return tokenizer
+""")
+        else:
+            for filename in ("budget_config.py", "selection_tokenizer.py"):
+                path = checkpoint / filename
+                path.write_text(
+                    path.read_text()
+                    .replace(
+                        'kwargs.pop("checkpoint_text_budget")',
+                        'options.pop("checkpoint_text_budget")',
+                    )
+                    .replace(
+                        "        budget = options.pop",
+                        "        options = dict(kwargs)\n        budget = options.pop",
+                    )
+                    .replace(
+                        "        self.checkpoint_text_budget = options.pop",
+                        "        options = dict(kwargs)\n        self.checkpoint_text_budget = options.pop",
+                    )
+                )
+        return load
+
+    def test_dynamic_budget_reaches_mixin_and_tokenizer_loader(self):
+        from transformers import AutoTokenizer
+
+        for variant in ("mixin", "loader", "alias"):
+            with self.subTest(variant=variant), TemporaryDirectory() as folder:
+                load = self.write_budget_signatures_checkpoint(Path(folder), variant)
+                options = {
+                    "local_files_only": True,
+                    "checkpoint_text_budget": 17,
+                    "tokenize_chinese_chars": False,
+                }
+                with patch("builtins.input", side_effect=["y", "y"]) as native_prompt:
+                    native = AutoTokenizer.from_pretrained(folder, **options)
+                with patch("builtins.input", side_effect=["y", "y"]) as prompt:
+                    processor = load(
+                        folder,
+                        trust_remote_code=True,
+                        tokenizer_kwargs={"trust_remote_code": None},
+                        **options,
+                    )
+                self.assertEqual(prompt.call_args_list, native_prompt.call_args_list)
+                self.assertEqual(prompt.call_count, 2)
+                self.assertEqual(processor.image_processor.checkpoint_text_budget, 17)
+                for tokenizer in (native, processor.tokenizer):
+                    self.assertEqual(type(tokenizer).__name__, "CheckpointTokenizer")
+                    self.assertEqual(tokenizer.checkpoint_text_budget, 17)
+                    self.assertEqual(
+                        tokenizer("中文", add_special_tokens=False)["input_ids"], [5]
+                    )
+
+    def write_tokenizer_scope_checkpoint(self, directory, variant):
+        load = self.write_disk_bert_checkpoint(directory)
+        base = "MarkupLMConfig" if variant == "base_mapping" else "BertConfig"
+        nested = (
+            """
+        def image_defaults(**kwargs):
+            return kwargs.get("max_width")
+
+        class ImageDefaults:
+            def __init__(self, **kwargs):
+                self.width = kwargs.pop("max_width")
+
+        image_width = lambda **kwargs: kwargs["max_width"]
+"""
+            if variant == "nested"
+            else ""
+        )
+        (
+            directory / "selection_config.py"
+        ).write_text(f"""from transformers import {base} as BaseConfig
+
+def check_media_isolation(options):
+    assert "max_width" not in options
+
+class BertConfig(BaseConfig):
+    @classmethod
+    def from_pretrained(cls, path, **kwargs):
+{nested}        check_media_isolation(kwargs)
+        return super().from_pretrained(path, **kwargs)
+""")
+        return load
+
+    def test_kwargs_fields_follow_reassignment_and_mapping_copies(self):
+        from hcu_sglang.multimodal.glm5next.processing_glm5next import (
+            _kwargs_lookup_keys,
+        )
+
+        def loader(**kwargs):
+            original = kwargs
+            copied = original.copy()
+            unpacked = {**copied}
+            merged = unpacked | {"fallback": True}
+            options = {"fallback": False} | merged
+            options.setdefault("defaulted", False)
+            if "required" not in options:
+                return options["indexed"]
+            options = {}
+            options.get("unrelated")
+            return dict(original).get("inline")
+
+        self.assertEqual(
+            _kwargs_lookup_keys(loader), {"defaulted", "required", "indexed"}
+        )
+
+    def test_config_ignores_nested_scopes_and_unselected_base_mapping(self):
+        from transformers import AutoTokenizer, BertTokenizer
+
+        for variant in ("nested", "base_mapping"):
+            with self.subTest(variant=variant), TemporaryDirectory() as folder:
+                load = self.write_tokenizer_scope_checkpoint(Path(folder), variant)
+                options = {
+                    "local_files_only": True,
+                    "trust_remote_code": True,
+                    "tokenize_chinese_chars": False,
+                }
+                native = AutoTokenizer.from_pretrained(folder, **options)
+                processor = load(folder, max_width=64, **options)
+                self.assertEqual(processor.image_processor.max_width, 64)
+                for tokenizer in (native, processor.tokenizer):
+                    self.assertIs(type(tokenizer), BertTokenizer)
+                    self.assertEqual(
+                        tokenizer("中文", add_special_tokens=False)["input_ids"], [5]
+                    )
+
     def test_checkpoint_tokenizer_fields_ignore_unrelated_classes(self):
         from transformers import (
             AutoTokenizer,
@@ -2280,10 +2576,12 @@ class CheckpointTokenizer(BudgetTokenizer):
             )
             (dynamic / "selection_config.py").write_text(
                 "from transformers import BertConfig as BaseBertConfig\n"
+                "def check_media_isolation(options):\n"
+                "    assert 'max_width' not in options\n"
                 "class BertConfig(BaseBertConfig):\n"
                 "    @classmethod\n"
                 "    def from_pretrained(cls, path, **kwargs):\n"
-                "        assert 'max_width' not in kwargs\n"
+                "        check_media_isolation(kwargs)\n"
                 "        return super().from_pretrained(path, **kwargs)\n"
             )
             self.assertIn("markuplm", auto.TOKENIZER_MAPPING_NAMES)
