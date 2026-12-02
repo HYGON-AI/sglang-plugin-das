@@ -188,7 +188,12 @@ class DeepseekV41Compressor(nn.Module):
 def _small_weights_proj_max_m(n_heads: int, hidden_size: int) -> int:
     if not torch.cuda.is_available() or torch.version.hip is not None:
         return -1
-    from sglang.kernels.ops.gemm.small_gemm_bf16 import MAX_M, can_use_n32k5120_gemm
+    try:
+        from sglang.kernels.ops.gemm.small_gemm_bf16 import MAX_M, can_use_n32k5120_gemm
+    except ImportError:
+        # sglang v1.0.0 replaced small_gemm_bf16 with tiny_gemm (see forward_wk);
+        # its gate is not ported, so the weights_proj runs the plain linear.
+        return -1
     return MAX_M if can_use_n32k5120_gemm(n_heads, hidden_size, 1) else -1
 
 class DeepseekV41Indexer(nn.Module):

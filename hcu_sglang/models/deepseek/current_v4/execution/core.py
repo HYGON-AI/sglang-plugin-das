@@ -1856,7 +1856,10 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         # batched/contiguous-load rope kernels (faster on gfx95; .
         # Module-level toggles default OFF; flipped True here for DSV4
         if _is_hcu and not _is_hip:
-            from sglang.kernels.ops.attention.deepseek_v4_rope import set_batched_rope
+            try:
+                from sglang.kernels.ops.attention.dsv4.rope import set_batched_rope
+            except ImportError:
+                from sglang.kernels.ops.attention.deepseek_v4_rope import set_batched_rope
 
             set_batched_rope(True)
         if _is_hip:

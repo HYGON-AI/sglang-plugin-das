@@ -48,10 +48,17 @@ from sglang.kernels.ops.layernorm.mhc_boundary_hip import (
     _HC_SINKHORN_NUM_WARPS,
     _hc_mix_reduce_sinkhorn_row,
 )
-from sglang.kernels.ops.quantization.rmsnorm_fake_quant_amd_gfx95 import (
-    rmsnorm_row_chunk,
-    row_major_2d,
-)
+try:
+    from sglang.kernels.ops.layernorm.rmsnorm_fake_quant_amd_gfx95 import (
+        rmsnorm_row_chunk,
+        row_major_2d,
+    )
+except ImportError:
+    # sglang v0.5.22 kept the file under quantization/.
+    from sglang.kernels.ops.quantization.rmsnorm_fake_quant_amd_gfx95 import (
+        rmsnorm_row_chunk,
+        row_major_2d,
+    )
 logger = logging.getLogger(__name__)
 
 _AITER_MHC_RUNTIME_DISABLED = False

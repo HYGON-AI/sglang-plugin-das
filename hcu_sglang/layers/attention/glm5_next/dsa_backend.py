@@ -17,14 +17,14 @@ except ImportError:
     from sglang.kernels.ops.attention.dsa_kpool_metadata.decode import (
         fused_dsa_decode_metadata,
     )
-try:
-    from sglang.kernels.ops.attention.pad import seqlens_expand_triton
-except ImportError:
-    from sglang.kernels.ops.attention.utils import seqlens_expand_triton
 from sglang.kernels.ops.attention.utils import (
     concat_mla_absorb_q_general,
     mla_quantize_and_rope_for_fp8,
 )
+try:
+    from sglang.kernels.ops.attention.pad import seqlens_expand_triton
+except ImportError:
+    from sglang.kernels.ops.attention.utils import seqlens_expand_triton
 from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
     get_dsa_index_topk,

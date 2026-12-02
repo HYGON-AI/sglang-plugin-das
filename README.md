@@ -19,6 +19,8 @@ python3 -m pip install --no-deps --no-build-isolation .
 
 该命令构建 wheel 并安装到当前 Python 环境。已有 wheel 时，也可用 `python3 -m pip install --no-deps <wheel文件路径>` 安装。
 
+**上游版本**：本仓以官方 SGLang 0.5.22 为基线，同一份代码也兼容 0.5.23 和 1.0.0。上游拆分或搬移的模块一律先按新路径导入，失败时回退到 0.5.22 路径；上游已删除的内核改为显式报错并说明所需版本，不做静默替代。仍只在部分版本可用的路径：DeepSeek V4.1 的 mega-attention、boundary row transport 和 replay tail 依赖 0.5.23 起才有的上游模块，0.5.22 上调用即报 `ModuleNotFoundError`；GLM5-Next 的 TileLang fp8 index 只在 0.5.22 提供，0.5.23 起显式报错。
+
 以本地 Qwen3-0.6B 模型为例，将模型路径替换为实际目录：
 
 ```bash

@@ -55,7 +55,9 @@ class DSAMetadataManagementMixin:
     experimental_kpool_metadata_fusion = False
 
     def _init_kpool_metadata_fusion(self):
-        requested = envs.SGLANG_EXPERIMENTAL_DSA_KPOOL_METADATA_FUSION.get()
+        # sglang v1.0.0 dropped the opt-in flag: fusion follows platform support.
+        opt_in = getattr(envs, "SGLANG_EXPERIMENTAL_DSA_KPOOL_METADATA_FUSION", None)
+        requested = True if opt_in is None else opt_in.get()
         supported = kpool_metadata_fusion_supported(
             self.dsa_index_kpool, self.physical_page_size, self.dsa_index_topk
         )
@@ -66,15 +68,27 @@ class DSAMetadataManagementMixin:
         self._fused_verify_metadata = fused_dsa_target_verify_metadata
         self._fused_draft_extend_metadata = fused_dsa_draft_extend_metadata
         if self.experimental_kpool_metadata_fusion:
-            from sglang.kernels.ops.attention.dsa_kpool_metadata.decode import (
-                fused_dsa_decode_metadata as decode,
-            )
-            from sglang.kernels.ops.attention.dsa_kpool_metadata.draft_extend import (
-                fused_dsa_draft_extend_metadata as draft_extend,
-            )
-            from sglang.kernels.ops.attention.dsa_kpool_metadata.verify import (
-                fused_dsa_target_verify_metadata as verify,
-            )
+            try:
+                # sglang >= v0.5.23 moved the kernels under dsa/ and suffixed them.
+                from sglang.kernels.ops.attention.dsa.kpool_metadata.decode import (
+                    fused_dsa_decode_metadata_kpool as decode,
+                )
+                from sglang.kernels.ops.attention.dsa.kpool_metadata.draft_extend import (
+                    fused_dsa_draft_extend_metadata_kpool as draft_extend,
+                )
+                from sglang.kernels.ops.attention.dsa.kpool_metadata.verify import (
+                    fused_dsa_target_verify_metadata_kpool as verify,
+                )
+            except ImportError:
+                from sglang.kernels.ops.attention.dsa_kpool_metadata.decode import (
+                    fused_dsa_decode_metadata as decode,
+                )
+                from sglang.kernels.ops.attention.dsa_kpool_metadata.draft_extend import (
+                    fused_dsa_draft_extend_metadata as draft_extend,
+                )
+                from sglang.kernels.ops.attention.dsa_kpool_metadata.verify import (
+                    fused_dsa_target_verify_metadata as verify,
+                )
 
             self._fused_decode_metadata = partial(
                 decode, index_kpool=self.dsa_index_kpool
