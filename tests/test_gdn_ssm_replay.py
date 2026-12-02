@@ -1,7 +1,9 @@
 import argparse
+from pathlib import Path
+import runpy
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from hcu_sglang.mem_cache import gdn_ssm_replay as replay
 
@@ -19,6 +21,18 @@ def config(**overrides):
         disable_overlap_schedule=False,
     )
     return SimpleNamespace(**(defaults | overrides))
+
+
+def load_triton_launcher(filename, **modules):
+    source = Path(replay.__file__).parents[1] / "layers/attention/linear/gdn_ssm_replay" / filename
+    kernel = MagicMock()
+    language = SimpleNamespace(constexpr=object())
+    modules.update({
+        "triton": SimpleNamespace(jit=lambda function: kernel, language=language),
+        "triton.language": language,
+    })
+    with patch.dict("sys.modules", modules):
+        return runpy.run_path(str(source))["launch"], kernel
 
 
 class GdnSsmReplayTest(unittest.TestCase):
@@ -93,13 +107,13 @@ class GdnSsmReplayTest(unittest.TestCase):
             linear_value_head_dim=128,
             linear_conv_kernel_dim=4,
         )
-        device = SimpleNamespace(gcnArchName="gfx936:sramecc+")
+        arches = ["gfx936:sramecc+"] * 2
         torch = SimpleNamespace(
             version=SimpleNamespace(hip="6.3"),
             cuda=SimpleNamespace(
                 is_available=lambda: True,
                 device_count=lambda: 2,
-                get_device_properties=lambda index: device,
+                get_device_properties=lambda index: SimpleNamespace(gcnArchName=arches[index]),
             ),
         )
         environment = SimpleNamespace(gdn_fusion=False)
@@ -115,16 +129,62 @@ class GdnSsmReplayTest(unittest.TestCase):
         with patch.dict("sys.modules", modules):
             replay.validate_resolution(cfg, previous)
             previous.assert_called_once_with(cfg)
+            arches[:] = ["gfx938:sramecc+"] * 2
+            replay.validate_resolution(cfg, previous)
+            arches[:] = ["gfx936:sramecc+"] * 2
             for target, attr, value, error, message in (
                 (hf_config, "architectures", [], ValueError, "Qwen GDN only"),
                 (hf_config, "linear_num_value_heads", 32, ValueError, "unsupported GDN layout"),
                 (environment, "gdn_fusion", True, ValueError, "forward overlays off"),
                 (torch.version, "hip", None, RuntimeError, "requires HIP"),
-                (device, "gcnArchName", "gfx938", RuntimeError, "requires gfx936"),
             ):
                 with self.subTest(attr=attr), patch.object(target, attr, value):
                     with self.assertRaisesRegex(error, message):
                         replay.validate_resolution(cfg, previous)
+            for unsupported in ("gfx942", "gfx938:sramecc+"):
+                with self.subTest(arch=unsupported), self.assertRaisesRegex(RuntimeError, "requires .*gfx936.*gfx938"):
+                    arches[0] = unsupported
+                    replay.validate_resolution(cfg, previous)
+
+    def test_verify_launch_uses_tensor_device_architecture(self):
+        output = object()
+        detection = SimpleNamespace(get_gcn_arch=("gfx936:sramecc+", "gfx938:sramecc-").__getitem__)
+        launch, kernel = load_triton_launcher("verify.py", **{
+            "torch": SimpleNamespace(empty_like=lambda tensor: output),
+            "hcu_sglang.utils.detection": detection,
+        })
+        state = SimpleNamespace(log4_decay=object(), temporal=SimpleNamespace(shape=(353,)), log4_delta=object())
+        slots = SimpleNamespace(numel=lambda: 32)
+        for index, rows, warps in ((0, 8, 1), (1, 32, 4)):
+            with self.subTest(device=index):
+                v = SimpleNamespace(device=SimpleNamespace(index=index))
+                inputs = (object(), object(), v, None, object())
+                self.assertIs(launch(inputs, state, slots), output)
+                kernel.__getitem__.assert_called_with((128 // rows, 24, 32))
+                args, kwargs = kernel.__getitem__.return_value.call_args
+                self.assertEqual(args[-2:], (353, rows))
+                self.assertEqual(kwargs, {"num_warps": warps, "num_stages": 1, "enable_fp_fusion": False})
+
+    def test_commit_batch_size_changes_only_the_launch_grid(self):
+        launch, kernel = load_triton_launcher("commit.py")
+        history_strides = (353 * 5120 * 3, 5120 * 3, 3, 1)
+        history = SimpleNamespace(stride=lambda: history_strides)
+        pool = SimpleNamespace(
+            mamba_cache=SimpleNamespace(temporal=SimpleNamespace(shape=(48, 353)), conv=[history]),
+            log4_k=SimpleNamespace(shape=(48, 65)),
+            log4_delta=object(), log4_decay=object(), log4_conv=object(),
+        )
+        accepted, checkpoint_slots, checkpoint_steps = object(), object(), object()
+        for batch in (1, 64):
+            slots = SimpleNamespace(numel=lambda: batch)
+            for track in (False, True):
+                with self.subTest(batch=batch, track=track):
+                    launch(pool, slots, accepted, checkpoint_slots, checkpoint_steps, disable_radix_cache=not track)
+                    kernel.__getitem__.assert_called_with((404 * batch, 48))
+                    args, kwargs = kernel.__getitem__.return_value.call_args
+                    self.assertEqual(args[6:8], (checkpoint_slots, checkpoint_steps) if track else (slots, accepted))
+                    self.assertEqual(args[10:], (404, 353, 65, *history_strides, 8, track))
+                    self.assertEqual(kwargs, {"num_warps": 4, "num_stages": 1, "enable_fp_fusion": False})
 
     def test_pool_geometry_rejects_unsupported_state_layout(self):
         fp32, bf16 = object(), object()

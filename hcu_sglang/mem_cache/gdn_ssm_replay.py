@@ -119,11 +119,12 @@ def validate_resolution(server_args, previous):
         raise ValueError(f"{STRATEGY} requires the other GDN forward overlays off")
     if not torch.version.hip or not torch.cuda.is_available():
         raise RuntimeError(f"{STRATEGY} requires HIP")
-    if any(
-        torch.cuda.get_device_properties(i).gcnArchName.split(":")[0] != "gfx936"
+    device_arches = {
+        torch.cuda.get_device_properties(i).gcnArchName.split(":", 1)[0]
         for i in range(torch.cuda.device_count())
-    ):
-        raise RuntimeError(f"{STRATEGY} requires gfx936 devices")
+    }
+    if device_arches not in ({"gfx936"}, {"gfx938"}):
+        raise RuntimeError(f"{STRATEGY} requires all visible HIP devices to be gfx936 or all gfx938")
 
 
 def check_geometry(params):

@@ -5,11 +5,12 @@ import triton.language as tl
 
 @triton.jit
 def _replay(Live, K, Delta, Gamma, Slots, Last, Ids, Tracks, Window, History,
-            BATCH: tl.constexpr, CAP: tl.constexpr, SCRATCH: tl.constexpr,
+            TILES_PER_REQUEST: tl.constexpr, CAP: tl.constexpr, SCRATCH: tl.constexpr,
             S0: tl.constexpr, S1: tl.constexpr, S2: tl.constexpr, S3: tl.constexpr,
             ROWS: tl.constexpr, TRACK: tl.constexpr):
-    tile, layer_req = tl.program_id(0), tl.program_id(1)
-    req, layer = layer_req % BATCH, (layer_req // BATCH).to(tl.int64)
+    tile_req = tl.program_id(0)
+    tile, req = tile_req % TILES_PER_REQUEST, tile_req // TILES_PER_REQUEST
+    layer = tl.program_id(1).to(tl.int64)
     live = tl.load(Slots + req).to(tl.int64)
     last = tl.load(Last + req).to(tl.int32)
     if live < 0 or live >= CAP or last < 0 or last >= 4:
@@ -68,10 +69,11 @@ def launch(pool, slots, accepted, checkpoint_slots=None, checkpoint_steps=None,
     if not track:
         # Keep the Triton pointer signature while specializing out checkpoint IO.
         checkpoint_slots, checkpoint_steps = slots, accepted
-    grid = (24 * (128 // rows) + 20, layers * batch)
+    tiles_per_request = 24 * (128 // rows) + 20
+    grid = (tiles_per_request * batch, layers)
     return _replay[grid](
         state, pool.log4_k, pool.log4_delta, pool.log4_decay,
         slots, accepted, checkpoint_slots, checkpoint_steps, pool.log4_conv, hist,
-        batch, capacity, scratch, *hist.stride(), rows, track,
+        tiles_per_request, capacity, scratch, *hist.stride(), rows, track,
         num_warps=4, num_stages=1, enable_fp_fusion=False,
     )
