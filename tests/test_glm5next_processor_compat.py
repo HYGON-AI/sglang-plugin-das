@@ -1345,6 +1345,7 @@ class CheckpointVideo(Qwen2VLVideoProcessor):
             BertConfig,
             BertTokenizer,
             EncoderDecoderConfig,
+            Qwen2Config,
         )
 
         for source in (
@@ -1353,6 +1354,8 @@ class CheckpointVideo(Qwen2VLVideoProcessor):
             "auto_map",
             "model_auto_map",
             "missing_model_auto_map",
+            "untrusted_tokenizer_auto_map",
+            "explicit_tokenizer_type",
             "encoder_decoder",
         ):
             with (
@@ -1375,6 +1378,15 @@ class CheckpointVideo(Qwen2VLVideoProcessor):
                 )
                 tokenizer.save_pretrained(text_path)
                 model_config = BertConfig()
+                tokenizer_options = {"subfolder": "text", "trust_remote_code": True}
+                if source in (
+                    "untrusted_tokenizer_auto_map",
+                    "explicit_tokenizer_type",
+                ):
+                    model_config = Qwen2Config()
+                    tokenizer_options["trust_remote_code"] = False
+                if source == "explicit_tokenizer_type":
+                    tokenizer_options["tokenizer_type"] = "bert"
                 if source == "encoder_decoder":
                     model_config = EncoderDecoderConfig.from_encoder_decoder_configs(
                         BertConfig(), BertConfig()
@@ -1394,6 +1406,13 @@ class CheckpointVideo(Qwen2VLVideoProcessor):
                 config = json.loads(config_path.read_text())
                 if source in ("model_type", "encoder_decoder"):
                     config.pop("tokenizer_class")
+                if source in (
+                    "untrusted_tokenizer_auto_map",
+                    "explicit_tokenizer_type",
+                ):
+                    config["auto_map"] = {
+                        "AutoTokenizer": [None, "missing_tokenizer.OtherTokenizer"]
+                    }
                 if source == "auto_map":
                     config["tokenizer_class"] = "CheckpointTokenizer"
                     config["auto_map"] = {
@@ -1432,26 +1451,19 @@ class ClashingImage(CLIPImageProcessor):
         processor.runtime_values = (tokenize_chinese_chars, image_token)
         return result
 """)
-                if source != "auto_map":
-                    native = AutoTokenizer.from_pretrained(
-                        folder,
-                        subfolder="text",
-                        local_files_only=True,
-                        trust_remote_code=True,
-                        tokenize_chinese_chars=False,
-                    )
-                    self.assertIs(type(native), BertTokenizer)
-                    self.assertEqual(
-                        native("中文", add_special_tokens=False)["input_ids"], [5]
-                    )
-                tokenizer_options = {"subfolder": "text"}
-                variants = (
-                    (tokenizer_options, {**tokenizer_options, "config": model_config})
-                    if source == "encoder_decoder"
-                    else (tokenizer_options,)
-                )
+                variants = [tokenizer_options]
+                if source == "encoder_decoder":
+                    variants.append({**tokenizer_options, "config": model_config})
+                if source == "untrusted_tokenizer_auto_map":
+                    variants.append({**tokenizer_options, "trust_remote_code": None})
                 for options in variants:
-                    with self.subTest(explicit_config="config" in options):
+                    with self.subTest(options=options):
+                        native = AutoTokenizer.from_pretrained(
+                            folder,
+                            local_files_only=True,
+                            tokenize_chinese_chars=False,
+                            **options,
+                        )
                         restored = type(self.build_processor()).from_pretrained(
                             folder,
                             local_files_only=True,
@@ -1471,12 +1483,69 @@ class ClashingImage(CLIPImageProcessor):
                             [5],
                         )
                         self.assertEqual(restored.tokenizer.image_token, "<sample>")
+                        self.assertIs(type(restored.tokenizer), type(native))
+                        self.assertEqual(
+                            native("中文", add_special_tokens=False)["input_ids"], [5]
+                        )
                         if source == "auto_map":
                             self.assertEqual(
                                 type(restored.tokenizer).__name__, "CheckpointTokenizer"
                             )
                         else:
-                            self.assertIs(type(restored.tokenizer), type(native))
+                            self.assertIs(type(restored.tokenizer), BertTokenizer)
+
+    def test_encoder_decoder_fallback_matches_native_tokenizer(self):
+        from transformers import (
+            AutoTokenizer,
+            BertConfig,
+            EncoderDecoderConfig,
+            PreTrainedConfig,
+        )
+        from transformers.models.auto.tokenization_auto import TokenizersBackend
+
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            processor = self.build_processor()
+            processor.save_pretrained(directory)
+            tokenizer_path = directory / "tokenizer_config.json"
+            tokenizer_config = json.loads(tokenizer_path.read_text())
+            tokenizer_config.pop("tokenizer_class")
+            tokenizer_path.write_text(json.dumps(tokenizer_config))
+
+            generic_config = PreTrainedConfig(
+                model_type="encoder-decoder", encoder=None
+            )
+            bert = BertConfig()
+            nested = EncoderDecoderConfig.from_encoder_decoder_configs(bert, bert)
+            composite = EncoderDecoderConfig.from_encoder_decoder_configs(nested, bert)
+            model_path = directory / "config.json"
+            for case, config, model_config in (
+                ("generic", generic_config, {}),
+                ("missing_encoder", None, {"decoder": bert.to_dict()}),
+                ("missing_decoder", None, {"encoder": bert.to_dict()}),
+                ("null_encoder", None, {"encoder": None, "decoder": bert.to_dict()}),
+                ("null_decoder", None, {"encoder": bert.to_dict(), "decoder": None}),
+                ("nested_encoder", None, composite.to_dict()),
+            ):
+                with self.subTest(case=case):
+                    metadata = {"model_type": "encoder-decoder", **model_config}
+                    model_path.write_text(json.dumps(metadata))
+                    native_config = config
+                    if case in ("null_encoder", "null_decoder"):
+                        native_config = PreTrainedConfig.from_dict(metadata)
+                    native = AutoTokenizer.from_pretrained(
+                        directory, config=native_config, local_files_only=True
+                    )
+                    restored = type(processor).from_pretrained(
+                        directory,
+                        local_files_only=True,
+                        resample=processor.image_processor.resample,
+                        tokenizer_kwargs={"config": config},
+                    )
+                    self.assertIs(type(native), TokenizersBackend)
+                    self.assertIs(type(restored.tokenizer), type(native))
+                    self.assertEqual(native("hello")["input_ids"], [3])
+                    self.assertEqual(restored.tokenizer("hello")["input_ids"], [3])
 
     def test_tokenizer_mapping_tuple_protects_fields_from_both_classes(self):
         from transformers import BertConfig, BertTokenizer
