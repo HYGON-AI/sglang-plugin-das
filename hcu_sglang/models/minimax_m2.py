@@ -511,14 +511,24 @@ def around_model_forward(
                          input_embeds, pp_proxy_tensors)
 
 
-def around_cuda_graph_batch_size_alignment(
-    original, *, gathered_buffer_required=None
-):
-    # Keep overlap/CP alignment owned by the official implementation. HCU's
-    # MiniMax optimization additionally requires TP-aligned graph batches.
+def around_cuda_graph_batch_size_alignment(original, **kwargs):
+    # Keep overlap/CP alignment owned by the official implementation (sglang
+    # v1.0.0 adds include_cp_alignment). HCU's MiniMax optimization additionally
+    # requires TP-aligned graph batches.
     if is_hcu() and _minimax_opt_enabled():
-        gathered_buffer_required = True
-    return original(gathered_buffer_required=gathered_buffer_required)
+        kwargs["gathered_buffer_required"] = True
+    return original(**kwargs)
+
+
+def _alignment_target() -> str:
+    # sglang v1.0.0 moved this function to dp_attention and left a lazy alias
+    # in utils.common; the callers import from the defining module, so hook it.
+    from sglang.srt.utils import common as _utils_common
+
+    defining = getattr(_utils_common.get_cuda_graph_batch_size_alignment, "__module__", None)
+    if defining == "sglang.srt.layers.dp_attention":
+        return "sglang.srt.layers.dp_attention.get_cuda_graph_batch_size_alignment"
+    return "sglang.srt.utils.common.get_cuda_graph_batch_size_alignment"
 
 
 def register_hooks() -> None:
@@ -588,7 +598,7 @@ def register_hooks() -> None:
         HookType.AROUND,
     )
     HookRegistry.register(
-        "sglang.srt.utils.common.get_cuda_graph_batch_size_alignment",
+        _alignment_target(),
         around_cuda_graph_batch_size_alignment,
         HookType.AROUND,
     )

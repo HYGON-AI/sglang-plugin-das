@@ -3053,6 +3053,7 @@ def alloc_for_decode_prealloc_hisparse(
 
 def alloc_for_decode_prealloc(
     allocator: BaseTokenToKVPoolAllocator,
+    second: Optional[BaseTokenToKVPoolAllocator] = None,
     *,
     req: Req,
     fill_len: int,
@@ -3061,9 +3062,22 @@ def alloc_for_decode_prealloc(
     total_prefix_len: int,
     prefix_indices: Optional[torch.Tensor],
     uses_swa_tail: bool,
-    swa_tail_len: int,
+    swa_tail_len: Optional[int] = None,
     req_to_token_pool: Optional[ReqToTokenPool] = None,
+    **unsupported,
 ) -> torch.Tensor:
+    if second is not None:
+        # sglang v1.0.0 passes a KVStorage ahead of the allocator.
+        unsupported["storage"] = type(allocator).__name__
+        allocator = second
+    if unsupported or swa_tail_len is None:
+        # sglang v1.0.0 passes window_tails/tree_cache in place of the one SWA
+        # tail length; the HCU path models neither.
+        raise RuntimeError(
+            "HCU decode pre-allocation supports sglang v0.5.22/v0.5.23 only; "
+            "sglang v1.0.0 pre-allocates through KVStorage "
+            f"(unexpected arguments: {sorted(unsupported)})"
+        )
     req.kv.kv_allocated_len = fill_len
     if allocator.page_size == 1:
         kv_loc = allocator.alloc(delta_len)

@@ -761,8 +761,16 @@ def build_kv_layer_ids(
     draft_token_to_kv_pool,
     num_draft_entries: int,
     num_hidden_layers: int,
+    **unsupported,
 ) -> List[int]:
     """Return a global layer id for every target and draft KV entry."""
+    if unsupported:
+        # sglang v1.0.0 reads the ids off KVStorage regions.
+        raise RuntimeError(
+            "HCU P/D layer-id pairing supports sglang v0.5.22/v0.5.23 only; "
+            "sglang v1.0.0 pairs the entries through KVStorage "
+            f"(unexpected arguments: {sorted(unsupported)})"
+        )
     if not hasattr(token_to_kv_pool, "get_kv_layer_ids"):
         return []
     layer_ids = token_to_kv_pool.get_kv_layer_ids()
@@ -825,8 +833,18 @@ def append_state_component(
     conv_shard_groups: Optional[List[Optional[List[int]]]] = None,
     slice_outer_counts: Optional[List[int]] = None,
     layer_ids: Optional[List[int]] = None,
+    *unsupported,
     data_format: str = "",
+    **unsupported_keywords,
 ) -> None:
+    if unsupported or unsupported_keywords:
+        # sglang v1.0.0 tags each component with its sub-pool and wire key
+        # instead of a data format.
+        raise RuntimeError(
+            "HCU P/D state registration supports sglang v0.5.22/v0.5.23 only; "
+            "sglang v1.0.0 registers the components through KVStorage "
+            f"(unexpected arguments: {len(unsupported)} positional, {sorted(unsupported_keywords)})"
+        )
     kv_args.state_types.append(state_type)
     kv_args.state_data_ptrs.append(data_ptrs)
     kv_args.state_data_lens.append(data_lens)

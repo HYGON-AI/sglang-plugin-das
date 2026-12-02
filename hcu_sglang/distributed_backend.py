@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 from sglang.srt.distributed import parallel_state as P
 from sglang.srt.utils import get_bool_env_var
 from hcu_sglang.utils.detection import is_hcu
@@ -522,11 +524,37 @@ def get_attn_dp_tp_group():
     return group
 
 
-def around_initialize_model_parallel(original, backend=None, duplicate_tp_group=False,
-        duplicate_attn_cp_group=False, enable_symm_mem=False, recovered_rank=False, rank_offset=0, max_world_size=None):
-    result = original(backend=backend, duplicate_tp_group=duplicate_tp_group,
+def _takes_keyword(function, keyword: str) -> bool:
+    """Whether the release's entry point declares ``keyword``.
+
+    A ``**kwargs`` catch-all does not count: it would swallow the flag without
+    acting on it. An entry point that cannot be introspected keeps the caller's
+    keyword: the upstream function is plain Python in every supported release,
+    and a silently dropped request would change the parallel topology.
+    """
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(parameter.name == keyword for parameter in parameters)
+
+
+def around_initialize_model_parallel(original, backend=None, enable_symm_mem=False,
+        recovered_rank=False, rank_offset=0, max_world_size=None, **kwargs):
+    # sglang v0.5.22/v0.5.23 take duplicate_tp_group (pd-mux); v1.0.0 dropped it,
+    # and no v1.0.0 caller asks for it.
+    duplicate_tp_group = kwargs.pop("duplicate_tp_group", False)
+    duplicate_attn_cp_group = kwargs.pop("duplicate_attn_cp_group", False)
+    if _takes_keyword(original, "duplicate_tp_group"):
+        kwargs["duplicate_tp_group"] = duplicate_tp_group
+    elif duplicate_tp_group:
+        raise RuntimeError(
+            "duplicate_tp_group was removed in sglang v1.0.0; pd-mux TP duplication "
+            "is only supported on sglang v0.5.22/v0.5.23."
+        )
+    result = original(backend=backend,
         enable_symm_mem=enable_symm_mem, recovered_rank=recovered_rank,
-        rank_offset=rank_offset, max_world_size=max_world_size)
+        rank_offset=rank_offset, max_world_size=max_world_size, **kwargs)
     if not is_hcu():
         return result
     parallel = P.get_parallel()

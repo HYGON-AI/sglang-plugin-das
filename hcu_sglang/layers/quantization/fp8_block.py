@@ -410,9 +410,10 @@ def around_explicit_backend(original, backend):
     return _dispatch_explicit_backend(backend)
 
 
-def around_auto_backend(original):
+def around_auto_backend(original, **kwargs):
+    # sglang v1.0.0 passes act_scale_ue8m0; it only steers the NPU branch.
     if not is_hcu():
-        return original()
+        return original(**kwargs)
     return _dispatch_auto_backend()
 
 
