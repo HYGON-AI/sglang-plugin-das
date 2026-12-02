@@ -41,6 +41,7 @@
 - [2026-12-03 Qwen3.8 YAML 启动配方](#2026-12-03-qwen38-yaml-启动配方)
 - [2026-12-03 CT W4A8 masked HiPC 返回值兼容](#2026-12-03-ct-w4a8-masked-hipc-返回值兼容)
 - [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
+- [2026-11-30 至 12-01：MoriDAS EP8 高吞吐 Prefill](#2026-11-30-至-12-01-moridas-ep8-高吞吐-prefill)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -4583,7 +4584,7 @@ GEMM 由 DeepGEMM 执行。算子声明 `output` 可写，真实实现和 fake �
 
 ### MoriDAS 通信的 Dynamo 边界
 
-`MoriDasDispatcher.dispatch_b()` 和 `combine_b()` 使用 `@torch._dynamo.disable()`，
+`MoriDasLowLatencyDispatcher.dispatch_b()` 和 `combine_b()` 使用 `@torch._dynamo.disable()`，
 与 DeepEP 的 B 阶段对齐。开启 `torch.compile` 时，两个原生通信调用在 Dynamo 图外执行，
 先前定义的写入契约仍让两个 GEMM 位于可编译图中。SGLang 的 Decode 编译允许在这些
 显式边界分段。此改动不改变 CUDA Graph 的捕获配置。
@@ -5397,3 +5398,32 @@ gfx936、布局和 HCU FA 的导出，镜像缺少选点导出时走原 selector
 加载插件，确认两种角色均采用 `1` 和 native-paged reader，并能找到 FA
 选点导出。8 项启动配方测试与 17 项 fused selector 测试通过。本次验证
 范围为插件启动阶段与分派测试，模型和性能数据沿用前述显式开启的结果。
+
+## 2026-11-30 至 12-01 MoriDAS EP8 高吞吐 Prefill
+
+DeepSeek-V4 Flash W8A8 INT8 的 Prefill 接入单节点 CP8/EP8 IntraNode，Decode 沿用双节点 EP16 低延迟 DeepGEMM。高吞吐默认使用 DeepGEMM，设置 `MORI_GEMM_BACKEND=fusemoe` 可选择 AITER MOE_C。启动参数、类名和逐层调用入口见 [MoriDAS 插件后端开发导读](moridas-plugin-v1-development.md)。
+
+### 实现与适用范围
+
+- **模式与容量。** `mori_das.py` 在初始化时按拓扑创建 dispatcher。Auto 根据 `get_is_extend_in_batch()` 为 extend 选高吞吐，为 decode 选低延迟；Combine 复用本轮选择。当前 EP8 只支持高吞吐，EP16 只支持低延迟。高吞吐容量随 Prefill 预算推导，也可用 `SGLANG_MORI_DAS_NUM_MAX_DISPATCH_TOKENS_PER_RANK` 覆盖。CP8 interleave 的 16K、32K 满 chunk 分别为 2,048、4,096 token/rank。
+- **DeepGEMM。** Dispatch 输出 INT8 激活、FP32 scale、本地专家 ID 和计数。接收侧将 ID 转为 INT64，为 Scatter 按专家对齐到 256 行，随后复用 `deepep_int8.py` 的 contiguous GEMM 和 Gather。`MORI_EP_INTRANODE_EARLY_COUNTS=1` 可让 CPU 在 payload 搬运期间取得计数并确定工作区大小；默认关闭。
+- **FuseMoE。** `compressed_moe_marlin.py` 在加载后准备单份执行权重。`mori_fusemoe.py` 按实际接收行数和模型 TopK 选取布局兼容的 MOE_C 配置，将 Dispatch 的原始路由和 `expert_map` 交给 AITER 做 CK sorting 和本地加权归约，再交给 Mori Combine。已移除 Plugin 的 packed 分支。当前核对的 AITER `f9c68a23` 支持在 `swiglu_limit=10` 下融合 GEMM1 后的 SwiGLU 与 INT8 量化；早期探针记录的分开执行对应当时的安装包。
+
+### FakePrefill 性能记录
+
+以下为单节点 CP8/EP8 的历史单轮对照，每组完成 16 条正式请求。表中均为端到端平均 TTFT，包含排队、Prefill 和返回时间。
+
+| 对照目的 | 输入 token/rank | 平均 TTFT |
+| --- | ---: | --- |
+| 提前发布计数，DeepGEMM 路径 | 2,048 | DeepEP 5,033.78 ms；同一 Mori wheel 默认 4,960.32 ms，提前计数 4,923.85 ms |
+| Auto 选择高吞吐，两组均关闭提前计数 | 2,048 | MoriDAS + DeepGEMM 4,966.85 ms，MoriDAS + FuseMoE 5,091.70 ms |
+| FuseMoE 接收原始路由，对照旧 packed | 2,048 | 原始路由 5,171.13 ms，旧 packed 5,196.82 ms |
+| 同一布局对照，chunk 增至 32,768 | 4,096 | 原始路由 4,914.42 ms，旧 packed 4,957.21 ms |
+
+提前计数组使用 32K 输入、并发 4，关闭 CUDA Graph、Radix Cache 和 DSpark。默认与提前计数的 TTFT 相差 36.47 ms。各行来自不同批次，单算子耗时需另看 profiler。
+
+### 正确性与验证边界
+
+- EP8 单层 DeepGEMM 对拍覆盖 H4096、I2048、TopK 6 和 2,048 token/rank；Mori 与 DeepEP 输出的最大相对 L2 差异为 0.0049%。FuseMoE 两种布局各有 7 组 GPU 对拍通过，覆盖空输入、负 ID、无本地路由及大接收行数。历史定向回归有一项旧 `InterNodeV1LLChunked` 工厂预期与工作树冲突。
+- 2026-12-01 的 1P1D 精度测试关闭 DSpark，两组 MoriDAS 共用 EP16 低延迟 Decode。P 用 DeepGEMM 时，GSM8K、HumanEval、MATH-500 分别通过 196/200、142/164、197/200；P 换为 FuseMoE 后分别为 199/200、142/164、194/200。MATH-500 为五个难度各 40 题，输出上限 8,192 token。DeepEP 同题对照见[开发导读](moridas-plugin-v1-development.md)。
+- 当前交付覆盖 INT8 的 PD 分离。低延迟 FP8 试验已撤回；EP8/EP16 混合 IFB、TBO/SBO 不在本次支持范围。

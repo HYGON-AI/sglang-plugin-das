@@ -45,7 +45,7 @@ class DeepEPCurrentTests(unittest.TestCase):
     def test_ep_init_keeps_moridas_dispatch_configuration_owned_by_moridas(self):
         from hcu_sglang.layers.moe import deepep_fp8, deepep_int8, mori_das
 
-        dispatcher = object.__new__(mori_das.MoriDasDispatcher)
+        dispatcher = object.__new__(mori_das.MoriDasLowLatencyDispatcher)
         dispatcher.quant_config = {"retained_option": 7}
         layer = SimpleNamespace(dispatcher=dispatcher)
         marker = object()
@@ -55,7 +55,7 @@ class DeepEPCurrentTests(unittest.TestCase):
             layer.use_int8_w8a8_deepgemm = True
         with patch.object(deepep_fp8, "_is_hcu", True), patch.object(
             deepep_int8, "configure_layer", side_effect=configure
-        ), patch.object(mori_das.MoriDasDispatcher, "set_quant_config") as setter:
+        ), patch.object(mori_das.MoriDasLowLatencyDispatcher, "set_quant_config") as setter:
             self.assertIs(deepep_fp8.around_ep_init(original, layer), marker)
         setter.assert_not_called()
         self.assertEqual(dispatcher.quant_config, {"retained_option": 7})
