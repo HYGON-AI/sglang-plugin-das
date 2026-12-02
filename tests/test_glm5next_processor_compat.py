@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import importlib.util
 import json
 import logging
@@ -1362,6 +1362,7 @@ class CheckpointVideo(Qwen2VLVideoProcessor):
             "dynamic_auto_config",
             "versioned_bert",
             "fallback_with_name_or_path",
+            "media_model_type",
         ):
             with (
                 self.subTest(source=source),
@@ -1442,6 +1443,7 @@ class CheckpointVideo(Qwen2VLVideoProcessor):
                     "versioned_encoder_decoder",
                     "dynamic_auto_config",
                     "versioned_bert",
+                    "media_model_type",
                 ):
                     config.pop("tokenizer_class")
                 if source in (
@@ -1483,10 +1485,11 @@ class CheckpointVideo(Qwen2VLVideoProcessor):
 
 class ClashingImage(CLIPImageProcessor):
     @classmethod
-    def from_pretrained(cls, path, tokenize_chinese_chars=None, image_token=None, **kwargs):
+    def from_pretrained(cls, path, tokenize_chinese_chars=None, image_token=None, model_type=None, **kwargs):
         result = super().from_pretrained(path, **kwargs)
         processor = result[0] if isinstance(result, tuple) else result
         processor.runtime_values = (tokenize_chinese_chars, image_token)
+        processor.runtime_model_type = model_type
         return result
 """)
                 variants = [tokenizer_options]
@@ -1507,6 +1510,8 @@ class ClashingImage(CLIPImageProcessor):
                         flat = (
                             {} if scoped_override else {"tokenize_chinese_chars": False}
                         )
+                        if source == "media_model_type":
+                            flat["model_type"] = "clip"
                         with patch.object(
                             AutoTokenizer,
                             "from_pretrained",
@@ -1553,8 +1558,106 @@ class ClashingImage(CLIPImageProcessor):
                             )
                         else:
                             self.assertIs(type(restored.tokenizer), BertTokenizer)
-                        if "config" not in options:
+                        if "config" in options:
+                            self.assertIs(
+                                loader.call_args.kwargs["config"], options["config"]
+                            )
+                        elif "tokenizer_type" in options:
                             self.assertNotIn("config", loader.call_args.kwargs)
+                        else:
+                            self.assertIsNotNone(loader.call_args.kwargs["config"])
+                        if source == "media_model_type":
+                            self.assertEqual(
+                                (
+                                    restored.image_processor.runtime_model_type,
+                                    restored.image_processor.runtime_values[0],
+                                ),
+                                ("clip", False),
+                            )
+                            self.assertNotIn("model_type", loader.call_args.kwargs)
+                            self.assertEqual(
+                                loader.call_args.kwargs["config"].model_type, "bert"
+                            )
+
+    def test_dynamic_tokenizer_config_prompts_once(self):
+        from io import StringIO
+
+        from transformers import AutoTokenizer, BertTokenizer
+        from transformers.models.auto.tokenization_auto import TokenizersBackend
+
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            processor = self.build_processor()
+            processor.save_pretrained(directory)
+            BertTokenizer(
+                vocab={
+                    "[PAD]": 0,
+                    "[UNK]": 1,
+                    "[CLS]": 2,
+                    "[SEP]": 3,
+                    "[MASK]": 4,
+                    "中文": 5,
+                    "中": 6,
+                    "文": 7,
+                }
+            ).save_pretrained(directory)
+            tokenizer_path = directory / "tokenizer_config.json"
+            tokenizer_config = json.loads(tokenizer_path.read_text())
+            tokenizer_config.pop("tokenizer_class")
+            tokenizer_path.write_text(json.dumps(tokenizer_config))
+            (directory / "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_type": "plugin_test_unregistered",
+                        "auto_map": {"AutoConfig": "checkpoint_config.BertConfig"},
+                    }
+                )
+            )
+            (directory / "checkpoint_config.py").write_text(
+                "from transformers import BertConfig as BaseBertConfig\n"
+                "class BertConfig(BaseBertConfig):\n"
+                "    pass\n"
+            )
+            load_processor = type(processor).from_pretrained
+            for answer, expected, ids in (
+                ("y\n", BertTokenizer, [5]),
+                ("n\n", TokenizersBackend, [6, 7]),
+                ("", TokenizersBackend, [6, 7]),
+            ):
+                for media_kwargs in (
+                    None,
+                    {},
+                    {"resample": processor.image_processor.resample},
+                ):
+                    with (
+                        self.subTest(answer=answer, media_kwargs=media_kwargs),
+                        patch("sys.stdin", StringIO(answer)),
+                        redirect_stdout(StringIO()),
+                        patch("builtins.input", wraps=input) as prompt,
+                    ):
+                        if media_kwargs is None:
+                            tokenizer = AutoTokenizer.from_pretrained(
+                                directory,
+                                local_files_only=True,
+                                trust_remote_code=None,
+                                tokenize_chinese_chars=False,
+                            )
+                        else:
+                            tokenizer = load_processor(
+                                directory,
+                                local_files_only=True,
+                                tokenizer_kwargs={
+                                    "trust_remote_code": None,
+                                    "tokenize_chinese_chars": False,
+                                },
+                                **media_kwargs,
+                            ).tokenizer
+                        prompt.assert_called_once()
+                        self.assertIs(type(tokenizer), expected)
+                        self.assertEqual(
+                            tokenizer("中文", add_special_tokens=False)["input_ids"],
+                            ids,
+                        )
 
     def test_encoder_decoder_fallback_matches_native_tokenizer(self):
         from transformers import (
@@ -1632,11 +1735,20 @@ class ClashingImage(CLIPImageProcessor):
                         self.assertEqual(fallback.encoder, native_config.encoder)
                         self.assertEqual(fallback.decoder, native_config.decoder)
                     else:
-                        self.assertNotIn("config", loader.call_args.kwargs)
+                        self.assertIsNotNone(loader.call_args.kwargs["config"])
                     self.assertIs(type(native), TokenizersBackend)
                     self.assertIs(type(restored.tokenizer), type(native))
                     self.assertEqual(native("hello")["input_ids"], [3])
                     self.assertEqual(restored.tokenizer("hello")["input_ids"], [3])
+
+            model_path.write_text(
+                '{"model_type": "encoder-decoder", "encoder": [], "decoder": null}'
+            )
+            with self.assertRaises(TypeError) as native_error:
+                AutoTokenizer.from_pretrained(directory, local_files_only=True)
+            with self.assertRaises(TypeError) as plugin_error:
+                type(processor).from_pretrained(directory, local_files_only=True)
+            self.assertEqual(str(plugin_error.exception), str(native_error.exception))
 
     def test_tokenizer_mapping_tuple_protects_fields_from_both_classes(self):
         from transformers import BertConfig, BertTokenizer
@@ -1828,6 +1940,43 @@ class ClashingImage(CLIPImageProcessor):
             self.assertIs(type(restored.video_processor), Qwen2VLVideoProcessor)
             self.assertEqual(restored.video_processor.fps, 11)
             self.assertEqual(restored.tokenizer("hello")["input_ids"], [3])
+
+    def test_tokenizer_config_and_vocab_share_resolved_revision(self):
+        from transformers import AutoConfig, AutoTokenizer, utils
+
+        with TemporaryDirectory() as folder:
+            media, other, model_id, location = self.make_tokenizer_revisions(folder)
+            refs = media.parents[2] / "refs"
+            refs.mkdir()
+            ref = refs / "tokenizer"
+            ref.write_text(other.parent.name)
+            load_config = AutoConfig.from_pretrained
+
+            def advance_ref(path, **kwargs):
+                config = load_config(path, **kwargs)
+                if hasattr(utils, "resolve_revision"):
+                    ref.write_text(media.parent.name)
+                return config
+
+            with (
+                patch.object(
+                    AutoConfig, "from_pretrained", side_effect=advance_ref
+                ) as config,
+                patch.object(
+                    AutoTokenizer,
+                    "from_pretrained",
+                    wraps=AutoTokenizer.from_pretrained,
+                ) as tokenizer,
+            ):
+                restored = type(self.build_processor()).from_pretrained(
+                    model_id, tokenizer_kwargs={"revision": "tokenizer"}, **location
+                )
+            config.assert_called_once()
+            revision = tokenizer.call_args.kwargs["revision"]
+            self.assertEqual(revision, "tokenizer")
+            if hasattr(utils, "resolve_revision"):
+                self.assertEqual(revision.resolved, other.parent.name)
+            self.assertEqual(restored.tokenizer("hello")["input_ids"], [4])
 
     def test_service_uses_scoped_tokenizer_revision_and_cleanup(self):
         locked_tokenizer = self.locked_host_get_tokenizer()

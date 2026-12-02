@@ -218,10 +218,10 @@ def _tokenizer_model_config(model_path, options):
     try:
         return AutoConfig.from_pretrained(
             model_path, trust_remote_code=trust, **config_kwargs
-        ), False
+        ), True
     except (ValueError, OSError):
         try:
-            return PreTrainedConfig.from_pretrained(model_path, **config_kwargs), False
+            return PreTrainedConfig.from_pretrained(model_path, **config_kwargs), True
         except OSError:
             if (
                 resolve_config_file(model_path, "config.json", **hub_options(options))
@@ -237,6 +237,10 @@ def _tokenizer_model_config(model_path, options):
             effective.get("model_type") != "encoder-decoder"
             or not {"encoder", "decoder"} <= effective.keys()
             or (effective["encoder"] is not None and effective["decoder"] is not None)
+            or not all(
+                value is None or isinstance(value, dict)
+                for value in (effective["encoder"], effective["decoder"])
+            )
             or (trust and "AutoConfig" in (effective.get("auto_map") or {}))
         ):
             raise
@@ -368,7 +372,7 @@ def _tokenizer_class(model_path, options, tokenizer_config, config):
 _UNRESOLVED_CONFIG = object()
 
 
-def _tokenizer_fields(model_path, options, collisions, config=_UNRESOLVED_CONFIG):
+def _base_tokenizer_fields(collisions):
     from tokenizers import AddedToken
 
     fields = _TOKENIZER_KWARGS | {
@@ -387,11 +391,15 @@ def _tokenizer_fields(model_path, options, collisions, config=_UNRESOLVED_CONFIG
         "video_pad_token",
         "audio_pad_token",
     }
-    fields |= {
+    return fields | {
         key
         for key, value in collisions.items()
         if key.endswith("_token") and isinstance(value, (str, AddedToken))
     }
+
+
+def _tokenizer_fields(model_path, options, collisions, config=_UNRESOLVED_CONFIG):
+    fields = _base_tokenizer_fields(collisions)
     if not collisions.keys() - fields:
         return fields
 
@@ -769,31 +777,56 @@ def _load_media_processors(
         | Glm5nextVideoProcessor.valid_kwargs.__annotations__.keys()
     )
     consumed = image_consumed | video_consumed | (bundled_fields & overrides.keys())
+    collisions = {key: overrides[key] for key in consumed}
     tokenizer_options = _scoped_options(kwargs, tokenizer_location or {})
     tokenizer_options = _scoped_options(tokenizer_options, tokenizer_scoped)
+    media_only = (media_selectors - {"use_fast"}) | {"return_unused_kwargs"}
+    if legacy_backend:
+        media_only.add("backend")
+    tokenizer_options = {
+        key: value
+        for key, value in tokenizer_options.items()
+        if key not in media_only or key in tokenizer_scoped
+    }
     tokenizer_path = tokenizer_path or model_path
-    model_config, needs_config_fallback = _tokenizer_model_config(
-        tokenizer_path, tokenizer_options
+    from transformers import utils as hf_utils
+
+    resolve_revision = getattr(hf_utils, "resolve_revision", None)
+    if (
+        resolve_revision is not None
+        and tokenizer_options.get("mistral_format") is not True
+    ):
+        tokenizer_options["revision"] = resolve_revision(
+            tokenizer_path,
+            tokenizer_options.get("revision"),
+            token=tokenizer_options.get("token"),
+            local_files_only=tokenizer_options.get("local_files_only", False),
+            cache_dir=tokenizer_options.get("cache_dir"),
+        )
+    media_overrides = (
+        consumed - _base_tokenizer_fields(collisions) - tokenizer_scoped.keys()
+    )
+    config_options = {
+        key: value
+        for key, value in tokenizer_options.items()
+        if key not in media_overrides
+    }
+    model_config, reuse_model_config = _tokenizer_model_config(
+        tokenizer_path, config_options
     )
     protected = _tokenizer_fields(
         tokenizer_path,
-        tokenizer_options,
-        {key: overrides[key] for key in consumed},
+        config_options,
+        collisions,
         config=model_config,
     )
-    tokenizer_excluded = (
-        (consumed - protected)
-        | (media_selectors - {"use_fast"})
-        | {"return_unused_kwargs"}
-    )
-    if legacy_backend:
-        tokenizer_excluded.add("backend")
+    tokenizer_excluded = consumed - protected - tokenizer_scoped.keys()
     tokenizer_kwargs = {
         key: value
         for key, value in tokenizer_options.items()
-        if key not in tokenizer_excluded or key in tokenizer_scoped
+        if key not in tokenizer_excluded
     }
-    if needs_config_fallback:
+    if reuse_model_config and model_config is not None:
         tokenizer_kwargs["config"] = model_config
     return image_processor, video_processor, tokenizer_kwargs
 

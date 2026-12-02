@@ -5393,8 +5393,10 @@ Transformers 均验证 tokenizer 配置中的 BERT 类和 encoder-decoder 的 en
 模型配置里的 `AutoTokenizer` 映射不参与此选类。覆盖参数保护使用
 原生 `AutoConfig` 或其 `PreTrainedConfig` 回退解析出的实际配置，
 两版的版本化配置和可信 `AutoConfig` 用例均保留 BERT 的 `中文 → [5]`。
-真实 encoder-decoder 配置只解包一层。只有原生配置解析因空子配置失败时，
-才向 tokenizer 提供通用配置回退。可用
+配置解析前排除媒体独占的覆盖参数。Tokenizer 复用实际解析出的配置，
+动态 `AutoConfig` 每次加载只询问信任一次。5.19.0 的配置和词表使用
+同一份已解析的 tokenizer revision。真实 encoder-decoder 配置只解包一层。
+空子配置兼容回退要求 encoder 和 decoder 均为对象或 null。可用
 `image_processor_kwargs`、`video_processor_kwargs`、
 `tokenizer_kwargs` 指定参数归属，分域值优先于同名平铺值。旧 `backend=pil`
 和 `backend=torchvision` 仍选择图像后端，`backend=tokenizers` 传给 tokenizer。
