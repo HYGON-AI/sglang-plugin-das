@@ -7,7 +7,11 @@ import logging
 from functools import wraps
 from pathlib import Path
 
-from .glm5next.config_loading_glm5next import GLM5NEXT_MODEL_TYPES, read_config
+from .glm5next.config_loading_glm5next import (
+    GLM5NEXT_MODEL_TYPES,
+    HUB_LOAD_KWARGS,
+    read_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,8 +28,11 @@ def _find_glm5next_processor_config(
         if candidate is not None and candidate not in candidates:
             candidates.append(candidate)
     for candidate in candidates:
+        candidate_kwargs = probe_kwargs.copy()
+        if candidate != tokenizer_name:
+            candidate_kwargs.pop("subfolder", None)
         processor_config = (
-            read_config(candidate, "processor_config.json", **probe_kwargs) or {}
+            read_config(candidate, "processor_config.json", **candidate_kwargs) or {}
         )
         if "AutoProcessor" in (processor_config.get("auto_map") or {}):
             return None, None
@@ -35,7 +42,9 @@ def _find_glm5next_processor_config(
             return candidate, processor_config
         if isinstance(processor_config.get("image_processor"), dict):
             return None, None
-        standalone = read_config(candidate, "preprocessor_config.json", **probe_kwargs)
+        standalone = read_config(
+            candidate, "preprocessor_config.json", **candidate_kwargs
+        )
         if standalone is not None:
             if "AutoProcessor" not in (standalone.get("auto_map") or {}) and (
                 known_model
@@ -124,7 +133,7 @@ def _load_encoder_processors(original, preprocessor, server_args):
     from .glm5next.processing_glm5next import _load_media_processors
 
     backend = resolve_image_processor_backend(get_mm())
-    image_options = {} if backend == "auto" else {"backend": backend}
+    image_options = {} if backend == "auto" else {"image_backend": backend}
     image, video, _ = _load_media_processors(
         path,
         config,
@@ -188,23 +197,23 @@ def _get_processor(
     revision = kwargs.get("revision", tokenizer_revision)
     tokenizer_path = resolve_runai_obj_uri(tokenizer_name)
     model_path = resolve_runai_obj_uri(model_name) if model_name is not None else None
+    location = {key: kwargs[key] for key in HUB_LOAD_KWARGS & kwargs.keys()}
+    location["revision"] = revision
     path, config = _find_glm5next_processor_config(
         tokenizer_name=tokenizer_path,
         model_name=model_path,
-        revision=revision,
-        **{
-            key: kwargs[key]
-            for key in ("cache_dir", "subfolder", "token")
-            if key in kwargs
-        },
+        **{key: value for key, value in location.items() if key != "force_download"},
     )
     if config is None:
         return fallback()
 
+    model_location = location.copy()
+    if model_path is not None and model_path != tokenizer_path:
+        model_location.pop("subfolder", None)
     hf_config = AutoConfig.from_pretrained(
         model_path or tokenizer_path,
         trust_remote_code=trust_remote_code,
-        revision=revision,
+        **model_location,
     )
     if hf_config.model_type not in GLM5NEXT_MODEL_TYPES or getattr(
         hf_config, "language_model_only", False
@@ -224,12 +233,16 @@ def _get_processor(
     backend = _normalize_image_processor_backend(image_processor_backend, use_fast)
     load_kwargs = dict(kwargs)
     load_kwargs.update(revision=revision, trust_remote_code=trust_remote_code)
+    if path != tokenizer_path:
+        load_kwargs.pop("subfolder", None)
     if backend != "auto":
-        load_kwargs["backend"] = backend
+        load_kwargs["image_backend"] = backend
     image_processor, video_processor, tokenizer_kwargs = _load_media_processors(
         path, config, **load_kwargs
     )
     adapt_glm5next_image_processor(image_processor)
+    if "subfolder" in kwargs:
+        tokenizer_kwargs["subfolder"] = kwargs["subfolder"]
     tokenizer_kwargs.pop("revision", None)
     tokenizer_kwargs.pop("trust_remote_code", None)
     tokenizer = get_tokenizer(
@@ -245,7 +258,11 @@ def _get_processor(
         local_path = download_from_hf(
             tokenizer_path, allow_patterns=["*.json", "*.jinja", "*.model"]
         )
-        jinja_path = Path(local_path) / "chat_template.jinja"
+        jinja_path = (
+            Path(local_path)
+            / (tokenizer_kwargs.get("subfolder") or "")
+            / "chat_template.jinja"
+        )
         if jinja_path.is_file():
             tokenizer.chat_template = jinja_path.read_text()
     _fix_added_tokens_encoding(tokenizer)

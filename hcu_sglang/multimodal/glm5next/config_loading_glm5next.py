@@ -4,6 +4,15 @@
 import json
 
 GLM5NEXT_MODEL_TYPES = frozenset({"glm5_next", "glm5v_next"})
+HUB_LOAD_KWARGS = {
+    "cache_dir",
+    "force_download",
+    "local_files_only",
+    "proxies",
+    "revision",
+    "subfolder",
+    "token",
+}
 
 
 def read_config(model_path, filename, **hub_kwargs):
@@ -14,6 +23,10 @@ def read_config(model_path, filename, **hub_kwargs):
     )
     if path is None:
         return None
+    return read_json_object(path)
+
+
+def read_json_object(path):
     with open(path, encoding="utf-8") as file:
         try:
             config = json.load(file)

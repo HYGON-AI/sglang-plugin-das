@@ -5384,7 +5384,9 @@ checkpoint 的图像兼容适配继续用于其原有入口。
 独立 processor、服务端和 Encoder 共用媒体加载器。Transformers Auto 类解析
 checkpoint 的 `auto_map`、`trust_remote_code` 与模型类型，随包兼容类只处理无
 对应 `auto_map` 的随包类名。随包类在首次构造前合入适用覆盖值，Auto 路径把
-覆盖值交给组件原生加载流程。传给 tokenizer 的参数去掉媒体覆盖。服务端保留宿主
+覆盖值交给组件原生加载流程。媒体 loader 报告已消费的参数，tokenizer 保留自己的
+`backend` 和通用定位参数，`image_backend` 与 `video_backend` 分别用于对应媒体。
+服务端保留宿主
 tokenizer、后端校验和 checkpoint 插值适配。两版均通过组件类名省略时的
 Qwen2VL 像素输出及视频 `fps` 回归。专用视频文件存在但包含 `null`、其他非对象
 值或无效 JSON 时，加载报错并给出文件名。Encoder hook 以宿主依赖替身和真实
@@ -5392,8 +5394,10 @@ Qwen2VL 像素输出及视频 `fps` 回归。专用视频文件存在但包含 `
 
 分目录部署中，非空旧式 GLM 内嵌图像和视频配置省略类名时，可选用随包默认类。
 媒体目录显式声明其他模型类型时，继续由 Transformers 推断。配置文件读取在
-服务端、Encoder 和独立媒体加载间共用。两条 hook 遇到已有但损坏的顶层
+服务端、Encoder 和独立加载间共用。两条 hook 和直接加载遇到已有但损坏的顶层
 `processor_config.json` 会报告文件名，文件缺失的对照仍可从独立配置加载。
+服务端在同一 checkpoint 使用 `subfolder` 探测模型类型，显式分离的模型目录
+使用自身根目录。Encoder 宿主传入的目录已经定位到模型或 tokenizer。
 
 目标 GLM CP P/D 配置 hook 显式将 prefill graph 设为 `DISABLED`。
 锁定宿主的 `bcg.py` 在 interleave 分支只接纳 `dsv4`，目标 DSA CP8
