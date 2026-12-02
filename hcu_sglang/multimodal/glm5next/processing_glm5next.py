@@ -46,8 +46,10 @@ from transformers.video_utils import VideoInput
 from .config_loading_glm5next import (
     GLM5NEXT_MODEL_TYPES,
     HUB_LOAD_KWARGS,
+    hub_options,
     read_config,
     read_json_object,
+    resolve_config_file,
 )
 
 logger = logging.get_logger(__name__)
@@ -170,6 +172,120 @@ def _keyword_parameters(function):
     }
 
 
+def _dynamic_class(reference, model_path, options):
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    code_options = hub_options(options)
+    if "code_revision" in options:
+        code_options["code_revision"] = options["code_revision"]
+    return get_class_from_dynamic_module(reference, model_path, **code_options)
+
+
+def _tokenizer_fields(model_path, options, collisions):
+    from tokenizers import AddedToken
+
+    fields = _TOKENIZER_KWARGS | {
+        "image_token",
+        "video_token",
+        "audio_token",
+        "boi_token",
+        "eoi_token",
+        "bov_token",
+        "eov_token",
+        "boa_token",
+        "eoa_token",
+        "vision_start_token",
+        "vision_end_token",
+        "image_pad_token",
+        "video_pad_token",
+        "audio_pad_token",
+    }
+    fields |= {
+        key
+        for key, value in collisions.items()
+        if key.endswith("_token") and isinstance(value, (str, AddedToken))
+    }
+    if not collisions.keys() - fields:
+        return fields
+
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+    from transformers.models.auto.tokenization_auto import (
+        MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS,
+        TOKENIZER_MAPPING,
+        TOKENIZER_MAPPING_NAMES,
+        tokenizer_class_from_name,
+    )
+
+    location = hub_options(options)
+    tokenizer_config = (
+        read_config(model_path, "tokenizer_config.json", **location) or {}
+    )
+    config = options.get("config")
+    model_config = (
+        config.to_dict()
+        if config is not None
+        else read_config(model_path, "config.json", **location) or {}
+    )
+    fields |= {
+        key
+        for metadata in (tokenizer_config, model_config)
+        for key in metadata
+        if key.endswith("_token")
+    }
+    tokenizer_type = options.get("tokenizer_type")
+    model_type = model_config.get("model_type")
+    name = tokenizer_config.get("tokenizer_class") or model_config.get(
+        "tokenizer_class"
+    )
+    if (
+        tokenizer_type is not None
+        or model_type in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
+    ):
+        name = TOKENIZER_MAPPING_NAMES.get(tokenizer_type or model_type) or name
+    tokenizer_class = (
+        tokenizer_class_from_name(name.removesuffix("Fast"))
+        or tokenizer_class_from_name(name)
+        if name
+        else None
+    )
+    auto_map = tokenizer_config.get("auto_map") or {}
+    reference = (
+        auto_map.get("AutoTokenizer") if isinstance(auto_map, dict) else auto_map
+    )
+    if not reference:
+        reference = (model_config.get("auto_map") or {}).get("AutoTokenizer")
+    if isinstance(reference, (list, tuple)):
+        reference = next((ref for ref in reversed(reference) if ref), None)
+    if (
+        reference
+        and options.get("trust_remote_code") is True
+        and tokenizer_type is None
+        and (
+            tokenizer_class is None
+            or tokenizer_class.__module__.startswith("transformers.")
+        )
+    ):
+        tokenizer_class = _dynamic_class(reference, model_path, options)
+    if tokenizer_class is None:
+        config_class = (
+            type(config)
+            if config is not None
+            else CONFIG_MAPPING[model_type]
+            if model_type in CONFIG_MAPPING
+            else None
+        )
+        tokenizer_class = (
+            TOKENIZER_MAPPING.get(config_class, None)
+            if config_class is not None
+            else None
+        )
+    if tokenizer_class is not None:
+        for base in tokenizer_class.__mro__:
+            fields |= _keyword_parameters(base.__init__)
+        fields |= set(tokenizer_class.SPECIAL_TOKENS_ATTRIBUTES)
+    return fields
+
+
 def _pop_component_kwargs(kwargs, name):
     options = kwargs.pop(name, None)
     if options is None:
@@ -179,6 +295,13 @@ def _pop_component_kwargs(kwargs, name):
     return {
         key: value for key, value in options.items() if key not in _COMPONENT_KWARGS
     }
+
+
+def _scoped_options(kwargs, scoped):
+    options = kwargs | scoped
+    if "config" not in scoped and hub_options(options) != hub_options(kwargs):
+        options.pop("config", None)
+    return options
 
 
 def _load_bundled_media(component_class, config, overrides, scoped, *, shared):
@@ -192,7 +315,16 @@ def _load_bundled_media(component_class, config, overrides, scoped, *, shared):
 
 
 def _load_auto_media(
-    loader, modality, model_path, config, load_kwargs, overrides, scoped, *, shared
+    loader,
+    modality,
+    model_path,
+    config,
+    load_kwargs,
+    overrides,
+    scoped,
+    *,
+    shared,
+    config_file=None,
 ):
     if shared and overrides.keys() & config.keys():
         from transformers.models.auto.image_processing_auto import (
@@ -226,10 +358,9 @@ def _load_auto_media(
 
     flat_keys = overrides.keys() - scoped.keys()
     options = load_kwargs | overrides | scoped
-    if not flat_keys:
-        result = loader.from_pretrained(model_path, **options)
-        return (result[0] if isinstance(result, tuple) else result), set()
-    if not (config or {}).get(f"{modality}_processor_type"):
+    if (flat_keys or config_file) and not (config or {}).get(
+        f"{modality}_processor_type"
+    ):
         from transformers import AutoConfig, PreTrainedConfig
 
         if not isinstance(options.get("config"), PreTrainedConfig):
@@ -243,8 +374,32 @@ def _load_auto_media(
                 pass
             else:
                 options["config"] = model_config
-    options["return_unused_kwargs"] = True
-    result = loader.from_pretrained(model_path, **options)
+    if config_file is not None and options.get("trust_remote_code") is True:
+        reference = ((config or {}).get("auto_map") or {}).get(
+            f"Auto{modality.title()}Processor"
+        )
+        if reference:
+            from transformers.models.auto.image_processing_auto import (
+                _resolve_auto_map_class_ref,
+                _resolve_backend,
+            )
+
+            backend = (
+                _resolve_backend(options.get("backend"), options.get("use_fast"), None)
+                if modality == "image"
+                else options.get("backend", "torchvision")
+            )
+            loader = _dynamic_class(
+                _resolve_auto_map_class_ref(reference, backend), model_path, options
+            )
+            loader.register_for_auto_class()
+            options.pop("config", None)
+            options.pop("backend", None)
+    if flat_keys:
+        options["return_unused_kwargs"] = True
+    result = loader.from_pretrained(config_file or model_path, **options)
+    if not flat_keys:
+        return (result[0] if isinstance(result, tuple) else result), set()
     if isinstance(result, tuple):
         component, unused = result
         consumed = flat_keys - unused.keys()
@@ -258,7 +413,58 @@ def _load_auto_media(
     return component, consumed
 
 
-def _load_media_processors(model_path, processor_dict, **kwargs):
+def _media_config(
+    model_path,
+    processor_dict,
+    modality,
+    filename,
+    default_filename,
+    options,
+    base_location,
+    *,
+    explicit_file,
+):
+    location = hub_options(options)
+    if explicit_file or filename != default_filename:
+        path = resolve_config_file(model_path, filename, **location)
+        if path is None and modality == "image":
+            raise OSError(
+                f"Image processor configuration {filename} not found in {model_path}"
+            )
+        return (read_json_object(path) if path is not None else None), True, path
+    if location != base_location:
+        processor_dict = (
+            read_config(model_path, "processor_config.json", **location) or {}
+        )
+    nested = _nested_media_config(processor_dict, f"{modality}_processor")
+    if nested is not None:
+        return nested, False, None
+    return read_config(model_path, filename, **location), True, None
+
+
+def _use_legacy_media(model_path, modality, config, standalone, options):
+    if standalone or not config or _declares_component(config, modality):
+        return False
+    preloaded = options.get("config")
+    model_config = (
+        preloaded.to_dict()
+        if getattr(preloaded, "model_type", None)
+        else read_config(model_path, "config.json", **hub_options(options)) or {}
+    )
+    return model_config.get("model_type") in GLM5NEXT_MODEL_TYPES | {
+        None,
+        "",
+    } and not _declares_component(model_config, modality)
+
+
+def _load_media_processors(
+    model_path,
+    processor_dict,
+    *,
+    tokenizer_path=None,
+    tokenizer_location=None,
+    **kwargs,
+):
     from transformers import AutoImageProcessor, AutoVideoProcessor
     from transformers.utils import IMAGE_PROCESSOR_NAME, VIDEO_PROCESSOR_NAME
 
@@ -271,53 +477,88 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
     image_scoped = _pop_component_kwargs(kwargs, "image_processor_kwargs")
     video_scoped = _pop_component_kwargs(kwargs, "video_processor_kwargs")
     tokenizer_scoped = _pop_component_kwargs(kwargs, "tokenizer_kwargs")
-    hub_kwargs = {key: kwargs[key] for key in HUB_LOAD_KWARGS & kwargs.keys()}
-    image_config = _nested_media_config(processor_dict, "image_processor")
-    video_config = _nested_media_config(processor_dict, "video_processor")
-    legacy_image = bool(image_config) and not _declares_component(image_config, "image")
-    legacy_video = bool(video_config) and not _declares_component(video_config, "video")
-    model_config = {}
-    if legacy_image or legacy_video:
-        config = kwargs.get("config")
-        if getattr(config, "model_type", None):
-            model_config = config.to_dict()
-        else:
-            model_config = read_config(model_path, "config.json", **hub_kwargs) or {}
-    can_default = model_config.get("model_type") in GLM5NEXT_MODEL_TYPES | {None, ""}
-    image_filename = kwargs.get("image_processor_filename", IMAGE_PROCESSOR_NAME)
-    standalone_image = image_config is None
-    if standalone_image:
-        image_config = read_config(model_path, image_filename, **hub_kwargs)
+    base_location = hub_options(kwargs)
+    image_options = _scoped_options(kwargs, image_scoped)
+    video_options = _scoped_options(kwargs, video_scoped)
+    image_filename = image_options.get("image_processor_filename", IMAGE_PROCESSOR_NAME)
+    video_filename = video_options.get("video_processor_filename", VIDEO_PROCESSOR_NAME)
+    image_select_file = image_filename != kwargs.get(
+        "image_processor_filename", IMAGE_PROCESSOR_NAME
+    )
+    video_select_file = video_filename != kwargs.get(
+        "video_processor_filename", VIDEO_PROCESSOR_NAME
+    )
+    image_config, standalone_image, image_config_file = _media_config(
+        model_path,
+        processor_dict,
+        "image",
+        image_filename,
+        IMAGE_PROCESSOR_NAME,
+        image_options,
+        base_location,
+        explicit_file=image_select_file,
+    )
+    video_config, standalone_video, video_config_file = _media_config(
+        model_path,
+        processor_dict,
+        "video",
+        video_filename,
+        VIDEO_PROCESSOR_NAME,
+        video_options,
+        base_location,
+        explicit_file=video_select_file,
+    )
     image_is_shared = standalone_image and _declares_component(image_config, "video")
     video_is_shared = False
-    if video_config is None:
-        video_config = read_config(model_path, VIDEO_PROCESSOR_NAME, **hub_kwargs)
-    if video_config is None:
-        shared_config = (
-            image_config
-            if standalone_image and image_filename == IMAGE_PROCESSOR_NAME
-            else read_config(model_path, IMAGE_PROCESSOR_NAME, **hub_kwargs)
+    if (
+        video_config is None
+        and video_filename == VIDEO_PROCESSOR_NAME
+        and not video_select_file
+    ):
+        shared_config = read_config(
+            model_path, IMAGE_PROCESSOR_NAME, **hub_options(video_options)
         )
         if _declares_component(shared_config, "video"):
             video_config = shared_config
             video_is_shared = True
 
-    load_kwargs = {key: kwargs[key] for key in _AUTO_LOAD_KWARGS & kwargs.keys()}
-    image_selectors = {"image_processor_filename", "use_fast"}
-    media_selectors = image_selectors | {"image_backend", "video_backend"}
-    image_load_kwargs = load_kwargs | {
-        key: kwargs[key] for key in image_selectors & kwargs.keys()
+    media_selectors = {
+        "image_processor_filename",
+        "video_processor_filename",
+        "use_fast",
+        "image_backend",
+        "video_backend",
+    }
+    image_load_kwargs = {
+        key: image_options[key]
+        for key in (_AUTO_LOAD_KWARGS | {"use_fast"}) & image_options.keys()
     }
     legacy_backend = kwargs.get("backend") in ("pil", "torchvision")
-    image_backend = kwargs.get(
+    image_backend = image_options.get(
         "image_backend", kwargs.get("backend") if legacy_backend else None
     )
     if image_backend is not None:
         image_load_kwargs["backend"] = image_backend
-    video_load_kwargs = load_kwargs.copy()
-    video_backend = video_scoped.pop("backend", kwargs.get("video_backend"))
+    video_load_kwargs = {
+        key: video_options[key] for key in _AUTO_LOAD_KWARGS & video_options.keys()
+    }
+    video_backend = (
+        video_options.get("backend")
+        if "backend" in video_scoped
+        else video_options.get("video_backend")
+    )
     if video_backend not in (None, "torchvision"):
         video_load_kwargs["backend"] = video_backend
+    image_scoped = {
+        key: value
+        for key, value in image_scoped.items()
+        if key not in _AUTO_LOAD_KWARGS | media_selectors
+    }
+    video_scoped = {
+        key: value
+        for key, value in video_scoped.items()
+        if key not in _AUTO_LOAD_KWARGS | media_selectors | {"backend"}
+    }
     overrides = {
         key: value
         for key, value in kwargs.items()
@@ -331,7 +572,9 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
         "Glm5NextImageProcessor": Glm5nextImageProcessorFast,
         "Glm5NextImageProcessorFast": Glm5nextImageProcessorFast,
     }.get(_component_type(image_config, "image"))
-    if legacy_image and can_default and not _declares_component(model_config, "image"):
+    if _use_legacy_media(
+        model_path, "image", image_config, standalone_image, image_options
+    ):
         image_class = Glm5nextImageProcessorFast
     if image_class is not None:
         image_processor, image_consumed = _load_bundled_media(
@@ -347,15 +590,14 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
             overrides,
             image_scoped,
             shared=image_is_shared,
+            config_file=image_config_file,
         )
 
     video_processor = None
     video_consumed = set()
     if video_config is not None:
-        use_default_video = (
-            legacy_video
-            and can_default
-            and not _declares_component(model_config, "video")
+        use_default_video = _use_legacy_media(
+            model_path, "video", video_config, standalone_video, video_options
         )
         if use_default_video or _component_type(video_config, "video") in {
             Glm5nextVideoProcessor.__name__,
@@ -391,26 +633,34 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
                 overrides,
                 video_scoped,
                 shared=video_is_shared,
+                config_file=video_config_file,
             )
 
     bundled_fields = (
         Glm5nextImageProcessorFast.valid_kwargs.__annotations__.keys()
         | Glm5nextVideoProcessor.valid_kwargs.__annotations__.keys()
     )
+    consumed = image_consumed | video_consumed | (bundled_fields & overrides.keys())
+    tokenizer_options = _scoped_options(kwargs, tokenizer_location or {})
+    tokenizer_options = _scoped_options(tokenizer_options, tokenizer_scoped)
+    protected = _tokenizer_fields(
+        tokenizer_path or model_path,
+        tokenizer_options,
+        {key: overrides[key] for key in consumed},
+    )
     tokenizer_excluded = (
-        (
-            (image_consumed | video_consumed | (bundled_fields & overrides.keys()))
-            - _TOKENIZER_KWARGS
-        )
+        (consumed - protected)
         | (media_selectors - {"use_fast"})
         | {"return_unused_kwargs"}
     )
     if legacy_backend:
         tokenizer_excluded.add("backend")
     tokenizer_kwargs = {
-        key: value for key, value in kwargs.items() if key not in tokenizer_excluded
+        key: value
+        for key, value in tokenizer_options.items()
+        if key not in tokenizer_excluded or key in tokenizer_scoped
     }
-    return image_processor, video_processor, tokenizer_kwargs | tokenizer_scoped
+    return image_processor, video_processor, tokenizer_kwargs
 
 
 class Glm5nextVideosProcessorKwargs(VideosKwargs, total=False):

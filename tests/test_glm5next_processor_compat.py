@@ -721,7 +721,14 @@ class Glm5nextImageProcessorFast(CLIPImageProcessor):
 
     @contextmanager
     def host_loaders(
-        self, model_folder, media_folder, *, load_model_config=None, mock_audio=True
+        self,
+        model_folder,
+        media_folder,
+        *,
+        load_model_config=None,
+        mock_audio=True,
+        load_tokenizer_impl=None,
+        download_impl=None,
     ):
         from transformers import AutoProcessor, AutoTokenizer
 
@@ -740,7 +747,7 @@ class Glm5nextImageProcessorFast(CLIPImageProcessor):
                 path, *args, tokenizer_revision=tokenizer_revision, **kwargs
             )
 
-        get_tokenizer = Mock(side_effect=load_tokenizer)
+        get_tokenizer = Mock(side_effect=load_tokenizer_impl or load_tokenizer)
         normalize_backend = Mock(return_value="pil")
         stub_model = SimpleNamespace(
             model_path=model_folder, revision=None, trust_remote_code=False
@@ -753,7 +760,9 @@ class Glm5nextImageProcessorFast(CLIPImageProcessor):
                         return_value=SimpleNamespace(model_type="glm5_next"),
                     )
                 ),
-                download_from_hf=Mock(return_value=media_folder),
+                download_from_hf=Mock(
+                    side_effect=download_impl, return_value=media_folder
+                ),
                 resolve_runai_obj_uri=lambda path: path,
                 _resolve_local_or_cached_file=resolve_file,
                 _cached_file_exists=lambda path, name, revision: resolve_file(
@@ -789,6 +798,24 @@ class Glm5nextImageProcessorFast(CLIPImageProcessor):
         with patch.dict(sys.modules, modules), audio as load_audio:
             yield fallback, get_tokenizer, normalize_backend, load_audio
 
+    def load_locked_host_functions(self, filename, names, scope):
+        if source_root := os.getenv("SGLANG_SOURCE_ROOT"):
+            package = Path(source_root) / "sglang"
+        elif (spec := importlib.util.find_spec("sglang")) is not None and spec.origin:
+            package = Path(spec.origin).resolve().parent
+        else:
+            self.skipTest("requires the host sglang source (SGLANG_SOURCE_ROOT)")
+        source = package / "srt/utils/hf_transformers" / filename
+        nodes = [
+            node
+            for node in ast.parse(source.read_text()).body
+            if isinstance(node, ast.FunctionDef) and node.name in names
+        ]
+        self.assertEqual({node.name for node in nodes}, names)
+        exec(
+            compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), scope
+        )
+
     def locked_host_get_processor(self):
         from transformers import (
             AutoConfig,
@@ -797,24 +824,6 @@ class Glm5nextImageProcessorFast(CLIPImageProcessor):
             PreTrainedTokenizerBase,
         )
 
-        if source_root := os.getenv("SGLANG_SOURCE_ROOT"):
-            package = Path(source_root) / "sglang"
-        elif (spec := importlib.util.find_spec("sglang")) is not None and spec.origin:
-            package = Path(spec.origin).resolve().parent
-        else:
-            self.skipTest("requires the host sglang source (SGLANG_SOURCE_ROOT)")
-        source = package / "srt/utils/hf_transformers/processor.py"
-        names = {
-            "get_processor",
-            "_normalize_image_processor_backend",
-            "_apply_image_processor_backend",
-        }
-        nodes = [
-            node
-            for node in ast.parse(source.read_text()).body
-            if isinstance(node, ast.FunctionDef) and node.name in names
-        ]
-        self.assertEqual({node.name for node in nodes}, names)
         scope = {
             "Optional": Optional,
             "AutoConfig": AutoConfig,
@@ -848,10 +857,45 @@ class Glm5nextImageProcessorFast(CLIPImageProcessor):
             "attach_additional_stop_token_ids",
         ):
             scope[name] = lambda _: None
-        exec(
-            compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), scope
+        self.load_locked_host_functions(
+            "processor.py",
+            {
+                "get_processor",
+                "_normalize_image_processor_backend",
+                "_apply_image_processor_backend",
+            },
+            scope,
         )
         return scope["get_processor"]
+
+    def locked_host_get_tokenizer(self):
+        from transformers import (
+            AutoTokenizer,
+            PreTrainedTokenizer,
+            PreTrainedTokenizerFast,
+        )
+        from typing import Union
+
+        scope = {
+            "Optional": Optional,
+            "Union": Union,
+            "AutoTokenizer": AutoTokenizer,
+            "PreTrainedTokenizer": PreTrainedTokenizer,
+            "PreTrainedTokenizerFast": PreTrainedTokenizerFast,
+            "_FAST_LLAMA_TOKENIZER": "LlamaTokenizerFast",
+            "_TOKENIZERS_BACKEND": "TokenizersBackend",
+            "check_gguf_file": lambda _: False,
+            "_resolve_tokenizer_name": lambda path, _: path,
+            "is_bare_tekken_checkpoint": lambda *_: False,
+            "_resolve_tokenizers_backend": Mock(
+                side_effect=AssertionError("unexpected tokenizer retry")
+            ),
+            "_apply_post_load_fixes": lambda tokenizer, *_: tokenizer,
+        }
+        self.load_locked_host_functions(
+            "tokenizer.py", {"get_tokenizer", "_auto_tokenizer_from_pretrained"}, scope
+        )
+        return scope["get_tokenizer"]
 
     def test_component_scopes_route_private_options_without_unused_report(self):
         from transformers import CLIPImageProcessor
@@ -1294,6 +1338,289 @@ class CheckpointVideo(Qwen2VLVideoProcessor):
                         self.assertEqual(
                             restored.tokenizer.init_kwargs["backend"], "tokenizers"
                         )
+
+    def test_tokenizer_class_specific_overrides_survive_media_consumption(self):
+        from transformers import BertConfig, BertTokenizer
+
+        for source in ("tokenizer_class", "model_type", "auto_map"):
+            with (
+                self.subTest(source=source),
+                TemporaryDirectory(prefix="glm_tokenizer_fields_") as folder,
+            ):
+                directory = Path(folder)
+                text_path = directory / "text"
+                tokenizer = BertTokenizer(
+                    vocab={
+                        "[PAD]": 0,
+                        "[UNK]": 1,
+                        "[CLS]": 2,
+                        "[SEP]": 3,
+                        "[MASK]": 4,
+                        "中文": 5,
+                        "中": 6,
+                        "文": 7,
+                    }
+                )
+                tokenizer.save_pretrained(text_path)
+                BertConfig().save_pretrained(text_path)
+                config_path = text_path / "tokenizer_config.json"
+                config = json.loads(config_path.read_text())
+                if source == "model_type":
+                    config.pop("tokenizer_class")
+                if source == "auto_map":
+                    config["tokenizer_class"] = "CheckpointTokenizer"
+                    config["auto_map"] = {
+                        "AutoTokenizer": [None, "checkpoint_text.CheckpointTokenizer"]
+                    }
+                    (directory / "checkpoint_text.py").write_text(
+                        "from transformers import BertTokenizer\n"
+                        "from tokenizers.normalizers import BertNormalizer\n"
+                        "class CheckpointTokenizer(BertTokenizer):\n"
+                        "    def __init__(self, **kwargs):\n"
+                        "        super().__init__(**kwargs)\n"
+                        "        self.backend_tokenizer.normalizer = BertNormalizer(\n"
+                        "            handle_chinese_chars=self.tokenize_chinese_chars\n"
+                        "        )\n"
+                    )
+                config_path.write_text(json.dumps(config))
+                (directory / "preprocessor_config.json").write_text(
+                    json.dumps(
+                        {
+                            "image_processor_type": "ClashingImage",
+                            "auto_map": {
+                                "AutoImageProcessor": "checkpoint_image.ClashingImage"
+                            },
+                        }
+                    )
+                )
+                (
+                    directory / "checkpoint_image.py"
+                ).write_text("""from transformers import CLIPImageProcessor
+
+class ClashingImage(CLIPImageProcessor):
+    @classmethod
+    def from_pretrained(cls, path, tokenize_chinese_chars=None, image_token=None, **kwargs):
+        result = super().from_pretrained(path, **kwargs)
+        processor = result[0] if isinstance(result, tuple) else result
+        processor.runtime_values = (tokenize_chinese_chars, image_token)
+        return result
+""")
+                restored = type(self.build_processor()).from_pretrained(
+                    folder,
+                    local_files_only=True,
+                    trust_remote_code=True,
+                    tokenize_chinese_chars=False,
+                    image_token="<sample>",
+                    tokenizer_kwargs={"subfolder": "text"},
+                )
+                self.assertIsInstance(restored.tokenizer, BertTokenizer)
+                self.assertEqual(
+                    restored.image_processor.runtime_values, (False, "<sample>")
+                )
+                self.assertEqual(
+                    restored.tokenizer("中文", add_special_tokens=False)["input_ids"],
+                    [5],
+                )
+                self.assertEqual(restored.tokenizer.image_token, "<sample>")
+                if source == "auto_map":
+                    self.assertEqual(
+                        type(restored.tokenizer).__name__, "CheckpointTokenizer"
+                    )
+
+    def test_scoped_media_config_selection_precedes_component_loading(self):
+        from transformers import Qwen2VLImageProcessor, Qwen2VLVideoProcessor
+
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            processor = self.build_processor()
+            processor.save_pretrained(directory)
+            (directory / "alt_preprocessor.json").write_text(
+                json.dumps(
+                    {
+                        "image_processor_type": "Qwen2VLImageProcessor",
+                        "patch_size": 28,
+                        "do_normalize": False,
+                    }
+                )
+            )
+            media = directory / "media"
+            Qwen2VLVideoProcessor(fps=8).save_pretrained(media)
+            (media / "alt_video.json").write_text(
+                json.dumps(
+                    {
+                        "video_processor_type": "Qwen2VLVideoProcessor",
+                        "fps": 12,
+                    }
+                )
+            )
+            self.assertFalse((directory / "video_preprocessor_config.json").exists())
+            for filename, fps in ((None, 8), ("alt_video.json", 12)):
+                with self.subTest(filename=filename):
+                    video_options = {"subfolder": "media"}
+                    if filename is not None:
+                        video_options["video_processor_filename"] = filename
+                    restored = type(processor).from_pretrained(
+                        folder,
+                        local_files_only=True,
+                        image_processor_kwargs={
+                            "image_processor_filename": "alt_preprocessor.json"
+                        },
+                        video_processor_kwargs=video_options,
+                    )
+                    self.assertIs(type(restored.image_processor), Qwen2VLImageProcessor)
+                    self.assertEqual(restored.image_processor.patch_size, 28)
+                    self.assertFalse(restored.image_processor.do_normalize)
+                    self.assertIs(type(restored.video_processor), Qwen2VLVideoProcessor)
+                    self.assertEqual(restored.video_processor.fps, fps)
+                    self.assertEqual(restored.tokenizer("hello")["input_ids"], [3])
+
+    def make_tokenizer_revisions(self, folder):
+        from transformers import PreTrainedConfig, Qwen2Tokenizer
+
+        media, model_id, location = self.checkpoint_location(folder, cached_repo=True)
+        self.build_processor().save_pretrained(media)
+        (media / "chat_template.jinja").unlink()
+        other = media.parents[1] / ("b" * 40) / "media"
+        other.mkdir(parents=True)
+        for path, hello_id in ((media, 3), (other, 4)):
+            vocab = {
+                "<|endoftext|>": 0,
+                "<|image|>": 1,
+                "<|video|>": 2,
+                "hello": hello_id,
+            }
+            if hello_id == 4:
+                vocab["other"] = 3
+            tokenizer = Qwen2Tokenizer(vocab=vocab, merges=[])
+            tokenizer.add_tokens(["hello"])
+            tokenizer.save_pretrained(path)
+            PreTrainedConfig().save_pretrained(path)
+        (other / "chat_template.jinja").write_text("TEMPLATE-FROM-B")
+        return media, other, model_id, location
+
+    def test_scoped_media_revision_uses_its_own_nested_config(self):
+        from transformers import Qwen2VLVideoProcessor
+
+        with TemporaryDirectory() as folder:
+            media, model_id, location = self.checkpoint_location(
+                folder, cached_repo=True
+            )
+            processor = self.build_processor(video=True)
+            processor.save_pretrained(media)
+            (media / "config.json").write_text('{"model_type": ""}')
+            other = media.parents[1] / ("b" * 40) / "media"
+            other.mkdir(parents=True)
+            (other / "processor_config.json").write_text(
+                '{"video_processor": {"fps": 11}}'
+            )
+            (other / "config.json").write_text('{"model_type": "qwen2_vl"}')
+            restored = type(processor).from_pretrained(
+                model_id,
+                video_processor_kwargs={"revision": other.parent.name},
+                **location,
+            )
+            self.assertIs(
+                type(restored.image_processor), type(processor.image_processor)
+            )
+            self.assertIs(type(restored.video_processor), Qwen2VLVideoProcessor)
+            self.assertEqual(restored.video_processor.fps, 11)
+            self.assertEqual(restored.tokenizer("hello")["input_ids"], [3])
+
+    def test_service_uses_scoped_tokenizer_revision_and_cleanup(self):
+        locked_tokenizer = self.locked_host_get_tokenizer()
+        with TemporaryDirectory() as folder:
+            media, other, model_id, location = self.make_tokenizer_revisions(folder)
+            other.rename(other.with_name("text"))
+            for scoped_cleanup in (True, False):
+                with self.subTest(scoped_cleanup=scoped_cleanup):
+                    kwargs = {
+                        "tokenizer_kwargs": {
+                            "revision": other.parent.name,
+                            "subfolder": "text",
+                            "tokenizer_mode": "slow",
+                            "tokenizer_backend": "huggingface",
+                            "trust_remote_code": True,
+                        }
+                    }
+                    cleanup_options = (
+                        kwargs["tokenizer_kwargs"] if scoped_cleanup else kwargs
+                    )
+                    cleanup_options["clean_up_tokenization_spaces"] = True
+                    with self.host_loaders(
+                        model_id, model_id, load_tokenizer_impl=locked_tokenizer
+                    ) as (fallback, load, *_):
+                        restored = _get_processor(
+                            fallback,
+                            model_id,
+                            tokenizer_backend="fastokens",
+                            **location,
+                            **kwargs,
+                        )
+                    fallback.assert_not_called()
+                    self.assertEqual(
+                        load.call_args.kwargs["revision"], other.parent.name
+                    )
+                    self.assertEqual(
+                        load.call_args.kwargs["tokenizer_revision"], other.parent.name
+                    )
+                    self.assertEqual(load.call_args.kwargs["subfolder"], "text")
+                    self.assertEqual(load.call_args.kwargs["tokenizer_mode"], "slow")
+                    self.assertEqual(
+                        load.call_args.kwargs["tokenizer_backend"], "huggingface"
+                    )
+                    self.assertTrue(load.call_args.kwargs["trust_remote_code"])
+                    self.assertNotIn(
+                        "clean_up_tokenization_spaces", load.call_args.kwargs
+                    )
+                    self.assertEqual(restored.tokenizer("hello")["input_ids"], [4])
+                    self.assertIs(restored.tokenizer.clean_up_tokenization_spaces, True)
+                    self.assertIs(
+                        restored.tokenizer.init_kwargs["clean_up_tokenization_spaces"],
+                        True,
+                    )
+                    self.assertEqual(restored.chat_template, "TEMPLATE-FROM-B")
+
+    def test_service_template_fallback_stays_inside_tokenizer_snapshot(self):
+        from huggingface_hub import snapshot_download
+
+        locked_tokenizer = self.locked_host_get_tokenizer()
+        with TemporaryDirectory() as folder:
+            media, other, model_id, location = self.make_tokenizer_revisions(folder)
+            refs = media.parents[2] / "refs"
+            other_sha = other.parent.name
+            for with_main in (False, True):
+                with self.subTest(with_main=with_main):
+                    if with_main:
+                        refs.mkdir()
+                        (refs / "main").write_text(other_sha)
+                    with self.host_loaders(
+                        model_id,
+                        model_id,
+                        load_tokenizer_impl=locked_tokenizer,
+                        download_impl=lambda path, **kwargs: snapshot_download(
+                            path,
+                            cache_dir=folder,
+                            local_files_only=True,
+                            **kwargs,
+                        ),
+                    ) as (fallback, *_):
+                        restored = _get_processor(fallback, model_id, **location)
+                    self.assertEqual(restored.tokenizer("hello")["input_ids"], [3])
+                    self.assertIsNone(restored.chat_template)
+                    self.assertIsNone(restored.tokenizer.chat_template)
+            (media / "chat_template.jinja").write_text("TEMPLATE-FROM-A-MEDIA")
+
+            def load_without_template(*args, **kwargs):
+                tokenizer = locked_tokenizer(*args, **kwargs)
+                tokenizer.chat_template = None
+                return tokenizer
+
+            with self.host_loaders(
+                model_id, model_id, load_tokenizer_impl=load_without_template
+            ) as (fallback, *_):
+                restored = _get_processor(fallback, model_id, **location)
+            self.assertEqual(restored.tokenizer("hello")["input_ids"], [3])
+            self.assertEqual(restored.chat_template, "TEMPLATE-FROM-A-MEDIA")
 
     def test_model_type_inferred_media_keeps_overrides(self):
         import torch

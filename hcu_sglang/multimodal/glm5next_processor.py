@@ -9,8 +9,10 @@ from pathlib import Path
 
 from .glm5next.config_loading_glm5next import (
     GLM5NEXT_MODEL_TYPES,
+    hub_options,
     HUB_LOAD_KWARGS,
     read_config,
+    resolve_config_file,
 )
 
 logger = logging.getLogger(__name__)
@@ -174,7 +176,6 @@ def _get_processor(
 ):
     from sglang.srt.utils.hf_transformers.common import (
         AutoConfig,
-        download_from_hf,
         resolve_runai_obj_uri,
     )
 
@@ -238,35 +239,38 @@ def _get_processor(
     if backend != "auto":
         load_kwargs["image_backend"] = backend
     image_processor, video_processor, tokenizer_kwargs = _load_media_processors(
-        path, config, **load_kwargs
+        path,
+        config,
+        tokenizer_path=tokenizer_path,
+        tokenizer_location=location,
+        **load_kwargs,
     )
     adapt_glm5next_image_processor(image_processor)
-    if "subfolder" in kwargs:
-        tokenizer_kwargs.setdefault("subfolder", kwargs["subfolder"])
-    if revision is not None:
-        tokenizer_kwargs["revision"] = revision
-    tokenizer_options = {
-        "tokenizer_mode": tokenizer_mode,
-        "trust_remote_code": trust_remote_code,
-        "tokenizer_revision": revision,
-        "tokenizer_backend": tokenizer_backend,
-    } | tokenizer_kwargs
+    effective_revision = tokenizer_kwargs.pop("revision", revision)
+    tokenizer_kwargs.pop("tokenizer_revision", None)
+    if effective_revision is not None:
+        tokenizer_kwargs["revision"] = effective_revision
+    template_options = hub_options(tokenizer_kwargs)
+    cleanup_set = "clean_up_tokenization_spaces" in tokenizer_kwargs
+    cleanup = tokenizer_kwargs.pop("clean_up_tokenization_spaces", None)
     tokenizer = get_tokenizer(
         tokenizer_path,
         *args,
-        **tokenizer_options,
+        tokenizer_mode=tokenizer_kwargs.pop("tokenizer_mode", tokenizer_mode),
+        trust_remote_code=tokenizer_kwargs.pop("trust_remote_code", trust_remote_code),
+        tokenizer_revision=effective_revision,
+        tokenizer_backend=tokenizer_kwargs.pop("tokenizer_backend", tokenizer_backend),
+        **tokenizer_kwargs,
     )
-    if tokenizer.chat_template is None:
-        local_path = download_from_hf(
-            tokenizer_path, allow_patterns=["*.json", "*.jinja", "*.model"]
+    if cleanup_set:
+        tokenizer.clean_up_tokenization_spaces = cleanup
+        tokenizer.init_kwargs["clean_up_tokenization_spaces"] = cleanup
+    if tokenizer.chat_template is None and "chat_template" not in tokenizer_kwargs:
+        jinja_path = resolve_config_file(
+            tokenizer_path, "chat_template.jinja", **template_options
         )
-        jinja_path = (
-            Path(local_path)
-            / (tokenizer_kwargs.get("subfolder") or "")
-            / "chat_template.jinja"
-        )
-        if jinja_path.is_file():
-            tokenizer.chat_template = jinja_path.read_text()
+        if jinja_path is not None:
+            tokenizer.chat_template = Path(jinja_path).read_text(encoding="utf-8")
     _fix_added_tokens_encoding(tokenizer)
     return Glm5nextProcessor(
         image_processor=image_processor,
