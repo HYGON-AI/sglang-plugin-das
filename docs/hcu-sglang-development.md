@@ -5393,8 +5393,9 @@ Transformers 均验证 tokenizer 配置中的 BERT 类和 encoder-decoder 的 en
 模型配置里的 `AutoTokenizer` 映射不参与此选类。覆盖参数保护使用
 原生 `AutoConfig` 或其 `PreTrainedConfig` 回退解析出的实际配置，
 两版的版本化配置和可信 `AutoConfig` 用例均保留 BERT 的 `中文 → [5]`。
-配置解析前保留当前 checkpoint 的 tokenizer 构造参数并排除媒体独占的
-覆盖。动态配置的预查按其可信声明和当前 checkpoint 的候选类推断。
+配置解析前排除媒体独占的覆盖。获准的动态配置先接收自身声明的参数
+及其配置基类对应的 tokenizer 参数。实际配置构造完成后，再按原生
+规则选出的 tokenizer 保护共用参数，补齐新增字段后才刷新配置。
 Tokenizer 复用实际
 解析出的配置。动态 `AutoConfig` 与 `AutoTokenizer` 各自作信任决定，
 同一组件每次加载至多询问一次。5.12.1 保留向动态配置传递

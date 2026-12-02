@@ -191,6 +191,21 @@ def _cached_file_options(options):
     return {key: options[key] for key in (keys | {"_commit_hash"}) & options.keys()}
 
 
+def _config_load_kwargs(options, handles_mistral_format):
+    control_keys = {
+        "config",
+        "tokenizer_type",
+        "trust_remote_code",
+        "return_unused_kwargs",
+        "use_fast",
+    }
+    if handles_mistral_format:
+        control_keys.add("mistral_format")
+    kwargs = {key: value for key, value in options.items() if key not in control_keys}
+    kwargs["_from_auto"] = True
+    return kwargs
+
+
 def _tokenizer_model_config(model_path, options):
     from transformers import AutoConfig, PreTrainedConfig
     from transformers.models.auto import tokenization_auto as auto
@@ -203,19 +218,7 @@ def _tokenizer_model_config(model_path, options):
         return config, False
     if config is not None and not options.get("gguf_file"):
         return config, False
-    control_keys = {
-        "config",
-        "tokenizer_type",
-        "trust_remote_code",
-        "return_unused_kwargs",
-        "use_fast",
-    }
-    if handles_mistral_format:
-        control_keys.add("mistral_format")
-    config_kwargs = {
-        key: value for key, value in options.items() if key not in control_keys
-    }
-    config_kwargs["_from_auto"] = True
+    config_kwargs = _config_load_kwargs(options, handles_mistral_format)
     if options.get("gguf_file"):
         gguf_path = auto.cached_file(
             model_path, options["gguf_file"], **_cached_file_options(options)
@@ -372,14 +375,17 @@ def _tokenizer_class(
                 upstream_repo = (
                     reference.split("--", 1)[0] if "--" in reference else None
                 )
-                trust = auto.resolve_trust_remote_code(
+                has_local_code = config_class in mapping or local_class is not None
+                resolved_trust = auto.resolve_trust_remote_code(
                     trust,
                     model_path,
-                    config_class in mapping or local_class is not None,
+                    has_local_code,
                     has_remote_code,
                     upstream_repo,
                 )
-                options["trust_remote_code"] = trust
+                if trust is not None or not has_local_code:
+                    options["trust_remote_code"] = resolved_trust
+                trust = resolved_trust
             if trust and not explicit_local_code:
                 code_options = options
                 if "_commit_hash" in tokenizer_config:
@@ -460,133 +466,90 @@ def _tokenizer_constructor_fields(tokenizer_class):
         ):
             for base in candidate.__mro__:
                 fields |= _keyword_parameters(base.__init__)
+                fields |= _custom_kwargs_fields(base)
             fields |= set(candidate.SPECIAL_TOKENS_ATTRIBUTES)
     return fields
 
 
-def _dynamic_config_fields(config_class):
+def _kwargs_lookup_keys(method):
     import ast
-    from inspect import getmodule, getsource
+    from inspect import getsource, unwrap
     from textwrap import dedent
 
+    if isinstance(method, (classmethod, staticmethod)):
+        method = method.__func__
+    try:
+        tree = ast.parse(dedent(getsource(unwrap(method))))
+    except (OSError, TypeError, SyntaxError):
+        return set()
+    if not tree.body or not isinstance(tree.body[0], ast.FunctionDef):
+        return set()
+    definition = tree.body[0]
+    if definition.args.kwarg is None:
+        return set()
+    kwargs_name = definition.args.kwarg.arg
+    fields = set()
+    for node in ast.walk(definition):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == kwargs_name
+            and node.func.attr in {"get", "pop", "setdefault"}
+            and node.args
+        ):
+            key = node.args[0]
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == kwargs_name
+        ):
+            key = node.slice
+        else:
+            continue
+        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+            fields.add(key.value)
+    return fields
+
+
+def _custom_kwargs_fields(base):
+    if base.__module__.startswith("transformers."):
+        return set()
+    methods = vars(base)
+    return _kwargs_lookup_keys(methods.get("__init__")) | _kwargs_lookup_keys(
+        methods.get("from_pretrained")
+    )
+
+
+def _dynamic_config_fields(config_class):
     from transformers import PreTrainedConfig
     from transformers.models.auto import tokenization_auto as auto
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
-    classes = set(config_class.__mro__) - {PreTrainedConfig}
-    fields = set()
     config_fields = _keyword_parameters(config_class.from_pretrained)
     config_fields -= _keyword_parameters(PreTrainedConfig.from_pretrained)
-    for base in classes:
-        if issubclass(base, PreTrainedConfig):
+    tokenizer_fields = set()
+    for base in config_class.__mro__:
+        if base is PreTrainedConfig or not issubclass(base, PreTrainedConfig):
+            continue
+        if "__init__" in vars(base):
             config_fields |= _keyword_parameters(base.__init__)
-    try:
-        tree = ast.parse(dedent(getsource(config_class)))
-    except (OSError, TypeError):
-        tree = None
-    if tree is not None:
-        module = getmodule(config_class)
-        globals_ = vars(module) if module is not None else {}
-        kwargs_names = {
-            node.kwarg.arg
-            for node in ast.walk(tree)
-            if isinstance(node, ast.arguments) and node.kwarg is not None
-        }
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name):
-                candidate = globals_.get(node.id)
-                if isinstance(candidate, type):
-                    classes.add(candidate)
-            elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-                from types import ModuleType
-
-                namespace = globals_.get(node.value.id)
-                if (
-                    isinstance(namespace, ModuleType)
-                    and namespace.__name__.startswith("transformers")
-                    and node.attr.endswith(("Config", "Tokenizer", "TokenizerFast"))
-                ):
-                    try:
-                        candidate = getattr(namespace, node.attr, None)
-                    except ImportError:
-                        continue
-                    if isinstance(candidate, type):
-                        classes.add(candidate)
-            elif (
-                isinstance(node, ast.keyword)
-                and node.arg == "model_type"
-                and isinstance(node.value, ast.Constant)
-                and isinstance(node.value.value, str)
-                and node.value.value in CONFIG_MAPPING
-            ):
-                classes.add(CONFIG_MAPPING[node.value.value])
-            elif isinstance(node, ast.Dict):
-                for key, value in zip(node.keys, node.values):
-                    if (
-                        isinstance(key, ast.Constant)
-                        and key.value == "model_type"
-                        and isinstance(value, ast.Constant)
-                        and isinstance(value.value, str)
-                        and value.value in CONFIG_MAPPING
-                    ):
-                        classes.add(CONFIG_MAPPING[value.value])
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in kwargs_names
-                and node.func.attr in {"get", "pop", "setdefault"}
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-            ):
-                config_fields.add(node.args[0].value)
-            elif (
-                isinstance(node, ast.Subscript)
-                and isinstance(node.value, ast.Name)
-                and node.value.id in kwargs_names
-                and isinstance(node.slice, ast.Constant)
-                and isinstance(node.slice.value, str)
-            ):
-                config_fields.add(node.slice.value)
-    for candidate in classes:
-        if issubclass(candidate, PreTrainedTokenizerBase):
-            fields |= _tokenizer_constructor_fields(candidate)
-        elif (
-            issubclass(candidate, PreTrainedConfig)
-            and candidate in auto.TOKENIZER_MAPPING
-        ):
-            fields |= _tokenizer_constructor_fields(auto.TOKENIZER_MAPPING[candidate])
-    return fields, config_fields - vars(PreTrainedConfig).keys() - {"model_type"}
+        config_fields |= _custom_kwargs_fields(base)
+        if base in auto.TOKENIZER_MAPPING:
+            tokenizer_fields |= _tokenizer_constructor_fields(
+                auto.TOKENIZER_MAPPING[base]
+            )
+    return config_fields - vars(PreTrainedConfig).keys() - {
+        "model_type"
+    }, tokenizer_fields
 
 
-def _local_tokenizer_source_fields(model_path, reference):
-    import ast
-    from pathlib import Path
-
-    root = Path(model_path)
-    if "--" in reference or not root.is_dir():
-        return set()
-    module, _, class_name = reference.partition(".")
-    if not (module.isidentifier() and class_name.isidentifier()):
-        return set()
-    try:
-        tree = ast.parse((root / f"{module}.py").read_bytes())
-    except (OSError, SyntaxError):
-        return set()
-    return {
-        arg.arg
-        for cls in tree.body
-        if isinstance(cls, ast.ClassDef) and cls.name == class_name
-        for method in cls.body
-        if isinstance(method, ast.FunctionDef) and method.name == "__init__"
-        for arg in method.args.args + method.args.kwonlyargs
-    }
+_UNRESOLVED_TOKENIZER = object()
 
 
-def _checkpoint_tokenizer_config(model_path, options, excluded, tokenizer_config):
+def _checkpoint_tokenizer_config(model_path, options, excluded):
     if not excluded:
-        return _tokenizer_model_config(model_path, options)
+        config, reuse_config = _tokenizer_model_config(model_path, options)
+        return config, reuse_config, None, _UNRESOLVED_TOKENIZER
 
     from transformers import PreTrainedConfig
     from transformers.models.auto import tokenization_auto as auto
@@ -611,9 +574,11 @@ def _checkpoint_tokenizer_config(model_path, options, excluded, tokenizer_config
     metadata = {}
     if not bypass_config and trust is not False:
         try:
-            metadata, _ = PreTrainedConfig.get_config_dict(
-                model_path, **_cached_file_options(options)
+            meta_kwargs = _config_load_kwargs(
+                config_options, hasattr(auto, "_use_mistral_format")
             )
+            meta_kwargs.pop("code_revision", None)
+            metadata, _ = PreTrainedConfig.get_config_dict(model_path, **meta_kwargs)
         except (ValueError, OSError):
             pass
     config_ref = (metadata.get("auto_map") or {}).get("AutoConfig")
@@ -625,12 +590,14 @@ def _checkpoint_tokenizer_config(model_path, options, excluded, tokenizer_config
         )
         upstream_repo = config_ref.split("--", 1)[0] if "--" in config_ref else None
         try:
-            config_options["trust_remote_code"] = resolve_trust_remote_code(
+            resolved_trust = resolve_trust_remote_code(
                 trust, model_path, local_class is not None, True, upstream_repo
             )
         except ValueError:
-            config_options["trust_remote_code"] = False
-        if config_options["trust_remote_code"] and (
+            resolved_trust = False
+        if trust is not None or local_class is None:
+            config_options["trust_remote_code"] = resolved_trust
+        if resolved_trust and (
             local_class is None or local_class.__module__.startswith("transformers.")
         ):
             try:
@@ -638,42 +605,21 @@ def _checkpoint_tokenizer_config(model_path, options, excluded, tokenizer_config
             except (ValueError, OSError):
                 pass
 
+    config_fields = set()
     if config_class is not None:
-        fields, config_fields = _dynamic_config_fields(config_class)
-        tokenizer_map = tokenizer_config.get("auto_map")
-        if isinstance(tokenizer_map, dict):
-            tokenizer_map = tokenizer_map.get("AutoTokenizer")
-        if trust is True or tokenizer_map is None:
-            from types import SimpleNamespace
-
-            fields |= _tokenizer_constructor_fields(
-                _tokenizer_class(
-                    model_path,
-                    options,
-                    tokenizer_config,
-                    SimpleNamespace(**metadata),
-                    config_class=config_class,
-                )
-            )
-        elif isinstance(tokenizer_map, (list, tuple)) and len(tokenizer_map) == 2:
-            reference = tokenizer_map[1] or tokenizer_map[0]
-            if reference:
-                fields |= config_fields & _local_tokenizer_source_fields(
-                    model_path, reference
-                )
-    else:
-        clean_config, reuse_config = _tokenizer_model_config(model_path, config_options)
-        fields = _tokenizer_constructor_fields(
-            _tokenizer_class(model_path, options, tokenizer_config, clean_config)
-        )
-
-    if name := options.get("tokenizer_class"):
-        fields |= _tokenizer_constructor_fields(auto.tokenizer_class_from_name(name))
-    shared = excluded & fields
-    if config_class is None and (not shared or not reuse_config):
-        return clean_config, reuse_config
-    config_options.update({key: options[key] for key in shared})
-    return _tokenizer_model_config(model_path, config_options)
+        config_fields, mro_tokenizer_fields = _dynamic_config_fields(config_class)
+        config_fields |= mro_tokenizer_fields
+    initial_shared = excluded & config_fields
+    config_options.update({key: options[key] for key in initial_shared})
+    config, reuse_config = _tokenizer_model_config(model_path, config_options)
+    tokenizer_config = _read_tokenizer_config(model_path, options)
+    selected_tokenizer = _tokenizer_class(model_path, options, tokenizer_config, config)
+    shared = excluded & _tokenizer_constructor_fields(selected_tokenizer)
+    additional_shared = shared - initial_shared
+    if additional_shared and reuse_config:
+        config_options.update({key: options[key] for key in additional_shared})
+        config, reuse_config = _tokenizer_model_config(model_path, config_options)
+    return config, reuse_config, tokenizer_config, selected_tokenizer
 
 
 def _read_tokenizer_config(model_path, options):
@@ -683,7 +629,12 @@ def _read_tokenizer_config(model_path, options):
 
 
 def _tokenizer_fields(
-    model_path, options, collisions, config=_UNRESOLVED_CONFIG, tokenizer_config=None
+    model_path,
+    options,
+    collisions,
+    config=_UNRESOLVED_CONFIG,
+    tokenizer_config=None,
+    selected_tokenizer=_UNRESOLVED_TOKENIZER,
 ):
     fields = _base_tokenizer_fields(collisions)
     if not collisions.keys() - fields:
@@ -700,9 +651,9 @@ def _tokenizer_fields(
         for key in metadata
         if key.endswith("_token")
     }
-    return fields | _tokenizer_constructor_fields(
-        _tokenizer_class(model_path, options, tokenizer_config, config)
-    )
+    if selected_tokenizer is _UNRESOLVED_TOKENIZER:
+        selected_tokenizer = _tokenizer_class(model_path, options, tokenizer_config, config)
+    return fields | _tokenizer_constructor_fields(selected_tokenizer)
 
 
 def _pop_component_kwargs(kwargs, name):
@@ -1084,13 +1035,8 @@ def _load_media_processors(
     media_overrides = (
         consumed - _base_tokenizer_fields(collisions) - tokenizer_scoped.keys()
     )
-    tokenizer_config = (
-        _read_tokenizer_config(tokenizer_path, tokenizer_options)
-        if media_overrides
-        else None
-    )
-    model_config, reuse_model_config = _checkpoint_tokenizer_config(
-        tokenizer_path, tokenizer_options, media_overrides, tokenizer_config
+    model_config, reuse_model_config, tokenizer_config, selected_tokenizer = (
+        _checkpoint_tokenizer_config(tokenizer_path, tokenizer_options, media_overrides)
     )
     protected = _tokenizer_fields(
         tokenizer_path,
@@ -1098,6 +1044,7 @@ def _load_media_processors(
         collisions,
         config=model_config,
         tokenizer_config=tokenizer_config,
+        selected_tokenizer=selected_tokenizer,
     )
     tokenizer_excluded = consumed - protected - tokenizer_scoped.keys()
     tokenizer_kwargs = {
