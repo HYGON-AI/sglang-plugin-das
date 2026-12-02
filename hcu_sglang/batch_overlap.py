@@ -17,11 +17,19 @@ def around_enable_combine_down_gemm(original: Callable[..., bool], cls: type) ->
 
 def around_compute_overlap_args(original, dispatch_output, alt_stream):
     if is_hcu():
+        import torch
         from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPNormalDispatchOutput
 
+        hidden_states = dispatch_output.hidden_states
         if isinstance(dispatch_output, DeepEPNormalDispatchOutput):
-            if dispatch_output.hidden_states.ndim != 2:
+            if hidden_states.ndim != 2:
                 raise ValueError("HCU normal dispatch requires flat token activations")
+            return None, None, {}
+        if hidden_states.dtype in (
+            torch.int8,
+            torch.float8_e4m3fn,
+            torch.float8_e4m3fnuz,
+        ) or hidden_states.ndim != 3:
             return None, None, {}
     return original(dispatch_output, alt_stream)
 
