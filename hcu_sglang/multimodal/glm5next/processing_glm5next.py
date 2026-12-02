@@ -20,7 +20,6 @@
 # limitations under the License.
 from copy import copy
 from fnmatch import fnmatch
-from inspect import Parameter, signature
 from os.path import isfile
 from typing import Optional, Union
 
@@ -52,6 +51,8 @@ from .config_loading_glm5next import (
     read_json_object,
     resolve_config_file,
 )
+
+from .kwargs_fields_glm5next import _keyword_parameters, _loader_fields
 
 logger = logging.get_logger(__name__)
 
@@ -166,14 +167,6 @@ def _media_fields(component_class, config, *, shared):
             config.keys() - {"image_processor_type", "video_processor_type", "auto_map"}
         )
     return fields
-
-
-def _keyword_parameters(function):
-    return {
-        name
-        for name, param in signature(function).parameters.items()
-        if param.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
-    }
 
 
 def _dynamic_class(reference, model_path, options):
@@ -475,138 +468,20 @@ def _tokenizer_constructor_fields(tokenizer_class):
         if isinstance(candidate, type) and issubclass(
             candidate, PreTrainedTokenizerBase
         ):
-            for base in candidate.__mro__:
-                if base is object:
-                    continue
-                fields |= _keyword_parameters(base.__init__)
-                if "from_pretrained" in vars(base):
-                    fields |= (
-                        _keyword_parameters(base.from_pretrained) - base_load_fields
-                    )
-                fields |= _custom_kwargs_fields(base)
+            fields |= _loader_fields(candidate) - base_load_fields
             fields |= set(candidate.SPECIAL_TOKENS_ATTRIBUTES)
     return fields
-
-
-def _kwargs_lookup_keys(method):
-    import ast
-    from inspect import getsource, unwrap
-    from textwrap import dedent
-
-    if isinstance(method, (classmethod, staticmethod)):
-        method = method.__func__
-    try:
-        tree = ast.parse(dedent(getsource(unwrap(method))))
-    except (OSError, TypeError, SyntaxError):
-        return set()
-    if not tree.body or not isinstance(
-        tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
-    ):
-        return set()
-    definition = tree.body[0]
-    if definition.args.kwarg is None:
-        return set()
-    aliases = {definition.args.kwarg.arg}
-    fields = set()
-
-    def is_alias(node):
-        return isinstance(node, ast.Name) and node.id in aliases
-
-    def copies_alias(node):
-        if isinstance(node, ast.Call):
-            return (
-                isinstance(node.func, ast.Name)
-                and node.func.id == "dict"
-                and len(node.args) == 1
-                and is_alias(node.args[0])
-            ) or (
-                isinstance(node.func, ast.Attribute)
-                and node.func.attr == "copy"
-                and is_alias(node.func.value)
-                and not node.args
-                and not node.keywords
-            )
-        if isinstance(node, ast.Dict):
-            return any(
-                key is None and is_alias(value)
-                for key, value in zip(node.keys, node.values)
-            )
-        return (
-            isinstance(node, ast.BinOp)
-            and isinstance(node.op, ast.BitOr)
-            and (
-                is_alias(node.left)
-                and isinstance(node.right, ast.Dict)
-                or is_alias(node.right)
-                and isinstance(node.left, ast.Dict)
-            )
-        )
-
-    def add_key(key):
-        if isinstance(key, ast.Constant) and isinstance(key.value, str):
-            fields.add(key.value)
-
-    def visit(node):
-        if isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-        ):
-            return
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and is_alias(node.func.value)
-            and node.func.attr in {"get", "pop", "setdefault"}
-            and node.args
-        ):
-            add_key(node.args[0])
-        elif (
-            isinstance(node, ast.Subscript)
-            and isinstance(node.ctx, ast.Load)
-            and is_alias(node.value)
-        ):
-            add_key(node.slice)
-        elif isinstance(node, ast.Compare):
-            for key, operator, value in zip(
-                (node.left, *node.comparators), node.ops, node.comparators
-            ):
-                if isinstance(operator, (ast.In, ast.NotIn)) and is_alias(value):
-                    add_key(key)
-        for child in ast.iter_child_nodes(node):
-            visit(child)
-        if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            target = node.targets[0]
-            if isinstance(target, ast.Name):
-                if is_alias(node.value) or copies_alias(node.value):
-                    aliases.add(target.id)
-                else:
-                    aliases.discard(target.id)
-
-    for statement in definition.body:
-        visit(statement)
-    return fields
-
-
-def _custom_kwargs_fields(base):
-    if base.__module__.startswith("transformers."):
-        return set()
-    methods = vars(base)
-    return _kwargs_lookup_keys(methods.get("__init__")) | _kwargs_lookup_keys(
-        methods.get("from_pretrained")
-    )
 
 
 def _dynamic_config_fields(config_class):
     from transformers import PreTrainedConfig
 
-    config_fields = _keyword_parameters(config_class.from_pretrained)
-    config_fields -= _keyword_parameters(PreTrainedConfig.from_pretrained)
-    for base in config_class.__mro__:
-        if base in (PreTrainedConfig, object):
-            continue
-        if "__init__" in vars(base):
-            config_fields |= _keyword_parameters(base.__init__)
-        config_fields |= _custom_kwargs_fields(base)
-    return config_fields - vars(PreTrainedConfig).keys() - {"model_type"}
+    return (
+        _loader_fields(config_class, config=True)
+        - _keyword_parameters(PreTrainedConfig.from_pretrained)
+        - vars(PreTrainedConfig).keys()
+        - {"model_type"}
+    )
 
 
 _UNRESOLVED_TOKENIZER = object()
@@ -638,7 +513,7 @@ def _checkpoint_tokenizer_config(model_path, options, excluded):
     )
     trust = options.get("trust_remote_code")
     metadata = {}
-    if not bypass_config and trust is not False:
+    if not bypass_config:
         try:
             meta_kwargs = _config_load_kwargs(
                 config_options, hasattr(auto, "_use_mistral_format")
@@ -648,12 +523,15 @@ def _checkpoint_tokenizer_config(model_path, options, excluded):
         except (ValueError, OSError):
             pass
     config_ref = (metadata.get("auto_map") or {}).get("AutoConfig")
-    config_class = None
-    if config_ref:
-        model_type = metadata.get("model_type")
-        local_class = (
-            CONFIG_MAPPING[model_type] if model_type in CONFIG_MAPPING else None
-        )
+    model_type = metadata.get("model_type")
+    local_class = CONFIG_MAPPING[model_type] if model_type in CONFIG_MAPPING else None
+    config_class = (
+        local_class
+        if local_class is not None
+        and not local_class.__module__.startswith("transformers.")
+        else None
+    )
+    if config_ref and trust is not False:
         upstream_repo = config_ref.split("--", 1)[0] if "--" in config_ref else None
         try:
             resolved_trust = resolve_trust_remote_code(
@@ -663,9 +541,7 @@ def _checkpoint_tokenizer_config(model_path, options, excluded):
             resolved_trust = False
         if trust is not None or local_class is None:
             config_options["trust_remote_code"] = resolved_trust
-        if resolved_trust and (
-            local_class is None or local_class.__module__.startswith("transformers.")
-        ):
+        if resolved_trust and config_class is None:
             try:
                 config_class = _dynamic_class(config_ref, model_path, options)
             except (ValueError, OSError):
