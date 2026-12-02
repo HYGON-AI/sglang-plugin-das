@@ -3282,19 +3282,7 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         topk: int,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if not self._dsv4_compact_gather_enabled:
-            # Per-call temporaries: eager returns them to the caching allocator,
-            # capture draws them from the shared graph pool. A persistent buffer
-            # cannot be resized once a graph holds its address.
-            return (
-                torch.empty(
-                    (num_queries, topk, 1, 512),
-                    dtype=torch.bfloat16,
-                    device=self.device,
-                ),
-                torch.empty(
-                    (num_queries, 1, topk), dtype=torch.int32, device=self.device
-                ),
-            )
+            return get_bf16_gather_workspace(self, slot, num_queries, topk)
         self._allocate_dsv4_bf16_flashmla_workspace(slot, num_queries, topk)
         workspace = self._dsv4_bf16_flashmla_workspaces.get(slot)
         if workspace is None:

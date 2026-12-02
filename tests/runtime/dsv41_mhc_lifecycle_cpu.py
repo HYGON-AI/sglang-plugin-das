@@ -73,9 +73,11 @@ def runtime(official, *, hcu=True, enabled=True, invariant=False, deterministic=
             get_bool_env_var=lambda *a, **kw: False, is_hip=lambda: False,
             is_npu=lambda: False, is_xpu=lambda: False),
         "sglang.srt.batch_invariant_ops": dict(is_batch_invariant_mode_enabled=lambda: invariant),
-        "hcu_sglang.utils.detection": dict(is_hcu=lambda: hcu),
-        EXECUTION + ".hcu_mega_mhc": dict(hcu_mega_mhc_backend=lambda: backend,
-            mhc_mega_boundary=provider),
+        "hcu_sglang.utils.detection": dict(is_hcu=lambda: hcu, get_gcn_arch=lambda *a: "gfx936",
+            is_hcu_native_fp8_supported=lambda: False),
+        "hcu_sglang.kernels.mhc": dict(hcu_mega_mhc_backend=lambda: backend,
+            hcu_mhc_mega_boundary=provider),
+        "hcu_sglang.layers.row_fusion": dict(configure_dsv41_shared_fp8=lambda *a: None),
     }
     stubs = {}
     for name, values in entries.items():
@@ -97,7 +99,8 @@ def runtime(official, *, hcu=True, enabled=True, invariant=False, deterministic=
         namespace = dict(torch=torch, Module=torch.nn.Module, mhc=mhc,
             RMSNorm=Norm, _is_hcu=hcu, _is_cuda=not hcu, _is_hip=False,
             envs=envs, get_platform=lambda: platform,
-            _hip=S(init_decoder_layer=lambda *a: None),
+            _hip=S(init_decoder_layer=lambda *a: None,
+                   opt_shared_expert_into_fused_silu_mul_quant=Mock()),
             add_prefix=lambda name, prefix: f"{prefix}.{name}", supports_mm=lambda cfg: False,
             deepseek_v2=S(DeepseekV2MoE=lambda **kw: torch.nn.Identity()),
             is_dsa_enable_prefill_cp=lambda: False,
@@ -105,7 +108,7 @@ def runtime(official, *, hcu=True, enabled=True, invariant=False, deterministic=
             _is_fused_mhc_post_pre_enabled_xpu=lambda: False,
             MQALayer=lambda **kw: S(accepts_mxfp8_swizzled_input=lambda: False),
             make_hc_mixing_params=lambda mult, hidden: tuple(torch.nn.Parameter(torch.ones(shape))
-                for shape in ((mult * (2 + mult), mult * hidden),) * 2
+                for shape in ((24, 20480),) * 2
                 + ((mult * (2 + mult),),) * 2 + ((3,),) * 2))
         base = decoder_class("hcu_sglang/models/deepseek/current_v4/execution/core.py",
             "DeepseekV4DecoderLayerBase", ["__init__", "_build_self_attn",
@@ -117,7 +120,7 @@ def runtime(official, *, hcu=True, enabled=True, invariant=False, deterministic=
         config = S(hidden_size=4, hc_mult=2, hc_pre_from_prev_sublayer=True,
             hc_sinkhorn_iters=10, hc_eps=1e-6, rms_norm_eps=1e-6, model_type="deepseek_v41")
         yield S(mhc=mhc, native=native, backend=backend, provider=provider,
-            layer_type=layer_type, config=config)
+            layer_type=layer_type, config=config, hip=namespace["_hip"])
 
 
 class MhcLifecycleTests(unittest.TestCase):
@@ -131,18 +134,17 @@ class MhcLifecycleTests(unittest.TestCase):
     def test_reload_keeps_packed_address_and_rebuilds_boundary(self):
         with runtime(self.official) as r:
             layer = r.layer_type(r.config, layer_id=0)
+            r.hip.opt_shared_expert_into_fused_silu_mul_quant.assert_called_once_with(layer.mlp)
             layer.refresh_mhc_norm_weight_cache()
-            packed = layer.ffn_hc.fn_packed
-            self.assertIsNone(layer.attn_hc.fn_packed)
+            packed = layer._hcu_mhc_ffn_packed
             self.assertIs(layer.ffn_hc.fn, layer.hc_ffn_fn)
             self.assertEqual(len(list(layer.named_parameters())), 8)
             layer._init_boundaries()
             boundary = layer.local_boundary
-            self.assertIs(boundary.hc.fn_packed, packed)
             with torch.no_grad():
                 layer.hc_ffn_fn.add_(3)
             layer.refresh_mhc_norm_weight_cache()
-            self.assertIs(layer.ffn_hc.fn_packed, packed)
+            self.assertIs(layer._hcu_mhc_ffn_packed, packed)
             torch.testing.assert_close(packed, layer.hc_ffn_fn + 10)
             self.assertIsNone(layer.local_boundary)
             layer._init_boundaries()
@@ -155,7 +157,7 @@ class MhcLifecycleTests(unittest.TestCase):
             with self.subTest(options=options), runtime(self.official, **options) as r:
                 layer = r.layer_type(r.config, layer_id=0)
                 layer.refresh_mhc_norm_weight_cache()
-                self.assertIsNone(layer.ffn_hc.fn_packed)
+                self.assertIsNone(layer._hcu_mhc_ffn_packed)
                 r.backend.mega_mhc_prepare_fn.assert_not_called()
 
     def test_native_types_and_non_hcu_refresh_remain_compatible(self):
@@ -183,12 +185,12 @@ class MhcLifecycleTests(unittest.TestCase):
             mode = S(is_extend=lambda: False, is_decode=lambda: True)
             state = r.mhc.run_attn_post(layer.attn_hc, rows, residual,
                 stats_stream=None, next=layer.local_boundary, world_size=1,
-                precomputed=coefficients, mode=mode)
+                precomputed=coefficients, mode=mode, fn_packed=layer._hcu_mhc_ffn_packed)
             self.assertIs(type(state), r.native.HcState)
             self.assertIs(type(state.input), r.native.HcNormed)
             self.assertIs(state.pre, pre)
             self.assertIs(state.stats, stats)
-            self.assertIs(r.provider.call_args.kwargs["fn_packed"], layer.ffn_hc.fn_packed)
+            self.assertIs(r.provider.call_args.kwargs["fn_packed"], layer._hcu_mhc_ffn_packed)
             with patch.object(r.mhc, "_combine", side_effect=AssertionError("repeated combine")):
                 self.assertIs(r.mhc.combine(layer.ffn_hc, state), state.input.rows)
 

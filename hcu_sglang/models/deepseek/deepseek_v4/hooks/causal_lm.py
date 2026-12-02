@@ -1,12 +1,16 @@
 from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.models.deepseek.hook_utils import register_method_replaces_from_path
 from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-from sglang.srt.utils import get_bool_env_var
 
 
 def around_precompile_kernels(original, model):
     result = original(model)
-    if not model.encoder_only and get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL"):
+    if getattr(model, "encoder_only", False):
+        return result
+
+    from sglang.srt.utils import get_bool_env_var
+
+    if get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL"):
         from hcu_sglang.layers.moe.dsv41_prefill_graph import reserve_for_model
 
         reserve_for_model(model)

@@ -56,19 +56,9 @@ def apply_qwen36_serve_defaults() -> None:
 
 _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_OPT_WO_A_TOKEN_MAJOR": (EnvBool, True),
-    "SGLANG_HCU_FUSED_MHC_BOUNDARY": (EnvBool, False),
-    "SGLANG_HCU_OPT_INDEXER_PREP": (EnvBool, True),
     "SGLANG_HCU_FUSE_INDEX_Q_ROPE_PACK": (EnvBool, False),
     "SGLANG_DSV41_INT8_SERVICE_OPT": (EnvBool, False),
-    "SGLANG_OPT_DSV41_SMALL_OP_FUSION": (EnvBool, False),
-    "SGLANG_HCU_OPT_QNORM_STRIDED": (EnvBool, True),
-    "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP": (EnvBool, True),
-    "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP_MAX_QUERIES": (EnvInt, 8192),
     "SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE": (EnvBool, False),
-    "SGLANG_DSV4_HC_BF16X3_MIN_ROWS": (EnvInt, 128),
-    "SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK": (EnvBool, False),
-    "SGLANG_DSV4_CP_OUTPUT_INPLACE": (EnvBool, True),
-    "SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE": (EnvInt, 128),
 
     "SGLANG_MOE_C_NATIVE_SORT": (EnvBool, False),
     "SGLANG_HCU_QWEN_SILU_INT8_FUSION": (EnvBool, False),
@@ -151,7 +141,6 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     'SGLANG_SIMULATED_EXPERT_BALANCE': (EnvBool, False),
     'SGLANG_MOE_ROUTER_USE_CONFIG_DTYPE': (EnvBool, False),
 
-    'SGLANG_OPT_USE_FUSED_CLAMP_ACT_MUL': (EnvBool, True),
     'SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT': (EnvBool, False),
     "SGLANG_HCU_QWEN_ATTN_SIGMOID_FP8_FUSION": (EnvBool, False),
     "SGLANG_HCU_QWEN_GDN_RMS_FP8_FUSION": (EnvBool, False),

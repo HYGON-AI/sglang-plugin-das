@@ -129,10 +129,9 @@ class DecodeOptimizations(unittest.TestCase):
                                     dspark_proposer=load("hcu_sglang/speculative_vp/dspark_proposer.py"))}
         cases = (
             ("hcu_sglang/speculative_vp/dspark.py", ("enable_draft_lm_head_vp", "around_compute_base_logits", "around_compute_base_logits_post_hc", "around_alloc", "around_compute_lm_head", "before_weight_update")),
-            ("hcu_sglang/layers/engram.py", ("around_hash_ids", "around_torch_hash_ids", "around_registered_device_ptr", "around_engram_gate")),
             ("hcu_sglang/layers/quantization/compressed_w4a8.py", ("around_init", "around_get_quant_method", "around_invoke_fused_moe")),
-            ("hcu_sglang/layers/quantization/bf16_nn.py", ("around_apply", "after_process")),
-            ("hcu_sglang/layers/quantization/channelwise_int8.py", ("around_project_bias", "around_step_bias")),
+            ("hcu_sglang/layers/quantization/bf16_nn.py", ("after_process",)),
+            ("hcu_sglang/layers/quantization/channelwise_int8.py", ("around_project_bias", "around_step_bias", "around_draft_lm_logits")),
         )
         with modules(**deps):
             for path, names in cases:
@@ -145,7 +144,8 @@ class DecodeOptimizations(unittest.TestCase):
         markov[0].__globals__["ChannelwiseInt8Method"] = type("ChannelwiseInt8Method", (), {})
         baseline = Mock(return_value="effective baseline")
         head = S(markov_w2=S(quant_method=object()))
-        self.assertEqual(markov[0](baseline, head, torch.ones(1, 4)), "effective baseline")
+        with modules(decode_vp_test=S(channelwise_fp8=S(ChannelwiseFp8Method=type("Fp8", (), {})))):
+            self.assertEqual(markov[0](baseline, head, torch.ones(1, 4)), "effective baseline")
         baseline.assert_called_once()
 
     def test_vp_real_two_rank_collectives_uneven_idle_and_shared_outputs(self):
@@ -208,30 +208,28 @@ class DecodeOptimizations(unittest.TestCase):
 
     def test_engram_verify_requires_block_abi_and_decode_avoids_history_gather(self):
         op = Mock(return_value=(torch.tensor([5]), torch.tensor([[1, 2, 3, 4]])))
-        ns = selected("hcu_sglang/layers/engram.py", ["_fused_hash", "around_hash_ids"],
-                      is_hcu=lambda: True, _load_hcu_engram_hash_op=lambda: (op, True))
-        ns.around_hash_ids.__globals__["_fused_hash"] = ns._fused_hash
+        envs = S(SGLANG_HCU_OPT_ENGRAM_HASH_IDS=S(get=lambda: True))
+        ns = selected("hcu_sglang/layers/engram_hash.py", ["_hash", "around_hash_ids"],
+                      envs=envs, MODE_EXTEND=1, MODE_VERIFY=2, _provider=lambda: (op, True))
         values = dict(history=torch.zeros(1, 3, dtype=torch.int64), token_map=torch.arange(10),
-                      multipliers=torch.ones(2, 4), primes=torch.ones(2, 3, 8),
-                      offsets=torch.zeros(2, 24), pad_id=0, num_real=1, block=3)
+                      multipliers=torch.ones(2, 4, dtype=torch.int64), primes=torch.ones(2, 3, 8, dtype=torch.int64),
+                      offsets=torch.zeros(2, 24, dtype=torch.int64), pad_id=0, num_real=1, block=3)
         ids = device_tensor(torch.tensor([1, 2, 3]))
-        dependencies = {"sglang.srt.environ": S(envs=S(SGLANG_HCU_OPT_ENGRAM_HASH_IDS=S(get=lambda: True))),
-                        "sglang.kernels.ops.embeddings.engram_hash": S(MODE_EXTEND=1, MODE_VERIFY=2)}
         original = Mock(return_value="baseline")
-        with modules(**dependencies):
-            result = ns.around_hash_ids(original, ids, torch.arange(3), mode=2, **values)
-            self.assertEqual(op.call_args.kwargs, {"block": 3})
-            self.assertIs(result, op.return_value)
-            original.assert_not_called()
-            ns._fused_hash.__globals__["_load_hcu_engram_hash_op"] = lambda: (op, False)
-            self.assertEqual(ns.around_hash_ids(original, ids, torch.arange(3), mode=2, **values), "baseline")
-            values["history"] = S(__getitem__=Mock(side_effect=AssertionError("device gather")))
-            self.assertEqual(ns.around_hash_ids(original, ids, torch.arange(3), mode=0,
-                                               req_slots=torch.tensor([0]), **values), "baseline")
+        result = ns.around_hash_ids(original, ids, torch.arange(3), mode=2, **values)
+        self.assertEqual(op.call_args.kwargs, {"block": 3})
+        self.assertIs(result[0], op.return_value[0])
+        torch.testing.assert_close(result[1], op.return_value[1].int())
+        original.assert_not_called()
+        ns._hash.__globals__["_provider"] = lambda: (op, False)
+        self.assertEqual(ns.around_hash_ids(original, ids, torch.arange(3), mode=2, **values), "baseline")
+        values["history"] = S(index_select=Mock(side_effect=AssertionError("device gather")))
+        self.assertEqual(ns.around_hash_ids(original, ids, torch.arange(3), mode=0,
+                                           req_slots=torch.tensor([0]), **values), "baseline")
 
     def test_nn_cache_refresh_keeps_address_and_cold_capture_delegates(self):
         ns = selected("hcu_sglang/models/deepseek/current_v4/hcu_backend/bf16_fp32.py",
-                      ["prepare_hcu_nn_weight"], _HCU_ROCBLAS_NN_ENABLED=True,
+                      ["prepare_hcu_nn_weight", "_nn_operand", "around_unquantized_linear"], _HCU_ROCBLAS_NN_ENABLED=True,
                       _HCU_ROCBLAS_NN_MIN_OUT_FEATURES=128, _HCU_NN_WEIGHT_CACHE_ATTR="_nn_test")
         weight = device_tensor(torch.ones(128, 4, dtype=torch.bfloat16))
         with patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
@@ -243,8 +241,6 @@ class DecodeOptimizations(unittest.TestCase):
             torch.testing.assert_close(first, weight.T)
         with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
             self.assertIsNone(ns.prepare_hcu_nn_weight(weight.clone()))
-        wrapper = selected(
-            "hcu_sglang/layers/quantization/bf16_nn.py", ["around_apply"], is_hcu=lambda: True)
         x = device_tensor(torch.arange(8, dtype=torch.bfloat16).view(2, 4))
         baseline = Mock()
         deps = {"sglang.srt.layers.quantization": S(unquant=S(_use_aiter=False,
@@ -254,10 +250,10 @@ class DecodeOptimizations(unittest.TestCase):
         with modules(**deps), patch.object(torch.cuda, "is_current_stream_capturing", return_value=False), patch.object(
             torch, "mm", side_effect=lambda a, b, **kw: real_mm(a, b)
         ):
-            output = wrapper.around_apply(baseline, object(), S(weight=weight), x)
+            output = ns.around_unquantized_linear(baseline, object(), S(weight=weight), x)
             torch.testing.assert_close(output, x @ weight.T)
             baseline.assert_not_called()
-            wrapper.around_apply(baseline, object(), S(weight=weight), x, torch.ones(128))
+            ns.around_unquantized_linear(baseline, object(), S(weight=weight), x, torch.ones(128))
             baseline.assert_called_once()
 
     def test_bf16_wo_a_writes_token_major_output_and_unsupported_rows_delegate(self):
@@ -348,10 +344,12 @@ class DecodeOptimizations(unittest.TestCase):
 
     def test_mega_mhc_carries_old_pre_and_next_stats_to_consumer(self):
         path = "hcu_sglang/models/deepseek/current_v4/execution/mhc.py"
-        ns = selected(path, ["HcNormed", "HcQuantized", "_post_fusion", "combine"],
+        ns = selected(path, ["HcNormed", "HcQuantized", "run_attn_post", "combine"],
             __package__="hcu_sglang.models.deepseek.current_v4.execution",
             NamedTuple=NamedTuple, HcState=lambda *a: S(residual=a[0], pre=a[1], input=a[2], stats=a[3]),
-            _combine=Mock(side_effect=AssertionError("duplicate norm")))
+            _combine=Mock(side_effect=AssertionError("duplicate norm")),
+            _is_hcu=True, _use_hcu_hc_mix_stats=False, AttnOutput=type("AttnOutput", (), {}),
+            _compute_triplet=lambda *args: args[-1])
         pre = torch.tensor([[0.25, 0.75]])
         stats = (torch.ones(1, 2), torch.ones(1, 2), torch.eye(2)[None])
         normalized = torch.ones(1, 4, dtype=torch.bfloat16)
@@ -360,16 +358,16 @@ class DecodeOptimizations(unittest.TestCase):
         next_hc = S(fn_packed=torch.ones(1), fn=object(), scale=object(), base=object(),
             norm=S(weight=object(), variance_epsilon=1e-6),
             cfg=S(rms_eps=1e-6, eps=1e-6, sinkhorn_iters=10))
-        with modules(**{"hcu_sglang.models.deepseek.current_v4.execution.hcu_mega_mhc": S(mhc_mega_boundary=provider)}):
-            state = ns._post_fusion(hc, normalized, torch.zeros(1, 2, 4, dtype=torch.bfloat16),
-                (pre, stats[1], stats[2]), S(hc=next_hc),
-                mode=S(is_extend=lambda: False, is_decode=lambda: True))
+        with modules(**{"hcu_sglang.kernels.mhc": S(hcu_mhc_mega_boundary=provider)}):
+            state = ns.run_attn_post(hc, normalized, torch.zeros(1, 2, 4, dtype=torch.bfloat16),
+                next=S(hc=next_hc), stats_stream=None, world_size=1, precomputed=(pre, stats[1], stats[2]),
+                fn_packed=next_hc.fn_packed, mode=S(is_extend=lambda: False, is_decode=lambda: True))
         self.assertIs(state.pre, pre)
         self.assertIs(state.stats, stats)
         self.assertIs(provider.call_args.args[2], pre)
         self.assertIs(ns.combine(next_hc, state), normalized)
 
-    def test_decode_shell_defaults_and_explicit_kernel_fallback(self):
+    def test_decode_shell_defaults_and_pinned_kernel_backend(self):
         bash = os.environ.get("BASH_EXE", "D:/git/Git/bin/bash.exe")
         if not Path(bash).is_file():
             self.skipTest("Set BASH_EXE to a Bash executable")
@@ -386,7 +384,7 @@ class DecodeOptimizations(unittest.TestCase):
             result = subprocess.run([bash, "-c", command, "test", script.as_posix()],
                                     env=env, capture_output=True, text=True, check=True)
             values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-            self.assertEqual(values["SGLANG_HACK_FLASHMLA_BACKEND"], backend or "kernel")
+            self.assertEqual(values["SGLANG_HACK_FLASHMLA_BACKEND"], "kernel")
             self.assertEqual(values["HCU_PLUGIN_DRAFT_LM_HEAD_VP_SIZE"], "8")
             self.assertEqual(values["SGLANG_DSPARK_TARGET_LM_HEAD_VP_SIZE"], "8")
             self.assertNotIn("SGLANG_DSV41_CHANNELWISE_FP8_RUNTIME", values)
