@@ -11,30 +11,24 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 _GLM5NEXT_MODEL_TYPES = frozenset({"glm5_next", "glm5v_next"})
-# From the video_preprocessor_config.json shipped with the GLM-5-Next processor code.
-_GLM5NEXT_VIDEO_MAX_FRAME_COUNT = 2048
+_GLM5NEXT_PROCESSOR_CLASSES = {"Glm5NextProcessor", "Glm5nextProcessor"}
 
 
-def _read_processor_config(path, revision):
+def _read_processor_config(path, filename, revision):
     from sglang.srt.utils.hf_transformers.common import _resolve_local_or_cached_file
 
     try:
-        filename = _resolve_local_or_cached_file(
-            path, "processor_config.json", revision
-        )
+        filename = _resolve_local_or_cached_file(path, filename, revision)
         with open(filename) as file:
-            return json.load(file)
+            config = json.load(file)
+            return config if isinstance(config, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def _find_glm5next_legacy_processor_config(*, tokenizer_name, model_name, revision):
-    """Return ``(path, config)`` of a nested processor_config.json without auto_map.
-
-    Transformers reads the nested sections before preprocessor_config.json and
-    cannot resolve ``Glm5NextImageProcessor`` without remote code, so these
-    checkpoints load as tokenizer-only. The tokenizer path is checked first.
-    """
+def _find_glm5next_processor_config(
+    *, tokenizer_name, model_name, revision, known_model=False
+):
     from sglang.srt.utils.hf_transformers.common import _cached_file_exists
 
     candidates = []
@@ -42,46 +36,28 @@ def _find_glm5next_legacy_processor_config(*, tokenizer_name, model_name, revisi
         if candidate is not None and candidate not in candidates:
             candidates.append(candidate)
     for candidate in candidates:
-        processor_config = _read_processor_config(candidate, revision)
-        image_config = processor_config.get("image_processor")
-        if isinstance(image_config, dict):
-            if "auto_map" in processor_config or "auto_map" in image_config:
-                # The checkpoint ships its own processor code; Transformers loads it.
-                return None, None
+        processor_config = _read_processor_config(
+            candidate, "processor_config.json", revision
+        )
+        if "AutoProcessor" in (processor_config.get("auto_map") or {}):
+            return None, None
+        if processor_config.get("processor_class") in _GLM5NEXT_PROCESSOR_CLASSES or (
+            known_model and "image_processor" in processor_config
+        ):
             return candidate, processor_config
+        if isinstance(processor_config.get("image_processor"), dict):
+            return None, None
         if _cached_file_exists(candidate, "preprocessor_config.json", revision):
-            # This path defines its processor the standard way; Transformers loads it.
+            standalone = _read_processor_config(
+                candidate, "preprocessor_config.json", revision
+            )
+            if "AutoProcessor" not in (standalone.get("auto_map") or {}) and (
+                known_model
+                or standalone.get("processor_class") in _GLM5NEXT_PROCESSOR_CLASSES
+            ):
+                return candidate, processor_config
             return None, None
     return None, None
-
-
-def _build_glm5next_image_processor(*, image_config):
-    from .glm5next.image_processing_glm5next import Glm5nextImageProcessorFast
-
-    image_kwargs = {
-        key: value
-        for key, value in image_config.items()
-        if key != "image_processor_type"
-    }
-    # Fast class for every backend, as with the checkpoint code, whose auto_map
-    # names only Glm5nextImageProcessorFast.
-    return Glm5nextImageProcessorFast(**image_kwargs)
-
-
-def _build_glm5next_video_processor(*, video_config):
-    from .glm5next.video_processing_glm5next import Glm5nextVideoProcessor
-
-    video_kwargs = {
-        key: value
-        for key, value in video_config.items()
-        if key != "video_processor_type"
-    }
-    # The legacy config records only fps, while sample_frames reads both of these.
-    video_kwargs.setdefault(
-        "fps_interval", video_kwargs.get("fps", Glm5nextVideoProcessor.fps)
-    )
-    video_kwargs.setdefault("max_frame_count_dynamic", _GLM5NEXT_VIDEO_MAX_FRAME_COUNT)
-    return Glm5nextVideoProcessor(**video_kwargs)
 
 
 def adapt_glm5next_image_processor(processor):
@@ -90,6 +66,8 @@ def adapt_glm5next_image_processor(processor):
     if type(image_processor).__name__ != "Glm5nextImageProcessorFast":
         return
     cls = type(image_processor)
+    if cls.__module__ == f"{__package__}.glm5next.image_processing_glm5next":
+        return
     original = cls._preprocess
     if not getattr(original, "_sglang_resample_compat", False) and (
         "interpolation" in inspect.signature(original).parameters
@@ -135,42 +113,43 @@ def adapt_glm5next_image_processor(processor):
             cls.resize = resize_compat
 
 
-def _build_media_processors(processor_path, processor_config):
-    image_processor = _build_glm5next_image_processor(
-        image_config=processor_config["image_processor"]
-    )
-    video_config = processor_config.get("video_processor")
-    video_processor = (
-        _build_glm5next_video_processor(video_config=video_config)
-        if isinstance(video_config, dict) and video_config
-        else None
-    )
-    logger.info("Using bundled GLM-5-Next legacy processors from %s", processor_path)
-    return image_processor, video_processor
-
-
 def _load_encoder_processors(original, preprocessor, server_args):
-    from sglang.srt.runtime_context import get_model, get_serving
+    from sglang.srt.runtime_context import get_mm, get_model, get_serving
 
     if preprocessor.model_type not in _GLM5NEXT_MODEL_TYPES:
         return original(preprocessor, server_args)
 
     model = get_model()
     tokenizer_path = get_serving().tokenizer_path or model.model_path
-    path, config = _find_glm5next_legacy_processor_config(
-        tokenizer_name=tokenizer_path, model_name=model.model_path, revision=model.revision
+    path, config = _find_glm5next_processor_config(
+        tokenizer_name=tokenizer_path,
+        model_name=model.model_path,
+        revision=model.revision,
+        known_model=True,
     )
     if config is None:
         result = original(preprocessor, server_args)
         adapt_glm5next_image_processor(preprocessor.image_processor)
         return result
 
-    preprocessor.image_processor, preprocessor.video_processor = _build_media_processors(
-        path, config
-    )
-    preprocessor.audio_processor = None
-
     from transformers import AutoProcessor
+    from sglang.srt.utils.hf_transformers_utils import resolve_image_processor_backend
+
+    from .glm5next.processing_glm5next import _load_media_processors
+
+    backend = resolve_image_processor_backend(get_mm())
+    image_options = {} if backend == "auto" else {"backend": backend}
+    image, video, _ = _load_media_processors(
+        path,
+        config,
+        trust_remote_code=model.trust_remote_code,
+        revision=model.revision,
+        **image_options,
+    )
+    adapt_glm5next_image_processor(image)
+    preprocessor.image_processor = image
+    preprocessor.video_processor = video
+    preprocessor.audio_processor = None
 
     try:
         audio_processor = AutoProcessor.from_pretrained(
@@ -223,35 +202,43 @@ def _get_processor(
     revision = kwargs.get("revision", tokenizer_revision)
     tokenizer_path = resolve_runai_obj_uri(tokenizer_name)
     model_path = resolve_runai_obj_uri(model_name) if model_name is not None else None
-    path, config = _find_glm5next_legacy_processor_config(
+    path, config = _find_glm5next_processor_config(
         tokenizer_name=tokenizer_path, model_name=model_path, revision=revision
     )
-    if config is None or config.get("processor_class") not in {
-        "Glm5NextProcessor",
-        "Glm5nextProcessor",
-    }:
+    if config is None:
         return fallback()
 
     hf_config = AutoConfig.from_pretrained(
-        model_path or tokenizer_path, trust_remote_code=trust_remote_code, revision=revision
+        model_path or tokenizer_path,
+        trust_remote_code=trust_remote_code,
+        revision=revision,
     )
     if hf_config.model_type not in _GLM5NEXT_MODEL_TYPES or getattr(
         hf_config, "language_model_only", False
     ):
         return fallback()
 
-    from sglang.srt.utils.hf_transformers.processor import _normalize_image_processor_backend
+    from sglang.srt.utils.hf_transformers.processor import (
+        _normalize_image_processor_backend,
+    )
     from sglang.srt.utils.hf_transformers.tokenizer import (
         _fix_added_tokens_encoding,
         get_tokenizer,
     )
 
-    from .glm5next.processing_glm5next import Glm5nextProcessor
+    from .glm5next.processing_glm5next import Glm5nextProcessor, _load_media_processors
 
-    _normalize_image_processor_backend(image_processor_backend, use_fast)
-    image_processor, video_processor = _build_media_processors(path, config)
-    tokenizer_kwargs = dict(kwargs)
+    backend = _normalize_image_processor_backend(image_processor_backend, use_fast)
+    load_kwargs = dict(kwargs)
+    load_kwargs.update(revision=revision, trust_remote_code=trust_remote_code)
+    if backend != "auto":
+        load_kwargs["backend"] = backend
+    image_processor, video_processor, tokenizer_kwargs = _load_media_processors(
+        path, config, **load_kwargs
+    )
+    adapt_glm5next_image_processor(image_processor)
     tokenizer_kwargs.pop("revision", None)
+    tokenizer_kwargs.pop("trust_remote_code", None)
     tokenizer = get_tokenizer(
         tokenizer_path,
         *args,

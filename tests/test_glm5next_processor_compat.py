@@ -10,9 +10,13 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import TypedDict, Unpack
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from hcu_sglang.multimodal.glm5next_processor import _build_media_processors
+from hcu_sglang.multimodal.glm5next_processor import (
+    _get_processor,
+    _load_encoder_processors,
+    adapt_glm5next_image_processor,
+)
 
 
 PACKAGE = "hcu_sglang.multimodal.glm5next"
@@ -137,13 +141,10 @@ class Glm5nextProcessorCompatTests(unittest.TestCase):
             self.assertEqual(
                 DOCSTRING in package.Glm5nextVideoProcessor.__doc__, docstring_present
             )
-            config = {
-                "image_processor": {"image_processor_type": "Glm5NextImageProcessor"}
-            }
-            image, missing_video = _build_media_processors("legacy-checkpoint", config)
+            image = package.Glm5nextImageProcessorFast()
             tokenizer = Tokenizer()
             processor = package.Glm5nextProcessor(
-                image, tokenizer, missing_video, "template"
+                image, tokenizer, None, "template"
             )
             self.assertIsNone(processor.video_processor)
             self.assertIs(processor.image_processor, image)
@@ -153,9 +154,7 @@ class Glm5nextProcessorCompatTests(unittest.TestCase):
                 (processor.image_token_id, processor.video_token_id), (11, 12)
             )
 
-            config["video_processor"] = {"min_image_tokens": 1, "max_image_tokens": 16}
-            image, video = _build_media_processors("legacy-checkpoint", config)
-            self.assertIsInstance(video, package.Glm5nextVideoProcessor)
+            video = package.Glm5nextVideoProcessor(min_image_tokens=1, max_image_tokens=16)
             self.assertIs(
                 package.Glm5nextProcessor(image, tokenizer, video).video_processor,
                 video,
@@ -189,12 +188,33 @@ class Glm5nextInstalledTransformersTests(unittest.TestCase):
         "max_image_tokens": 16,
     }
 
+    def checkpoint_location(self, folder, cached_repo):
+        directory = Path(folder)
+        load_kwargs = {"local_files_only": True}
+        if not cached_repo:
+            return directory, directory, load_kwargs
+        revision = "a" * 40
+        directory = (
+            directory
+            / "models--plugin-tests--glm5next"
+            / "snapshots"
+            / revision
+            / "media"
+        )
+        directory.mkdir(parents=True)
+        load_kwargs.update(cache_dir=folder, revision=revision, subfolder="media")
+        return directory, "plugin-tests/glm5next", load_kwargs
+
     def build_processor(self, *, video=False):
         from tokenizers import Tokenizer as BackendTokenizer
         from tokenizers.models import WordLevel
         from transformers import PreTrainedTokenizerFast
 
-        from hcu_sglang.multimodal.glm5next import Glm5nextProcessor
+        from hcu_sglang.multimodal.glm5next import (
+            Glm5nextImageProcessorFast,
+            Glm5nextProcessor,
+            Glm5nextVideoProcessor,
+        )
 
         tokenizer = PreTrainedTokenizerFast(
             tokenizer_object=BackendTokenizer(
@@ -205,10 +225,14 @@ class Glm5nextInstalledTransformersTests(unittest.TestCase):
             ),
             unk_token="[UNK]",
         )
-        config = {"image_processor": self.media_settings}
-        if video:
-            config["video_processor"] = self.media_settings
-        image_processor, video_processor = _build_media_processors("local test", config)
+        image_processor = Glm5nextImageProcessorFast(**self.media_settings)
+        video_processor = (
+            Glm5nextVideoProcessor(
+                **self.media_settings, fps_interval=2, max_frame_count_dynamic=2048
+            )
+            if video
+            else None
+        )
         return Glm5nextProcessor(
             image_processor, tokenizer, video_processor, "{{ messages[0].content }}"
         )
@@ -476,20 +500,9 @@ class Glm5nextInstalledTransformersTests(unittest.TestCase):
                     self.subTest(layout=layout, cached_repo=cached_repo),
                     TemporaryDirectory() as folder,
                 ):
-                    directory = Path(folder)
-                    load_kwargs = {"local_files_only": True}
-                    model_id = directory
+                    directory, model_id, load_kwargs = self.checkpoint_location(folder, cached_repo)
                     if cached_repo:
-                        revision = "a" * 40
-                        directory = (
-                            directory / "models--plugin-tests--glm5next" / "snapshots" / revision / "media"
-                        )
-                        directory.mkdir(parents=True)
                         PreTrainedConfig().save_pretrained(directory)
-                        load_kwargs.update(
-                            cache_dir=folder, revision=revision, subfolder="media"
-                        )
-                        model_id = "plugin-tests/glm5next"
 
                     processor = self.build_processor()
                     if layout == "nested_image":
@@ -556,6 +569,251 @@ class Glm5nextInstalledTransformersTests(unittest.TestCase):
                 self.assertEqual(restored.tokenizer.padding_side, "left")
                 self.assertNotIn("patch_size", restored.tokenizer.init_kwargs)
                 self.assertIsNone(restored.video_processor)
+
+    def test_checkpoint_image_auto_map_wins_over_bundled_name(self):
+        import torch
+
+        with TemporaryDirectory(prefix="glm5next_auto_map_") as folder:
+            directory = Path(folder)
+            processor = self.build_processor()
+            processor.tokenizer.save_pretrained(directory)
+            (directory / "checkpoint_image.py").write_text(
+                """from transformers import CLIPImageProcessor
+from transformers.processing_utils import ImagesKwargs
+
+class CheckpointKwargs(ImagesKwargs, total=False):
+    checkpoint_value: int
+
+class Glm5nextImageProcessorFast(CLIPImageProcessor):
+    valid_kwargs = CheckpointKwargs
+    checkpoint_value = 3
+
+    def _preprocess(self, images, interpolation=None, **kwargs):
+        self.received_interpolation = interpolation
+        return super()._preprocess(images, **kwargs)
+
+    def preprocess(self, images, **kwargs):
+        result = super().preprocess(images, **kwargs)
+        result['pixel_values'] = result['pixel_values'] + self.checkpoint_value
+        return result
+"""
+            )
+            config = self.media_settings | {
+                "image_processor_type": "Glm5nextImageProcessorFast",
+                "auto_map": {
+                    "AutoImageProcessor": "checkpoint_image.Glm5nextImageProcessorFast"
+                },
+            }
+            (directory / "preprocessor_config.json").write_text(json.dumps(config))
+            restored = type(processor).from_pretrained(
+                directory,
+                local_files_only=True,
+                trust_remote_code=True,
+                checkpoint_value=7,
+            )
+            image = restored.image_processor
+            self.assertTrue(type(image).__module__.startswith("transformers_modules."))
+            self.assertTrue(type(image).__module__.endswith(".checkpoint_image"))
+            adapt_glm5next_image_processor(restored)
+            pixels = image(
+                torch.zeros((3, 56, 56), dtype=torch.uint8),
+                return_tensors="pt",
+                do_center_crop=False,
+                do_resize=False,
+                do_normalize=False,
+                do_rescale=False,
+            )["pixel_values"]
+            self.assertEqual(pixels.shape, (1, 3, 56, 56))
+            self.assertTrue(torch.all(pixels == 7).item())
+            self.assertIsNotNone(image.received_interpolation)
+            self.assertNotIn("checkpoint_value", restored.tokenizer.init_kwargs)
+            with self.assertRaises(ValueError):
+                type(processor).from_pretrained(
+                    directory, local_files_only=True, trust_remote_code=False
+                )
+
+    def test_service_and_encoder_load_the_same_legacy_media(self):
+        from transformers import AutoProcessor, AutoTokenizer, Qwen2VLVideoProcessor
+
+        from hcu_sglang.multimodal.glm5next import Glm5nextImageProcessorFast
+
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            processor = self.build_processor()
+            processor.save_pretrained(directory)
+            (directory / "processor_config.json").write_text(
+                json.dumps(
+                    {
+                        "processor_class": "Glm5NextProcessor",
+                        "image_processor": self.media_settings
+                        | {"image_processor_type": "Glm5NextImageProcessor"},
+                    }
+                )
+            )
+            Qwen2VLVideoProcessor(fps=8).save_pretrained(directory)
+
+            def resolve_file(model_path, filename, revision):
+                return Path(model_path) / filename
+
+            def load_tokenizer(
+                path,
+                *args,
+                tokenizer_revision,
+                tokenizer_mode,
+                tokenizer_backend,
+                **kwargs,
+            ):
+                return AutoTokenizer.from_pretrained(
+                    path, *args, revision=tokenizer_revision, **kwargs
+                )
+
+            get_tokenizer = Mock(side_effect=load_tokenizer)
+            normalize_backend = Mock(return_value="pil")
+            stub_model = SimpleNamespace(
+                model_path=folder, revision=None, trust_remote_code=False
+            )
+            modules = {
+                "sglang.srt.utils.hf_transformers.common": SimpleNamespace(
+                    AutoConfig=SimpleNamespace(
+                        from_pretrained=Mock(
+                            return_value=SimpleNamespace(model_type="glm5_next")
+                        )
+                    ),
+                    download_from_hf=Mock(return_value=folder),
+                    resolve_runai_obj_uri=lambda path: path,
+                    _resolve_local_or_cached_file=resolve_file,
+                    _cached_file_exists=lambda path, name, revision: resolve_file(
+                        path, name, revision
+                    ).is_file(),
+                ),
+                "sglang.srt.utils.hf_transformers.processor": SimpleNamespace(
+                    _normalize_image_processor_backend=normalize_backend,
+                ),
+                "sglang.srt.utils.hf_transformers.tokenizer": SimpleNamespace(
+                    get_tokenizer=get_tokenizer,
+                    _fix_added_tokens_encoding=Mock(),
+                ),
+                "sglang.srt.runtime_context": SimpleNamespace(
+                    get_mm=lambda: SimpleNamespace(),
+                    get_model=lambda: stub_model,
+                    get_serving=lambda: SimpleNamespace(tokenizer_path=folder),
+                ),
+                "sglang.srt.utils.hf_transformers_utils": SimpleNamespace(
+                    resolve_image_processor_backend=Mock(return_value="pil"),
+                ),
+            }
+            fallback = Mock(
+                side_effect=AssertionError("legacy checkpoint delegated to host")
+            )
+            encoder = SimpleNamespace(model_type="glm5_next")
+            with (
+                patch.dict(sys.modules, modules),
+                patch.object(
+                    AutoProcessor, "from_pretrained", return_value=SimpleNamespace()
+                ) as load_audio,
+            ):
+                service = _get_processor(
+                    fallback,
+                    folder,
+                    use_fast=False,
+                    fps=8,
+                    padding_side="left",
+                    local_files_only=True,
+                )
+                self.assertIsInstance(service.video_processor, Qwen2VLVideoProcessor)
+                self.assertEqual(service.video_processor.fps, 8)
+                override = _get_processor(
+                    fallback, folder, fps=9, local_files_only=True
+                )
+                self.assertEqual(override.video_processor.fps, 9)
+                _load_encoder_processors(fallback, encoder, object())
+            fallback.assert_not_called()
+            self.assertEqual(get_tokenizer.call_count, 2)
+            for call in get_tokenizer.call_args_list:
+                self.assertNotIn("fps", call.kwargs)
+                self.assertNotIn("backend", call.kwargs)
+            self.assertNotIn("fps", load_audio.call_args.kwargs)
+            self.assertEqual(service.tokenizer.padding_side, "left")
+            normalize_backend.assert_any_call(None, False)
+            for loaded in (service, encoder):
+                self.assertIsInstance(
+                    loaded.image_processor, Glm5nextImageProcessorFast
+                )
+                self.assertIsInstance(loaded.video_processor, Qwen2VLVideoProcessor)
+                self.assertEqual(loaded.video_processor.fps, 8)
+            self.assertIsNone(encoder.audio_processor)
+
+    def test_model_type_inferred_media_keeps_overrides(self):
+        import torch
+        from transformers import Qwen2VLImageProcessor, Qwen2VLVideoProcessor
+
+        for cached_repo in (False, True):
+            with self.subTest(cached_repo=cached_repo), TemporaryDirectory() as folder:
+                directory, model_id, load_kwargs = self.checkpoint_location(
+                    folder, cached_repo
+                )
+                processor = self.build_processor()
+                processor.tokenizer.save_pretrained(directory)
+                (directory / "config.json").write_text(
+                    json.dumps({"model_type": "qwen2_vl"})
+                )
+                (directory / "preprocessor_config.json").write_text("{}")
+                (directory / "video_preprocessor_config.json").write_text("{}")
+                restored = type(processor).from_pretrained(
+                    model_id,
+                    do_resize=False,
+                    patch_size=28,
+                    fps=8,
+                    padding_side="left",
+                    **load_kwargs,
+                )
+                self.assertIsInstance(restored.image_processor, Qwen2VLImageProcessor)
+                self.assertIsInstance(restored.video_processor, Qwen2VLVideoProcessor)
+                image = torch.zeros((3, 56, 56), dtype=torch.uint8)
+                output = restored(text="hello", images=image, return_tensors="pt")
+                self.assertEqual(output["image_grid_thw"].tolist(), [[1, 2, 2]])
+                self.assertEqual(output["pixel_values"].shape, (4, 4704))
+                self.assertEqual(restored.video_processor.fps, 8)
+                self.assertEqual(restored.video_processor.patch_size, 28)
+                self.assertNotIn("fps", restored.image_processor.to_dict())
+                self.assertEqual(restored.tokenizer.padding_side, "left")
+                for key in ("patch_size", "fps", "do_resize"):
+                    self.assertNotIn(key, restored.tokenizer.init_kwargs)
+
+    def test_invalid_video_config_fails_before_shared_fallback(self):
+        from transformers import Qwen2VLImageProcessor, Qwen2VLVideoProcessor
+
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            processor = self.build_processor()
+            processor.tokenizer.save_pretrained(directory)
+            Qwen2VLImageProcessor().save_pretrained(directory)
+            shared_path = directory / "preprocessor_config.json"
+            config = json.loads(shared_path.read_text())
+            for shared_video in (False, True):
+                if shared_video:
+                    config["video_processor_type"] = "Qwen2VLVideoProcessor"
+                    shared_path.write_text(json.dumps(config))
+                baseline = type(processor).from_pretrained(
+                    directory, local_files_only=True
+                )
+                if shared_video:
+                    self.assertIsInstance(
+                        baseline.video_processor, Qwen2VLVideoProcessor
+                    )
+                else:
+                    self.assertIsNone(baseline.video_processor)
+                video_path = directory / "video_preprocessor_config.json"
+                for invalid in ("null", "[]", '"invalid"', "{"):
+                    with self.subTest(shared_video=shared_video, invalid=invalid):
+                        video_path.write_text(invalid)
+                        with self.assertRaisesRegex(
+                            ValueError, r"video_preprocessor_config\.json"
+                        ):
+                            type(processor).from_pretrained(
+                                directory, local_files_only=True
+                            )
+                video_path.unlink()
 
     def test_video_resize_modes_use_the_configured_resample(self):
         import torch

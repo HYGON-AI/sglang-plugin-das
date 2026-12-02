@@ -5381,6 +5381,15 @@ checkpoint 的图像兼容适配继续用于其原有入口。
 `patch_size=28` 时，56×56 图像得到 `image_grid_thw=[[1,2,2]]` 和
 `pixel_values.shape=(4,4704)`。在线 Hub 下载未在本机复验。
 
+独立 processor、服务端和 Encoder 共用媒体加载器。Transformers Auto 类解析
+checkpoint 的 `auto_map`、`trust_remote_code` 与模型类型，随包兼容类只处理无
+对应 `auto_map` 的随包类名。解析后按实际组件的参数定义和配置筛选覆盖值，由
+原生 `from_dict` 应用，传给 tokenizer 的参数去掉媒体覆盖。服务端保留宿主
+tokenizer、后端校验和 checkpoint 插值适配。两版均通过组件类名省略时的
+Qwen2VL 像素输出及视频 `fps` 回归。专用视频文件存在但包含 `null`、其他非对象
+值或无效 JSON 时，加载报错并给出文件名。Encoder hook 以宿主依赖替身和真实
+媒体组件验证，尚未运行完整服务。
+
 目标 GLM CP P/D 配置 hook 显式将 prefill graph 设为 `DISABLED`。
 锁定宿主的 `bcg.py` 在 interleave 分支只接纳 `dsv4`，目标 DSA CP8
 走 eager。将来若启用该 graph，pooled indexer 桥仍需核对按整批新增
