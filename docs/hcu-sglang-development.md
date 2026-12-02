@@ -2873,3 +2873,23 @@ modified.
 - D 端随机采样验证经过 `dflash_utils._dflash_top_p_renorm_prob` 时，调用当前进程绑定的 FlashInfer 占位函数并抛出 `NotImplementedError`。
 - 由 [speculative_compat.py](../hcu_sglang/speculative_compat.py) 注册 AROUND Hook。HCU 设备张量使用 SGLang 的 `top_p_renorm_probs_triton`，原样传入概率与每行阈值。CPU 张量和其他平台委托当前原函数。
 - 本地以封存的官方 HookRegistry 和采样验证函数执行 14 项 CPU 合同，覆盖原故障、实际注册和预导入引用、随机采样分发与回退。另外两项定向单测通过。Triton provider、Torch 张量运算和设备检测使用替身。实际 HCU 数值、Graph 回放及 D 端原请求重放待验证。
+
+## 2026-12-02 DeepSeek V4.1 Unified Prefill mHC 对齐
+
+- 参照 DAS 提交 `c8dd6f14fb`。gfx936 的 Unified CP Prefill 在每 rank 4096 行的完整块使用 16 段 BF16x3 投影和每组 8 行的 Sinkhorn。attention 出口融合 post、combine 和 RMSNorm，向 FFN 传递归一化结果与下一组 mHC 系数。
+- 保留 DAS 边界 kernel 的 BF16 RTZ 写回及累加顺序。使用 Plugin 已有的 BF16x3 投影 kernel 和加载后权重拆分入口。短块沿用已有 Mega mHC 路由。
+- 容器内 3 项定向测试通过。两组 gfx936 实际张量数值对拍与 Graph 回放通过，其中 Graph 回放与候选 eager 逐位相同。两条固定 32K 请求前后首 token 均为 241、223，logprob 有差异。本轮未跑完整数据集。Windows 全量单测仍有历史同名的 27 项失败。
+- 相同的 32K→1、并发 1、CPU/GPU 采集配置导出 8 个 rank，每 rank 5 步。逐 SHA 核查后，40 个 rank-step 的前段均命中 42 次 BF16x3、42 次 grouped Sinkhorn、21 次融合 attention 边界和 21 次 AITER FFN post。尾段均保留 19 次 Mega mHC，Normal 和 Low Latency Graph 仍分别覆盖 21 层和 19 层。
+- Rank 4 第 3 步前 21 层 mHC 的 GPU kernel 累计为 45.233 → 26.354 ms，DAS 为 26.988 ms。五步 GPU 包络中位数为 491.555 → 502.754 ms，DAS 为 446.739 ms。同一第 3 步 GPU 活动未覆盖区间为 16.026 → 23.265 ms，DeepEP LL dispatch 累计为 0.676 → 11.214 ms。局部 mHC 耗时下降，整步 profiler 时间仍高于原生。结果限于本次 trace。
+
+### LightOp BF16x3 的部分块限制
+
+- 原版 `bench.sh` 的 112540-token 预热触发 gfx936 LightOp 对不足 4096 行的 BF16x3 调用拒绝。P 的 8 个 scheduler 抛出同一异常，D 因与 P 的 KV 传输断开而返回 0 个生成 token，客户端退出 1。
+- 保留原有环境阈值，并在选择 LightOp BF16x3 前检查设备行数限制。gfx928/gfx936 的非空块至少需要 4096 行。更短的块使用已有 TF32 路径，4096 行的 Unified Prefill 优化继续适用。定向合同覆盖 128、4095 和 4096 行。
+
+### 原版 Weiguan Prefill 压测的显存复测
+
+- gfx936 原版脚本在 1K、128 请求的并发档触发 hipBLASLt OOM。Plugin 的 `wo_a` 形状 plan 保留各自的矩阵布局、算法和 workspace，按设备共享 hipBLASLt handle。单卡实测首个 plan 之后的 16 个测试形状均无额外显存分配，M16/69/4096 的 BF16 eager 和双流 Graph 输出逐位相同。
+- P 静态显存比例 0.80 的测试跑完无前缀命中的 10 个并发档，随后在 93% 前缀命中的 112540-token 单请求档再次遇到 hipBLASLt OOM。该轮在 32K 无前缀命中档完成 16/128 时触发采集，8 个 rank 各有 5 个 32K step。Rank 4 GPU 中位数 455.284 ms，原生 DAS 446.739 ms，差 1.91%。第 3 步 GPU 活动未覆盖时间为 2.012 ms，DAS 为 2.070 ms。
+- P 静态显存比例 0.75 的测试通过 20 个单请求档和 15 个完整并发档。第 16 个并发档为 32K、93% 前缀命中，完成 89/128 后退出码为 1。P 的多个 rank 分配失败，随后 hipBLASLt 报 OOM。退出前批次出现 15～16 条请求、32768 个新 token。无前缀命中的 32K 并发档完成 128/128；该档另取 8 rank 各 5 个稳态 step，Rank 4 GPU 中位数为 454.756 ms，较 DAS 的 446.739 ms 高 1.79%。
+- DAS 源码参照 `50249499f9`，预留 workspace 复用参照 `89beebaee6`。两侧 `_profile_available_bytes` 的函数 AST 相同。原生启动记录为 0.88、full KV 容量 1522688、SWA 容量 104704，Rank 0 就绪时可用显存 7.32 GB。Plugin 此轮为 0.75、1163008、104704 和 15.04 GB。两侧的静态显存比例只是 KV 预算的输入之一。DAS Normal Graph 支持配置中的多请求和更多行数档位，多个档位共享 Graph 临时池。DAS 还允许 masked/contiguous HIPC 回退和 CP compressor 借用已预留的 MoE buffer。Plugin 当前 Graph 仅接单请求 32K 完整 extend，CP aux 借用也限定为每 rank 4096 行。该源码差异解释了需要优先检查的运行时分配路径，触发 hipBLASLt OOM 的具体上游调用仍待测量。

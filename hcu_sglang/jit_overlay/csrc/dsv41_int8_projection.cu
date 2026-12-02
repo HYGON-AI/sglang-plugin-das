@@ -9,14 +9,37 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 namespace dsv41_quant {
 static void check(hipblasStatus_t status, const char* where) {
     if (status != HIPBLAS_STATUS_SUCCESS)
         throw std::runtime_error(std::string(where) + ": " + std::to_string(int(status)));
 }
+struct BlasHandle {
+    hipblasLtHandle_t value = nullptr;
+    ~BlasHandle() {
+        if (value) hipblasLtDestroy(value);
+    }
+};
+static std::shared_ptr<BlasHandle> device_handle(int device) {
+    static std::mutex lock;
+    static std::unordered_map<int, std::weak_ptr<BlasHandle>> handles;
+    std::lock_guard<std::mutex> guard(lock);
+    auto& entry = handles[device];
+    auto owner = entry.lock();
+    if (!owner) {
+        owner = std::make_shared<BlasHandle>();
+        check(hipblasLtCreate(&owner->value), "create_handle");
+        entry = owner;
+    }
+    return owner;
+}
 struct Plan {
-    hipblasLtHandle_t handle = nullptr;
+    std::shared_ptr<BlasHandle> blas;
+    hipblasLtHandle_t handle() const { return blas->value; }
     hipblasLtMatmulDesc_t op = nullptr;
     hipblasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
     hipblasLtMatmulPreference_t pref = nullptr;
@@ -29,7 +52,6 @@ struct Plan {
         if (b) hipblasLtMatrixLayoutDestroy(b);
         if (c) hipblasLtMatrixLayoutDestroy(c);
         if (op) hipblasLtMatmulDescDestroy(op);
-        if (handle) hipblasLtDestroy(handle);
     }
 };
 static void batch(hipblasLtMatrixLayout_t layout, int32_t groups, int64_t stride) {
@@ -114,7 +136,7 @@ extern "C" void* woa_plan(int device, int64_t m, int64_t groups, int64_t n, int6
     try {
         if (hipSetDevice(device) != hipSuccess) throw std::runtime_error("hipSetDevice failed");
         p->m = m; p->groups = groups; p->n = n; p->k = k;
-        check(hipblasLtCreate(&p->handle), "create_handle");
+        p->blas = device_handle(device);
         check(hipblasLtMatmulDescCreate(&p->op, HIPBLAS_COMPUTE_32I, HIP_R_32I), "create_op");
         hipblasOperation_t trans_a = HIPBLAS_OP_T;
         check(hipblasLtMatmulDescSetAttribute(p->op, HIPBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)), "transpose_weight");
@@ -129,21 +151,21 @@ extern "C" void* woa_plan(int device, int64_t m, int64_t groups, int64_t n, int6
         check(hipblasLtMatmulPreferenceSetAttribute(p->pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit)), "workspace_limit");
         hipblasLtMatmulHeuristicResult_t result;
         int count = 0;
-        check(hipblasLtMatmulAlgoGetHeuristic(p->handle, p->op, p->a, p->b, p->c, p->c, p->pref, 1, &result, &count), "heuristic");
+        check(hipblasLtMatmulAlgoGetHeuristic(p->handle(), p->op, p->a, p->b, p->c, p->c, p->pref, 1, &result, &count), "heuristic");
         if (!count) throw std::runtime_error("No hipBLASLt INT8 algorithm for this grouped shape");
         check(result.state, "heuristic_state");
         p->algo = result.algo; p->workspace = result.workspaceSize;
         if (m == 4096 && groups == 8 && n == 1024 && k == 4096) {
             std::vector<hipblasLtMatmulHeuristicResult_t> candidates;
-            auto status = hipblaslt_ext::getAllAlgos(p->handle, hipblaslt_ext::GemmType::HIPBLASLT_GEMM,
+            auto status = hipblaslt_ext::getAllAlgos(p->handle(), hipblaslt_ext::GemmType::HIPBLASLT_GEMM,
                 HIPBLAS_OP_T, HIPBLAS_OP_N, HIP_R_8I, HIP_R_8I, HIP_R_32I, HIP_R_32I,
                 HIPBLAS_COMPUTE_32I, candidates);
             if (status == HIPBLAS_STATUS_SUCCESS) {
                 for (auto& candidate : candidates) {
-                    if (hipblaslt_ext::getKernelNameFromAlgo(p->handle, candidate.algo) != "Cijk_Alik_Bljk_I8II_BH_Bias_AI_MT256x256x32_MI16x16x1_SN_AFC1_DTL1_EPS1_GRVWA16_GRVWB16_GSU1_GSUAMB_K1_LRVW8_MIWT8_4_NLCA1_NLCB1_OBAFM1_OLDSR0_ONLL1_PGR4_PLR1_SU0_SUS0_TLDS1_ULDSWM1_USFGRO0_USSB1_WSS1_WG32_16_1_WGM5") continue;
+                    if (hipblaslt_ext::getKernelNameFromAlgo(p->handle(), candidate.algo) != "Cijk_Alik_Bljk_I8II_BH_Bias_AI_MT256x256x32_MI16x16x1_SN_AFC1_DTL1_EPS1_GRVWA16_GRVWB16_GSU1_GSUAMB_K1_LRVW8_MIWT8_4_NLCA1_NLCB1_OBAFM1_OLDSR0_ONLL1_PGR4_PLR1_SU0_SUS0_TLDS1_ULDSWM1_USFGRO0_USSB1_WSS1_WG32_16_1_WGM5") continue;
                     int32_t alpha = 1, beta = 0;
                     size_t workspace = 0;
-                    status = hipblaslt_ext::matmulIsAlgoSupported(p->handle, p->op, &alpha, p->a, p->b,
+                    status = hipblaslt_ext::matmulIsAlgoSupported(p->handle(), p->op, &alpha, p->a, p->b,
                         &beta, p->c, p->c, candidate.algo, workspace);
                     if (status == HIPBLAS_STATUS_SUCCESS && workspace <= limit) {
                         p->algo = candidate.algo;
@@ -176,7 +198,7 @@ extern "C" int woa_run(void* plan, const void* x, void* q, void* xs, const void*
         }
         if (hipGetLastError() != hipSuccess) throw std::runtime_error("INT8 quantize launch failed");
         int32_t alpha = 1, beta = 0;
-        check(hipblasLtMatmul(p->handle, p->op, &alpha, w, p->a, q, p->b, &beta, raw, p->c, raw, p->c, &p->algo, workspace, p->workspace, s), "grouped_gemm");
+        check(hipblasLtMatmul(p->handle(), p->op, &alpha, w, p->a, q, p->b, &beta, raw, p->c, raw, p->c, &p->algo, workspace, p->workspace, s), "grouped_gemm");
         int64_t size = p->m * p->groups * p->n;
         scale_kernel<<<(size + 255) / 256, 256, 0, s>>>(static_cast<const int32_t*>(raw), static_cast<const float*>(xs), static_cast<const float*>(ws), static_cast<hip_bfloat16*>(output), size, p->groups, p->n);
         if (hipGetLastError() != hipSuccess) throw std::runtime_error("INT8 scale launch failed");
