@@ -27,8 +27,19 @@ import numpy as np
 
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.image_utils import ImageInput
-from transformers.processing_utils import ImagesKwargs, MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack, VideosKwargs
-from transformers.tokenization_utils_base import PreTokenizedInput, TextInput
+from transformers.processing_utils import (
+    ImagesKwargs,
+    MultiModalData,
+    ProcessingKwargs,
+    ProcessorMixin,
+    Unpack,
+    VideosKwargs,
+)
+from transformers.tokenization_utils_base import (
+    PreTokenizedInput,
+    PreTrainedTokenizerBase,
+    TextInput,
+)
 from transformers.utils import logging
 from transformers.video_utils import VideoInput
 
@@ -42,6 +53,68 @@ from .config_loading_glm5next import (
 logger = logging.get_logger(__name__)
 
 _AUTO_LOAD_KWARGS = HUB_LOAD_KWARGS | {"code_revision", "config", "trust_remote_code"}
+_TOKENIZER_KWARGS = frozenset(
+    {
+        "add_bos_token",
+        "add_eos_token",
+        "add_prefix_space",
+        "added_tokens_decoder",
+        "additional_special_tokens",
+        "backend",
+        "chat_template",
+        "clean_up_tokenization_spaces",
+        "clean_up_tokenization_spaces_for_bpe_even_though_it_will_corrupt_output",
+        "do_lower_case",
+        "errors",
+        "extra_special_tokens",
+        "fix_mistral_regex",
+        "from_slow",
+        "gguf_file",
+        "legacy",
+        "max_len",
+        "max_length",
+        "merges",
+        "merges_file",
+        "mistral_format",
+        "model_input_names",
+        "model_max_length",
+        "model_specific_special_tokens",
+        "name_or_path",
+        "pad_to_multiple_of",
+        "pad_token_type_id",
+        "padding_side",
+        "post_processor",
+        "processor_class",
+        "response_schema",
+        "response_template",
+        "sp_model_kwargs",
+        "spaces_between_special_tokens",
+        "split_special_tokens",
+        "stride",
+        "strip_accents",
+        "tokenizer",
+        "tokenizer_class",
+        "tokenizer_file",
+        "tokenizer_object",
+        "tokenizer_padding",
+        "tokenizer_truncation",
+        "tokenizer_type",
+        "truncation_side",
+        "truncation_strategy",
+        "unk_id",
+        "use_default_system_prompt",
+        "use_fast",
+        "use_source_tokenizer",
+        "verbose",
+        "vocab",
+        "vocab_file",
+    }
+).union(PreTrainedTokenizerBase.SPECIAL_TOKENS_ATTRIBUTES, _AUTO_LOAD_KWARGS)
+_COMPONENT_KWARGS = {
+    "image_processor_kwargs",
+    "video_processor_kwargs",
+    "tokenizer_kwargs",
+}
 # From the video_preprocessor_config.json shipped with the GLM-5-Next processor code.
 _GLM5NEXT_VIDEO_MAX_FRAME_COUNT = 2048
 
@@ -97,16 +170,29 @@ def _keyword_parameters(function):
     }
 
 
-def _load_bundled_media(component_class, config, overrides, *, shared):
+def _pop_component_kwargs(kwargs, name):
+    options = kwargs.pop(name, None)
+    if options is None:
+        return {}
+    if not isinstance(options, dict):
+        raise TypeError(f"{name} must be a dict or None")
+    return {
+        key: value for key, value in options.items() if key not in _COMPONENT_KWARGS
+    }
+
+
+def _load_bundled_media(component_class, config, overrides, scoped, *, shared):
     fields = _media_fields(component_class, config, shared=shared)
     fields.update(_keyword_parameters(component_class))
-    consumed = fields & overrides.keys()
-    config = config | {key: overrides[key] for key in consumed}
-    return component_class.from_dict(config), consumed
+    options = overrides | scoped
+    config = config | {key: options[key] for key in fields & options.keys()}
+    return component_class.from_dict(config), (
+        fields & overrides.keys()
+    ) - scoped.keys()
 
 
 def _load_auto_media(
-    loader, modality, model_path, config, load_kwargs, overrides, *, shared
+    loader, modality, model_path, config, load_kwargs, overrides, scoped, *, shared
 ):
     if shared and overrides.keys() & config.keys():
         from transformers.models.auto.image_processing_auto import (
@@ -138,38 +224,37 @@ def _load_auto_media(
             key: value for key, value in overrides.items() if key not in excluded
         }
 
-    if not overrides:
-        return loader.from_pretrained(model_path, **load_kwargs), set()
+    flat_keys = overrides.keys() - scoped.keys()
+    options = load_kwargs | overrides | scoped
+    if not flat_keys:
+        result = loader.from_pretrained(model_path, **options)
+        return (result[0] if isinstance(result, tuple) else result), set()
     if not (config or {}).get(f"{modality}_processor_type"):
         from transformers import AutoConfig, PreTrainedConfig
 
-        if not isinstance(load_kwargs.get("config"), PreTrainedConfig):
+        if not isinstance(options.get("config"), PreTrainedConfig):
             config_options = HUB_LOAD_KWARGS | {"trust_remote_code", "code_revision"}
             try:
                 model_config = AutoConfig.from_pretrained(
                     model_path,
-                    **{
-                        key: load_kwargs[key]
-                        for key in config_options & load_kwargs.keys()
-                    },
+                    **{key: options[key] for key in config_options & options.keys()},
                 )
             except (OSError, ValueError):
                 pass
             else:
-                load_kwargs = load_kwargs | {"config": model_config}
-    result = loader.from_pretrained(
-        model_path, return_unused_kwargs=True, **(load_kwargs | overrides)
-    )
+                options["config"] = model_config
+    options["return_unused_kwargs"] = True
+    result = loader.from_pretrained(model_path, **options)
     if isinstance(result, tuple):
         component, unused = result
-        consumed = overrides.keys() - unused.keys()
-        consumed |= overrides.keys() & component.valid_kwargs.__annotations__.keys()
+        consumed = flat_keys - unused.keys()
+        consumed |= flat_keys & component.valid_kwargs.__annotations__.keys()
     else:
         component = result
         fields = _media_fields(type(component), component.to_dict(), shared=shared)
         for method in (type(component), component.from_pretrained, component.from_dict):
             fields.update(_keyword_parameters(method))
-        consumed = overrides.keys() & fields
+        consumed = flat_keys & fields
     return component, consumed
 
 
@@ -183,6 +268,9 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
     )
     from .video_processing_glm5next import Glm5nextVideoProcessor
 
+    image_scoped = _pop_component_kwargs(kwargs, "image_processor_kwargs")
+    video_scoped = _pop_component_kwargs(kwargs, "video_processor_kwargs")
+    tokenizer_scoped = _pop_component_kwargs(kwargs, "tokenizer_kwargs")
     hub_kwargs = {key: kwargs[key] for key in HUB_LOAD_KWARGS & kwargs.keys()}
     image_config = _nested_media_config(processor_dict, "image_processor")
     video_config = _nested_media_config(processor_dict, "video_processor")
@@ -220,11 +308,16 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
     image_load_kwargs = load_kwargs | {
         key: kwargs[key] for key in image_selectors & kwargs.keys()
     }
-    if "image_backend" in kwargs:
-        image_load_kwargs["backend"] = kwargs["image_backend"]
+    legacy_backend = kwargs.get("backend") in ("pil", "torchvision")
+    image_backend = kwargs.get(
+        "image_backend", kwargs.get("backend") if legacy_backend else None
+    )
+    if image_backend is not None:
+        image_load_kwargs["backend"] = image_backend
     video_load_kwargs = load_kwargs.copy()
-    if kwargs.get("video_backend") not in (None, "torchvision"):
-        video_load_kwargs["backend"] = kwargs["video_backend"]
+    video_backend = video_scoped.pop("backend", kwargs.get("video_backend"))
+    if video_backend not in (None, "torchvision"):
+        video_load_kwargs["backend"] = video_backend
     overrides = {
         key: value
         for key, value in kwargs.items()
@@ -242,7 +335,7 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
         image_class = Glm5nextImageProcessorFast
     if image_class is not None:
         image_processor, image_consumed = _load_bundled_media(
-            image_class, image_config, overrides, shared=image_is_shared
+            image_class, image_config, overrides, image_scoped, shared=image_is_shared
         )
     else:
         image_processor, image_consumed = _load_auto_media(
@@ -252,6 +345,7 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
             image_config,
             image_load_kwargs,
             overrides,
+            image_scoped,
             shared=image_is_shared,
         )
 
@@ -270,15 +364,22 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
             video_config = dict(video_config)
             video_config.setdefault(
                 "fps_interval",
-                overrides.get(
-                    "fps", video_config.get("fps", Glm5nextVideoProcessor.fps)
+                video_scoped.get(
+                    "fps",
+                    overrides.get(
+                        "fps", video_config.get("fps", Glm5nextVideoProcessor.fps)
+                    ),
                 ),
             )
             video_config.setdefault(
                 "max_frame_count_dynamic", _GLM5NEXT_VIDEO_MAX_FRAME_COUNT
             )
             video_processor, video_consumed = _load_bundled_media(
-                Glm5nextVideoProcessor, video_config, overrides, shared=video_is_shared
+                Glm5nextVideoProcessor,
+                video_config,
+                overrides,
+                video_scoped,
+                shared=video_is_shared,
             )
         else:
             video_processor, video_consumed = _load_auto_media(
@@ -288,6 +389,7 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
                 video_config,
                 video_load_kwargs,
                 overrides,
+                video_scoped,
                 shared=video_is_shared,
             )
 
@@ -296,16 +398,19 @@ def _load_media_processors(model_path, processor_dict, **kwargs):
         | Glm5nextVideoProcessor.valid_kwargs.__annotations__.keys()
     )
     tokenizer_excluded = (
-        image_consumed
-        | video_consumed
-        | (bundled_fields & overrides.keys())
+        (
+            (image_consumed | video_consumed | (bundled_fields & overrides.keys()))
+            - _TOKENIZER_KWARGS
+        )
         | (media_selectors - {"use_fast"})
         | {"return_unused_kwargs"}
     )
+    if legacy_backend:
+        tokenizer_excluded.add("backend")
     tokenizer_kwargs = {
         key: value for key, value in kwargs.items() if key not in tokenizer_excluded
     }
-    return image_processor, video_processor, tokenizer_kwargs
+    return image_processor, video_processor, tokenizer_kwargs | tokenizer_scoped
 
 
 class Glm5nextVideosProcessorKwargs(VideosKwargs, total=False):

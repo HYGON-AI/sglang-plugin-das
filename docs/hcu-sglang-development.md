@@ -5384,9 +5384,11 @@ checkpoint 的图像兼容适配继续用于其原有入口。
 独立 processor、服务端和 Encoder 共用媒体加载器。Transformers Auto 类解析
 checkpoint 的 `auto_map`、`trust_remote_code` 与模型类型，随包兼容类只处理无
 对应 `auto_map` 的随包类名。随包类在首次构造前合入适用覆盖值，Auto 路径把
-覆盖值交给组件原生加载流程。媒体 loader 报告已消费的参数，tokenizer 保留自己的
-`backend` 和通用定位参数，`image_backend` 与 `video_backend` 分别用于对应媒体。
-服务端保留宿主
+覆盖值交给组件原生加载流程。标准 tokenizer 覆盖与未消费的平铺参数仍传给
+tokenizer。可用 `image_processor_kwargs`、`video_processor_kwargs`、
+`tokenizer_kwargs` 指定参数归属，分域值优先于同名平铺值。旧 `backend=pil`
+和 `backend=torchvision` 仍选择图像后端，`backend=tokenizers` 传给 tokenizer。
+`image_backend` 与 `video_backend` 分别设置对应的媒体后端。服务端保留宿主
 tokenizer、后端校验和 checkpoint 插值适配。两版均通过组件类名省略时的
 Qwen2VL 像素输出及视频 `fps` 回归。专用视频文件存在但包含 `null`、其他非对象
 值或无效 JSON 时，加载报错并给出文件名。Encoder hook 以宿主依赖替身和真实
@@ -5398,6 +5400,9 @@ Qwen2VL 像素输出及视频 `fps` 回归。专用视频文件存在但包含 `
 `processor_config.json` 会报告文件名，文件缺失的对照仍可从独立配置加载。
 服务端在同一 checkpoint 使用 `subfolder` 探测模型类型，显式分离的模型目录
 使用自身根目录。Encoder 宿主传入的目录已经定位到模型或 tokenizer。
+GLM 服务端同时向宿主传递 `tokenizer_revision` 和 Hugging Face 读取的
+`revision`，无需缓存 `main` 即可按 SHA 加载。非 GLM 路径仍以原参数委派给
+宿主。已用锁定宿主函数和真实 Qwen2VL 组件验证同目录的 `subfolder` 加载。
 
 目标 GLM CP P/D 配置 hook 显式将 prefill graph 设为 `DISABLED`。
 锁定宿主的 `bcg.py` 在 interleave 分支只接纳 `dsv4`，目标 DSA CP8

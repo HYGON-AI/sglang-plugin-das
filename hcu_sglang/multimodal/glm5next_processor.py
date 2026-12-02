@@ -242,17 +242,19 @@ def _get_processor(
     )
     adapt_glm5next_image_processor(image_processor)
     if "subfolder" in kwargs:
-        tokenizer_kwargs["subfolder"] = kwargs["subfolder"]
-    tokenizer_kwargs.pop("revision", None)
-    tokenizer_kwargs.pop("trust_remote_code", None)
+        tokenizer_kwargs.setdefault("subfolder", kwargs["subfolder"])
+    if revision is not None:
+        tokenizer_kwargs["revision"] = revision
+    tokenizer_options = {
+        "tokenizer_mode": tokenizer_mode,
+        "trust_remote_code": trust_remote_code,
+        "tokenizer_revision": revision,
+        "tokenizer_backend": tokenizer_backend,
+    } | tokenizer_kwargs
     tokenizer = get_tokenizer(
         tokenizer_path,
         *args,
-        tokenizer_mode=tokenizer_mode,
-        trust_remote_code=trust_remote_code,
-        tokenizer_revision=revision,
-        tokenizer_backend=tokenizer_backend,
-        **tokenizer_kwargs,
+        **tokenizer_options,
     )
     if tokenizer.chat_template is None:
         local_path = download_from_hf(
