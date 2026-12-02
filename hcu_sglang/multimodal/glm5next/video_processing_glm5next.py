@@ -26,6 +26,7 @@ import torch
 import math
 from torchvision.transforms.v2 import functional as F
 
+from transformers import video_processing_utils
 from transformers.image_processing_utils import BatchFeature
 from transformers.image_utils import (
     OPENAI_CLIP_MEAN,
@@ -37,7 +38,7 @@ from transformers.image_utils import (
 )
 from transformers.processing_utils import Unpack, VideosKwargs
 from transformers.utils import TensorType, add_start_docstrings
-from transformers.video_processing_utils import BASE_VIDEO_PROCESSOR_DOCSTRING, BaseVideoProcessor
+from transformers.video_processing_utils import BaseVideoProcessor
 from transformers.video_utils import VideoMetadata, group_videos_by_shape, reorder_videos
 from .image_processing_glm5next import ResizeMode, _get_pad_content_size, smart_resize
 
@@ -57,7 +58,7 @@ class Glm5nextVideoProcessorInitKwargs(VideosKwargs, total=False):
 
 @add_start_docstrings(
     "Constructs a fast GLM-5-Next image processor that dynamically resizes videos based on the original videos.",
-    BASE_VIDEO_PROCESSOR_DOCSTRING,
+    getattr(video_processing_utils, "BASE_VIDEO_PROCESSOR_DOCSTRING", ""),
     """
         patch_size (`int`, *optional*, defaults to 14):
             The spacial patch size of the vision encoder.

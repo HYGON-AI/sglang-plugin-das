@@ -92,6 +92,11 @@ class Glm5nextProcessor(ProcessorMixin):
             else tokenizer.convert_tokens_to_ids(self.video_token)
         )
 
+    def check_argument_for_proper_class(self, argument_name, argument):
+        if argument_name == "video_processor" and argument is None:
+            return
+        return super().check_argument_for_proper_class(argument_name, argument)
+
     def __call__(
         self,
         images: Optional[ImageInput] = None,

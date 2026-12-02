@@ -5324,3 +5324,36 @@ checkpoint 两种模式的 FP32 SSM 与 BF16 Conv 写回均逐位一致。每种
 r23 的 E1/P8/D4 TCP 实验在宿主上额外挂载了两份 MoE 补丁。Plugin 已在 HCU 上为 MoE 初始化保留物理后端判定，避免触发 NVIDIA SM90 限制。本次在同一注册入口回移上游 main #81 的 DeepEP normal 二维保护。通过 0.5.22 的 dispatch format 识别宿主和插件的 normal 输出。二维 token 张量跳过 combine/down GEMM overlap 参数，非法 normal 维度报错，其他 dispatch 格式委托宿主。
 
 CPU 回归覆盖 HCU Hook 注册、二维 normal、非法 normal 维度和 low-latency 委托。历史真实请求依赖宿主挂载补丁，当前组合的 P 端 warmup、各 rank 调用链和 Graph 仍待实机验证。
+
+## GLM-5.3 Flash FP8 KPool 预填充与单图兼容
+
+Plugin PR #138 在 `3b4d9b3` 上修复普通 `EXTEND` 的分发、legacy
+GLM-5-Next processor 初始化和 TopK 源码行尾。宿主源码基线为
+SGLang v0.5.22 `baa9befa`。
+
+528 字节 FP8 KPool4 使用原有模型、量化和页布局门控。未启用 LightOp
+decode gather 时，普通 EXTEND 的 `flashmla_auto` 在元数据构造前选定 RAGGED
+`flashmla_sparse`，覆盖 KV/Q 比值低于 512 和达到或超过 512 的批次。
+D 和 IFB CP1 继续沿用 LightOp gather。此路径调用 FlashMLA wrapper，以
+`-1` 将 2051 列补到 2112 并使用 `topk_length=None`，保留历史选中项及
+最多三个 live tail。HCU FlashMLA `master-aicc` 本地源码快照 `07ceff18`
+中的 D512 H64 sparse 路径使用 64 列分块，其他 HCU sparse 头数使用
+通用入口时要求 128 列对齐。wrapper 接受 `-1` 并将
+可选长度和 sink 传给原生入口。
+
+有 prefix 时，RAGGED ID 指向按本 rank 请求顺序展开的 KV，物理槽通过
+`page_table_1_flattened` 交给宿主通用反量化。每 128 个 FP8 元素使用
+一个 FP32 scale，输出 512 维 BF16。无 prefix 时使用汇聚后的新 K。
+CP rank 跳过没有本地 Q 的请求时，按元数据选取该 rank 对应的新 K 行。
+CPU 回归执行元数据、分发、padding 和 MTP seed 槽转换，并用替身记录
+FlashMLA 和 LightOp 入参。
+
+Transformers 5.12.1 和 5.19.0 均已用实装 CPU 依赖构建单图及图像加视频
+processor。视频模块对可选文档常量做缺省处理，组合类允许缺省视频组件，
+并继续校验非空组件类型。TopK 源码仅清理 PR 新增或替换行的八处 CRLF。
+
+宿主默认的 breakable prefill graph 兼容规则未接纳 DSA interleave CP。
+其 pooled indexer 桥以整批新增 token 数检查重放结果，CP-local Q 行数
+需要在显式 Graph 配置下单独验证。
+本轮覆盖本地调用参数。容器实装 FlashMLA ABI、八个 P rank 的完整 profile、
+显式 prefill graph 的同址换输入重放，以及性能和端到端精度仍待设备验证。

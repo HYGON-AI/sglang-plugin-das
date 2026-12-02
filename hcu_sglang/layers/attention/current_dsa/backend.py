@@ -14,6 +14,7 @@ import sglang.srt.layers.attention.dsa_backend as native
 
 import inspect
 import os
+from itertools import accumulate
 from sglang.srt.layers.attention.dsa_backend import (
     AttentionBackend,
     DSAFlashMLAMetadata,
@@ -211,6 +212,7 @@ class DSAMetadata:
     # The offset of topk indices in ragged kv, prefill only
     # shape: (seq_lens_sum,)
     topk_indices_offset: Optional[torch.Tensor] = None
+    ragged_fresh_kv_rows: Optional[torch.Tensor] = None
 
     # k_start and k_end in kv cache for each token.
     indexer_k_start_end: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
@@ -545,21 +547,28 @@ class DeepseekSparseAttnBackend(
         self._hcu_kpool_gather_workspace = None
         from hcu_sglang.glm5_next_policy import uses_glm5_flash_fp8_kpool
 
-        if (
-            model_runner.server_args.disaggregation_mode in ("null", "decode")
-            and model_runner.server_args.attn_cp_size == 1
-            and uses_glm5_flash_fp8_kpool(model_runner.server_args, hf_config)
-            and self.dsa_decode_impl == "flashmla_kv"
+        hcu_kpool_fp8 = (
+            uses_glm5_flash_fp8_kpool(model_runner.server_args, hf_config)
             and self.dsa_kv_cache_store_fp8
             and self.kv_cache_dim == 528
             and self.kv_lora_rank == 512
             and self.physical_page_size == 64
+        )
+        if hcu_kpool_fp8:
+            self._hcu_kpool_index_width = self.dsa_index_topk + self.dsa_index_kpool - 1
+        if (
+            hcu_kpool_fp8
+            and model_runner.server_args.disaggregation_mode in ("null", "decode")
+            and model_runner.server_args.attn_cp_size == 1
+            and self.dsa_decode_impl == "flashmla_kv"
         ):
             from lightop import op as lightop_op
 
             self._hcu_kpool_decode_gather = lightop_op.decode_gather_and_up_convert_with_indices
-            self._hcu_kpool_index_width = self.dsa_index_topk + self.dsa_index_kpool - 1
             logger.info("HCU FlashMLA decode uses LightOp gather for 528-byte FP8 KV rows")
+        self._hcu_kpool_sparse_prefill = (
+            hcu_kpool_fp8 and self._hcu_kpool_decode_gather is None
+        )
         self._sink_pad_cache: dict[tuple[int, int], torch.Tensor] = {}
         # Keep graph-captured buffers alive per stream.
         self._triton_sparse_mla_workspaces: dict[
@@ -1205,6 +1214,7 @@ class DeepseekSparseAttnBackend(
 
         page_table_1_flattened = None
         topk_indices_offset = None
+        ragged_fresh_kv_rows = None
 
         # Centralized dispatch: decide all strategies for this batch
         self.set_dsa_prefill_impl(forward_batch)
@@ -1417,6 +1427,22 @@ class DeepseekSparseAttnBackend(
                     cu_seqlens_k[:-1],
                     extend_seq_lens,
                 )
+                if (
+                    self._hcu_kpool_sparse_prefill
+                    and self.dsa_prefill_impl == "flashmla_sparse"
+                    and not has_prefix_sharing
+                    and bs_idx_cpu
+                    and len(bs_idx_cpu) < batch_size
+                ):
+                    starts = list(
+                        accumulate(forward_batch.extend_seq_lens_cpu, initial=0)
+                    )
+                    ragged_fresh_kv_rows = torch.cat(
+                        [
+                            torch.arange(starts[i], starts[i + 1], device=device)
+                            for i in bs_idx_cpu
+                        ]
+                    )
         else:
             assert False, f"Unsupported {forward_mode = }"
 
@@ -1484,6 +1510,7 @@ class DeepseekSparseAttnBackend(
             real_page_table=self._transform_table_1_to_real(page_table),
             dsa_max_seqlen_q=1,
             topk_indices_offset=topk_indices_offset,
+            ragged_fresh_kv_rows=ragged_fresh_kv_rows,
             indexer_k_start_end=indexer_k_start_end,
             indexer_seq_lens_cpu=indexer_seq_lens_cpu,
             indexer_seq_lens=indexer_seq_lens,
@@ -2380,8 +2407,21 @@ class DeepseekSparseAttnBackend(
             )
             else "prefill"
         )
-        dsa_impl = self._resolve_kpool_tail_backend(topk_indices, dsa_impl)
-        self._check_kpool_tail_backend(topk_indices, dsa_impl, phase)
+        kpool_sparse_prefill = (
+            self._hcu_kpool_sparse_prefill
+            and forward_mode == ForwardMode.EXTEND
+            and dsa_impl == "flashmla_sparse"
+        )
+        if kpool_sparse_prefill and self.hisparse_coordinator is not None:
+            raise ValueError(
+                "HCU FP8 KPool RAGGED prefill does not support HiSparse"
+            )
+        dsa_impl = self._resolve_kpool_tail_backend(
+            topk_indices, dsa_impl, kpool_sparse_prefill=kpool_sparse_prefill
+        )
+        self._check_kpool_tail_backend(
+            topk_indices, dsa_impl, phase, kpool_sparse_prefill=kpool_sparse_prefill
+        )
 
         if dsa_impl == "trtllm" and not self.use_mha:
             return self._forward_trtllm(
@@ -2659,11 +2699,22 @@ class DeepseekSparseAttnBackend(
                         preserve_indices_order = True
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
+                    if metadata.ragged_fresh_kv_rows is not None:
+                        kv_cache = kv_cache.index_select(
+                            0, metadata.ragged_fresh_kv_rows
+                        )
+
+            if kpool_sparse_prefill:
+                alignment = 64 if q_nope.shape[1] in (64, 128) else 128
+                page_table_1 = self._pad_hcu_kpool_indices(
+                    page_table_1, alignment=alignment
+                )
 
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             skip_reused_topk_sort = (
                 _is_hcu
+                and not kpool_sparse_prefill
                 and envs.SGLANG_DSA_HCU_REUSE_SORTED_TOPK.get()
                 and getattr(layer, "reuse_topk_indices", False)
                 and not topk_was_padded
@@ -2698,7 +2749,9 @@ class DeepseekSparseAttnBackend(
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
                 v_head_dim=layer.v_head_dim,
-                topk_length=metadata.dsa_cache_seqlens_int32,
+                topk_length=(
+                    None if kpool_sparse_prefill else metadata.dsa_cache_seqlens_int32
+                ),
                 attn_sink=attn_sink,
                 indices_are_sorted=skip_reused_topk_sort,
             )
@@ -3063,26 +3116,32 @@ class DeepseekSparseAttnBackend(
         )
         return o  # type: ignore
 
-    def _resolve_kpool_tail_backend(self, topk_indices, dsa_impl):
-        if self._hcu_kpool_decode_gather is not None and dsa_impl == "flashmla_sparse":
+    def _resolve_kpool_tail_backend(
+        self, topk_indices, dsa_impl, *, kpool_sparse_prefill=False
+    ):
+        if dsa_impl == "flashmla_sparse" and (
+            self._hcu_kpool_decode_gather is not None or kpool_sparse_prefill
+        ):
             return dsa_impl
         return super()._resolve_kpool_tail_backend(topk_indices, dsa_impl)
 
-    def _check_kpool_tail_backend(self, topk_indices, dsa_impl, phase):
-        if self._hcu_kpool_decode_gather is not None and dsa_impl in (
-            "flashmla_kv",
-            "flashmla_sparse",
+    def _check_kpool_tail_backend(
+        self, topk_indices, dsa_impl, phase, *, kpool_sparse_prefill=False
+    ):
+        if kpool_sparse_prefill or (
+            self._hcu_kpool_decode_gather is not None
+            and dsa_impl in ("flashmla_kv", "flashmla_sparse")
         ):
             return
         super()._check_kpool_tail_backend(topk_indices, dsa_impl, phase)
 
-    def _pad_hcu_kpool_indices(self, indices):
+    def _pad_hcu_kpool_indices(self, indices, *, alignment=64):
         width = indices.shape[-1]
         if width != self._hcu_kpool_index_width:
             raise ValueError(
                 f"HCU KPool produced {width} indices, expected {self._hcu_kpool_index_width}"
             )
-        return torch.nn.functional.pad(indices, (0, (-width) % 64), value=-1)
+        return torch.nn.functional.pad(indices, (0, (-width) % alignment), value=-1)
 
     def _allocate_hcu_kpool_gather(self, rows):
         width = (self._hcu_kpool_index_width + 63) // 64 * 64
@@ -4443,6 +4502,19 @@ class DeepseekSparseAttnBackend(
         """
         Decide all attention prefill dispatch strategies for this batch.
         """
+        if (
+            self._hcu_kpool_sparse_prefill
+            and forward_batch is not None
+            and effective_forward_mode(forward_batch) == ForwardMode.EXTEND
+            and (
+                self.enable_auto_select_prefill_impl
+                or self.dsa_prefill_impl == "flashmla_sparse"
+            )
+        ):
+            self.use_mha = False
+            self.dsa_prefill_impl = "flashmla_sparse"
+            return
+
         # Hoisted in __init__ (import cost is per-call otherwise).
         is_in_breakable_cuda_graph = self._is_in_breakable_cuda_graph
         is_in_tc_piecewise_cuda_graph = self._is_in_tc_piecewise_cuda_graph
