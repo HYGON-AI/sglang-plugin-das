@@ -5385,12 +5385,18 @@ checkpoint 的图像兼容适配继续用于其原有入口。
 checkpoint 的 `auto_map`、`trust_remote_code` 与模型类型，随包兼容类只处理无
 对应 `auto_map` 的随包类名。随包类在首次构造前合入适用覆盖值，Auto 路径把
 覆盖值交给组件原生加载流程。标准 tokenizer 覆盖与未消费的平铺参数仍传给
-tokenizer，其中也保护实际 tokenizer 类声明的参数和模型特殊 token。可用
+tokenizer，其中也保护实际 tokenizer 类声明的参数和模型特殊 token。两版
+Transformers 均验证 tokenizer 配置中的 BERT 类和 encoder-decoder 的 encoder
+映射能保留同名媒体覆盖下的 `tokenize_chinese_chars=False`，编码结果为
+`中文 → [5]`。模型配置里的 `AutoTokenizer` 映射不参与此选类。
+可用
 `image_processor_kwargs`、`video_processor_kwargs`、
 `tokenizer_kwargs` 指定参数归属，分域值优先于同名平铺值。旧 `backend=pil`
 和 `backend=torchvision` 仍选择图像后端，`backend=tokenizers` 传给 tokenizer。
 `image_backend` 与 `video_backend` 分别设置对应的媒体后端。分域子目录、
-revision 和替代配置文件在媒体选类前生效。服务端保留宿主
+revision 和显式配置文件在媒体选类前生效。显式文件名（含标准名）优先于
+内嵌配置，省略文件名时沿用内嵌优先。显式视频文件缺失时省略可选视频
+组件，已有文件无效时报告文件名。服务端保留宿主
 tokenizer、后端校验和 checkpoint 插值适配。两版均通过组件类名省略时的
 Qwen2VL 像素输出及视频 `fps` 回归。专用视频文件存在但包含 `null`、其他非对象
 值或无效 JSON 时，加载报错并给出文件名。Encoder hook 以宿主依赖替身和真实

@@ -1340,9 +1340,21 @@ class CheckpointVideo(Qwen2VLVideoProcessor):
                         )
 
     def test_tokenizer_class_specific_overrides_survive_media_consumption(self):
-        from transformers import BertConfig, BertTokenizer
+        from transformers import (
+            AutoTokenizer,
+            BertConfig,
+            BertTokenizer,
+            EncoderDecoderConfig,
+        )
 
-        for source in ("tokenizer_class", "model_type", "auto_map"):
+        for source in (
+            "tokenizer_class",
+            "model_type",
+            "auto_map",
+            "model_auto_map",
+            "missing_model_auto_map",
+            "encoder_decoder",
+        ):
             with (
                 self.subTest(source=source),
                 TemporaryDirectory(prefix="glm_tokenizer_fields_") as folder,
@@ -1362,10 +1374,25 @@ class CheckpointVideo(Qwen2VLVideoProcessor):
                     }
                 )
                 tokenizer.save_pretrained(text_path)
-                BertConfig().save_pretrained(text_path)
+                model_config = BertConfig()
+                if source == "encoder_decoder":
+                    model_config = EncoderDecoderConfig.from_encoder_decoder_configs(
+                        BertConfig(), BertConfig()
+                    )
+                if source in ("model_auto_map", "missing_model_auto_map"):
+                    model_config.auto_map = {
+                        "AutoTokenizer": [None, "model_tokenizer.OtherTokenizer"]
+                    }
+                    if source == "model_auto_map":
+                        (directory / "model_tokenizer.py").write_text(
+                            "from transformers import CLIPTokenizer\n"
+                            "class OtherTokenizer(CLIPTokenizer):\n"
+                            "    pass\n"
+                        )
+                model_config.save_pretrained(text_path)
                 config_path = text_path / "tokenizer_config.json"
                 config = json.loads(config_path.read_text())
-                if source == "model_type":
+                if source in ("model_type", "encoder_decoder"):
                     config.pop("tokenizer_class")
                 if source == "auto_map":
                     config["tokenizer_class"] = "CheckpointTokenizer"
@@ -1405,27 +1432,78 @@ class ClashingImage(CLIPImageProcessor):
         processor.runtime_values = (tokenize_chinese_chars, image_token)
         return result
 """)
-                restored = type(self.build_processor()).from_pretrained(
-                    folder,
-                    local_files_only=True,
-                    trust_remote_code=True,
-                    tokenize_chinese_chars=False,
-                    image_token="<sample>",
-                    tokenizer_kwargs={"subfolder": "text"},
-                )
-                self.assertIsInstance(restored.tokenizer, BertTokenizer)
-                self.assertEqual(
-                    restored.image_processor.runtime_values, (False, "<sample>")
-                )
-                self.assertEqual(
-                    restored.tokenizer("中文", add_special_tokens=False)["input_ids"],
-                    [5],
-                )
-                self.assertEqual(restored.tokenizer.image_token, "<sample>")
-                if source == "auto_map":
-                    self.assertEqual(
-                        type(restored.tokenizer).__name__, "CheckpointTokenizer"
+                if source != "auto_map":
+                    native = AutoTokenizer.from_pretrained(
+                        folder,
+                        subfolder="text",
+                        local_files_only=True,
+                        trust_remote_code=True,
+                        tokenize_chinese_chars=False,
                     )
+                    self.assertIs(type(native), BertTokenizer)
+                    self.assertEqual(
+                        native("中文", add_special_tokens=False)["input_ids"], [5]
+                    )
+                tokenizer_options = {"subfolder": "text"}
+                variants = (
+                    (tokenizer_options, {**tokenizer_options, "config": model_config})
+                    if source == "encoder_decoder"
+                    else (tokenizer_options,)
+                )
+                for options in variants:
+                    with self.subTest(explicit_config="config" in options):
+                        restored = type(self.build_processor()).from_pretrained(
+                            folder,
+                            local_files_only=True,
+                            trust_remote_code=True,
+                            tokenize_chinese_chars=False,
+                            image_token="<sample>",
+                            tokenizer_kwargs=options,
+                        )
+                        self.assertIsInstance(restored.tokenizer, BertTokenizer)
+                        self.assertEqual(
+                            restored.image_processor.runtime_values, (False, "<sample>")
+                        )
+                        self.assertEqual(
+                            restored.tokenizer("中文", add_special_tokens=False)[
+                                "input_ids"
+                            ],
+                            [5],
+                        )
+                        self.assertEqual(restored.tokenizer.image_token, "<sample>")
+                        if source == "auto_map":
+                            self.assertEqual(
+                                type(restored.tokenizer).__name__, "CheckpointTokenizer"
+                            )
+                        else:
+                            self.assertIs(type(restored.tokenizer), type(native))
+
+    def test_tokenizer_mapping_tuple_protects_fields_from_both_classes(self):
+        from transformers import BertConfig, BertTokenizer
+        from transformers.models.auto.tokenization_auto import TOKENIZER_MAPPING
+
+        from hcu_sglang.multimodal.glm5next.processing_glm5next import _tokenizer_fields
+
+        class OtherTokenizer(BertTokenizer):
+            SPECIAL_TOKENS_ATTRIBUTES = [
+                *BertTokenizer.SPECIAL_TOKENS_ATTRIBUTES,
+                "checkpoint_token",
+            ]
+
+            def __init__(self, checkpoint_option=None, **kwargs):
+                super().__init__(**kwargs)
+
+        with TemporaryDirectory() as folder:
+            BertConfig().save_pretrained(folder)
+            with patch.dict(
+                TOKENIZER_MAPPING._extra_content,
+                {BertConfig: (BertTokenizer, OtherTokenizer)},
+            ):
+                fields = _tokenizer_fields(folder, {}, {"tokenize_chinese_chars": False})
+            self.assertTrue(
+                {"tokenize_chinese_chars", "checkpoint_option", "checkpoint_token"}
+                <= fields
+            )
 
     def test_scoped_media_config_selection_precedes_component_loading(self):
         from transformers import Qwen2VLImageProcessor, Qwen2VLVideoProcessor
@@ -1473,6 +1551,69 @@ class ClashingImage(CLIPImageProcessor):
                     self.assertIs(type(restored.video_processor), Qwen2VLVideoProcessor)
                     self.assertEqual(restored.video_processor.fps, fps)
                     self.assertEqual(restored.tokenizer("hello")["input_ids"], [3])
+
+    def test_explicit_standard_media_filenames_override_nested_configs(self):
+        from transformers import Qwen2VLImageProcessor, Qwen2VLVideoProcessor
+
+        with TemporaryDirectory() as folder:
+            directory = Path(folder)
+            processor = self.build_processor(video=True)
+            processor.save_pretrained(directory)
+            Qwen2VLImageProcessor(patch_size=28).save_pretrained(directory)
+            Qwen2VLVideoProcessor(fps=8).save_pretrained(directory)
+            load = type(processor).from_pretrained
+            flat = {
+                "image_processor_filename": "preprocessor_config.json",
+                "video_processor_filename": "video_preprocessor_config.json",
+            }
+            scoped = {
+                "image_processor_kwargs": {
+                    "image_processor_filename": flat["image_processor_filename"],
+                },
+                "video_processor_kwargs": {
+                    "video_processor_filename": flat["video_processor_filename"],
+                },
+            }
+            for options in (
+                flat,
+                scoped,
+                {
+                    "image_processor_filename": "unused_image.json",
+                    "video_processor_filename": "unused_video.json",
+                    **scoped,
+                },
+            ):
+                with self.subTest(options=options):
+                    restored = load(directory, local_files_only=True, **options)
+                    self.assertIs(type(restored.image_processor), Qwen2VLImageProcessor)
+                    self.assertEqual(restored.image_processor.patch_size, 28)
+                    self.assertIs(type(restored.video_processor), Qwen2VLVideoProcessor)
+                    self.assertEqual(restored.video_processor.fps, 8)
+
+            restored = load(directory, local_files_only=True)
+            self.assertIs(
+                type(restored.image_processor), type(processor.image_processor)
+            )
+            self.assertEqual(restored.image_processor.patch_size, 14)
+            self.assertIs(
+                type(restored.video_processor), type(processor.video_processor)
+            )
+            self.assertEqual(restored.video_processor.fps, 2)
+
+            (directory / flat["video_processor_filename"]).unlink()
+            image_file = directory / flat["image_processor_filename"]
+            shared = json.loads(image_file.read_text())
+            image_file.write_text(
+                json.dumps(shared | {"video_processor_type": "Qwen2VLVideoProcessor"})
+            )
+            for filename in (flat["video_processor_filename"], "missing_video.json"):
+                with self.subTest(missing_video=filename):
+                    restored = load(
+                        directory,
+                        local_files_only=True,
+                        video_processor_filename=filename,
+                    )
+                    self.assertIsNone(restored.video_processor)
 
     def make_tokenizer_revisions(self, folder):
         from transformers import PreTrainedConfig, Qwen2Tokenizer

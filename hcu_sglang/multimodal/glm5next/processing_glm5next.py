@@ -252,8 +252,6 @@ def _tokenizer_fields(model_path, options, collisions):
     reference = (
         auto_map.get("AutoTokenizer") if isinstance(auto_map, dict) else auto_map
     )
-    if not reference:
-        reference = (model_config.get("auto_map") or {}).get("AutoTokenizer")
     if isinstance(reference, (list, tuple)):
         reference = next((ref for ref in reversed(reference) if ref), None)
     if (
@@ -267,6 +265,13 @@ def _tokenizer_fields(model_path, options, collisions):
     ):
         tokenizer_class = _dynamic_class(reference, model_path, options)
     if tokenizer_class is None:
+        if config is None:
+            while model_type == "encoder-decoder":
+                model_config = model_config.get("encoder") or {}
+                model_type = model_config.get("model_type")
+        else:
+            while config.model_type == "encoder-decoder":
+                config = config.encoder
         config_class = (
             type(config)
             if config is not None
@@ -279,10 +284,14 @@ def _tokenizer_fields(model_path, options, collisions):
             if config_class is not None
             else None
         )
-    if tokenizer_class is not None:
-        for base in tokenizer_class.__mro__:
-            fields |= _keyword_parameters(base.__init__)
-        fields |= set(tokenizer_class.SPECIAL_TOKENS_ATTRIBUTES)
+    classes = (
+        tokenizer_class if isinstance(tokenizer_class, tuple) else (tokenizer_class,)
+    )
+    for candidate in classes:
+        if candidate is not None:
+            for base in candidate.__mro__:
+                fields |= _keyword_parameters(base.__init__)
+            fields |= set(candidate.SPECIAL_TOKENS_ATTRIBUTES)
     return fields
 
 
@@ -418,14 +427,13 @@ def _media_config(
     processor_dict,
     modality,
     filename,
-    default_filename,
     options,
     base_location,
     *,
     explicit_file,
 ):
     location = hub_options(options)
-    if explicit_file or filename != default_filename:
+    if explicit_file:
         path = resolve_config_file(model_path, filename, **location)
         if path is None and modality == "image":
             raise OSError(
@@ -482,18 +490,19 @@ def _load_media_processors(
     video_options = _scoped_options(kwargs, video_scoped)
     image_filename = image_options.get("image_processor_filename", IMAGE_PROCESSOR_NAME)
     video_filename = video_options.get("video_processor_filename", VIDEO_PROCESSOR_NAME)
-    image_select_file = image_filename != kwargs.get(
-        "image_processor_filename", IMAGE_PROCESSOR_NAME
+    image_select_file = (
+        "image_processor_filename" in image_scoped
+        or "image_processor_filename" in kwargs
     )
-    video_select_file = video_filename != kwargs.get(
-        "video_processor_filename", VIDEO_PROCESSOR_NAME
+    video_select_file = (
+        "video_processor_filename" in video_scoped
+        or "video_processor_filename" in kwargs
     )
     image_config, standalone_image, image_config_file = _media_config(
         model_path,
         processor_dict,
         "image",
         image_filename,
-        IMAGE_PROCESSOR_NAME,
         image_options,
         base_location,
         explicit_file=image_select_file,
@@ -503,18 +512,13 @@ def _load_media_processors(
         processor_dict,
         "video",
         video_filename,
-        VIDEO_PROCESSOR_NAME,
         video_options,
         base_location,
         explicit_file=video_select_file,
     )
     image_is_shared = standalone_image and _declares_component(image_config, "video")
     video_is_shared = False
-    if (
-        video_config is None
-        and video_filename == VIDEO_PROCESSOR_NAME
-        and not video_select_file
-    ):
+    if video_config is None and not video_select_file:
         shared_config = read_config(
             model_path, IMAGE_PROCESSOR_NAME, **hub_options(video_options)
         )
