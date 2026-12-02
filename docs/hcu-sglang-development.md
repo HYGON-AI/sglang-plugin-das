@@ -5010,3 +5010,9 @@ audio Q、video Q、video MLP up 三种权重形状和合成 FP8 数据从空缓
 一致，NaN 位置一致。`2**31` 元素的最后一块也通过同一参考检查。
 独立反量化调用的 `torch.compile(fullgraph=True)` 三组尺寸对拍通过。
 本轮验证覆盖算子数值、JIT 复用和编译冒烟，整模型冷启动与端到端性能沿用此前各自的测量记录。
+
+## GLM-5.3-Flash Channel FP8 的 Prefill 单批次重叠
+
+r23 的 E1/P8/D4 TCP 实验在宿主上额外挂载了两份 MoE 补丁。Plugin 已在 HCU 上为 MoE 初始化保留物理后端判定，避免触发 NVIDIA SM90 限制。本次在同一注册入口回移上游 main #81 的 DeepEP normal 二维保护。通过 0.5.22 的 dispatch format 识别宿主和插件的 normal 输出。二维 token 张量跳过 combine/down GEMM overlap 参数，非法 normal 维度报错，其他 dispatch 格式委托宿主。
+
+CPU 回归覆盖 HCU Hook 注册、二维 normal、非法 normal 维度和 low-latency 委托。历史真实请求依赖宿主挂载补丁，当前组合的 P 端 warmup、各 rank 调用链和 Graph 仍待实机验证。

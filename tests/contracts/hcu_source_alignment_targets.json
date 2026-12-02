@@ -131,6 +131,7 @@
     "sglang.srt.arg_groups.parallel_hook.resolve_cp_tp_group_sharing",
     "sglang.srt.arg_groups.speculative_hook._handle_dspark",
     "sglang.srt.batch_overlap.single_batch_overlap.SboFlags.enable_combine_down_gemm_two_stream_overlap",
+    "sglang.srt.batch_overlap.single_batch_overlap.compute_overlap_args",
     "sglang.srt.batch_overlap.two_batch_overlap.DeepEPDispatcher",
     "sglang.srt.batch_overlap.two_batch_overlap.TboForwardBatchPreparer.filter_batch",
     "sglang.srt.configs.deepseek_v41.normalize_deepseek_v41_config",
