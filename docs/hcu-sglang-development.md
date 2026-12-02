@@ -2670,5 +2670,5 @@ BF16 专家结果。固定归约布局后，使用实际权重与已采集输入
 3 个 `factor`。固定归约布局的对照中，全部 30 个首 token 和 logprob 一致。
 插件为支持的 gfx938 BF16 形状固定每个 Triton program 的行数，并用一次 launch
 处理完整批次。真机对照和服务复验显式使用了 `SGLANG_MINIMAX_BATCH_INVARIANT_ROUTER=1`。
-此值现在是插件缺省值。启动注册回归覆盖缺省、显式 `1`、显式 `0`，以及 `0` 搭配原 GEMV
-开关，逐项检查注册目标和绑定参数。[配置说明](configuration.md#minimax-moe-路由精度回放)
+插件缺省为 `0`。启动注册回归覆盖缺省、显式 `1` 和显式 `0` 分别搭配原 GEMV 开关的六种
+组合，逐项检查注册目标和绑定参数。[配置说明](configuration.md#minimax-moe-路由精度回放)

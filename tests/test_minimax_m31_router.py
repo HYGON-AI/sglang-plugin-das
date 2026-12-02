@@ -14,7 +14,7 @@ from hcu_sglang.models import minimax_m31_router as router
 
 
 class TestMiniMaxM31Router(unittest.TestCase):
-    def test_worker_registers_batch_invariant_router_by_default(self):
+    def test_worker_registers_batch_invariant_router_only_when_enabled(self):
         settings = {
             "SGLANG_PLUGINS": minimax_m31.ENTRY_POINT,
             "HCU_PLUGIN_MINIMAX_M31_QUANT": "0",
@@ -35,8 +35,10 @@ class TestMiniMaxM31Router(unittest.TestCase):
             patch.dict(sys.modules, {"sglang.srt.plugins.hook_registry": hook_module}),
         ):
             for overrides, expected in (
-                ({}, True),
+                ({}, None),
+                ({legacy: "1"}, False),
                 ({switch: "1"}, True),
+                ({switch: "1", legacy: "1"}, True),
                 ({switch: "0"}, None),
                 ({switch: "0", legacy: "1"}, False),
             ):
