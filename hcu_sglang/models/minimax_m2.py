@@ -157,7 +157,10 @@ def around_op_gate(original: Callable[..., Any], model, state) -> Any:
     if not is_hcu():
         return original(model, state)
 
-    from sglang.srt.utils import is_non_idle_and_non_empty
+    try:
+        from sglang.srt.models.utils import is_non_idle_and_non_empty
+    except ImportError:
+        from sglang.srt.utils import is_non_idle_and_non_empty
 
     if is_non_idle_and_non_empty(
         state.forward_batch.forward_mode,
@@ -239,7 +242,10 @@ def around_attention_init(
         get_rope_config,
     )
     from sglang.srt.runtime_context import get_parallel
-    from sglang.srt.utils import add_prefix
+    try:
+        from sglang.srt.layers.utils import add_prefix
+    except ImportError:
+        from sglang.srt.utils import add_prefix
 
     nn.Module.__init__(attention)
     attention.hidden_size = config.hidden_size

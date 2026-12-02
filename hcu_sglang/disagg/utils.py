@@ -1457,8 +1457,11 @@ poll_and_all_reduce_pp = _NATIVE.poll_and_all_reduce_pp
 poll_and_all_reduce_prefill_pp = _NATIVE.poll_and_all_reduce_prefill_pp
 get_dsa_seed_metadata_dim = _NATIVE.get_dsa_seed_metadata_dim
 get_qsa_pending_state_indices = _NATIVE.get_qsa_pending_state_indices
-DisaggregationMode = _NATIVE.DisaggregationMode
-unified_memory_disagg_move_gate = _NATIVE.unified_memory_disagg_move_gate
+if hasattr(_NATIVE, "DisaggregationMode"):
+    DisaggregationMode = _NATIVE.DisaggregationMode
+else:
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+unified_memory_disagg_move_gate = getattr(_NATIVE, "unified_memory_disagg_move_gate", None)
 _poll_with_failure_injection = _NATIVE._poll_with_failure_injection
 _poll_with_failure_injection_pp = _NATIVE._poll_with_failure_injection_pp
 _is_fake_transfer = _NATIVE._is_fake_transfer

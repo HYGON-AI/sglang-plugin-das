@@ -9,11 +9,18 @@ import logging
 from functools import partial
 from typing import TYPE_CHECKING
 
-from sglang.kernels.ops.attention.dsa_metadata import (
-    fused_dsa_decode_metadata,
-    fused_dsa_draft_extend_metadata,
-    fused_dsa_target_verify_metadata,
-)
+try:
+    from sglang.kernels.ops.attention.dsa.metadata import (
+        fused_dsa_decode_metadata,
+        fused_dsa_draft_extend_metadata,
+        fused_dsa_target_verify_metadata,
+    )
+except ImportError:
+    from sglang.kernels.ops.attention.dsa_metadata import (
+        fused_dsa_decode_metadata,
+        fused_dsa_draft_extend_metadata,
+        fused_dsa_target_verify_metadata,
+    )
 from sglang.srt.environ import envs
 from hcu_sglang.layers.attention.current_dsa.flashmla_backend import (
     can_fuse_flashmla_metadata,
@@ -99,9 +106,14 @@ class DSAMetadataManagementMixin:
         )
         if not _is_hip and flashmla_metadata_can_fuse:
             try:
-                from sglang.kernels.ops.attention.fused_metadata_copy import (
-                    fused_metadata_copy_cuda,
-                )
+                try:
+                    from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
+                        fused_metadata_copy_cuda,
+                    )
+                except ImportError:
+                    from sglang.kernels.ops.attention.fused_metadata_copy import (
+                        fused_metadata_copy_cuda,
+                    )
 
                 # Map forward_mode to integer enum
                 if forward_mode.is_decode_or_idle():

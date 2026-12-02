@@ -140,9 +140,13 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
 )
-from sglang.srt.utils import ceil_align, get_num_new_pages, is_npu
+from sglang.srt.utils import ceil_align, is_npu
+try:
+    from sglang.srt.mem_cache.utils import get_num_new_pages
+except ImportError:
+    from sglang.srt.utils import get_num_new_pages
 from hcu_sglang.utils.detection import is_hcu
-from sglang.srt.utils.common import async_h2d
+from sglang.srt.utils import async_h2d
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.utils import is_in_ci
