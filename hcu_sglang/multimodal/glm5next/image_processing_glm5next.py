@@ -751,7 +751,7 @@ class Glm5nextImageProcessorFast(BaseImageProcessorFast):
         target_height: int,
         target_width: int,
         resize_mode: ResizeMode,
-        interpolation: Optional["F.InterpolationMode"],
+        resample: "Optional[Union[PILImageResampling, F.InterpolationMode, int]]",
         allow_upscale: bool = False,
     ) -> "torch.Tensor":
         height, width = stacked_images.shape[-2:]
@@ -760,7 +760,7 @@ class Glm5nextImageProcessorFast(BaseImageProcessorFast):
             return self.resize(
                 stacked_images,
                 size=SizeDict(height=target_height, width=target_width),
-                interpolation=interpolation,
+                resample=resample,
             )
 
         if resize_mode != "pad":
@@ -778,7 +778,7 @@ class Glm5nextImageProcessorFast(BaseImageProcessorFast):
             stacked_images = self.resize(
                 stacked_images,
                 size=SizeDict(height=content_height, width=content_width),
-                interpolation=interpolation,
+                resample=resample,
             )
 
         # torchvision padding order: [left, top, right, bottom] -> pad only right and bottom.
@@ -792,7 +792,7 @@ class Glm5nextImageProcessorFast(BaseImageProcessorFast):
         self,
         images: list["torch.Tensor"],
         do_resize: bool,
-        interpolation: Optional["F.InterpolationMode"],
+        resample: "Optional[Union[PILImageResampling, F.InterpolationMode, int]]",
         do_rescale: bool,
         rescale_factor: float,
         do_normalize: bool,
@@ -842,7 +842,7 @@ class Glm5nextImageProcessorFast(BaseImageProcessorFast):
                     target_height=resized_height,
                     target_width=resized_width,
                     resize_mode=resize_mode,
-                    interpolation=interpolation,
+                    resample=resample,
                     allow_upscale=(temporal_patch_size * height * width < min_pixels),
                 )
             resized_images_grouped[shape] = stacked_images

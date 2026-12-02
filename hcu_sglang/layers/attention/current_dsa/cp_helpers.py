@@ -9,10 +9,11 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from typing import List, Tuple
 import torch
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, process_model_config
 from sglang.kernels.ops.attention.dsa.cp_split import dsa_cp_interleave_q_seqs_kernel as dsa_cp_round_robin_split_q_seqs_kernel
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.compat import is_dsa_prefill_cp_round_robin_split, dsa_cp_round_robin_split_data
 from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import effective_forward_mode
+from hcu_sglang.utils.detection import is_hcu
 
 
 def can_dsa_prefill_cp_round_robin_split(forward_batch: "ForwardBatch"):
@@ -30,6 +31,11 @@ def can_dsa_prefill_cp_round_robin_split(forward_batch: "ForwardBatch"):
 
     if enable_cp_v2():
         return is_cp_active(forward_batch)
+    if is_hcu():
+        hf_config = process_model_config().hf_config
+        architectures = getattr(hf_config, "architectures", None) or ()
+        if architectures and architectures[0] == "Glm5NextForConditionalGeneration":
+            return False
     seq_len = sum(forward_batch.extend_seq_lens_cpu)
     return seq_len >= cp_size and seq_len % cp_size == 0
 

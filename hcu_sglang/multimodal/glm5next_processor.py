@@ -65,9 +65,7 @@ def _build_glm5next_image_processor(*, image_config):
     }
     # Fast class for every backend, as with the checkpoint code, whose auto_map
     # names only Glm5nextImageProcessorFast.
-    image_processor = Glm5nextImageProcessorFast(**image_kwargs)
-    adapt_glm5next_image_processor(image_processor)
-    return image_processor
+    return Glm5nextImageProcessorFast(**image_kwargs)
 
 
 def _build_glm5next_video_processor(*, video_config):

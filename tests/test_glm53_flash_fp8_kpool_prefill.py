@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
+import importlib.util
 from itertools import accumulate
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -121,6 +124,17 @@ def load_function(path, name, *, owner=None, **dependencies):
         scope,
     )
     return scope[name]
+
+
+def host_eager_runner_source():
+    if source := os.getenv("SGLANG_SOURCE_ROOT"):
+        package = Path(source).resolve() / "sglang"
+    elif (spec := importlib.util.find_spec("sglang")) is not None and spec.origin:
+        package = Path(spec.origin).resolve().parent
+    else:
+        return None
+    runner_source = package / "srt/model_executor/runner/eager_runner.py"
+    return runner_source if source or runner_source.is_file() else None
 
 
 def cp_shard(request_lengths, rank=4, size=8):
@@ -365,40 +379,58 @@ class FlashFP8KPoolPrefillTests(unittest.TestCase):
         self.layer.tp_q_head_num = 32
         self.assert_sparse_call(prefixes=(0, 0, 0), use_fused_topk=True)
 
-    def assert_short_prefill_rows(self, *, tokens, min_tokens, cp_v2, expected_cp):
+    def assert_short_prefill_rows(
+        self, *, tokens, min_tokens, cp_v2, expected_cp, eager_source=None
+    ):
         backend = self.backend
         backend.use_fused_topk = False
         batch = self.batch((0,), lengths=(tokens,))
         batch.input_ids = torch.arange(tokens)
+        batch.positions = torch.arange(tokens)
+        batch.needs_forward_metadata_init = lambda: True
         strategy = SimpleNamespace(cp_size=8)
         strategy.can_apply = load_function(
             "models/deepseek/current_v4/hcu_backend/interleave.py",
             "can_apply",
             owner="InterleaveCPStrategy",
         ).__get__(strategy)
+        enable_cp_v2 = load_function("cp_token_counts.py", "enable_cp_v2")
         is_cp_active = load_function(
             "cp_runtime.py",
             "is_cp_active",
             C=SimpleNamespace(get_cp_strategy=lambda: strategy),
-            enable_cp_v2=lambda: cp_v2,
+            enable_cp_v2=enable_cp_v2,
         )
         runtime = SimpleNamespace(
-            enable_cp_v2=lambda: cp_v2,
+            enable_cp_v2=enable_cp_v2,
             is_cp_active=is_cp_active,
             is_cp_v2_active=is_cp_active,
         )
         env = SimpleNamespace(
+            SGLANG_ENABLE_CP_V2=SimpleNamespace(
+                get=lambda: os.environ["SGLANG_ENABLE_CP_V2"] == "1"
+            ),
             SGLANG_PREFILL_CP_MIN_TOKENS_PER_SEQUENCE=SimpleNamespace(
                 get=lambda: min_tokens
-            )
+            ),
         )
-        with patch.dict(
-            sys.modules,
-            {
-                "sglang.srt.environ": SimpleNamespace(envs=env),
-                "sglang.srt.layers.cp.utils": runtime,
-                "hcu_sglang.cp_token_counts": runtime,
-            },
+        with (
+            patch.dict(os.environ, {"SGLANG_ENABLE_CP_V2": str(int(cp_v2))}),
+            patch.dict(
+                sys.modules,
+                {
+                    "sglang.srt.environ": SimpleNamespace(envs=env),
+                    "sglang.srt.utils": SimpleNamespace(
+                        is_musa=lambda: False, is_npu=lambda: False
+                    ),
+                    "sglang.srt.layers.cp.utils": runtime,
+                    "sglang.srt.layers.cp.padding": SimpleNamespace(
+                        get_cp_padding_align_size=lambda: 8
+                    ),
+                    "hcu_sglang.cp_token_counts": runtime,
+                    "hcu_sglang.utils.detection": SimpleNamespace(is_hcu=lambda: True),
+                },
+            ),
         ):
             self.assertEqual(is_cp_active(batch), expected_cp and cp_v2)
             for rank in range(8):
@@ -408,10 +440,20 @@ class FlashFP8KPoolPrefillTests(unittest.TestCase):
                     strategy.shard_local_tokens = Mock(side_effect=local)
                     strategy.shard_per_request = request_rows
                     legacy_shard = Mock(side_effect=local)
+                    parallel = SimpleNamespace(
+                        attn_cp_size=8, attn_cp_rank=rank, attn_dcp_size=1
+                    )
+                    architecture = (
+                        "Glm5NextForConditionalGeneration"
+                        if eager_source is not None
+                        else "DeepseekV4ForCausalLM"
+                    )
                     scope = {
                         "is_dsa_prefill_cp_round_robin_split": lambda: True,
-                        "get_parallel": lambda: SimpleNamespace(
-                            attn_cp_size=8, attn_cp_rank=rank
+                        "get_parallel": lambda: parallel,
+                        "is_hcu": lambda: True,
+                        "process_model_config": lambda: SimpleNamespace(
+                            hf_config=SimpleNamespace(architectures=[architecture])
                         ),
                     }
                     helper = load_function(
@@ -422,6 +464,7 @@ class FlashFP8KPoolPrefillTests(unittest.TestCase):
                     padding_gate = load_function(
                         "dsa_utils.py", "can_dsa_prefill_cp_round_robin_split"
                     )
+                    pad_lengths = lambda fb, lengths: lengths
                     with patch.dict(
                         sys.modules,
                         {
@@ -430,7 +473,34 @@ class FlashFP8KPoolPrefillTests(unittest.TestCase):
                             )
                         },
                     ):
-                        self.assertEqual(padding_gate(batch), expected_cp)
+                        physical_rows = None
+                        if eager_source is not None:
+                            batch.global_num_tokens_cpu = [tokens]
+                            batch.dp_padding_mode = SimpleNamespace(
+                                is_max_len=lambda: True
+                            )
+                            utils = SimpleNamespace(
+                                get_parallel=lambda: parallel,
+                                ceil_div=lambda a, b: (a + b - 1) // b,
+                                torch=torch,
+                            )
+                            cal_padded_tokens = load_function(
+                                "dsa_utils.py",
+                                "cal_padded_tokens",
+                                U=utils,
+                                ceil_align=lambda n, p: ((n + p - 1) // p) * p,
+                                can_dsa_prefill_cp_round_robin_split=padding_gate,
+                            )
+                            physical_rows = cal_padded_tokens(batch)
+                            pad_lengths = load_function(
+                                "dsa_utils.py",
+                                "pad_dsa_cache_seqlens",
+                                U=utils,
+                                can_dsa_prefill_cp_round_robin_split=helper,
+                                cal_padded_tokens=cal_padded_tokens,
+                            )
+                        else:
+                            self.assertEqual(padding_gate(batch), expected_cp)
                     with patch.dict(
                         backend.init_forward_metadata.__func__.__globals__,
                         {
@@ -439,13 +509,55 @@ class FlashFP8KPoolPrefillTests(unittest.TestCase):
                             "get_cp_strategy": lambda: strategy,
                             "dsa_cp_round_robin_split_data": legacy_shard,
                             "dsa_cp_round_robin_split_q_seqs": request_rows,
+                            "pad_dsa_cache_seqlens": pad_lengths,
                         },
                     ):
-                        backend.init_forward_metadata(batch)
+                        if eager_source is None:
+                            backend.init_forward_metadata(batch)
+                        else:
+                            backend.prepare_prefill_shared_read_snapshot = Mock()
+                            ordinary_forward = Mock(
+                                side_effect=lambda ids, pos, fb: ids
+                            )
+                            runner = SimpleNamespace(
+                                enable_pdmux=False,
+                                load_batch=lambda fb, proxies: fb,
+                                model_runner=SimpleNamespace(
+                                    _extend_forward_kwargs=lambda fb, proxies: {},
+                                    attn_backend=backend,
+                                    model=SimpleNamespace(forward=ordinary_forward),
+                                    device="cpu",
+                                    device_timer=None,
+                                ),
+                            )
+                            execute_extend = load_function(
+                                eager_source,
+                                "_execute_extend",
+                                owner="EagerRunner",
+                                is_cp_active=is_cp_active,
+                                get_parallel=lambda: parallel,
+                                device_timer_ctx=lambda *args: nullcontext(),
+                                maybe_publish_prefill_shared_read_done=lambda *args: None,
+                            )
+                            with patch.dict(
+                                sys.modules,
+                                {
+                                    "hcu_sglang.layers.attention.current_dsa.cp_helpers": SimpleNamespace(
+                                        can_dsa_prefill_cp_round_robin_split=helper
+                                    )
+                                },
+                            ):
+                                runner_rows = execute_extend(runner, batch)
+                            ordinary_forward.assert_called_once()
                     lengths = backend.forward_metadata.dsa_seqlens_expanded
                     master_rows = torch.arange(1, tokens + 1, dtype=torch.int32)
                     expected = local(master_rows) if expected_cp else master_rows
-                    q = torch.zeros((expected.numel(), 64, 512), dtype=torch.bfloat16)
+                    rows = (
+                        expected.numel()
+                        if eager_source is None
+                        else runner_rows.shape[0]
+                    )
+                    q = torch.zeros((rows, 64, 512), dtype=torch.bfloat16)
                     fresh_k = torch.zeros((tokens, 1, 512), dtype=torch.bfloat16)
                     indices = torch.arange(WIDTH, dtype=torch.int32).expand(
                         lengths.numel(), -1
@@ -466,6 +578,17 @@ class FlashFP8KPoolPrefillTests(unittest.TestCase):
                     sent = self.sparse.call_args.kwargs["indices"][:, 0]
                     visible = (sent >= 0).sum(dim=-1).tolist()
                     self.assertEqual(visible, expected.tolist())
+                    if eager_source is not None:
+                        self.assertEqual(physical_rows, rows)
+                        self.assertEqual(rows, tokens)
+                        self.assertEqual(
+                            backend.forward_metadata.dsa_cache_seqlens_int32.tolist(),
+                            expected.tolist(),
+                        )
+                        if rank == 4:
+                            print(
+                                f"locked runner: rank=4 Q rows={rows}, padded lengths={physical_rows}"
+                            )
                     if rank == 4:
                         print(f"rank=4 tokens={tokens} cp_v2={cp_v2} visible={visible}")
                     self.assertTrue(
@@ -494,9 +617,21 @@ class FlashFP8KPoolPrefillTests(unittest.TestCase):
             tokens=35, min_tokens=32, cp_v2=True, expected_cp=True
         )
 
-    def test_legacy_admits_divisible_batch_without_strategy(self):
+    def test_legacy_keeps_round_robin_for_model_owned_cp(self):
         self.assert_short_prefill_rows(
             tokens=16, min_tokens=32, cp_v2=False, expected_cp=True
+        )
+
+    def test_glm_legacy_cp8_matches_locked_eager_runner_q_rows(self):
+        source = host_eager_runner_source()
+        if source is None:
+            self.skipTest("requires the host sglang source (SGLANG_SOURCE_ROOT)")
+        self.assert_short_prefill_rows(
+            tokens=16,
+            min_tokens=32,
+            cp_v2=False,
+            expected_cp=False,
+            eager_source=source,
         )
 
     def test_ifb_and_decode_keep_lightop_gather_contract(self):

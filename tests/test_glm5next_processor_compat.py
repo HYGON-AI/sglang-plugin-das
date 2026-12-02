@@ -275,6 +275,193 @@ class Glm5nextInstalledTransformersTests(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "video_processor"):
             type(processor)(processor.image_processor, processor.tokenizer, object())
 
+    def test_reload_applies_media_and_tokenizer_overrides(self):
+        from transformers.image_utils import PILImageResampling
+
+        for video in (False, True):
+            with self.subTest(video=video), TemporaryDirectory() as folder:
+                processor = self.build_processor(video=video)
+                processor.save_pretrained(folder)
+                restored = type(processor).from_pretrained(
+                    folder,
+                    local_files_only=True,
+                    do_resize=False,
+                    resample=PILImageResampling.NEAREST,
+                    fps=8,
+                    patch_expand_factor=2,
+                    padding_side="left",
+                )
+                self.assertFalse(restored.image_processor.do_resize)
+                self.assertEqual(
+                    restored.image_processor.resample, PILImageResampling.NEAREST
+                )
+                self.assertEqual(restored.image_processor.patch_expand_factor, 2)
+                self.assertNotIn("fps", restored.image_processor.to_dict())
+                self.assertEqual(restored.tokenizer.padding_side, "left")
+                for name in ("do_resize", "resample", "fps", "patch_expand_factor"):
+                    self.assertNotIn(name, restored.tokenizer.init_kwargs)
+                if video:
+                    self.assertFalse(restored.video_processor.do_resize)
+                    self.assertEqual(
+                        restored.video_processor.resample, PILImageResampling.NEAREST
+                    )
+                    self.assertEqual(restored.video_processor.patch_expand_factor, 2)
+                    self.assertEqual(restored.video_processor.fps, 8)
+                else:
+                    self.assertIsNone(restored.video_processor)
+
+    def test_registered_auto_processor_round_trips_exported_code(self):
+        from transformers import AutoProcessor
+        from transformers.image_utils import PILImageResampling
+
+        for video in (False, True):
+            with (
+                self.subTest(video=video),
+                TemporaryDirectory(prefix="glm5next_export_") as folder,
+            ):
+                processor = self.build_processor(video=video)
+                cls = type(processor)
+                with patch.object(cls, "_auto_class", None):
+                    cls.register_for_auto_class()
+                    processor.save_pretrained(folder)
+                for module in ("processing", "image_processing", "video_processing"):
+                    self.assertTrue((Path(folder) / f"{module}_glm5next.py").is_file())
+                restored = AutoProcessor.from_pretrained(
+                    folder,
+                    trust_remote_code=True,
+                    local_files_only=True,
+                    do_resize=False,
+                    resample=PILImageResampling.NEAREST,
+                    fps=8,
+                )
+                self.assertTrue(
+                    type(restored).__module__.startswith("transformers_modules.")
+                )
+                self.assertEqual(restored.chat_template, processor.chat_template)
+                self.assertEqual(restored(text="hello")["input_ids"], [[3]])
+                self.assertFalse(restored.image_processor.do_resize)
+                self.assertEqual(
+                    restored.image_processor.resample, PILImageResampling.NEAREST
+                )
+                if video:
+                    self.assertFalse(restored.video_processor.do_resize)
+                    self.assertEqual(
+                        restored.video_processor.resample, PILImageResampling.NEAREST
+                    )
+                    self.assertEqual(restored.video_processor.fps, 8)
+                else:
+                    self.assertIsNone(restored.video_processor)
+
+    def test_builtin_and_bundled_components_reload_independently(self):
+        from transformers import CLIPImageProcessor, Qwen2VLVideoProcessor
+        from transformers.image_utils import PILImageResampling
+
+        combinations = (
+            (CLIPImageProcessor, None),
+            (CLIPImageProcessor, "bundled"),
+            (None, Qwen2VLVideoProcessor),
+            (CLIPImageProcessor, Qwen2VLVideoProcessor),
+        )
+        for image_class, video_class in combinations:
+            with (
+                self.subTest(image_class=image_class, video_class=video_class),
+                TemporaryDirectory() as folder,
+            ):
+                processor = self.build_processor(video=video_class == "bundled")
+                if image_class is not None:
+                    processor.image_processor = image_class()
+                if video_class not in (None, "bundled"):
+                    processor.video_processor = video_class()
+                processor.save_pretrained(folder)
+                restored = type(processor).from_pretrained(
+                    folder,
+                    local_files_only=True,
+                    do_resize=False,
+                    resample=PILImageResampling.NEAREST,
+                    fps=8,
+                    patch_expand_factor=2,
+                    fps_interval=4,
+                )
+                self.assertIs(
+                    type(restored.image_processor), type(processor.image_processor)
+                )
+                self.assertFalse(restored.image_processor.do_resize)
+                self.assertEqual(
+                    restored.image_processor.resample, PILImageResampling.NEAREST
+                )
+                if image_class is None:
+                    self.assertEqual(restored.image_processor.patch_expand_factor, 2)
+                else:
+                    self.assertNotIn(
+                        "patch_expand_factor", restored.image_processor.to_dict()
+                    )
+                if processor.video_processor is None:
+                    self.assertIsNone(restored.video_processor)
+                else:
+                    self.assertIs(
+                        type(restored.video_processor), type(processor.video_processor)
+                    )
+                    self.assertFalse(restored.video_processor.do_resize)
+                    self.assertEqual(
+                        restored.video_processor.resample, PILImageResampling.NEAREST
+                    )
+                    self.assertEqual(restored.video_processor.fps, 8)
+                    if video_class == "bundled":
+                        self.assertEqual(restored.video_processor.fps_interval, 4)
+                    else:
+                        self.assertNotIn(
+                            "fps_interval", restored.video_processor.to_dict()
+                        )
+
+    def test_fast_image_processor_direct_resize_uses_resample(self):
+        import torch
+        from torchvision.transforms.v2 import functional as F
+        from transformers.image_utils import PILImageResampling
+
+        from hcu_sglang.multimodal.glm5next import Glm5nextImageProcessorFast
+
+        image = (torch.arange(3 * 31 * 37) % 251).to(torch.uint8).view(3, 31, 37)
+        for mode, content_size in (("resize", (56, 56)), ("pad", (46, 56))):
+            with self.subTest(mode=mode):
+                processor = Glm5nextImageProcessorFast(
+                    **self.media_settings,
+                    resize_mode=mode,
+                    resample=PILImageResampling.BICUBIC,
+                    do_normalize=False,
+                )
+                pixels = processor(image, return_tensors="pt")["pixel_values"]
+                resized = F.resize(image, content_size, F.InterpolationMode.BICUBIC)
+                if mode == "pad":
+                    resized = F.pad(resized, [0, 0, 0, 10])
+                reference = processor(resized, do_resize=False, return_tensors="pt")[
+                    "pixel_values"
+                ]
+                self.assertEqual(pixels.numel(), 18816)
+                self.assertTrue(torch.equal(pixels, reference))
+
+    def test_legacy_separate_media_files_keep_optional_video(self):
+        from transformers import CLIPImageProcessor, Qwen2VLVideoProcessor
+
+        for video in (False, True):
+            with self.subTest(video=video), TemporaryDirectory() as folder:
+                processor = self.build_processor()
+                processor.tokenizer.save_pretrained(folder)
+                CLIPImageProcessor().save_pretrained(folder)
+                if video:
+                    Qwen2VLVideoProcessor().save_pretrained(folder)
+                restored = type(processor).from_pretrained(
+                    folder, local_files_only=True, do_resize=False, fps=8
+                )
+                self.assertIsInstance(restored.image_processor, CLIPImageProcessor)
+                self.assertFalse(restored.image_processor.do_resize)
+                if video:
+                    self.assertIsInstance(
+                        restored.video_processor, Qwen2VLVideoProcessor
+                    )
+                    self.assertEqual(restored.video_processor.fps, 8)
+                else:
+                    self.assertIsNone(restored.video_processor)
+
     def test_video_resize_modes_use_the_configured_resample(self):
         import torch
         from torchvision.transforms.v2 import functional as F

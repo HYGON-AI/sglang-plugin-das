@@ -5355,16 +5355,23 @@ processor。视频模块对可选文档常量做缺省处理，组合类允许�
 独立审查返工以 `638b421` 为起点。CP-v2 的 attention 元数据与长度 padding
 使用同一门控，跟随 eager runner 的 `is_cp_active`。在阈值为 32 的 CP8
 冷请求上，16 token 的各 rank 都保留因果长度 1 到 16。35 token 的批次
-按实际 interleave 分片，legacy CP 继续以整批长度能否整除 CP size 判定。
+按实际 interleave 分片。GLM-5-Next 的 CP 分片由 eager runner
+负责。关闭 CP-v2 时，普通 GLM 入口保留整批 Q，元数据与长度 padding
+也保留整批。CPU 测试执行锁定宿主的 `_execute_extend`，由模型入口收到的
+token 行数构造 Q，在 CP8 的八个模拟 rank 上逐行检查 16 个有效长度。
+由模型自行分片的 legacy 路径仍使用原整除条件。
 短请求和长请求的 KPool indexer 均向普通 sparse 消费者返回索引张量。
 零行张量可以补成全 `-1`，`None` 用于无需生成索引的调用，未作为
 普通 sparse 输入处理。
 
 单图 processor 保存时跳过缺省的视频组件。两版 Transformers 都通过实际
 `save_pretrained` 与本地重载，图像输出逐元素一致。配置视频组件时，保存和
-重载均保留视频配置及类型校验。视频直接缩放及 pad 前缩放均传入
-`resample`，两版的 bicubic 输出与 torchvision 参考逐元素一致，并与 bilinear
-输出存在差异。
+重载均保留视频配置及类型校验。随包和内置组件可独立选择本地类或对应
+Auto 加载器。两版均对单图及带视频配置验证了按组件覆盖 `do_resize`、
+`resample`、`fps` 和 tokenizer 参数，也验证了注册 AutoProcessor 后的
+源码导出及从保存目录加载。快速图像与视频类的直接缩放和 pad 前缩放均传入
+`resample`，两版的 bicubic 输出与 torchvision 参考逐元素一致。外部
+checkpoint 的图像兼容适配继续用于其原有入口。
 
 目标 GLM CP P/D 配置 hook 显式将 prefill graph 设为 `DISABLED`。
 锁定宿主的 `bcg.py` 在 interleave 分支只接纳 `dsv4`，目标 DSA CP8
