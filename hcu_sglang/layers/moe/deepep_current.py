@@ -1706,10 +1706,8 @@ class DeepEPDispatcher(BaseDispatcher):
         topk_output: TopKOutput,
     ):
         self._update_stage(_Stage.INITIAL, _Stage.AFTER_DISPATCH_A)
-        impl = self._get_impl()
-        if self._dsv41_prefill_graphs:
-            self._active_dispatcher = impl
-        inner_state = impl.dispatch_a(
+        self._active_dispatcher = self._get_impl()
+        inner_state = self._active_dispatcher.dispatch_a(
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
@@ -1839,9 +1837,19 @@ DeepEPConfig = _native.DeepEPConfig
 _Stage = _native._Stage
 
 
+def _record_combine_input_ready_event(self) -> None:
+    if len(self._inners) != 1:
+        raise RuntimeError(
+            "W4A8 DeepEP low-latency producer events do not support TBO"
+        )
+    self._inners[0].record_combine_input_ready_event()
+
+
 def register_hooks():
     if not _is_hcu:
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.batch_overlap.two_batch_overlap import MaybeTboDeepEPDispatcher
+    MaybeTboDeepEPDispatcher.record_combine_input_ready_event = _record_combine_input_ready_event
     HookRegistry.register("sglang.srt.layers.moe.token_dispatcher.deepep.DeepEPBuffer", DeepEPBuffer, HookType.REPLACE)
     HookRegistry.register("sglang.srt.layers.moe.token_dispatcher.deepep.DeepEPDispatcher", DeepEPDispatcher, HookType.REPLACE)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import ast
 from collections import namedtuple
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 import importlib.util
 import inspect
@@ -54,6 +54,9 @@ def modules(**items):
 
 
 F = selected("hcu_sglang/layers/fused_rms_quant.py", ["Int8PerTokenInput", "Int8QuantizedInput"])
+use_bf16_decode_gather = selected(
+    "hcu_sglang/models/deepseek/current_v4/flat_kv_dequant.py", ["use_bf16_decode_gather"]
+).use_bf16_decode_gather
 
 
 def flashmla_module(fnuz=False):
@@ -102,18 +105,211 @@ def flashmla_pack(module, values):
 
 
 class DecodeContracts(unittest.TestCase):
+    def test_shared_layer_opt_in_enables_only_eligible_down_consumer(self):
+        scheme_module = ModuleType("sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8")
+        scheme_module.CompressedTensorsW8A8Int8 = type("Int8Scheme", (), {})
+        operand = selected("hcu_sglang/layers/fused_rms_quant.py", ["opt_into_int8_operand"])
+        flag = lambda value: S(get=lambda: value, is_set=lambda: True)
+        envs = S(SGLANG_USE_FUSED_SILU_MUL_QUANT=flag(True),
+                 SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT=flag(False))
+        route = selected("hcu_sglang/models/deepseek/current_v4/execution/hip.py",
+                         ["_hcu_fusion_on", "opt_shared_expert_into_fused_silu_mul_quant"],
+                         _is_hcu=True, envs=envs, opt_into_int8_operand=operand.opt_into_int8_operand)
+        capability = selected("hcu_sglang/layers/row_fusion.py", ["supports_fused_silu_mul_quant_input"],
+                              _use_fused_silu_mul_quant=False, _lightop_fuse_silu_mul_clamp_quant=object())
+        for strategy, static, symmetric, expected in (
+            ("channel", False, True, True), ("tensor", False, True, False),
+            ("channel", True, True, False), ("channel", False, False, False),
+        ):
+            scheme = scheme_module.CompressedTensorsW8A8Int8()
+            scheme.strategy, scheme.is_static_input_scheme, scheme.input_symmetric = strategy, static, symmetric
+            method = S()
+            down = S(scheme=scheme, quant_method=method)
+            with modules(**{scheme_module.__name__: scheme_module}):
+                route.opt_shared_expert_into_fused_silu_mul_quant(S(shared_experts=S(down_proj=down)))
+            self.assertEqual(capability.supports_fused_silu_mul_quant_input(down), expected)
+            self.assertFalse(down.fused_silu_mul_fp8_quant_enabled)
+            if expected:
+                self.assertTrue(scheme.supports_prequantized_input)
+                self.assertTrue(method.supports_prequantized_input)
+                q, scale = torch.ones(2, 4, dtype=torch.int8), torch.full((2, 1), .25)
+                gemm = Mock(return_value=torch.ones(2, 3, dtype=torch.bfloat16))
+                consumer = selected("hcu_sglang/layers/quantization/compressed_int8.py", ["apply_weights"],
+                                    Int8QuantizedInput=F.Int8QuantizedInput,
+                                    _use_fused_rms_quant=False, _use_fused_silu_mul_quant=False,
+                                    per_token_quant_int8=Mock(side_effect=AssertionError("fused operand discarded")),
+                                    ops=S(blaslt_scaled_mm=gemm))
+                scheme.w8a8_strategy = 3
+                down.weight, down.weight_scale = torch.ones(3, 4, dtype=torch.int8), torch.ones(3, 1)
+                consumer.apply_weights(scheme, down, torch.ones(2, 4, dtype=torch.bfloat16),
+                                       None, input_quant_args=(q, scale))
+                self.assertIs(gemm.call_args.args[0], q)
+                self.assertIs(gemm.call_args.kwargs["scale_a"], scale)
+        route.opt_shared_expert_into_fused_silu_mul_quant(S())
+        envs.SGLANG_USE_FUSED_SILU_MUL_QUANT = flag(False)
+        down = S(quant_method=S())
+        route.opt_shared_expert_into_fused_silu_mul_quant(S(shared_experts=S(down_proj=down)))
+        self.assertFalse(capability.supports_fused_silu_mul_quant_input(down))
+        envs.SGLANG_USE_FUSED_SILU_MUL_QUANT = S(is_set=lambda: False, get=lambda: False)
+        down = S(quant_method=S(supports_prequantized_input=True))
+        with modules(**{scheme_module.__name__: scheme_module}):
+            route.opt_shared_expert_into_fused_silu_mul_quant(S(shared_experts=S(down_proj=down)))
+        self.assertTrue(capability.supports_fused_silu_mul_quant_input(down))
+        fp8_capability = selected("hcu_sglang/layers/row_fusion.py", ["supports_fused_silu_mul_fp8_quant_input"],
+                                  _use_fused_silu_mul_fp8_quant=False,
+                                  _lightop_fuse_silu_mul_fp8_quant=object())
+        envs.SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT = flag(True)
+        envs.SGLANG_USE_FUSED_SILU_MUL_QUANT = flag(False)
+        down = S(scheme=S(supports_fp8_prequantized_input=True))
+        route.opt_shared_expert_into_fused_silu_mul_quant(S(shared_experts=S(down_proj=down)))
+        self.assertTrue(fp8_capability.supports_fused_silu_mul_fp8_quant_input(down))
+
+
+    def test_shared_clamp_requires_native_product_rounding(self):
+        source = (ROOT / "hcu_sglang/layers/row_fusion.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        stop = next(i for i, node in enumerate(tree.body) if isinstance(node, ast.FunctionDef))
+        prefix = ast.Module(body=tree.body[:stop], type_ignores=[])
+        linear = ModuleType("sglang.srt.layers.linear")
+        linear.get_bool_env_var = lambda *a: False
+        linear.envs = S(SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT=S(get=lambda: False))
+        detection = ModuleType("hcu_sglang.utils.detection")
+        detection.is_hcu = lambda: True
+        fused = ModuleType("hcu_sglang.layers.fused_rms_quant")
+        fused.Int8QuantizedInput = F.Int8QuantizedInput
+        light = ModuleType("lightop")
+        light.fuse_silu_mul_clamp_quant = Mock()
+        rounding = ModuleType("lightop.fuse_silu_mul_quant")
+        runtime = {"sglang.srt.layers.linear": linear, detection.__name__: detection,
+                   fused.__name__: fused, "lightop": light, rounding.__name__: rounding}
+        for name in ("sglang", "sglang.srt", "sglang.srt.layers"):
+            runtime[name] = ModuleType(name)
+        runtime["sglang"].srt = runtime["sglang.srt"]
+        runtime["sglang.srt"].layers = runtime["sglang.srt.layers"]
+        runtime["sglang.srt.layers"].linear = linear
+        for enabled in (True, False):
+            rounding.is_silu_clamp_product_rounding_available = lambda: enabled
+            namespace = {}
+            with modules(**runtime):
+                exec(compile(prefix, "row_fusion.py", "exec"), namespace)
+            capability = selected("hcu_sglang/layers/row_fusion.py", ["supports_fused_silu_mul_quant_input"],
+                                  _use_fused_silu_mul_quant=False,
+                                  _lightop_fuse_silu_mul_clamp_quant=namespace["_lightop_fuse_silu_mul_clamp_quant"])
+            layer = S(fused_silu_mul_int8_quant_enabled=True,
+                      quant_method=S(supports_prequantized_input=True))
+            self.assertEqual(capability.supports_fused_silu_mul_quant_input(layer), enabled)
+            if enabled:
+                value = torch.ones(2, 8, dtype=torch.bfloat16)
+                namespace["_lightop_fuse_silu_mul_clamp_quant"](value, 7.)
+                light.fuse_silu_mul_clamp_quant.assert_called_once_with(value, 7., round_silu=False)
+            layer.fused_silu_mul_int8_quant_enabled = False
+            self.assertFalse(capability.supports_fused_silu_mul_quant_input(layer))
+
+    def test_dispatcher_keeps_impl_until_combine_finishes(self):
+        from enum import Enum, auto
+        class Stage(Enum):
+            INITIAL = auto()
+            AFTER_DISPATCH_A = auto()
+            AFTER_DISPATCH_B = auto()
+            AFTER_COMBINE_A = auto()
+        extend = [False]
+        mode = S(NORMAL="normal", LOW_LATENCY="ll")
+        cls = methods("hcu_sglang/layers/moe/deepep_current.py", "DeepEPDispatcher",
+                      ["dispatch_a", "dispatch_b", "combine_a", "combine_b", "_get_impl", "_update_stage"],
+                      _Stage=Stage, DeepEPMode=mode, get_is_extend_in_batch=lambda: extend[0])
+        obj = cls()
+        obj._stage = Stage.INITIAL
+        obj._active_dispatcher = None
+        obj.deepep_mode = S(resolve=lambda is_extend: "normal" if is_extend else "ll")
+        obj._low_latency_dispatcher = Mock()
+        obj._normal_dispatcher = Mock()
+        obj._low_latency_dispatcher.dispatch_a.return_value = (object(),)
+        obj._low_latency_dispatcher.combine_a.return_value = (object(),)
+        obj.dispatch_a(object(), object())
+        extend[0] = True
+        obj.dispatch_b()
+        obj.combine_a(S(hidden_states=object(), topk_ids=object(), topk_weights=object()))
+        obj.combine_b()
+        obj._low_latency_dispatcher.combine_b.assert_called_once()
+        obj._normal_dispatcher.dispatch_b.assert_not_called()
+        self.assertIsNone(obj._active_dispatcher)
+        self.assertIs(obj._get_impl(), obj._normal_dispatcher)
+        obj._active_dispatcher = obj._low_latency_dispatcher
+        obj._stage = Stage.AFTER_COMBINE_A
+        obj._combine_intermediate_state = (object(),)
+        obj._low_latency_dispatcher.combine_b.side_effect = RuntimeError("native combine failed")
+        with self.assertRaisesRegex(RuntimeError, "native combine failed"):
+            obj.combine_b()
+        self.assertIsNone(obj._active_dispatcher)
+
+    def test_shared_mlp_fuses_only_bf16_clamp_operands(self):
+        clamp = Mock(side_effect=lambda gate, out, limit: out.fill_(2))
+        module = selected("hcu_sglang/models/deepseek/deepseek_v2/methods/mlp.py", ["forward"],
+                          N0=S(torch=torch, _is_hip=False, _is_npu=False, silu_and_mul_clamp=clamp))
+        for dtype in (torch.bfloat16, torch.float32):
+            gate = torch.ones(2, 8, dtype=dtype)
+            down = Mock(return_value=(torch.zeros(2, 4), None))
+            down.supports_fused_silu_mul_quant_input = lambda: True
+            down.supports_fused_silu_mul_fp8_quant_input = lambda: False
+            layer = S(is_replicated=False, swiglu_limit=7., allow_fused_down=False,
+                      gate_up_proj=Mock(return_value=(gate, None)), down_proj=down,
+                      use_fused_clamp_act_mul=False)
+            module.forward(layer, torch.ones(2, 4))
+            self.assertEqual(down.call_args.kwargs.get("use_fused_silu_mul_quant", False),
+                             dtype == torch.bfloat16)
+        clamp.assert_called_once()
+
+    def test_combine_waits_on_the_recorded_producer_stream(self):
+        stream, current = Mock(), Mock()
+        event = Mock()
+        cls = methods("hcu_sglang/layers/moe/deepep_current.py", "_DeepEPDispatcherImplLowLatency",
+                      ["record_combine_input_ready_event", "_combine_core"],
+                      nullcontext=nullcontext, use_groupgemm=True,
+                      _deepep_precompile_tp_barrier=lambda: None, is_blackwell=lambda: False)
+        for overlap in (None, S(stream=stream, wait_event=object(), overlap=False,
+                                signal=object(), num_sms=1)):
+            obj = cls()
+            obj._combine_input_ready_event = event
+            obj._combine_input_ready_event_pending = False
+            obj.device_module = S(current_stream=lambda: current)
+            obj.overlap_args = overlap
+            obj.meta_overlap_args = {"block_m": 1, "threshold": 1}
+            obj.return_recv_hook = True
+            obj.handle, obj.packed_recv_count = object(), object()
+            native = Mock(return_value=(object(), object(), object()))
+            def combine(**kwargs):
+                (current if overlap is None else stream).wait_event.assert_any_call(event)
+                self.assertFalse(obj._combine_input_ready_event_pending)
+                return native(**kwargs)
+            obj._get_buffer = lambda: S(low_latency_combine=combine)
+            wrapper = S(_inners=[obj])
+            bridge = selected("hcu_sglang/layers/moe/deepep_current.py", ["_record_combine_input_ready_event"])
+            bridge._record_combine_input_ready_event(wrapper)
+            event.record.assert_called_with(current)
+            with self.assertRaisesRegex(RuntimeError, "recorded twice"):
+                obj.record_combine_input_ready_event()
+            with patch.object(torch.cuda, "stream", return_value=nullcontext()):
+                obj._combine_core(object(), object(), object())
+            self.assertFalse(native.call_args.kwargs["zero_copy"])
+            self.assertIsNone(obj.handle)
+        with self.assertRaisesRegex(RuntimeError, "do not support TBO"):
+            bridge._record_combine_input_ready_event(S(_inners=[obj, obj]))
+
     def test_flashmla_bf16_gather_to_real_torch_consumer(self):
         module = flashmla_module()
         selection = S(SGLANG_HACK_FLASHMLA_BACKEND=S(get=lambda: "torch"))
         cls = methods("hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py", "DeepseekV4AttnBackend",
                       ["_forward_flash_mla_decode", "_build_flash_mla_input_dict", "_call_flash_mla_with_kvcache"],
-                      _get_logical_forward_mode=lambda b: b, _is_hcu=True, envs=selection,
+                      _get_logical_forward_mode=lambda b: b, use_bf16_decode_gather=use_bf16_decode_gather, _is_hcu=True, envs=selection,
                       flash_mla_with_kvcache_entrypoint=lambda **kwargs: module.around_flash_mla_with_kvcache_entrypoint(
                           Mock(side_effect=AssertionError("original must not run on HCU")), **kwargs))
         obj = cls()
         obj.head_dim_v = 512
         obj.softmax_scale = 512 ** -.5
         obj._dsv4_bf16_flashmla_decode = True
+        obj._dsv41_fp8_decode_gather = False
+        obj._dsv4_compact_gather_enabled = True
+        obj._compact_verify_gather = None
         obj._use_dsv4_bf16_gather_dedup = Mock(return_value=False)
         obj._try_prepare_dsv4_w4a8_bf16_inputs = Mock(return_value=None)
         generator = torch.Generator().manual_seed(64)
@@ -195,7 +391,8 @@ class DecodeContracts(unittest.TestCase):
 
     def test_masked_moe_uses_ll_weights_and_pads_second_operand(self):
         combine = namedtuple("Combine", "hidden_states topk_ids topk_weights")
-        n = selected("hcu_sglang/layers/moe/deepep_w4a8.py", ["run_masked_moe_core", "_pad_intermediate"], DeepEPLLCombineInput=combine)
+        n = selected("hcu_sglang/layers/moe/deepep_w4a8.py", ["run_masked_moe_core", "_pad_intermediate", "_fuse_silu_mul_clamp_quant"],
+                     DeepEPLLCombineInput=combine, _masked_hipc_launch_kwargs=lambda *a: {})
         x = torch.ones(2, 4, 8, dtype=torch.int8)
         scales = torch.ones(2, 4, 1)
         counts = torch.tensor([2, 0], dtype=torch.int32)
@@ -203,8 +400,15 @@ class DecodeContracts(unittest.TestCase):
         layer = S(moe_runner_config=S(activation="silu", swiglu_limit=None),
                   w13_weight=object(), w2_weight=object(), w13_weight_low_latency=object(),
                   w2_weight_low_latency=object(), w13_weight_scale=torch.ones(2, 8, 1),
-                  w2_weight_scale=torch.ones(2, 8, 1), w4a8_ll_padded_intermediate_size=8)
+                  w2_weight_scale=torch.ones(2, 8, 1), w4a8_ll_padded_intermediate_size=8,
+                  dispatcher=S(record_combine_input_ready_event=Mock()))
         calls = []
+
+        def record_ready():
+            self.assertGreater(len(calls), 0)
+            self.assertEqual(len(calls) % 2, 0)
+
+        layer.dispatcher.record_combine_input_ready_event.side_effect = record_ready
 
         def gemm(a, b, out, mask, expected):
             calls.append((a, b))
@@ -221,9 +425,14 @@ class DecodeContracts(unittest.TestCase):
         light.fuse_silu_mul_clamp_quant_ep = Mock(return_value=(q, qs))
         activation = ModuleType("lightop.activation")
         activation.fuse_silu_mul_quant_ep = act
-        with modules(deepgemm=deep, lightop=light, **{"lightop.activation": activation}):
+        graph = S(reusable_masked_gate_workspace=lambda *args: nullcontext())
+        with modules(deepgemm=deep, lightop=light, **{
+            "lightop.activation": activation,
+            "hcu_sglang.layers.moe.dsv41_prefill_graph": graph,
+        }):
             out = n.run_masked_moe_core(layer, packet)
             self.assertEqual(len(calls), 2)
+            layer.dispatcher.record_combine_input_ready_event.assert_called_once_with()
             self.assertIs(calls[0][1][0], layer.w13_weight_low_latency)
             self.assertIs(calls[1][1][0], layer.w2_weight_low_latency)
             self.assertIs(calls[1][0][1], qs)
@@ -347,11 +556,15 @@ class DecodeContracts(unittest.TestCase):
         config = dict(quant_method="compressed-tensors", config_groups={"moe": dict(targets=["Linear:.*experts.*"], weights=w, input_activations=a)})
         self.assertEqual(n._dsv4_bf16_gather_model_family(config), "w4a8")
         self.assertEqual(n._dsv4_bf16_gather_model_family(None), "original")
+        get_workspace = selected(
+            "hcu_sglang/models/deepseek/current_v4/flat_kv_dequant.py", ["get_bf16_gather_workspace"]
+        ).get_bf16_gather_workspace
         cls = methods(path, "DeepseekV4AttnBackend", ["_get_dsv4_bf16_flashmla_workspace", "_use_dsv4_bf16_gather_dedup"],
-                      _get_logical_forward_mode=lambda b: b)
+                      _get_logical_forward_mode=lambda b: b, get_bf16_gather_workspace=get_workspace)
         obj = cls()
         obj.device = "cpu"
         obj._dsv4_compact_gather_enabled = False
+        obj._dsv41_fp8_decode_gather = True
         first = obj._get_dsv4_bf16_flashmla_workspace("swa", 3, 8)
         second = obj._get_dsv4_bf16_flashmla_workspace("swa", 3, 8)
         self.assertNotEqual(first[0].data_ptr(), second[0].data_ptr())
@@ -411,9 +624,12 @@ class DecodeContracts(unittest.TestCase):
 
     def test_bf16_gather_only_runs_on_decode_family(self):
         cls = methods("hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py", "DeepseekV4AttnBackend",
-                      ["_forward_flash_mla_decode"], _get_logical_forward_mode=lambda b: b)
+                      ["_forward_flash_mla_decode"], _get_logical_forward_mode=lambda b: b, use_bf16_decode_gather=use_bf16_decode_gather)
         obj = cls()
         obj._dsv4_bf16_flashmla_decode = True
+        obj._dsv41_fp8_decode_gather = False
+        obj._dsv4_compact_gather_enabled = True
+        obj._compact_verify_gather = None
         obj._try_prepare_dsv4_w4a8_bf16_inputs = Mock(return_value=None)
         obj._prepare_dsv4_bf16_flashmla_inputs = Mock(return_value=(None,) * 6)
         obj._use_dsv4_bf16_gather_dedup = Mock(return_value=True)
@@ -460,7 +676,9 @@ class DecodeContracts(unittest.TestCase):
         qcall = Mock(return_value=(x, "operand"))
         attn = methods("hcu_sglang/models/deepseek/current_v4/attention.py", "MQALayer", ["_normalize_q_lora"],
                        _is_hip=False, _is_hcu=True, _hip=S(q_norm_for_wq_b=qcall))
-        self.assertEqual(attn()._normalize_q_lora(x)[1], "operand")
+        layer = attn()
+        layer._hcu_qnorm_fp8 = False
+        self.assertEqual(layer._normalize_q_lora(x)[1], "operand")
         qcall.assert_called_once()
 
     def test_pitched_quant_uses_physical_hip_compiler(self):

@@ -68,6 +68,8 @@ def configure_hipc(layer, *, masked, contiguous):
     import deepgemm
 
     quant_config = dict(dispatcher.quant_config or {})
+    if masked:
+        quant_config["hcu_w4a8_deepep_ll_producer_event"] = True
     for enabled, name in ((masked, "masked"), (contiguous, "contiguous")):
         if enabled:
             op = f"m_grouped_w4a8_gemm_nt_{name}_hipc"
@@ -153,9 +155,16 @@ def run_masked_moe_core(layer, dispatch):
                 gateup, tokens_per_expert=masked_m, expect_m=expected_m
             )
         else:
-            quantized = _fuse_silu_mul_clamp_quant(
-                gateup, limit, mask_m=masked_m, expect_m=expected_m
-            )
+            try:
+                from lightop import fuse_silu_mul_clamp_quant_ep
+            except ImportError:
+                quantized = _fuse_silu_mul_clamp_quant(
+                    gateup, limit, mask_m=masked_m, expect_m=expected_m
+                )
+            else:
+                quantized = fuse_silu_mul_clamp_quant_ep(
+                    input=gateup, limit=float(limit), mask_m=masked_m, expect_m=expected_m
+                )
         del gateup
     padded = getattr(layer, "w4a8_ll_padded_intermediate_size", None)
     if padded is None:
@@ -174,6 +183,7 @@ def run_masked_moe_core(layer, dispatch):
         expected_m,
         **_masked_hipc_launch_kwargs(quantized[0], output, expected_m, tail_graph),
     )
+    layer.dispatcher.record_combine_input_ready_event()
     return DeepEPLLCombineInput(output, topk_ids, topk_weights)
 
 

@@ -34,6 +34,7 @@ class DeepEPW4A8Tests(unittest.TestCase):
             deprecate_flag=False,
             use_w4afp8=False,
             _hcu_slimquant_w4a8_hipc=True,
+            dispatcher=SimpleNamespace(record_combine_input_ready_event=Mock()),
             moe_runner_config=SimpleNamespace(activation="silu", swiglu_limit=None),
             w13_weight=torch.empty(2, 8, 4, dtype=torch.int8),
             w13_weight_scale=torch.ones(2, 8, 1),
@@ -55,6 +56,7 @@ class DeepEPW4A8Tests(unittest.TestCase):
             combined = hooks.around_run_moe_core(DeepEPMoE.run_moe_core, layer, dispatch)
 
         self.assertEqual(op.call_count, 2)
+        layer.dispatcher.record_combine_input_ready_event.assert_called_once_with()
         self.assertIs(op.call_args_list[0].args[0][0], dispatch.hidden_states)
         self.assertIs(op.call_args_list[1].args[0], a2)
         self.assertIs(combined.topk_ids, dispatch.topk_ids)
@@ -71,6 +73,8 @@ class DeepEPW4A8Tests(unittest.TestCase):
         dispatcher._normal_dispatcher = Mock()
         ll = object.__new__(deepep_current._DeepEPDispatcherImplLowLatency)
         ll.set_deepep_dispatcher_dtype = Mock()
+        ll._combine_input_ready_event = None
+        ll.device_module = SimpleNamespace(Event=Mock())
         dispatcher._low_latency_dispatcher = ll
         layer = SimpleNamespace(
             dispatcher=dispatcher, moe_runner_config=SimpleNamespace(activation="silu")
@@ -102,6 +106,8 @@ class DeepEPW4A8Tests(unittest.TestCase):
             dispatcher._normal_dispatcher = Mock()
             ll = object.__new__(deepep_current._DeepEPDispatcherImplLowLatency)
             ll.set_deepep_dispatcher_dtype = Mock()
+            ll._combine_input_ready_event = None
+            ll.device_module = SimpleNamespace(Event=Mock())
             dispatcher._low_latency_dispatcher = ll
             return dispatcher, ll
 

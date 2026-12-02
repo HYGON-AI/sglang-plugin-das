@@ -221,9 +221,13 @@ def opt_into_int8_operand(linear, *, quantized_only=False) -> bool:
     SlimQuant W4A8) and return whether it now takes one."""
     method = getattr(linear, "quant_method", None)
     scheme = getattr(linear, "scheme", None)
+    enable = getattr(method, "enable_prequantized_input", None)
+    if callable(enable):
+        return bool(enable(linear) and (not quantized_only or supports_int8_quantized_input(linear)))
+
     from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import CompressedTensorsW8A8Int8
 
-    if isinstance(scheme, CompressedTensorsW8A8Int8):
+    if method is not None and isinstance(scheme, CompressedTensorsW8A8Int8):
         if scheme.strategy != "channel" or scheme.is_static_input_scheme or not scheme.input_symmetric:
             return False
         method.supports_prequantized_input = True
@@ -377,59 +381,6 @@ def dsv41_qnorm_fp8_operand(q, norm, use_strided):
             fp8type=0, update_input=True,
         )
     return normalized, (codes, scales, q.dtype)
-
-
-def linear_takes_fp8_operand(linear) -> bool:
-    return linear is not None and bool(
-        getattr(
-            getattr(linear, "scheme", None), "supports_fp8_prequantized_input", False
-        )
-    )
-
-
-def rms_norm_fp8_operand(
-    x: torch.Tensor, norm
-) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.dtype]]:
-    if not (
-        is_lightop_rms_fp8_quant_available()
-        and _is_narrow_rms_quant_input(x, norm.weight)
-    ):
-        return None
-    from lightop.norm import rms_norm_per_token_fp8_quant
-
-    q, scale = rms_norm_per_token_fp8_quant(
-        x,
-        norm.weight,
-        epsilon=norm.variance_epsilon,
-        fp8type=0,
-        residual=None,
-        update_input=True,
-    )
-    return q, scale, x.dtype
-
-
-def opt_into_int8_operand(linear, *, quantized_only=False) -> bool:
-    from sglang.srt.layers.quantization.base_config import LinearMethodBase
-
-    enabler = getattr(linear.quant_method, "enable_prequantized_input", None)
-    return bool(
-        isinstance(linear.quant_method, LinearMethodBase)
-        and callable(enabler)
-        and enabler(linear)
-        and (not quantized_only or supports_int8_quantized_input(linear))
-    )
-
-
-def rms_norm_int8_operand(x: torch.Tensor, norm) -> Optional[Int8PerTokenInput]:
-    if not supports_fused_rms_quant_input(x, norm.weight):
-        return None
-    q, scale = fused_rms_norm_per_token_quant(
-        input=x,
-        rms_weight=norm.weight,
-        epsilon=norm.variance_epsilon,
-        update_input=True,
-    )
-    return Int8PerTokenInput(x=x, q=q, scale=scale)
 
 
 @lru_cache(maxsize=2)

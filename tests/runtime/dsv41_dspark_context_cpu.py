@@ -22,6 +22,8 @@ def dspark_module(upstream_forward=None):
         "sglang.srt.runtime_context",
         "sglang.srt.model_executor.forward_context",
         "hcu_sglang.layers.quantization.channelwise_int8",
+        "hcu_sglang.layers.quantization.channelwise_fp8",
+        "hcu_sglang.models.deepseek.current_v4.execution.wo_a",
         "hcu_sglang.models.deepseek.current_v4.attention",
         "hcu_sglang.mem_cache.hcu_v4_pool",
     )
@@ -53,6 +55,7 @@ def dspark_module(upstream_forward=None):
     attention.MqaAttentionBase = object
     attention._is_cuda = False
     dependencies["hcu_sglang.mem_cache.hcu_v4_pool"].DeepSeekV4TokenToKVPool = object
+    dependencies["hcu_sglang.models.deepseek.current_v4.execution.wo_a"]._apply_wo_a_bf16_matmul = Mock()
     grouped = Mock()
     dependencies["hcu_sglang.layers.quantization.channelwise_int8"].grouped = grouped
     path = ROOT / "hcu_sglang/models/deepseek/current_v4/dspark.py"
@@ -74,6 +77,8 @@ def attention_fixture(module):
     layer.n_local_groups = 1
     layer.o_lora_rank = 2
     layer.fuse_int8_small_ops = False
+    layer.fuse_fp8_small_ops = False
+    layer.wo_a_channelwise_fp8 = False
     layer._use_fast_kernel = False
     layer.wo_a_int8 = True
     layer.fuse_wo_b_int8 = True

@@ -4,6 +4,7 @@
 
 ## 时间索引
 
+- [2026-12-02：核实并复用 LightOp 基线，DeepEP copy5 源码追溯](#2026-12-02-核实并复用-lightop-基线deepep-copy5-源码追溯)
 - [2026-11-30：DSPARK 临时诊断代码清理](#2026-11-30-dspark-临时诊断代码清理)
 - [2026-11-27：DSPARK CT 专家加载绕过 target 重排](#2026-11-27-dspark-ct-专家加载绕过-target-重排)
 - [2026-11-27：DSPARK KV 采集修正与传输核对](#2026-11-27-dspark-kv-采集修正与传输核对)
@@ -29,6 +30,35 @@
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-02 核实并复用 LightOp 基线，DeepEP copy5 源码追溯
+
+- 目标与来源：用户明确要求核实并复用基线LightOp/DeepEP优化源码，随后确认以其指定sglang-das项目为基线（HEAD `75f1e451fcd59a71be287c081f9502a32d7671c5`）。本仓运行时未改，保留用户现有D脚本变更和ZIP；LightOp来源使用[17bba8c](https://github.com/Rich-Bao/lightop/commit/17bba8c08b377a0273dfcd68f3da649f7a2718a5)，compact引入提交[16af73d8](https://github.com/Rich-Bao/lightop/commit/16af73d8b22d4298feeb63e16879e276fd962ad9)。不以本地源码/wheel标识代替远端已加载文件哈希。
+- 核实：下载目录LightOp基线wheel的version.py报告17bba8c，原生扩展存在trace中的compact wave1/wave2符号；从同源Git提交读取原文件。当前LightOp HEAD a6895c7d与来源只在本次两份目标文件上存在compact/测试差异，其他模块不回退。
+- 实现归属与范围：在独立 `${LIGHTOP_ROOT}` 原生仓直接复用 `csrc/kernels/gated_activation/fuse_silu_mul_clamp_quant.cu` 和 `test/ci_tests/test_fuse_silu_mul_clamp_quant.py`，逐字等同来源。2026-12-01的row-index候选及自加ABI标记/测试已按先前manifest逐项确认未被用户修改，归档后移除；原生导出恢复当前HEAD，不再需要 `LIGHTOP_SWIGLU_COMPACT_EP`。源码保留原许可和已有注释，不添加说明性生成标记。
+- 分发与数学：来源在gfx936/BF16/SiLU/无smooth/hidden2304、round_silu=True以及指定专家布局/容量/expect_m范围内自动选择 `swiglu_compact_rows<1/2>`，直接wave scan有效行并量化，不额外申请row-index工作区，不读取CPU count；其他输入走来源fallback，未改round_silu默认值或激活/量化数学。边界和构建命令在LightOp `docs/swiglu_baseline_reuse.md`。
+- DeepEP追溯：只读stock与copy5 wheel，buffer.py相同，copy5扩展有 `DSV41_DEEPEP_COMBINE_COPY_OPT`，stock没有；native模板签名匹配基线现象，但尚不能确认copy5是服务实际加载包。基线项目与当前plugin两个 `_combine_core` 定义AST一致，groupgemm均zero_copy=False；基线项目未包含copy5原生源码或固定其wheel，所带build_sgl_deepep.sh要求外部源码且为CUDA13构建，不能恢复HCU copy5。已在ignored目录获取HYGON-AI/DeepEP-das公开源码；主仓和已查公开fork均未解析到ac3937a，已查公开主线和历史adaptive文件未找到copy5开关实现。wheel构建目录指向 `${BASELINE_NATIVE_ROOT}/1125/dsv41-side-framework-1125/a12r2n10/deepep-copy5-wheel/source`，另有1124的 `deepep-copy-build/source`。copy5源码尚待提供；不将公开不同算法或新写优化伪装成基线复用，不把旧DTK `.so` 安装到当前环境。
+- 实际检查：LightOp两份目标文件与17bba8c逐字校验、补丁反向只读检查、Python语法及差异空白检查通过；624组独立CPU行索引/静态调度检查通过。来源366项gfx936分发/数值设备矩阵完成收集后全部skip（本机CPU Torch），不是GPU通过。本仓L0通过（675个Python、8个Skill），导览重建、快照及新增索引锚点检查通过；未运行无关的全仓工具测试。导览仅同步记录，未执行浏览器截图/交互/窄屏验收。
+- 未验证与交付：无HIP编译器/HCU/远端服务，原生编译、device bitwise、Graph、LightOp收益、DeepEP原生迁入、跨rank通信与真实接受率待验。补丁、来源hash、退役候选和测试摘要保存在ignored `artifacts/native-baseline-reuse-20261202`；不修改原始trace，不提交、推送或部署。
+- 同日补充核对完整调用链：两个 `_combine_core` AST相同只说明底层调用参数一致，不代表整个MoE/dispatcher生命周期相同。基线 `ep_moe/layer.py` 在W4A8 LL专家计算后调用 `record_combine_input_ready_event()`；当前 `deepep_w4a8.run_masked_moe_core` 没有调用，事件配置/record方法/wait消费者虽已存在，pending不会由该路径置位。该同步链可以按基线补齐，但不是已确认的kernel延迟根因，也不是zero-copy优化。
+- dispatcher差异：基线用 `_active_dispatcher` 固定dispatch到combine_b期间的实现，并在finally清除；当前每阶段重新resolve。基线另有AUTO/extend下的CP尾部LL切换，依赖tail token运行时字段、模型阶段和量化布局配套。当前固定low_latency的D性能测试不命中此CP尾部分支，不能把它当作该测试的主要加速项。
+- SwiGLU差异：routed W4A8 masked两边都把BF16 gate-up、mask_m、expect_m和limit传入LightOp EP接口，未显式改round_silu，均为True；原生compact来源复用状态如上。另一个shared/dense INT8 clamp分支中，基线RowParallelLinear采用能力检查后的round_silu=False，并允许HCU按层启用；当前row_fusion仍依赖全局开关并使用默认True。复用这部分必须同时核对MLP门控和BF16输入限制，不能把False套到routed EP来追求命中compact。本次仅对照并记录这些差异，未修改运行时或宣称性能通过；ignored `current-baseline-callers.json` 保存本次AST结果。
+
+### Rebase 后的本仓调用链对齐
+
+- 当前输入：用户已撤销此前LightOp改动并重新rebase；重新读取 `${LIGHTOP_ROOT}` HEAD `e60d0181b8f2c0ec38167c2f4e25e2995e559dd9`，工作树干净。该版本提供product-only rounding能力检查和 `round_silu=False`，没有 `swiglu_compact_rows`；EP仍使用expert/grid_y调度。新 `group_matmul_swiglu_quant` 面向ND grouped projection，没有本路径所需的clamp/masked接口，不能直接替换。前文“本机LightOp已迁入compact”仅记录撤销前状态，旧交付包不代表当前LightOp内容；本轮没有重新修改LightOp。
+- 本仓实现：`row_fusion.py` 按基线在HCU加载product-rounding能力，通过检查才绑定 `round_silu=False`，支持按层 `fused_silu_mul_int8_quant_enabled`，缺能力时保持既有MLP回退；MLP融合入口补BF16限制。routed W4A8 EP调用和默认True保持基线数学；FP8路径不在本轮修改范围。
+- DeepEP同步：masked HIPC配置统一启用既有producer event，在GEMM2返回后记录；`deepep_current.register_hooks` 给官方 `MaybeTboDeepEPDispatcher` 补上基线的单inner转发方法，双inner按基线明确拒绝，避免调用点存在而包装类方法缺失。配置、专家生产者、包装类、底层record与combine等待消费者均已检查。dispatcher按基线锁定 `_active_dispatcher` 并在combine_b的finally清理；两个native `_combine_core` 和zero_copy=False参数没有改动。未新增Hook注册目标；不从基线工作树动态导入运行时代码。
+- 范围：四个运行时文件、相关回归fixture和本记录/导览；保留用户D脚本及ZIP。CP尾部AUTO切换还依赖模型、运行时字段和多布局配置，不包含在本次固定low_latency D链路修复中；DeepEP copy5原生源码仍缺，不能将本轮同步修复宣称为copy5加速。
+- 实际验证：在隔离HEAD源码快照执行四项新回归，修改前3 failures、1 error；修改后CPU专项22/22通过，覆盖shared舍入能力启停、BF16/FP32门控、masked输入与两次GEMM、producer记录、当前/overlap流等待、重复记录拒绝、固定dispatcher与异常清理、TBO拒绝和zero_copy透传。昂贵框架导入/硬件通信使用fixture，不能代替HCU数学/Graph验证。dispatch_a/b、combine_a/b及两个native combine核心与指定基线AST一致。L0通过（675个Python、8个Skill）；系统Python全仓unittest 135项，5 failures、7 errors、13 skipped，涉及审计/等价性/重建/ledger、Windows权限及缺少依赖，不能记作全仓通过。直接导入row_fusion_current的额外测试受Windows缺resource阻碍，改用专项fixture执行本次能力分支，未宣称前者通过。
+- 证据与限制：日志和源对照位于ignored `artifacts/baseline-callchain-alignment-20261202`。导览重建/快照及差异空白检查按本次最终文件执行；未执行浏览器截图/交互/窄屏验收。无HCU和远程D服务，本次不编译安装LightOp、不验证GPU数值/Graph/性能/真实接受率，不提交或推送。
+
+### 最新 trace 后补齐 shared 专家融合初始化
+
+- 新证据：用户最新rank4 trace SHA256 `beca88c83fdb0adc1d40532af3f994718e4391adbcf5d99df8c8d09ada42b68f`，10轮bs7/world8；每轮target span59.305ms、1464个kernel，combine10.723ms。仍有40次独立clamp、169次INT8量化，无shared二维round_silu=False融合和compact。历史同rank4 target59.455ms、combine10.976ms，变化较小；相对上次rank6的变化不能当作单补丁因果。
+- 遗漏与修复：上次RowParallelLinear能力检查/舍入修复未覆盖基线V4.1构造中的 `opt_shared_expert_into_fused_silu_mul_quant`，仅设置全局变量仍可能因CT down_proj未opt-in而保持旧路径。本次沿 `DeepseekV4DecoderLayerBase.__init__`→新helper→既有 `opt_into_int8_operand` 补齐初始化，在HCU V4.1创建MoE后执行，helper除docstring外与基线AST一致；仅动态对称channel INT8消费者声明输入能力。补齐row_fusion的FP8按层标记与HCU加载条件，与基线helper配套；保留native capability、不支持scheme和显式关闭回退。未新增Hook目标，不从基线动态import。
+- 范围与验证：新增运行时改动为execution/core.py、execution/hip.py和row_fusion.py，更新两份针对性回归及本记录；保留此前修改、用户D脚本和ZIP。新回归修改前缺helper失败；修改后CPU专项23/23、真实decoder构造生命周期5/5，覆盖初始化调用、开关默认/关闭、不支持scheme、消费者实际接收q/scale且不重做量化。L0通过（675个Python、8个Skill）；本次全仓unittest135项为5 failures、7 errors、13 skipped，审计/等价性/ledger及Windows依赖/权限等检查未全过，日志保留，不能宣称全仓通过。导览重建/快照与差异空白检查通过。测试mock硬件、昂贵模型组件和GEMM，不代表设备数学/Graph通过。
+- 交付与边界：报告/统计/日志在ignored `artifacts/trace-review-20261202-latest-rank4`。部署需更新安装并重启D重新capture，旧trace不作为新补丁验收；可显式设置INT8融合为1、FP8融合为0固定路径，但不得绕过native product-rounding能力检查。LightOp compact与DeepEP copy5原生缺口保持pending；无HCU，不宣称性能、真实接受或Graph已恢复。不提交、推送或改原始trace；导览仅同步记录，未执行截图/交互/窄屏验收。
 
 ## 2026-11-30 DSPARK 临时诊断代码清理
 
@@ -3280,3 +3310,10 @@ adapter 负责已有 V41→V4 模型别名、host pointer 和平台/算子兼容
 - 交付边界：该轮代码、安装/启动说明、一次请求脚本、分析输出与撤销方法保存在 ignored `artifacts/dspark-expert-isolation-20261127`，按 `hcu-plugin-triage` 定位、`hcu-plugin-dev` 实现。服务端原始 `.pt` 包含选定模型专家权重；请求脚本生成的回传包只含 JSON/日志/响应/状态，不含 `.pt`。官方和 adapter 源码未修改，不将诊断降级配置当作生产验收 profile。
 - 当时实际验证：Windows CPU Torch venv，专家专项 8/8、FFN 9/9、stage 11/11、decode 20/20 通过；CPU 检查覆盖 loading/convert/pack/scale/GEMM 偏差区分、masked core 的 low_latency 和 expected_m、版本/layout 限制及 CLI 错误报告。反解与所提供 vendor pack 源函数做过 CPU 对照，但不构成真实 HCU pack/GEMM 验收。Git Bash `-n` 通过；注入请求和分析失败时仍保存报告并返回失败，回传归档排除 `.pt` 的检查通过，真实 HTTP/HCU 服务未执行。
 - 仓库检查与限制：当时 L0 通过（687 个 Python、8 个 Skill），系统 Python 全仓 unittest 135 项为 5 failures、7 errors、13 skipped；未做撤销本轮改动的基线重跑，不能记作全仓通过或失败全为既有问题。导览重建及 `--check`、相关 AST/结构和差异检查通过。无 HCU、完整 checkpoint 或远程服务，未证明实际专家加载、native 内部执行、Graph 或接受率恢复。浏览器 host 不可用，截图/交互/窄屏布局未验收。
+
+## 2026-12-05 DSV4.1 EPD 与 W4A8 提交重放
+
+- 基线使用 HYGON `upstream/proj/deepseek4.1` 的 `477f027`。将从共同祖先 `5f285d0` 派生的 `9a1b08a`、`5585cb2`、`1b49715`、`5ded6ac` 依次重放，先暂存工作区再解决冲突。
+- EPD 合并到上游 P/D、CP 和权重 IPC 生命周期。Encoder-only 保留预编译短路，语言模型沿用上游权重准备。W4A8 保留 INT8 投影、低延迟专家权重布局及 compact KV gather，同时沿用上游 FP8 路径。DSPARK VP 与专家位置映射接入上游路由，Engram、mHC 和 BF16 转置权重复用上游入口。DeepEP 在一次 dispatch/combine 内保持同一 dispatcher。
+- Windows CPU 回归使用本机固定 SGLang 0.5.22 源码。EPD 19 项、Decode 23 项、Decode 优化 13 项、DSPARK 上下文与加载 9 项、mHC 生命周期 5 项通过。仓库单测 136 项中 5 项失败、7 项报错、13 项跳过，HYGON 基线在同一主机复现相同结果，涉及 Windows 路径、文件权限与 SGLang 运行时依赖。
+- HCU 实机、CUDA Graph 数值对齐、Mooncake 跨节点 EPD 和压测数据待验证。

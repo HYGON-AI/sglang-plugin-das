@@ -115,6 +115,7 @@ def registered_runtime(*, mode="decode", enabled=False, lifecycle=False, hcu=Tru
         DSparkV4MarkovHead=MarkovHead,
         build_dspark_v4_confidence_head=lambda **kwargs: torch.nn.Identity(),
         channelwise_int8=S(enabled=lambda *args: False),
+        channelwise_fp8=S(configure_checkpoint=lambda *args: None, enabled=lambda *args: False),
         _dequant_fp8_wo_a_streaming=lambda values: values,
         DEEPSEEK_V4_STACKED_PARAMS_MAPPING=[], default_weight_loader=weight_loader,
     )
@@ -147,7 +148,12 @@ def registered_runtime(*, mode="decode", enabled=False, lifecycle=False, hcu=Tru
     fused_moe.FusedMoE = S(make_expert_params_mapping=lambda **kwargs: [])
     unquant = ModuleType("sglang.srt.layers.quantization.unquant")
     unquant.UnquantizedLinearMethod = UnquantizedLinearMethod
-    with patch.dict(sys.modules, {fused_moe.__name__: fused_moe, unquant.__name__: unquant}):
+    registry = S(HookRegistry=S(register=Mock()), HookType=S(AROUND="around"))
+    namespace["around_accept_and_finalize"] = Mock()
+    with patch.dict(sys.modules, {
+        fused_moe.__name__: fused_moe, unquant.__name__: unquant,
+        "sglang.srt.plugins.hook_registry": registry,
+    }):
         namespace["register_hooks"]()
         yield S(native=native, worker=worker, injector=injector,
                 cls=NativeDraft, namespace=namespace)

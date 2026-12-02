@@ -358,6 +358,8 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             vl_correction_bias=config.model_type == "deepseek_v41"
             and supports_mm(config),
         )
+        if _is_hcu and config.model_type == "deepseek_v41":
+            _hip.opt_shared_expert_into_fused_silu_mul_quant(self.mlp)
 
         if _is_hcu and config.model_type == "deepseek_v41":
             from hcu_sglang.layers.row_fusion import configure_dsv41_shared_fp8

@@ -4,7 +4,6 @@ Only kv_source layers own compressed latents; later layers of the same ratio
 share that storage.
 """
 from __future__ import annotations
-from functools import lru_cache
 import logging
 from functools import lru_cache
 from typing import Optional, Tuple
@@ -39,14 +38,6 @@ def _indexer_prep_op():
 
 def _fused_dsv41_kernels(x: torch.Tensor) -> bool:
     return x.is_cuda and (torch.version.cuda is not None or is_gfx95_supported())
-
-@lru_cache(maxsize=1)
-def _indexer_prep_op():
-    try:
-        from lightop.attention import dsv41_indexer_rope_fake_quant
-    except ImportError:
-        return None
-    return dsv41_indexer_rope_fake_quant
 
 def _rope_fq4(x, freqs, rope_dim, *, compressed_kv=False, positions=None):
     """RoPE plus fake FP4 quantization, fused for bf16 inputs on CUDA and ROCm. With

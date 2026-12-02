@@ -116,6 +116,18 @@ def init_fused_rmsnorm_operand(attn) -> None:
         fused_rmsnorm_int8_operand_eligible(attn.wq_b)
     )
 
+def opt_shared_expert_into_fused_silu_mul_quant(mlp) -> None:
+    shared_experts = getattr(mlp, "shared_experts", None)
+    if shared_experts is None:
+        return
+    down_proj = shared_experts.down_proj
+    down_proj.fused_silu_mul_fp8_quant_enabled = _hcu_fusion_on(
+        envs.SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT
+    )
+    if _hcu_fusion_on(envs.SGLANG_USE_FUSED_SILU_MUL_QUANT):
+        down_proj.fused_silu_mul_int8_quant_enabled = opt_into_int8_operand(down_proj)
+
+
 
 # ---- MqaAttentionBase / MQALayer ----
 
@@ -300,19 +312,6 @@ def init_decoder_layer(layer, quant_config) -> None:
             layer.ffn_norm_fp8_operand, layer.ffn_norm_int8_operand = (
                 _norm_operand_route([shared_experts.gate_up_proj])
             )
-
-
-def _norm_operand_route(linears) -> Tuple[bool, bool]:
-    if all(linear_takes_fp8_operand(linear) for linear in linears):
-        return True, False
-    return False, all(opt_into_int8_operand(linear) for linear in linears)
-
-
-def fused_boundary_allowed(forward_batch, tail) -> bool:
-    if not _is_hcu:
-        return True
-    mode = forward_batch.forward_mode
-    return tail is None and (mode.is_decode_or_idle() or mode.is_target_verify())
 
 
 def hc_post(cfg, x, residual, post, comb) -> Optional[torch.Tensor]:
