@@ -1616,10 +1616,13 @@ class ClashingImage(CLIPImageProcessor):
 
 class SharedImage(CLIPImageProcessor):
     @classmethod
-    def from_pretrained(cls, path, tokenize_chinese_chars=None, model_type=None, **kwargs):
+    def from_pretrained(cls, path, tokenize_chinese_chars=None, model_type=None,
+                        max_width=None, checkpoint_text_budget=None, **kwargs):
         result = super().from_pretrained(path, **kwargs)
         image = result[0] if isinstance(result, tuple) else result
         image.selected_options = (model_type, tokenize_chinese_chars)
+        image.max_width = max_width
+        image.checkpoint_text_budget = checkpoint_text_budget
         return result
 """)
         model_config = {"model_type": "plugin_test_unregistered"}
@@ -1843,14 +1846,15 @@ class SharedImage(CLIPImageProcessor):
                                 load_tokenizer()
                         self.assertEqual(prompt.call_count, count)
 
-    def write_gguf_tokenizer_checkpoint(self, directory):
+    def write_gguf_tokenizer_checkpoint(self, directory, architecture="qwen35"):
         from struct import pack
 
-        from transformers import Qwen3_5Tokenizer
+        from transformers import Qwen2Tokenizer, Qwen3_5Tokenizer
 
         processor = self.build_processor()
         processor.save_pretrained(directory)
-        Qwen3_5Tokenizer(vocab={"a": 0, "<|endoftext|>": 1}, merges=[]).save_pretrained(
+        tokenizer_class = Qwen2Tokenizer if architecture == "qwen2" else Qwen3_5Tokenizer
+        tokenizer_class(vocab={"a": 0, "<|endoftext|>": 1}, merges=[]).save_pretrained(
             directory
         )
         tokenizer_path = directory / "tokenizer_config.json"
@@ -1881,6 +1885,12 @@ class SharedImage(CLIPImageProcessor):
             "tokenizer.ggml.merges": [],
             "tokenizer.ggml.eos_token_id": 1,
         }
+        if architecture == "qwen2":
+            metadata = {
+                key: value for key, value in metadata.items() if not key.startswith("qwen35.")
+            }
+            metadata["general.architecture"] = architecture
+            metadata["tokenizer.ggml.pre"] = architecture
 
         def string(value):
             data = value.encode()
@@ -1935,6 +1945,324 @@ class SharedImage(CLIPImageProcessor):
                         self.assertEqual(
                             str(plugin_error.exception), str(native_error.exception)
                         )
+
+    def write_budget_checkpoint(self, directory):
+        load = self.write_tokenizer_selection_checkpoint(
+            directory,
+            config_field=("tokenize_chinese_chars", False),
+            dynamic_tokenizer=True,
+        )
+        (directory / "selection_config.py").write_text(
+            "from transformers import BertConfig as BaseBertConfig\n"
+            "class BertConfig(BaseBertConfig):\n"
+            "    @classmethod\n"
+            "    def from_pretrained(cls, path, *, checkpoint_text_budget, **kwargs):\n"
+            "        config = super().from_pretrained(path, **kwargs)\n"
+            "        config.checkpoint_text_budget = checkpoint_text_budget\n"
+            "        return config\n"
+        )
+        (directory / "selection_tokenizer.py").write_text(
+            "from transformers import BertTokenizer\n"
+            "from tokenizers.normalizers import BertNormalizer\n"
+            "class CheckpointTokenizer(BertTokenizer):\n"
+            "    def __init__(self, checkpoint_text_budget, **kwargs):\n"
+            "        self.checkpoint_text_budget = checkpoint_text_budget\n"
+            "        super().__init__(**kwargs)\n"
+            "        self.backend_tokenizer.normalizer = BertNormalizer(handle_chinese_chars=self.tokenize_chinese_chars)\n"
+        )
+        return load
+
+    def test_checkpoint_tokenizer_fields_ignore_unrelated_classes(self):
+        from transformers import (
+            AutoTokenizer,
+            BertConfig,
+            BertTokenizer,
+            PreTrainedConfig,
+        )
+        from transformers.models.auto import tokenization_auto as auto
+
+        class UnrelatedConfig(PreTrainedConfig):
+            model_type = "plugin_test_unrelated"
+
+        class UnrelatedTokenizer(BertTokenizer):
+            def __init__(self, model_type=None, **kwargs):
+                super().__init__(**kwargs)
+
+        with TemporaryDirectory() as folder:
+            local = Path(folder) / "static_bert"
+            load = self.write_tokenizer_selection_checkpoint(local)
+            BertConfig().save_pretrained(local)
+
+            def check():
+                processor = load(
+                    local,
+                    local_files_only=True,
+                    trust_remote_code=True,
+                    model_type="clip",
+                    tokenize_chinese_chars=False,
+                )
+                self.assertIs(type(processor.tokenizer), BertTokenizer)
+                self.assertEqual(
+                    processor.image_processor.selected_options, ("clip", False)
+                )
+                self.assertEqual(
+                    processor.tokenizer("中文", add_special_tokens=False)["input_ids"],
+                    [5],
+                )
+
+            check()
+            with (
+                patch.dict(auto.TOKENIZER_MAPPING._extra_content),
+                patch.dict(auto.REGISTERED_TOKENIZER_CLASSES),
+            ):
+                AutoTokenizer.register(
+                    UnrelatedConfig, tokenizer_class=UnrelatedTokenizer
+                )
+                check()
+
+            dynamic = Path(folder) / "with_markup"
+            load = self.write_tokenizer_selection_checkpoint(
+                dynamic, config_field=("tokenize_chinese_chars", False)
+            )
+            (dynamic / "selection_config.py").write_text(
+                "from transformers import BertConfig as BaseBertConfig\n"
+                "class BertConfig(BaseBertConfig):\n"
+                "    @classmethod\n"
+                "    def from_pretrained(cls, path, **kwargs):\n"
+                "        assert 'max_width' not in kwargs\n"
+                "        return super().from_pretrained(path, **kwargs)\n"
+            )
+            self.assertIn("markuplm", auto.TOKENIZER_MAPPING_NAMES)
+            for options, ids in (
+                ({}, [6, 7]),
+                ({"tokenize_chinese_chars": False}, [5]),
+            ):
+                processor = load(
+                    dynamic,
+                    local_files_only=True,
+                    trust_remote_code=True,
+                    max_width=64,
+                    **options,
+                )
+                self.assertEqual(processor.image_processor.max_width, 64)
+                self.assertIs(type(processor.tokenizer), BertTokenizer)
+                self.assertEqual(
+                    processor.tokenizer("中文", add_special_tokens=False)["input_ids"],
+                    ids,
+                )
+
+    def test_declared_dynamic_tokenizer_keeps_checkpoint_budget(self):
+        from transformers import AutoTokenizer
+
+        with TemporaryDirectory() as folder:
+            load = self.write_budget_checkpoint(Path(folder))
+            native = AutoTokenizer.from_pretrained(
+                folder,
+                local_files_only=True,
+                trust_remote_code=True,
+                checkpoint_text_budget=17,
+                tokenize_chinese_chars=False,
+            )
+            for scoped in (False, True):
+                options = (
+                    {"tokenizer_kwargs": {"checkpoint_text_budget": 17}}
+                    if scoped
+                    else {}
+                )
+                processor = load(
+                    folder,
+                    local_files_only=True,
+                    trust_remote_code=True,
+                    checkpoint_text_budget=11 if scoped else 17,
+                    tokenize_chinese_chars=False,
+                    **options,
+                )
+                self.assertEqual(
+                    processor.image_processor.checkpoint_text_budget,
+                    11 if scoped else 17,
+                )
+                self.assertIs(type(processor.tokenizer), type(native))
+                self.assertEqual(processor.tokenizer.checkpoint_text_budget, 17)
+                self.assertEqual(
+                    native("中文", add_special_tokens=False)["input_ids"], [5]
+                )
+                self.assertEqual(
+                    processor.tokenizer("中文", add_special_tokens=False)["input_ids"],
+                    [5],
+                )
+
+    def write_dataset_tokenizer_checkpoint(self, root):
+        checkpoint = root / "checkpoint"
+        load = self.write_tokenizer_selection_checkpoint(
+            checkpoint, dynamic_tokenizer=True
+        )
+        sha = "c" * 40
+        repo = root / "datasets--plugin-tests--tokenizer-code" / "snapshots" / sha
+        repo.mkdir(parents=True)
+        (checkpoint / "selection_tokenizer.py").replace(repo / "selection_tokenizer.py")
+        path = checkpoint / "tokenizer_config.json"
+        config = json.loads(path.read_text())
+        config["auto_map"]["AutoTokenizer"][1] = (
+            "plugin-tests/tokenizer-code--selection_tokenizer.CheckpointTokenizer"
+        )
+        path.write_text(json.dumps(config))
+        return (
+            load,
+            checkpoint,
+            {
+                "repo_type": "dataset",
+                "cache_dir": str(root),
+                "code_revision": sha,
+                "_commit_hash": sha,
+                "trust_remote_code": None,
+            },
+        )
+
+    def test_dynamic_tokenizer_forwards_dataset_and_code_revision(self):
+        from io import StringIO
+
+        from transformers import AutoTokenizer, dynamic_module_utils
+        from transformers.models.auto import tokenization_auto as auto
+
+        with TemporaryDirectory() as folder:
+            load, checkpoint, options = self.write_dataset_tokenizer_checkpoint(
+                Path(folder)
+            )
+            cached_file = dynamic_module_utils.cached_file
+
+            def cached_code(path, filename, **kwargs):
+                if path == "plugin-tests/tokenizer-code":
+                    if (
+                        kwargs.get("repo_type") == "dataset"
+                        and kwargs.get("revision") == options["code_revision"]
+                    ):
+                        return str(
+                            Path(folder)
+                            / "datasets--plugin-tests--tokenizer-code"
+                            / "snapshots"
+                            / options["code_revision"]
+                            / filename
+                        )
+                return cached_file(path, filename, **kwargs)
+
+            cache = (
+                nullcontext()
+                if hasattr(auto, "resolve_revision")
+                else patch.object(
+                    dynamic_module_utils, "cached_file", side_effect=cached_code
+                )
+            )
+            for native in (True, False):
+                with (
+                    cache,
+                    patch("sys.stdin", StringIO("y\n")),
+                    redirect_stdout(StringIO()),
+                    patch("builtins.input", wraps=input) as prompt,
+                    patch.object(
+                        dynamic_module_utils,
+                        "get_class_from_dynamic_module",
+                        wraps=dynamic_module_utils.get_class_from_dynamic_module,
+                    ) as preload,
+                ):
+                    if native:
+                        tokenizer = AutoTokenizer.from_pretrained(
+                            checkpoint,
+                            local_files_only=True,
+                            tokenize_chinese_chars=False,
+                            **options,
+                        )
+                    else:
+                        tokenizer = load(
+                            checkpoint,
+                            local_files_only=True,
+                            trust_remote_code=True,
+                            tokenize_chinese_chars=False,
+                            tokenizer_kwargs=options,
+                        ).tokenizer
+                        self.assertEqual(
+                            preload.call_args.kwargs["repo_type"], "dataset"
+                        )
+                        self.assertEqual(
+                            preload.call_args.kwargs["code_revision"],
+                            options["code_revision"],
+                        )
+                        self.assertEqual(
+                            preload.call_args.kwargs["_commit_hash"],
+                            options["_commit_hash"],
+                        )
+                    prompt.assert_called_once()
+                    self.assertEqual(type(tokenizer).__name__, "CheckpointTokenizer")
+                    self.assertEqual(
+                        tokenizer("中文", add_special_tokens=False)["input_ids"], [5]
+                    )
+
+    def write_cached_gguf_checkpoint(self, root):
+        from shutil import copytree
+        from tokenizers import Tokenizer, models
+
+        cache = root / "models--plugin-tests--cached-gguf"
+        sha = "c" * 40
+        snapshot = cache / "snapshots" / sha
+        snapshot.mkdir(parents=True)
+        load = self.write_gguf_tokenizer_checkpoint(snapshot, architecture="qwen2")
+        copytree(
+            snapshot, cache / "snapshots" / ("d" * 40), ignore=lambda *_: {"model.gguf"}
+        )
+        (cache / "refs").mkdir()
+        (cache / "refs" / "main").write_text("d" * 40)
+        return (
+            load,
+            "plugin-tests/cached-gguf",
+            {
+                "cache_dir": str(root),
+                "local_files_only": True,
+                "gguf_file": "model.gguf",
+                "tokenizer_object": Tokenizer(
+                    models.BPE({"a": 0, "<|endoftext|>": 1}, [])
+                ),
+                "repo_type": "model",
+                "_commit_hash": sha,
+                "user_agent": {"fixture": "gguf"},
+            },
+        )
+
+    def test_gguf_preflight_keeps_cached_commit_location(self):
+        from transformers import AutoTokenizer, Qwen2Tokenizer
+        from transformers.models.auto import tokenization_auto as auto
+
+        with TemporaryDirectory() as folder:
+            load, model_id, options = self.write_cached_gguf_checkpoint(Path(folder))
+            if hasattr(auto, "resolve_revision"):
+                for loader in (
+                    lambda: AutoTokenizer.from_pretrained(model_id, **options),
+                    lambda: load(
+                        model_id,
+                        cache_dir=folder,
+                        local_files_only=True,
+                        tokenizer_kwargs=options,
+                    ),
+                ):
+                    with self.assertRaises(OSError):
+                        loader()
+                options["revision"] = options["_commit_hash"]
+            native = AutoTokenizer.from_pretrained(model_id, **options)
+            with patch.object(
+                auto, "cached_file", wraps=auto.cached_file
+            ) as cached_file:
+                processor = load(
+                    model_id,
+                    cache_dir=folder,
+                    local_files_only=True,
+                    tokenizer_kwargs=options,
+                )
+            self.assertIs(type(native), Qwen2Tokenizer)
+            self.assertIs(type(processor.tokenizer), type(native))
+            self.assertEqual(native("a")["input_ids"], [0])
+            self.assertEqual(processor.tokenizer("a")["input_ids"], [0])
+            for key in ("_commit_hash", "repo_type", "user_agent"):
+                self.assertEqual(
+                    cached_file.call_args_list[0].kwargs[key], options[key]
+                )
 
     def test_dynamic_tokenizer_config_prompts_once(self):
         from io import StringIO
