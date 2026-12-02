@@ -183,30 +183,80 @@ def _dynamic_class(reference, model_path, options):
 
 
 def _tokenizer_model_config(model_path, options):
-    if options.get("tokenizer_type") is not None:
-        return {}
-    if options.get("gguf_file"):
-        from transformers import PreTrainedConfig
+    from transformers import AutoConfig, PreTrainedConfig
+    from transformers.models.auto import tokenization_auto as auto
 
-        config, _ = PreTrainedConfig.get_config_dict(
-            model_path, gguf_file=options["gguf_file"], **hub_options(options)
-        )
-        return config
     config = options.get("config")
-    if config is not None:
-        return config.to_dict()
-    return read_config(model_path, "config.json", **hub_options(options)) or {}
+    if options.get("tokenizer_type") is not None or (
+        options.get("mistral_format") is True and hasattr(auto, "_use_mistral_format")
+    ):
+        return config, False
+    if config is not None and not options.get("gguf_file"):
+        return config, False
+    control_keys = {
+        "config",
+        "tokenizer_type",
+        "trust_remote_code",
+        "mistral_format",
+        "return_unused_kwargs",
+        "use_fast",
+    }
+    config_kwargs = {
+        key: value for key, value in options.items() if key not in control_keys
+    }
+    config_kwargs["_from_auto"] = True
+    if options.get("gguf_file"):
+        try:
+            config_dict, _ = PreTrainedConfig.get_config_dict(
+                model_path, **config_kwargs
+            )
+        except ImportError:
+            return None, False
+        return AutoConfig.for_model(**config_dict), False
+
+    trust = options.get("trust_remote_code")
+    try:
+        return AutoConfig.from_pretrained(
+            model_path, trust_remote_code=trust, **config_kwargs
+        ), False
+    except (ValueError, OSError):
+        try:
+            return PreTrainedConfig.from_pretrained(model_path, **config_kwargs), False
+        except OSError:
+            if (
+                resolve_config_file(model_path, "config.json", **hub_options(options))
+                is not None
+            ):
+                raise
+            return None, False
+    except (AttributeError, TypeError) as error:
+        if not _null_encoder_decoder_error(error):
+            raise
+        effective, _ = PreTrainedConfig.get_config_dict(model_path, **config_kwargs)
+        if (
+            effective.get("model_type") != "encoder-decoder"
+            or not {"encoder", "decoder"} <= effective.keys()
+            or (effective["encoder"] is not None and effective["decoder"] is not None)
+            or (trust and "AutoConfig" in (effective.get("auto_map") or {}))
+        ):
+            raise
+        return PreTrainedConfig.from_pretrained(model_path, **config_kwargs), True
 
 
-def _has_encoder_decoder_configs(model_config):
-    return isinstance(model_config.get("encoder"), dict) and isinstance(
-        model_config.get("decoder"), dict
+def _null_encoder_decoder_error(error):
+    from transformers.models.encoder_decoder import EncoderDecoderConfig
+
+    traceback = error.__traceback__
+    while traceback.tb_next is not None:
+        traceback = traceback.tb_next
+    return (
+        traceback.tb_frame.f_code is EncoderDecoderConfig.__post_init__.__code__
+        and type(traceback.tb_frame.f_locals.get("self")) is EncoderDecoderConfig
     )
 
 
-def _tokenizer_class(model_path, options, tokenizer_config, model_config):
+def _tokenizer_class(model_path, options, tokenizer_config, config):
     from transformers.models.auto import tokenization_auto as auto
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from transformers.models.encoder_decoder import EncoderDecoderConfig
 
     class_from_name = auto.tokenizer_class_from_name
@@ -222,20 +272,11 @@ def _tokenizer_class(model_path, options, tokenizer_config, model_config):
         name = registered_names.get(tokenizer_type)
         return class_from_name(name) if name is not None else None
 
-    config = None if options.get("gguf_file") else options.get("config")
-    model_type = getattr(config, "model_type", model_config.get("model_type"))
-    config_class = (
-        type(config)
-        if config is not None
-        else (CONFIG_MAPPING[model_type] if model_type in CONFIG_MAPPING else None)
-    )
-    config_name = (
-        str(model_path) if config is None else getattr(config, "_name_or_path", None)
-    )
+    model_type = getattr(config, "model_type", None)
+    config_class = type(config) if config is not None else None
+    config_name = getattr(config, "_name_or_path", None)
     tokenizer_name = tokenizer_config.get("tokenizer_class")
-    config_tokenizer = getattr(
-        config, "tokenizer_class", model_config.get("tokenizer_class")
-    )
+    config_tokenizer = getattr(config, "tokenizer_class", None)
     hub_name = tokenizer_name or config_tokenizer
     tokenizer_auto_map = tokenizer_config.get("auto_map")
     if isinstance(tokenizer_auto_map, dict):
@@ -263,8 +304,7 @@ def _tokenizer_class(model_path, options, tokenizer_config, model_config):
         if registered not in generic_names | {"MistralCommonBackend"}:
             use_registered = (
                 model_type in incorrect_models
-                or getattr(config, "model_name", model_config.get("model_name"))
-                in incorrect_models
+                or getattr(config, "model_name", None) in incorrect_models
             )
             candidate = class_from_name(registered if use_registered else hub_name)
             if candidate is not None and candidate.__name__ not in generic_names:
@@ -306,15 +346,6 @@ def _tokenizer_class(model_path, options, tokenizer_config, model_config):
             and getattr(config, "encoder", None) is not None
         ):
             config_class = type(config.encoder)
-        elif (
-            config is None
-            and model_type == "encoder-decoder"
-            and _has_encoder_decoder_configs(model_config)
-        ):
-            encoder_type = model_config["encoder"].get("model_type")
-            config_class = (
-                CONFIG_MAPPING[encoder_type] if encoder_type in CONFIG_MAPPING else None
-            )
         candidate = (
             mapping.get(config_class, generic) if config_class is not None else generic
         )
@@ -334,7 +365,10 @@ def _tokenizer_class(model_path, options, tokenizer_config, model_config):
     return candidate
 
 
-def _tokenizer_fields(model_path, options, collisions, model_config=None):
+_UNRESOLVED_CONFIG = object()
+
+
+def _tokenizer_fields(model_path, options, collisions, config=_UNRESOLVED_CONFIG):
     from tokenizers import AddedToken
 
     fields = _TOKENIZER_KWARGS | {
@@ -364,15 +398,16 @@ def _tokenizer_fields(model_path, options, collisions, model_config=None):
     tokenizer_config = (
         read_config(model_path, "tokenizer_config.json", **hub_options(options)) or {}
     )
-    if model_config is None:
-        model_config = _tokenizer_model_config(model_path, options)
+    if config is _UNRESOLVED_CONFIG:
+        config, _ = _tokenizer_model_config(model_path, options)
+    model_config = config.to_dict() if config is not None else {}
     fields |= {
         key
         for metadata in (tokenizer_config, model_config)
         for key in metadata
         if key.endswith("_token")
     }
-    tokenizer_class = _tokenizer_class(model_path, options, tokenizer_config, model_config)
+    tokenizer_class = _tokenizer_class(model_path, options, tokenizer_config, config)
     classes = (
         tokenizer_class if isinstance(tokenizer_class, tuple) else (tokenizer_class,)
     )
@@ -737,20 +772,14 @@ def _load_media_processors(
     tokenizer_options = _scoped_options(kwargs, tokenizer_location or {})
     tokenizer_options = _scoped_options(tokenizer_options, tokenizer_scoped)
     tokenizer_path = tokenizer_path or model_path
-    tokenizer_model_config = _tokenizer_model_config(tokenizer_path, tokenizer_options)
-    if (
-        tokenizer_options.get("config") is None
-        and tokenizer_model_config.get("model_type") == "encoder-decoder"
-        and not _has_encoder_decoder_configs(tokenizer_model_config)
-    ):
-        from transformers import PreTrainedConfig
-
-        tokenizer_options["config"] = PreTrainedConfig.from_dict(tokenizer_model_config)
+    model_config, needs_config_fallback = _tokenizer_model_config(
+        tokenizer_path, tokenizer_options
+    )
     protected = _tokenizer_fields(
         tokenizer_path,
         tokenizer_options,
         {key: overrides[key] for key in consumed},
-        model_config=tokenizer_model_config,
+        config=model_config,
     )
     tokenizer_excluded = (
         (consumed - protected)
@@ -764,6 +793,8 @@ def _load_media_processors(
         for key, value in tokenizer_options.items()
         if key not in tokenizer_excluded or key in tokenizer_scoped
     }
+    if needs_config_fallback:
+        tokenizer_kwargs["config"] = model_config
     return image_processor, video_processor, tokenizer_kwargs
 
 

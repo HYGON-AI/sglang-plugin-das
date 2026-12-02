@@ -5390,9 +5390,11 @@ Transformers 均验证 tokenizer 配置中的 BERT 类和 encoder-decoder 的 en
 映射能保留同名媒体覆盖下的 `tokenize_chinese_chars=False`，编码结果为
 `中文 → [5]`。Tokenizer 配置声明本地 BERT 与远端映射时，关闭远端代码
 信任的 Qwen2 配置仍以 BERT 保护覆盖参数，两版实测结果均为 `[5]`。
-模型配置里的 `AutoTokenizer` 映射不参与此选类。真实 encoder-decoder
-配置只解包一层；普通配置对象和缺少有效子配置的磁盘布局使用普通
-tokenizer 回退。可用
+模型配置里的 `AutoTokenizer` 映射不参与此选类。覆盖参数保护使用
+原生 `AutoConfig` 或其 `PreTrainedConfig` 回退解析出的实际配置，
+两版的版本化配置和可信 `AutoConfig` 用例均保留 BERT 的 `中文 → [5]`。
+真实 encoder-decoder 配置只解包一层。只有原生配置解析因空子配置失败时，
+才向 tokenizer 提供通用配置回退。可用
 `image_processor_kwargs`、`video_processor_kwargs`、
 `tokenizer_kwargs` 指定参数归属，分域值优先于同名平铺值。旧 `backend=pil`
 和 `backend=torchvision` 仍选择图像后端，`backend=tokenizers` 传给 tokenizer。
