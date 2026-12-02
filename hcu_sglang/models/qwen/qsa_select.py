@@ -1,13 +1,13 @@
 """QSA fused token selection for the paged decode modes.
 
 Upstream ``QSAIndexer.select_decode_tokens`` builds the sparse selection with
-three launches and a high-bandwidth-memory round trip between each: the paged
+separate operations: the paged
 MQA score kernel, the top-k block selector and the Triton index expander.
 
 HCU FlashAttention exposes ``qsa_paged_select_tokens_func``, which scores the
 paged compressed keys, takes the top-k compressed groups, expands them to
 request-relative token positions and appends the visible unfinished group inside
-one function. Its result keeps the upstream contract: int32
+one API. The FA score stage uses FP32 logits workspace. The result has int32
 ``[rows, token_topk + compress_ratio - 1]``, request-relative positions, ``-1``
 in unused slots, ascending order inside a block.
 
@@ -24,18 +24,17 @@ Two consequences shape this hook:
    the attention backend. The fused selector already returns expanded token
    positions, so it supersedes ``defer_expansion`` instead of honoring it.
 
-Prefill is untouched: ``select_prefill_tokens`` scores a packed ragged key
-layout through ``qsa_mqa_prefill`` rather than the compressed page table, so the
-paged selector does not apply.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 
 logger = logging.getLogger(__name__)
 
 _activated = False
+_prefill_activated = False
 
 
 def _is_hcu_gfx936(tensor) -> bool:
@@ -81,22 +80,21 @@ def eligible(indexer, q, compressed_cache, compressed_page_table,
         return False
     if query_positions.numel() != rows or sequence_lengths.numel() != rows:
         return False
-    if max_model_len < indexer.token_topk:
+    if max_model_len < indexer.token_topk // indexer.compress_ratio:
         return False
     return _is_hcu_gfx936(q)
 
 
-def select(indexer, q, compressed_cache, compressed_page_table,
+def select(selector, indexer, q, compressed_cache, compressed_page_table,
            query_positions, sequence_lengths):
     """Run the fused selector and validate the returned contract."""
     import torch
-    from flash_attn.flash_attn_interface import qsa_paged_select_tokens_func
 
     rows = q.shape[0]
     ratio = indexer.compress_ratio
     width = indexer.token_topk + ratio - 1
     token_to_req = torch.arange(rows, dtype=torch.int32, device=q.device)
-    selected = qsa_paged_select_tokens_func(
+    selected = selector(
         q[:, :indexer.index_n_heads].contiguous(),
         compressed_cache,
         compressed_page_table,
@@ -151,5 +149,82 @@ def around_select_decode_tokens(
         compressed_lengths, query_positions, sequence_lengths, max_model_len,
     ):
         return delegate()
-    return select(indexer, q, compressed_cache, compressed_page_table,
+    selector = resolve_selector()
+    if selector is None:
+        return delegate()
+    return select(selector, indexer, q, compressed_cache, compressed_page_table,
                   query_positions, sequence_lengths)
+
+
+def resolve_selector():
+    from flash_attn import flash_attn_interface
+
+    return getattr(flash_attn_interface, 'qsa_paged_select_tokens_func', None)
+
+
+@dataclass(frozen=True)
+class PagedPrefillPlan:
+    page_table: object
+    token_to_req: object
+    sequence_lengths: object
+    max_seq_len: int
+    workspace_mib: int
+
+
+@dataclass(frozen=True)
+class PagedPrefillInputs:
+    plan: PagedPrefillPlan
+    metadata: object
+    layer_id: int
+    positions: object
+    original: object
+
+
+def prefill_plan(meta, attention_meta, positions, lengths):
+    import torch
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import get_parallel
+
+    if not envs.SGLANG_HCU_QSA_FUSED_SELECT.get():
+        return None
+    sparse = getattr(attention_meta, 'hcu_sparse_prefill', None)
+    if sparse is None or sparse.page_table is None or sparse.impl != 'native-paged':
+        return None
+    pool = meta.token_to_kv_pool
+    if (not lengths or meta.is_cuda_graph or get_parallel().attn_tp_size != 1
+            or meta.compress_ratio != 4 or meta.block_topk != 512
+            or getattr(pool, 'qsa_compressed_dtype', None) != torch.bfloat16
+            or pool.qsa_compressed_page_size != 16 or pool.qsa_index_kv_heads != 1
+            or pool.qsa_index_head_dim != 128 or not _is_hcu_gfx936(positions)
+            or resolve_selector() is None):
+        return None
+    return PagedPrefillPlan(sparse.page_table, meta.token_to_batch_idx.to(torch.int32).contiguous(),
+                           meta.get_seqlens_int32().contiguous(), max(lengths),
+                           envs.SGLANG_HCU_QSA_PREFILL_LOGITS_MIB.get() or 128)
+
+
+def select_prefill(original, indexer, q, inputs, positions, row_lengths):
+    import torch
+
+    plan = inputs.plan
+    if (q.dtype != torch.bfloat16 or q.ndim != 3 or q.shape[1:] != (4, 128)
+            or q.shape[0] != plan.token_to_req.numel() or q.shape[0] == 0):
+        keys, starts, ends, _ = inputs.original(inputs.metadata, inputs.layer_id, inputs.positions)
+        return original(indexer, q, keys, starts, ends, positions, row_lengths)
+    pool = inputs.metadata.token_to_kv_pool
+    cache = pool.get_qsa_compressed_k_buffer(inputs.layer_id).reshape(-1, 16, 1, 128)
+    result = resolve_selector()(
+        q.contiguous(), cache, plan.page_table, plan.token_to_req,
+        positions.to(torch.int64).contiguous(), plan.sequence_lengths,
+        indexer.token_topk, indexer.compress_ratio,
+        max_seq_len=plan.max_seq_len, workspace_mib=plan.workspace_mib,
+    )
+    width = indexer.token_topk + indexer.compress_ratio - 1
+    if result.dtype != torch.int32 or result.shape != (q.shape[0], width):
+        raise RuntimeError(f'Unexpected QSA prefill selection {result.shape}, {result.dtype}')
+    global _prefill_activated
+    if not _prefill_activated:
+        logger.info('Qwen4 QSA fused paged prefill selection active: Q=%s, pages=%s, workspace=%s MiB',
+                    tuple(q.shape), tuple(plan.page_table.shape), plan.workspace_mib)
+        _prefill_activated = True
+    return result

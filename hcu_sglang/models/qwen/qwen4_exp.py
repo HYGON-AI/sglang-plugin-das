@@ -364,6 +364,8 @@ def register_hooks():
     register("sglang.srt.layers.attention.qsa.qsa_indexer.qsa_mqa_prefill", qsa_tuning.around_mqa_prefill)
     register("sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_prefill_tokens", qsa_tp_rows.around_select_prefill_tokens)
     register("sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_decode_tokens", qsa_select.around_select_decode_tokens)
+    from hcu_sglang.models.qwen.qsa_order import around_expand_blocks
+    register("sglang.srt.layers.attention.qsa.kernel.expand_qsa_block_indices", around_expand_blocks)
     register("sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._metadata_from_forward_batch", qsa.after_metadata, HookType.AFTER)
     register("sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend.forward_extend", qsa_prefill.around_forward_extend)
     register("sglang.srt.model_executor.forward_batch_info.ForwardBatch._compute_mrope_positions_extend", qsa_prefill.around_mrope_extend)

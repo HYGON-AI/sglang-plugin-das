@@ -5327,4 +5327,20 @@ paged MQA 打分、top-k 选块、索引展开和可见尾块补齐，取代上�
 基线 251 项、14 个错误、37 skipped 的错误集相同，均为宿主缺 torch 的导入错误，本轮未新增失败。
 
 未验证：融合内核与上游三段式的数值/索引对拍、真实池与 Graph 重放、端到端吞吐与精度、
-`eagle`/`target_verify` 路径、非 gfx936 设备。首次上机需先做行级索引集合比对，再谈性能收益。
+`eagle`/`target_verify` 路径、非 gfx936 设备。后续两项指定工况的上机记录见下节。
+
+
+## QSA 融合选点与长稳修复组合验证（2026-12-02）
+
+在 `0f260117` 的融合选点分支上组合 `20efbd8` 的安全 Top-K、索引展开、Graph scratch 和 PD 失败处理，保留两处注册。只在 D 开启融合。使用 `cc621a098268` 中的 HCU FA `94dc1bf`、adapter `0fa5d711` 与官方 SGLang `baa9befa`。拓扑为 6P1D，P 为 TP2/attention-DP2，D 为 TP4/attention-DP4，FP8 E5M2 主 KV、BF16 indexer、EAGLE 3/1/4。
+
+原静态 Review 的 compact 反例在实际 reader 入口处理。仅开启融合且 native reader 回退时，稳定压紧满足 `0 <= index < sequence_length` 的位置，保留重复及有效项相对顺序。NHD 和 BHSD 都使用压紧行，包括 MTP 后缀追加形成的空洞。成功执行 native reader 时保留 FA 返回顺序。压缩页表容量按 block top-k 比较。缺少可选 FA 导出时用有效原 selector，实际内核与契约异常继续传播。
+
+FA 仍使用 FP32 logits workspace。同分 cutoff 成员与块顺序由 FA 决定，融合路径没有安全 JIT selector 的同分优先级。回退和 Prefill 使用 `20efbd8` 的确定性完整行筛选。17 项选择门控、可选导出及返回契约测试通过。3 项 CPU 回归覆盖实际 reader 分派的 native/NHD/BHSD，数值张量实际压紧，设备 reader 和 gather 由测试替身捕获。
+
+
+按后续要求同时接通 Prefill 和 Decode。Prefill 在原 Q/K 投影及压缩写回之后，使用同一个 FA selector，查询端是逐 token 的逻辑位置和 `token_to_batch_idx`，K 端直接读压缩 cache。每个请求保留一行 page table 和序列长度，无需按 query 复制页表或逐层 gather ragged K。只覆盖当前 gfx936、TP1/CP1 的 ratio 4 和 Top-K 512 配方，传原始序列长度上界及 Prefill 的 FP32 logits workspace 配置。compact 回退在 reader 处使用 GPU 行扫描，保持有效项顺序和重复；CPU 路径保留相同契约。GPU 对拍覆盖混合长短行、非连续页号、压缩组边界与 Top-K 截断，按独立预期逐行校验。
+
+6P1D 两档正式压测全部通过。250k/1250、并发12，36请求、实际缓存85.760%，TTFT P90 6.980s、TPOT P90 15.30ms、614.57输出token/s。60k/6000、并发32，96请求、实际缓存85.331%，TTFT P90 3.841s、TPOT P90 17.92ms、1472.38输出token/s。132次正式请求零失败且逐条命中预期前缀。12个P rank 和4个D rank 的日志均确认命中，文本和原始图片返回 `ok` 和 `5`。仅D开启的250k并发12同配置测得TTFT P90 10.341s。以上为单轮结果。同分集合和更广泛精度仍需独立验收。
+
+Router 的 Rust 回移补丁、哈希清单和独立故障回归归档在部署工作目录。双端融合也在镜像原版 Router 0.3.2 上完成测试，精度 smoke 10/10，250k/C12 与 60k/C32 均通过约定的 P90 SLA。拆分前的实测 plugin 提交为 `f293097f787f2defc7668ce6605156da0d517d83`，评审版运行时代码与它一致。

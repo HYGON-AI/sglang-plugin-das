@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
     "qsa_select_test_target", ROOT / "hcu_sglang/models/qwen/qsa_select.py")
 S = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = S
 SPEC.loader.exec_module(S)
 
 BF16 = object()
@@ -140,7 +141,8 @@ class EligibleTests(unittest.TestCase):
                                         positions, seqlens, 262144))
 
     def test_short_context_keeps_upstream(self):
-        self.assertFalse(self.check(max_model_len=1024))
+        self.assertFalse(self.check(max_model_len=511))
+        self.assertTrue(self.check(max_model_len=512))
 
     def test_multi_kv_head_indexer_keeps_upstream(self):
         self.assertFalse(self.check(kv_heads=2))
@@ -189,6 +191,13 @@ class HookTests(unittest.TestCase):
         self.assertIs(result, self.sentinel)
         self.assertEqual(self.calls[-1][1], {"defer_expansion": False})
 
+    def test_missing_optional_export_delegates(self):
+        modules = {"flash_attn": SimpleNamespace(flash_attn_interface=SimpleNamespace())}
+        with patch.dict(sys.modules, modules):
+            result = self.run_hook(fake_envs(), defer_expansion=True)
+        self.assertIs(result, self.sentinel)
+        self.assertEqual(self.calls[-1][1], {"defer_expansion": True})
+
     def test_unexpected_contract_is_rejected(self):
         idx = indexer()
         q, cache, table, lengths, positions, seqlens = decode_inputs()
@@ -196,7 +205,8 @@ class HookTests(unittest.TestCase):
                    **fake_flash_attn(lambda *a: Tensor((2, 10), INT32))}
         with patch.dict(sys.modules, modules):
             with self.assertRaises(RuntimeError):
-                S.select(idx, q, cache, table, positions, seqlens)
+                S.select(modules["flash_attn.flash_attn_interface"].qsa_paged_select_tokens_func,
+                         idx, q, cache, table, positions, seqlens)
 
     def test_contract_width_and_dtype_are_enforced(self):
         idx = indexer()
@@ -206,7 +216,8 @@ class HookTests(unittest.TestCase):
                    **fake_flash_attn(lambda *a: Tensor((2, 2051), INT32))}
         with patch.dict(sys.modules, modules):
             self.assertIsNotNone(
-                S.select(idx, q, cache, table, positions, seqlens))
+                S.select(modules["flash_attn.flash_attn_interface"].qsa_paged_select_tokens_func,
+                         idx, q, cache, table, positions, seqlens))
 
 
 class SourceTests(unittest.TestCase):
