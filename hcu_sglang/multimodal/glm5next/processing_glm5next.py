@@ -473,12 +473,12 @@ def _tokenizer_constructor_fields(tokenizer_class):
     return fields
 
 
-def _dynamic_config_fields(config_class):
+def _dynamic_config_fields(config_class, *, entry="from_pretrained"):
     from transformers import PreTrainedConfig
 
     return (
-        _loader_fields(config_class, config=True)
-        - _keyword_parameters(PreTrainedConfig.from_pretrained)
+        _loader_fields(config_class, config=True, entry=entry)
+        - _keyword_parameters(getattr(PreTrainedConfig, entry))
         - vars(PreTrainedConfig).keys()
         - {"model_type"}
     )
@@ -531,6 +531,7 @@ def _checkpoint_tokenizer_config(model_path, options, excluded):
         and not local_class.__module__.startswith("transformers.")
         else None
     )
+    config_entry = "from_dict"
     if config_ref and trust is not False:
         upstream_repo = config_ref.split("--", 1)[0] if "--" in config_ref else None
         try:
@@ -544,6 +545,7 @@ def _checkpoint_tokenizer_config(model_path, options, excluded):
         if resolved_trust and config_class is None:
             try:
                 config_class = _dynamic_class(config_ref, model_path, options)
+                config_entry = "from_pretrained"
             except (ValueError, OSError):
                 pass
 
@@ -551,7 +553,8 @@ def _checkpoint_tokenizer_config(model_path, options, excluded):
         config_options.update(
             {
                 key: options[key]
-                for key in excluded & _dynamic_config_fields(config_class)
+                for key in excluded
+                & _dynamic_config_fields(config_class, entry=config_entry)
             }
         )
     config, reuse_config = _tokenizer_model_config(model_path, config_options)

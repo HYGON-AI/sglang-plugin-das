@@ -2247,8 +2247,10 @@ class CheckpointTokenizer(BudgetTokenizer):
         fallback = "PreTrainedConfig()"
         if variant == "copied":
             check = 'options = dict(kwargs)\n        matched = "tokenize_chinese_chars" in options'
-        elif variant == "fallback":
+        elif variant in {"fallback", "forwarded"}:
             check = "matched = has_chinese_override(kwargs)"
+            if variant == "forwarded":
+                check = "matched = has_chinese_override(forwarded(kwargs))"
         else:
             check = 'matched = "tokenize_chinese_chars" in kwargs'
         (directory / "config.json").write_text(
@@ -2262,6 +2264,9 @@ class CheckpointTokenizer(BudgetTokenizer):
         (
             directory / "trust_config.py"
         ).write_text(f"""from transformers import BertConfig, PreTrainedConfig
+
+def forwarded(options):
+    return dict(options)
 
 def has_chinese_override(options):
     return "tokenize_chinese_chars" in options
@@ -2279,7 +2284,7 @@ class CheckpointConfig(PreTrainedConfig):
     def test_tokenizer_prompt_waits_for_config_convergence(self):
         from transformers import AutoTokenizer, BertTokenizer
 
-        for variant in ("direct", "copied", "fallback", "static"):
+        for variant in ("direct", "copied", "fallback", "static", "forwarded"):
             with self.subTest(variant=variant), TemporaryDirectory() as folder:
                 load = self.write_trust_convergence_checkpoint(Path(folder), variant)
                 options = {
@@ -2332,7 +2337,9 @@ class CheckpointConfig(PreTrainedConfig):
                         str(plugin_error.exception), str(native_error.exception)
                     )
 
-    def write_tokenizer_reselection_checkpoint(self, directory, *, require_width=False):
+    def write_tokenizer_reselection_checkpoint(
+        self, directory, *, require_width=False, forwarded=False
+    ):
         from transformers import MarkupLMTokenizer
 
         load = self.write_tokenizer_selection_checkpoint(directory)
@@ -2359,9 +2366,13 @@ class CheckpointConfig(PreTrainedConfig):
             if require_width
             else "        return MarkupLMConfig()"
         )
+        forward = "forwarded(kwargs)" if forwarded else "dict(kwargs)"
         (
             directory / "reselection_config.py"
         ).write_text(f"""from transformers import BertConfig, MarkupLMConfig, PreTrainedConfig
+
+def forwarded(options):
+    return dict(options)
 
 def select_config(options):
     if options.get("tokenize_chinese_chars") is False:
@@ -2371,20 +2382,20 @@ def select_config(options):
 class CheckpointConfig(PreTrainedConfig):
     @classmethod
     def from_pretrained(cls, path, **kwargs):
-        return select_config(options=dict(kwargs))
+        return select_config(options={forward})
 """)
         return load
 
     def test_refreshed_config_reselects_tokenizer_fields(self):
         from transformers import AutoTokenizer, MarkupLMTokenizer
 
-        for require_width in (False, True):
+        for require_width, forwarded in ((False, False), (True, False), (True, True)):
             with (
-                self.subTest(require_width=require_width),
+                self.subTest(require_width=require_width, forwarded=forwarded),
                 TemporaryDirectory() as folder,
             ):
                 load = self.write_tokenizer_reselection_checkpoint(
-                    Path(folder), require_width=require_width
+                    Path(folder), require_width=require_width, forwarded=forwarded
                 )
                 options = {
                     "local_files_only": True,
@@ -2748,6 +2759,225 @@ class CheckpointTokenizer(SkippedTokenizer):
             self.assertEqual(
                 processor.tokenizer("中文", add_special_tokens=False)["input_ids"], [5]
             )
+
+    def write_registered_width_checkpoint(self, directory):
+        load = self.write_tokenizer_selection_checkpoint(directory)
+        (directory / "config.json").write_text('{"model_type": "plugin_test_width"}')
+        (
+            directory / "width_config.py"
+        ).write_text("""from transformers import BertConfig, PreTrainedConfig
+
+class ParentConfig(PreTrainedConfig):
+    @classmethod
+    def from_pretrained(cls, path, **kwargs):
+        raise AssertionError("registered configurations load through from_dict")
+
+class WidthConfig(ParentConfig):
+    model_type = "plugin_test_width"
+    observed_width = None
+
+    @classmethod
+    def from_dict(cls, config_dict, *, max_width, **kwargs):
+        cls.observed_width = max_width
+        return BertConfig()
+""")
+        return load
+
+    def test_registered_config_discovers_width_from_from_dict(self):
+        from transformers import AutoConfig, AutoTokenizer, BertTokenizer
+        from transformers.dynamic_module_utils import get_class_from_dynamic_module
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+        with TemporaryDirectory() as folder:
+            load = self.write_registered_width_checkpoint(Path(folder))
+            config = get_class_from_dynamic_module("width_config.WidthConfig", folder)
+            options = dict(
+                local_files_only=True,
+                trust_remote_code=True,
+                tokenize_chinese_chars=False,
+                max_width=64,
+            )
+            with patch.dict(CONFIG_MAPPING._extra_content):
+                AutoConfig.register(config.model_type, config)
+                native = AutoTokenizer.from_pretrained(folder, **options)
+                self.assertEqual(config.observed_width, 64)
+                config.observed_width = None
+                processor = load(folder, **options)
+            self.assertEqual(config.observed_width, 64)
+            self.assertEqual(processor.image_processor.max_width, 64)
+            for tokenizer in (native, processor.tokenizer):
+                self.assertIs(type(tokenizer), BertTokenizer)
+                self.assertEqual(
+                    tokenizer("中文", add_special_tokens=False)["input_ids"], [5]
+                )
+
+    def write_bound_loaders_checkpoint(self, directory, variant):
+        load = self.write_loader_mro_checkpoint(directory, "config_super")
+        if variant in {"config", "both"}:
+            path = directory / "budget_config.py"
+            path.write_text(
+                path.read_text().replace(
+                    "        return super().from_pretrained(path, **kwargs)",
+                    "        load = super().from_pretrained\n        return load(path, **kwargs)",
+                )
+            )
+        if variant in {"tokenizer", "both"}:
+            (
+                directory / "selection_tokenizer.py"
+            ).write_text("""from transformers import BertTokenizer
+from tokenizers.normalizers import BertNormalizer
+
+class BudgetTokenizer(BertTokenizer):
+    @classmethod
+    def from_pretrained(cls, path, *, checkpoint_text_budget, **kwargs):
+        tokenizer = super().from_pretrained(path, **kwargs)
+        tokenizer.checkpoint_text_budget = checkpoint_text_budget
+        tokenizer.backend_tokenizer.normalizer = BertNormalizer(handle_chinese_chars=tokenizer.tokenize_chinese_chars)
+        return tokenizer
+
+class CheckpointTokenizer(BudgetTokenizer):
+    @classmethod
+    def from_pretrained(cls, path, **kwargs):
+        load = super().from_pretrained
+        return load(path, **kwargs)
+""")
+        return load
+
+    def test_bound_configuration_and_tokenizer_loaders(self):
+        for variant in ("config", "tokenizer", "both"):
+            with self.subTest(variant=variant), TemporaryDirectory() as folder:
+                load = self.write_bound_loaders_checkpoint(Path(folder), variant)
+                self.check_budget_routing(folder, load)
+
+    def write_abstract_environment_checkpoint(self, directory, variant):
+        load, checkpoint, _ = self.write_two_stage_budget_checkpoint(
+            directory, "kwargs"
+        )
+        body = {
+            "required": """if "checkpoint_text_budget" not in kwargs:
+            raise AssertionError("required budget")
+        budget = read_budget(kwargs)""",
+            "positive_assert": """ks = kwargs.keys()
+        assert "checkpoint_text_budget" in ks
+        budget = read_budget(kwargs)""",
+            "mapping": """match kwargs:
+            case {"checkpoint_text_budget": budget, **rest}:
+                rest.get("checkpoint_text_budget")
+            case _:
+                raise AssertionError("required budget")""",
+            "exception": """try:
+            opts = dict(kwargs)
+            may_raise()
+            opts = {}
+        except LookupError:
+            budget = opts.pop("checkpoint_text_budget")""",
+            "context": """with local_context(enter_result=kwargs) as opts:
+            budget = opts.pop("checkpoint_text_budget")""",
+            "augmented": """kwargs["checkpoint_text_budget"] += 1
+        budget = read_budget(kwargs) - 1""",
+            "short_circuit": """ignored = False and dict(kwargs).get("max_width")
+        assert not ignored
+        budget = kwargs.pop("checkpoint_text_budget")""",
+            "shadowed": """fixed = dict(kwargs, max_width=128).pop("max_width")
+        assert fixed == 128
+        budget = kwargs.pop("checkpoint_text_budget")""",
+            "empty_cell": """if False:
+            unreachable(kwargs)
+        budget = kwargs.pop("checkpoint_text_budget")""",
+        }[variant]
+        template = """from transformers import PreTrainedConfig
+from contextlib import nullcontext as local_context
+
+def read_budget(options):
+    return next(value for key, value in options.items() if key == "checkpoint_text_budget")
+
+def may_raise():
+    raise LookupError()
+
+class BudgetConfig(PreTrainedConfig):
+    @classmethod
+    def from_pretrained(cls, path, **kwargs):
+        BODY
+        if "isolated" in kwargs:
+            raise AssertionError("media only")
+        assert "max_width" not in kwargs
+        assert budget == 17
+        return cls(checkpoint_text_budget=budget)
+""".replace("BODY", body)
+        if variant == "empty_cell":
+            preamble, definition = template.split("class BudgetConfig", 1)
+            template = (
+                preamble
+                + "def make_config():\n"
+                + "\n".join(
+                    "    " + line
+                    for line in ("class BudgetConfig" + definition).splitlines()
+                )
+                + "\n    return BudgetConfig\n    unreachable = None\n\nBudgetConfig = make_config()\n"
+            )
+        (checkpoint / "budget_config.py").write_text(template)
+        return load
+
+    def test_required_fields_survive_control_flow_and_read_modify_write(self):
+        for variant in (
+            "required",
+            "positive_assert",
+            "mapping",
+            "exception",
+            "context",
+            "augmented",
+        ):
+            with self.subTest(variant=variant), TemporaryDirectory() as folder:
+                load = self.write_abstract_environment_checkpoint(Path(folder), variant)
+                self.check_budget_routing(folder, load, max_width=64)
+
+    def test_short_circuit_and_local_overrides_do_not_forward_media_width(self):
+        for variant in ("short_circuit", "shadowed"):
+            with self.subTest(variant=variant), TemporaryDirectory() as folder:
+                load = self.write_abstract_environment_checkpoint(Path(folder), variant)
+                self.check_budget_routing(folder, load, max_width=64)
+
+    def test_empty_closure_cell_in_unreachable_branch(self):
+        with TemporaryDirectory() as folder:
+            load = self.write_abstract_environment_checkpoint(
+                Path(folder), "empty_cell"
+            )
+            self.check_budget_routing(folder, load)
+
+    def test_abstract_mapping_order_and_local_callable_bindings(self):
+        from hcu_sglang.multimodal.glm5next.kwargs_fields_glm5next import (
+            _kwargs_lookup_keys,
+        )
+
+        def loader(**kwargs):
+            def forwarded(options):
+                return {**options}
+
+            pick = lambda: forwarded(kwargs)
+            bound_get = pick().get
+            bound_get("bound")
+            {"a": 0, **kwargs}["a"]
+            ({"b": 0} | kwargs)["b"]
+            {**kwargs, "c": 0}["c"]
+            (kwargs | {"d": 0})["d"]
+            options = kwargs.copy()
+            options["e"] = 0
+            options.get("e")
+            if kwargs.get("condition"):
+                options["f"] = 0
+            options.get("f")
+            fixed = {"g": 0} if kwargs.get("condition") else {}
+            (kwargs | fixed)["g"]
+            possible = {"h": 0} if kwargs.get("condition") else dict.fromkeys(())
+            (kwargs | possible)["h"]
+            assert "needed" in kwargs and "isolated" not in kwargs
+            if kwargs.get("other_required") is None or "other_isolated" in kwargs:
+                raise AssertionError
+
+        self.assertEqual(
+            _kwargs_lookup_keys(loader),
+            {"bound", "a", "b", "condition", "f", "g", "h", "needed", "other_required"},
+        )
 
     def test_config_ignores_nested_scopes_and_unselected_base_mapping(self):
         from transformers import AutoTokenizer, BertTokenizer
