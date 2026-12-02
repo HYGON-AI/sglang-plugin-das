@@ -29,6 +29,7 @@ def register() -> None:
         configs,
         disaggregation,
         distributed,
+        grammar_sync,
         kernel_compat,
         multimodal_processor,
         quick_all_reduce,
@@ -84,6 +85,7 @@ def register() -> None:
     batch_overlap.register_hooks()
     quick_all_reduce.register_hooks()
     distributed.register_hooks()
+    grammar_sync.register_hooks()
     disaggregation.register_hooks()
     kernel_compat.register_hooks()
     from hcu_sglang import sampling
@@ -199,6 +201,9 @@ def register() -> None:
     swa.register_hooks()
     hcu_host_pool.register_hooks()
     hcu_mha_pool.register_hooks()
+    from hcu_sglang.mem_cache import qwen_direct_linker
+
+    qwen_direct_linker.register_hooks()
     mla.register_hooks()
     dsa.register_hooks()
     dsv4.register_hooks()
