@@ -3503,6 +3503,265 @@ class BudgetConfig(PreTrainedConfig):
                         tokenizer("中文", add_special_tokens=False)["input_ids"], [5]
                     )
 
+    def write_value_domain_checkpoint(
+        self, directory, variant, *, body=None, helpers=""
+    ):
+        if variant == "selection_flags":
+            load = self.write_tokenizer_reselection_checkpoint(
+                directory, require_width=True
+            )
+            path = directory / "reselection_config.py"
+            path.write_text(
+                path.read_text().replace(
+                    "return select_config(options=dict(kwargs))",
+                    'name = "enabled"\n        flags = {name: True}\n        if flags:\n'
+                    "            return select_config(options=kwargs)\n        return PreTrainedConfig()",
+                )
+            )
+            return load
+        if variant in {"bound_setattr", "dynamic_delete"}:
+            mode = "setattr" if variant == "bound_setattr" else "deleted"
+            load = self.write_forwarded_metadata_checkpoint(directory, mode)
+            path = directory / "override_config.py"
+            code = path.read_text().replace(
+                'setattr(self, "width", 12)', 'self.__setattr__("width", 12)'
+            )
+            code = code.replace(
+                'config_dict.pop("max_width", None)',
+                'field = "max_width"\n        del config_dict[field]',
+            )
+            path.write_text(code)
+            return load
+
+        load, checkpoint, _ = self.write_two_stage_budget_checkpoint(
+            directory, "kwargs"
+        )
+        body = (
+            body
+            or {
+                "closed": """make_reader(dict(kwargs), path)()
+        budget = kwargs.pop("checkpoint_text_budget")""",
+                "swapped": """a, b = dict(kwargs), kwargs.copy()
+        left, right = (a, b) if path else (b, a)
+        left["checkpoint_text_budget"] = 1
+        budget = right.pop("checkpoint_text_budget")""",
+                "same_return": """opts = dict(kwargs)
+        ret = keep_identity(opts, path)
+        ret["max_width"] = 128
+        assert opts["max_width"] == 128
+        budget = kwargs.pop("checkpoint_text_budget")""",
+                "budget_flags": """name = "enabled"
+        flags = {name: True}
+        if flags:
+            budget = kwargs.pop("checkpoint_text_budget")
+        else:
+            budget = 0""",
+                "none_guard": """assert kwargs.get("max_width", 0) is None
+        budget = kwargs.pop("checkpoint_text_budget")""",
+                "star_lengths": """extras = () if path else (None,)
+        return relay_width(path, *extras, 21, **kwargs)""",
+                "explicit_union": """receiver = cls if path else Alternate
+        return ParentConfig.relay.__func__(receiver, path, **kwargs)""",
+                "index": """index = 0 if path else -1
+        options = (kwargs, kwargs.copy())[index]
+        budget = options.pop("checkpoint_text_budget")""",
+                "negative_index": """args = (None, kwargs)
+        budget = args[-1].pop("checkpoint_text_budget")""",
+                "countdown_to_empty": """descend(kwargs, [], 9, 1).get("max_width")
+        budget = kwargs.pop("checkpoint_text_budget")""",
+                "countdown_to_options": """budget = descend(kwargs, [], 9, 0).pop("checkpoint_text_budget")""",
+                "exception_after_update": """opts = {}
+        try:
+            fail_after_update(opts, kwargs)
+        except ValueError:
+            budget = opts.pop("checkpoint_text_budget")
+        else:
+            raise AssertionError("unreachable")""",
+                "exception_through_finally": """opts = {}
+        def relay():
+            try:
+                fail_after_update(opts, kwargs)
+            finally:
+                opts["max_width"] = 128
+        try:
+            relay()
+        except KeyError:
+            kwargs.get("max_width")
+            raise
+        except ValueError:
+            opts.get("max_width")
+            budget = opts.pop("checkpoint_text_budget")""",
+                "while_break": """while True:
+            break
+        else:
+            kwargs.get("max_width")
+        budget = kwargs.pop("checkpoint_text_budget")""",
+            }[variant]
+        )
+        tail = (
+            ""
+            if variant in {"star_lengths", "explicit_union"}
+            else (
+                "        assert budget == 17\n        return cls(checkpoint_text_budget=budget)\n"
+                if variant == "none_guard"
+                else '        assert "max_width" not in kwargs\n        assert budget == 17\n'
+                "        return cls(checkpoint_text_budget=budget)\n"
+            )
+        )
+        source = """from contextlib import nullcontext
+from transformers import PreTrainedConfig
+
+def make_reader(options, path):
+    def read():
+        return options.get("max_width")
+    if path:
+        options = {}
+        return read
+    options = {}
+    return read
+
+def keep_identity(options, path):
+    if path:
+        options["other"] = 1
+        return options
+    return options
+
+def descend(options, nested, count, stop):
+    if count == 1 and stop == 1:
+        return {}
+    if count == 0:
+        return options
+    return descend(options, [nested], count - 1, stop)
+
+def fail_after_update(target, options):
+    target.update(options)
+    raise ValueError()
+
+def relay_width(path, max_width, extra=None, **kwargs):
+    return PreTrainedConfig(checkpoint_text_budget=kwargs.pop("checkpoint_text_budget"))
+
+class ParentConfig(PreTrainedConfig):
+    @classmethod
+    def relay(cls, path, **kwargs):
+        return cls.finish(**kwargs)
+
+class BudgetConfig(ParentConfig):
+    @classmethod
+    def finish(cls, *, checkpoint_text_budget, **kwargs):
+        return cls(checkpoint_text_budget=checkpoint_text_budget)
+
+    @classmethod
+    def from_pretrained(cls, path, **kwargs):
+        BODY
+TAIL
+class Alternate(BudgetConfig):
+    pass
+
+HELPERS
+"""
+        (checkpoint / "budget_config.py").write_text(
+            source.replace("BODY", body)
+            .replace("TAIL", tail)
+            .replace("HELPERS", helpers)
+        )
+        return load
+
+    def test_ordered_heap_and_value_domain_budget(self):
+        for variant in (
+            "closed",
+            "swapped",
+            "budget_flags",
+            "explicit_union",
+            "index",
+            "negative_index",
+            "countdown_to_options",
+            "exception_after_update",
+        ):
+            with self.subTest(variant=variant), TemporaryDirectory() as folder:
+                load = self.write_value_domain_checkpoint(Path(folder), variant)
+                self.check_budget_routing(folder, load)
+
+    def test_constant_guards_ordered_writes_and_loop_exits(self):
+        for variant in (
+            "same_return",
+            "star_lengths",
+            "countdown_to_empty",
+            "while_break",
+            "exception_through_finally",
+        ):
+            with self.subTest(variant=variant), TemporaryDirectory() as folder:
+                load = self.write_value_domain_checkpoint(Path(folder), variant)
+                self.check_budget_routing(folder, load, max_width=64)
+
+    def test_explicit_none_and_nonempty_dynamic_dict(self):
+        from transformers import AutoTokenizer, MarkupLMTokenizer
+
+        with self.subTest(variant="none_guard"), TemporaryDirectory() as folder:
+            load = self.write_value_domain_checkpoint(Path(folder), "none_guard")
+            kwargs = dict(
+                local_files_only=True,
+                trust_remote_code=True,
+                max_width=None,
+                checkpoint_text_budget=17,
+                tokenize_chinese_chars=False,
+            )
+            native = AutoTokenizer.from_pretrained(folder, **kwargs)
+            restored = load(folder, **kwargs)
+            self.assertIs(type(native), type(restored.tokenizer))
+            self.assertEqual(restored.image_processor.checkpoint_text_budget, 17)
+            self.assertEqual(restored.tokenizer.checkpoint_text_budget, 17)
+            self.assertEqual(
+                restored.tokenizer("中文", add_special_tokens=False)["input_ids"], [5]
+            )
+            self.assertEqual(native("中文", add_special_tokens=False)["input_ids"], [5])
+        with self.subTest(variant="selection_flags"), TemporaryDirectory() as folder:
+            load = self.write_value_domain_checkpoint(Path(folder), "selection_flags")
+            kwargs = dict(
+                local_files_only=True,
+                trust_remote_code=True,
+                max_width=64,
+                tokenize_chinese_chars=False,
+            )
+            native = AutoTokenizer.from_pretrained(folder, **kwargs)
+            restored = load(folder, **kwargs)
+            self.assertEqual(restored.image_processor.max_width, 64)
+            for tokenizer in (native, restored.tokenizer):
+                self.assertIs(type(tokenizer), MarkupLMTokenizer)
+                actual = tokenizer(
+                    ["a"], xpaths=["/div[123]"], add_special_tokens=False
+                )
+                self.assertEqual(actual["xpath_subs_seq"][0][0], 64)
+
+    def test_from_dict_resolves_bound_attributes_and_dynamic_keys(self):
+        from transformers import AutoConfig, AutoTokenizer, BertTokenizer
+        from transformers.dynamic_module_utils import get_class_from_dynamic_module
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+        for variant in ("bound_setattr", "dynamic_delete"):
+            with self.subTest(variant=variant), TemporaryDirectory() as folder:
+                load = self.write_value_domain_checkpoint(Path(folder), variant)
+                config = get_class_from_dynamic_module(
+                    "override_config.OverrideConfig", folder
+                )
+                kwargs = dict(
+                    local_files_only=True,
+                    trust_remote_code=True,
+                    tokenize_chinese_chars=False,
+                )
+                with patch.dict(CONFIG_MAPPING._extra_content):
+                    AutoConfig.register(config.model_type, config)
+                    width = {"max_width": 64} if variant == "bound_setattr" else {}
+                    native = AutoTokenizer.from_pretrained(folder, **kwargs, **width)
+                    config.observed.clear()
+                    restored = load(folder, **kwargs, max_width=64)
+                    self.assertEqual(64 in config.observed, variant == "bound_setattr")
+                self.assertEqual(restored.image_processor.max_width, 64)
+                for tokenizer in (native, restored.tokenizer):
+                    self.assertIs(type(tokenizer), BertTokenizer)
+                    self.assertEqual(
+                        tokenizer("中文", add_special_tokens=False)["input_ids"], [5]
+                    )
+
     def test_config_ignores_nested_scopes_and_unselected_base_mapping(self):
         from transformers import AutoTokenizer, BertTokenizer
 
