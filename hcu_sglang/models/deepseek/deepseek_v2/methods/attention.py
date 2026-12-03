@@ -34,6 +34,23 @@ import sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_f
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
+# sglang v0.5.23 stopped re-exporting the kv-b LoRA corrections from forward_mla
+# (upstream now calls the home module) and gave the DSA paged dequant kernel its
+# own name; v0.5.22 binds the same objects under the names used here.
+from sglang.srt.lora.deepseek_mla_correction import (
+    apply_q_correction as apply_kv_b_lora_q_correction,
+    apply_v_correction as apply_kv_b_lora_v_correction,
+)
+
+try:
+    from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
+        dequantize_k_cache_paged_dsa as dequantize_k_cache_paged,
+    )
+except ImportError:
+    from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
+        dequantize_k_cache_paged,
+    )
+
 
 def __init__(
     self,
@@ -695,7 +712,7 @@ def forward_absorb_prepare(
 
             q_nope_out = kv_b_lora_q_apply(self, q_nope, q_nope_out, _kvb_q)
         elif N1.is_kv_b_lora_active(self):
-            q_nope_out = N1.apply_kv_b_lora_q_correction(self, q_nope, q_nope_out)
+            q_nope_out = apply_kv_b_lora_q_correction(self, q_nope, q_nope_out)
 
     if kv_fusion:
         from hcu_sglang.layers.attention.current_dsa.glm53_fp8_kv_producer import fuse_kv_rope_store
@@ -1039,7 +1056,7 @@ def forward_absorb_core(
             self, attn_output, attn_bmm_output, _kvb_v
         )
     elif N1.is_kv_b_lora_active(self):
-        attn_bmm_output = N1.apply_kv_b_lora_v_correction(
+        attn_bmm_output = apply_kv_b_lora_v_correction(
             self, attn_output, attn_bmm_output
         )
     if attention_output_gate is not None:
@@ -1161,7 +1178,7 @@ def _get_mla_kv_buffer_from_fp8_for_dsa(
 
     kv_cache_fp8 = N2.get_token_to_kv_pool().get_key_buffer(self.attn_mha.layer_id)
 
-    kv_latent_bf16 = N2.dequantize_k_cache_paged(kv_cache_fp8, kv_indices)
+    kv_latent_bf16 = dequantize_k_cache_paged(kv_cache_fp8, kv_indices)
 
     kv_a = kv_latent_bf16[:, :, : self.kv_lora_rank].squeeze(1).contiguous()
     k_pe = kv_latent_bf16[:, :, self.kv_lora_rank :]
