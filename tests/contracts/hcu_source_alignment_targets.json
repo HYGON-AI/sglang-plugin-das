@@ -606,6 +606,7 @@
     "sglang.srt.mem_cache.unified_cache.components.swa.SWAComponent.create_match_validator",
     "sglang.srt.mem_cache.unified_cache.tree_core_registry._rust_fallback_reason",
     "sglang.srt.mem_cache.unified_cache.tree_core_registry.get_tree_core_factory",
+    "sglang.srt.mem_cache.unified_cache.unified_cache_linker.UnifiedCacheLinkerWrapper.load_back",
     "sglang.srt.mem_cache.unified_cache.unified_tree_core.UnifiedTreeCore._attach_swa_segment",
     "sglang.srt.mem_cache.unified_cache.unified_tree_core.UnifiedTreeCore.attach_swa_window",
     "sglang.srt.mem_cache.unified_cache.unified_tree_core.UnifiedTreeCore.swa_tombstone_ranges",

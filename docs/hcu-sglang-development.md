@@ -6140,3 +6140,15 @@ daemon 预打包权重后，在当前进程重新配置 DeepGEMM W8A8 的 decode
 - 在 Plugin 的 `batch_overlap.py` 注册初始化 Hook。对已识别的宿主门禁，仅在该函数的私有命名空间内使用 HCU 的平台判定。保留原函数的 MoE 参数、SBO 状态和其他平台行为。容器的 SGLang 和 adapter 继续使用镜像原装文件。
 - 用镜像内的原始初始化函数和 HookRegistry 执行六项合同，覆盖原错误、HCU 上启用 SBO、已导入调用点、其他 MoE 标志和非 HCU 的 SM90／SM80 分支。同镜像运行新增的定向单测通过。实际 gfx936 P、D 八 rank 就绪时，`/server_info` 均报告 SBO 已启用。
 - Decode 使用 128K 输入、1,024 输出、并发 64 和模拟接受长度 3.2。关闭与开启 SBO 两轮均完成 128 个请求。开启后输出吞吐从 2,521.30 提升至 2,802.83 token/s，平均 TPOT 从 21.43 降至 19.90 ms。IFB 沿用原有配置，在相同镜像中完成六个场景和 292 个请求。本轮精度验证覆盖生成冒烟。
+
+## 2026-12-03 · DAS !27 的 Mooncake load-back 与提前发送
+
+来源为 DAS MR !27 合入点 `00d6c63895`。目标基线为 official v0.5.22
+`baa9befa3815`、adapter `1573258`、plugin `e77c086`。
+`mooncake_load_back.py` 复用目标宿主的请求私有槽位与完成裁决。
+构造每个组件和提交队列后同步各 rank 的结论，失败时取消已入队任务并
+回滚分配。PD 提前发送检查 request-private 外部加载状态，保留 staging
+第一次记录的前缀边界。现有 P/D drain、ACK 和退队生命周期继续负责回收。
+
+Windows Python 3.13 上通过 4 项目标行为测试和 9 项现有 PD 退队契约检查。
+真实 Hook apply、HCU collective、Mooncake 原生传输与生成路径需在目标镜像验证。
