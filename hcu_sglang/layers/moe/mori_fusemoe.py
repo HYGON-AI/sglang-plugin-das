@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import logging
@@ -31,6 +34,13 @@ def prepare_weights(layer):
     dispatcher = get_dispatcher(layer)
     if dispatcher is None:
         raise ValueError("FuseMoE weights require a MoriDAS IntraNode FuseMoE dispatcher")
+    from hcu_sglang.layers.moe.topk_source import is_expert_remapping_enabled
+
+    if is_expert_remapping_enabled():
+        raise ValueError(
+            "MoriDAS FuseMoE requires contiguous expert placement: disable EPLB, "
+            "set --init-expert-location trivial and --ep-num-redundant-experts 0"
+        )
     w1, w2 = layer.w13_weight, layer.w2_weight
     experts, up_width, hidden = w1.shape
     intermediate = up_width // 2

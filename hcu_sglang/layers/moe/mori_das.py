@@ -161,18 +161,21 @@ def _initialize_shmem(group, mori) -> str:
     return name
 
 
+def _low_latency_kernel_name(name: str | None) -> str:
+    name = name or "InterNodeV1LLChunkedSync"
+    if name not in {"InterNodeV1LLChunkedSync", "InterNodeV1LLNative"}:
+        raise ValueError(
+            "MoriDAS low_latency kernel must be InterNodeV1LLChunkedSync or "
+            f"InterNodeV1LLNative; got {name!r}"
+        )
+    return name
+
+
 def _kernel_type(mori, name: str):
     try:
         return getattr(mori.ops.EpDispatchCombineKernelType, name)
     except AttributeError as exc:
-        available = sorted(
-            item
-            for item in dir(mori.ops.EpDispatchCombineKernelType)
-            if item.startswith("InterNode")
-        )
-        raise ValueError(
-            f"Unsupported SGLANG_MORI_DAS_KERNEL_TYPE={name!r}; available: {available}"
-        ) from exc
+        raise ValueError(f"The installed Mori wheel does not provide kernel {name!r}") from exc
 
 
 def _configure_chunked_sync_impl() -> str | None:
@@ -205,6 +208,7 @@ def _build_op(
     kernel_name: str | None = None,
     max_tokens: int | None = None,
 ):
+    kernel_name = _low_latency_kernel_name(kernel_name or os.getenv("SGLANG_MORI_DAS_KERNEL_TYPE"))
     chunked_sync_impl = _configure_chunked_sync_impl()
     import mori
 
@@ -219,9 +223,6 @@ def _build_op(
     chunk_size = _int_env("SGLANG_MORI_DAS_CHUNK_SIZE", 32)
     num_qp = _int_env("SGLANG_MORI_DAS_NUM_QP_PER_PE", 4)
     group_size = _int_env("SGLANG_MORI_DAS_GROUP_SIZE", 0) or hidden_size
-    kernel_name = kernel_name or os.environ.get(
-        "SGLANG_MORI_DAS_KERNEL_TYPE", "InterNodeV1LLChunkedSync"
-    )
     dispatch_dtype = os.environ.get(
         "SGLANG_MORI_DAS_DISPATCH_DTYPE", DispatchDtype.INT8.value
     ).lower()
@@ -417,7 +418,7 @@ class MoriDasLowLatencyDispatcher(BaseDispatcher):
         config = getattr(self.mori_op, "config", None)
         kernel = getattr(config, "kernel_type", None)
         name = getattr(kernel, "name", str(kernel).rsplit(".", 1)[-1])
-        return name in {"InterNodeV1LLChunked", "InterNodeV1LLChunkedSync"}
+        return name == "InterNodeV1LLChunkedSync"
 
     def get_standard_moe_combine_input_buffer(self, dtype, hidden_dim):
         getter = getattr(self.mori_op, "get_standard_moe_combine_input_buffer", None)
@@ -504,7 +505,7 @@ class _MoriDasHighThroughputDispatcherBase(BaseDispatcher):
         ):
             raise ValueError("MoriDAS IntraNode requires EP8, BF16 input and evenly placed experts")
 
-        os.environ["MORI_EP_LAUNCH_CONFIG_MODE"] = "MANUAL"
+        os.environ.setdefault("MORI_EP_LAUNCH_CONFIG_MODE", "MANUAL")
         os.environ.setdefault("MORI_EP_INTRANODE_PUSH_PIPELINE", "1")
         os.environ.setdefault("MORI_EP_PIPELINE_BATCH_TOKENS", str(min(self.max_tokens, 512)))
         os.environ.setdefault("MORI_EP_PIPELINE_PUSH_BLOCKS", "40")
@@ -589,16 +590,17 @@ class _MoriDasHighThroughputDispatcherBase(BaseDispatcher):
         )
         values = metadata.tolist()
         received = values[-1]
-        self._source_ids = ids
-        self._num_tokens = num_tokens
+        output = self._make_dispatch_output(
+            x[:received], scale[:received], local_ids[:received],
+            recv_weights[:received], values,
+        )
         if num_tokens == self.max_tokens and not _INTRANODE_FULL_BATCH_LOGGED:
             logger.info("MoriDAS IntraNode EP rank=%d input_tokens=%d recv_rows=%d",
                         self.rank, num_tokens, received)
             _INTRANODE_FULL_BATCH_LOGGED = True
-        return self._make_dispatch_output(
-            x[:received], scale[:received], local_ids[:received],
-            recv_weights[:received], values,
-        )
+        self._num_tokens = num_tokens
+        self._source_ids = ids
+        return output
 
     @torch._dynamo.disable()
     def combine(self, combine_input):
@@ -664,10 +666,6 @@ class MoriDasAutoDispatcher(BaseDispatcher):
                 )
             dispatcher = self.normal
         else:
-            if self.ep_size < 16:
-                raise ValueError(
-                    f"MoriDAS auto low_latency requires EP >= 16; got EP{self.ep_size}"
-                )
             dispatcher = self.low_latency
         if dispatcher is None:
             raise ValueError(
@@ -684,6 +682,58 @@ class MoriDasAutoDispatcher(BaseDispatcher):
         result = self._active.combine(combine_input)
         self._active = None
         return result
+
+
+def configure_ep_layer(layer, quant_config) -> bool:
+    """Configure a MoriDAS EP layer and report whether its dispatcher was handled."""
+    from hcu_sglang.layers.moe.deepep_int8 import (
+        _is_w8a8_int8_deepgemm_quant,
+        configure_layer,
+    )
+    from sglang.srt.layers.moe.utils import DeepEPMode
+
+    dispatcher = getattr(layer, "dispatcher", None)
+    if isinstance(dispatcher, _MoriDasHighThroughputDispatcherBase):
+        normal = dispatcher
+        mode = DeepEPMode.NORMAL
+    elif isinstance(dispatcher, MoriDasLowLatencyDispatcher):
+        normal = None
+        mode = DeepEPMode.LOW_LATENCY
+    elif isinstance(dispatcher, MoriDasAutoDispatcher):
+        normal = dispatcher.normal
+        mode = dispatcher.deepep_mode
+    else:
+        return False
+
+    from hcu_sglang.layers.quantization.compressed_moe_marlin import (
+        CompressedTensorsW8A8Int8MarlinMoEMethod,
+    )
+
+    # LowLatencyDispatcher or Auto:LowLatencyDispatcher
+    if normal is None:
+        from hcu_sglang.layers.quantization.compressed_marlin import (
+            SlimQuantCompressedTensorsMarlinConfig,
+        )
+
+        method = getattr(layer, "quant_method", None)
+        if not isinstance(quant_config, SlimQuantCompressedTensorsMarlinConfig) or not isinstance(
+            method, CompressedTensorsW8A8Int8MarlinMoEMethod
+        ):
+            raise ValueError(
+                "MoriDAS low_latency currently supports only SlimQuant Marlin W8A8 INT8; "
+                f"got config={type(quant_config).__name__}, method={type(method).__name__}"
+            )
+    elif not _is_w8a8_int8_deepgemm_quant(layer, quant_config):
+        raise ValueError("MoriDAS IntraNode requires an HCU W8A8 INT8 quantization scheme")
+    elif isinstance(normal, MoriDasHighThroughputFuseMoEDispatcher):
+        if not isinstance(layer.quant_method, CompressedTensorsW8A8Int8MarlinMoEMethod):
+            raise ValueError("MoriDAS IntraNode FuseMoE requires SlimQuant Marlin W8A8 INT8 weights")
+
+    use_contiguous = isinstance(normal, MoriDasHighThroughputDeepGemmDispatcher)
+    # only HighThroughputDeepGemmDispatcher enabled = True : reuse prepare_w8a8_int8_deepgemm_weights
+    configure_layer(layer, quant_config, enabled=use_contiguous)
+    layer.deepep_mode = mode
+    return True
 
 
 def run_moe_core(layer, dispatch_output):
@@ -797,11 +847,11 @@ def around_create_dispatcher(original, moe_runner_config, quant_method):
     build_normal = mode.is_normal() or (
         mode.is_auto() and parallel.nnodes == 1 and ep_size == 8
     )
-    build_low_latency = mode.is_low_latency() or (
-        mode.is_auto() and parallel.nnodes == 2 and ep_size == 16
-    )
+    build_low_latency = mode.is_low_latency() or (mode.is_auto() and parallel.nnodes > 1)
     if not build_normal and not build_low_latency:
-        raise ValueError("MoriDAS auto currently supports single-node EP8 or two-node EP16")
+        raise ValueError(
+            "MoriDAS auto requires single-node EP8 for high throughput or multiple nodes for low_latency"
+        )
     kwargs = dict(
         group=parallel.moe_ep_group,
         router_topk=moe_runner_config.top_k,
@@ -828,17 +878,7 @@ def around_create_dispatcher(original, moe_runner_config, quant_method):
             raise ValueError(
                 "MoriDAS low_latency does not yet support single-node deployments"
             )
-        if parallel.nnodes != 2 or ep_size != 16:
-            raise ValueError("MoriDAS low_latency currently requires two-node EP16")
-        kernel_name = kernel_name or "InterNodeV1LLChunkedSync"
-        if kernel_name not in {
-            "InterNodeV1LLNative",
-            "InterNodeV1LLChunkedSync",
-        }:
-            raise ValueError(
-                "MoriDAS low_latency requires an InterNodeV1LL kernel; "
-                f"got {kernel_name!r}"
-            )
+        kernel_name = _low_latency_kernel_name(kernel_name)
 
     if mode.is_normal():
         return high_throughput_type(**kwargs)

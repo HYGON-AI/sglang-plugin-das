@@ -5405,7 +5405,7 @@ DeepSeek-V4 Flash W8A8 INT8 的 Prefill 接入单节点 CP8/EP8 IntraNode，Deco
 
 ### 实现与适用范围
 
-- **模式与容量。** `mori_das.py` 在初始化时按拓扑创建 dispatcher。Auto 根据 `get_is_extend_in_batch()` 为 extend 选高吞吐，为 decode 选低延迟；Combine 复用本轮选择。当前 EP8 只支持高吞吐，EP16 只支持低延迟。高吞吐容量随 Prefill 预算推导，也可用 `SGLANG_MORI_DAS_NUM_MAX_DISPATCH_TOKENS_PER_RANK` 覆盖。CP8 interleave 的 16K、32K 满 chunk 分别为 2,048、4,096 token/rank。
+- **模式与容量。** `mori_das.py` 在初始化时按拓扑创建 dispatcher。Auto 根据 `get_is_extend_in_batch()` 为 extend 选高吞吐，为 decode 选低延迟；Combine 复用本轮选择。单节点 EP8 使用高吞吐，多节点使用低延迟。固定低延迟和 Auto 均放宽了多节点 EP 大小限制。双节点 EP16 有服务实测，四节点 EP32 的覆盖来自 dispatcher 单元测试。高吞吐容量随 Prefill 预算推导，也可用 `SGLANG_MORI_DAS_NUM_MAX_DISPATCH_TOKENS_PER_RANK` 覆盖。CP8 interleave 的 16K、32K 满 chunk 分别为 2,048、4,096 token/rank。
 - **DeepGEMM。** Dispatch 输出 INT8 激活、FP32 scale、本地专家 ID 和计数。接收侧将 ID 转为 INT64，为 Scatter 按专家对齐到 256 行，随后复用 `deepep_int8.py` 的 contiguous GEMM 和 Gather。`MORI_EP_INTRANODE_EARLY_COUNTS=1` 可让 CPU 在 payload 搬运期间取得计数并确定工作区大小；默认关闭。
 - **FuseMoE。** `compressed_moe_marlin.py` 在加载后准备单份执行权重。`mori_fusemoe.py` 按实际接收行数和模型 TopK 选取布局兼容的 MOE_C 配置，将 Dispatch 的原始路由和 `expert_map` 交给 AITER 做 CK sorting 和本地加权归约，再交给 Mori Combine。已移除 Plugin 的 packed 分支。当前核对的 AITER `f9c68a23` 支持在 `swiglu_limit=10` 下融合 GEMM1 后的 SwiGLU 与 INT8 量化；早期探针记录的分开执行对应当时的安装包。
 
@@ -5424,6 +5424,9 @@ DeepSeek-V4 Flash W8A8 INT8 的 Prefill 接入单节点 CP8/EP8 IntraNode，Deco
 
 ### 正确性与验证边界
 
-- EP8 单层 DeepGEMM 对拍覆盖 H4096、I2048、TopK 6 和 2,048 token/rank；Mori 与 DeepEP 输出的最大相对 L2 差异为 0.0049%。FuseMoE 两种布局各有 7 组 GPU 对拍通过，覆盖空输入、负 ID、无本地路由及大接收行数。历史定向回归有一项旧 `InterNodeV1LLChunked` 工厂预期与工作树冲突。
+- EP8 DeepGEMM 和 FuseMoE 初始化共用的启动模式默认值为 `MANUAL`。显式设置的 `MORI_EP_LAUNCH_CONFIG_MODE=AUTO` 会保留，由 Mori 在创建通信算子时读取。
+- EP8 FuseMoE 在权重准备阶段复用 TopK 的专家重映射判断。EPLB、非平凡初始布局或冗余专家会在权重重排和注册线性 `expert_map` 前触发配置错误。
+- EP8 高吞吐 Dispatch 在输出构造成功后记录本批次的 token 数和源路由。DeepGEMM 或 FuseMoE 的 metadata 校验失败时，dispatcher 保留原状态，同一实例可接受下一次 Dispatch。
+- EP8 单层 DeepGEMM 对拍覆盖 H4096、I2048、TopK 6 和 2,048 token/rank；Mori 与 DeepEP 输出的最大相对 L2 差异为 0.0049%。FuseMoE 两种布局各有 7 组 GPU 对拍通过，覆盖空输入、负 ID、无本地路由及大接收行数。旧 `InterNodeV1LLChunked` 已从 Plugin 低延迟入口下线。工厂和算子构造共用校验。536 上 `tests/test_mori_das.py` 的 41 项单测通过，覆盖拒绝旧值、默认选中 ChunkedSync，以及 ChunkedSync 与 Native 各自的 GEMM2 输出缓冲区。
 - 2026-12-01 的 1P1D 精度测试关闭 DSpark，两组 MoriDAS 共用 EP16 低延迟 Decode。P 用 DeepGEMM 时，GSM8K、HumanEval、MATH-500 分别通过 196/200、142/164、197/200；P 换为 FuseMoE 后分别为 199/200、142/164、194/200。MATH-500 为五个难度各 40 题，输出上限 8,192 token。DeepEP 同题对照见[开发导读](moridas-plugin-v1-development.md)。
 - 当前交付覆盖 INT8 的 PD 分离。低延迟 FP8 试验已撤回；EP8/EP16 混合 IFB、TBO/SBO 不在本次支持范围。
