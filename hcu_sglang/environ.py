@@ -29,6 +29,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_LIGHTOP_KVALLOC_KERNEL": (EnvBool, False),
     "SGLANG_USE_FUSED_SILU_MUL_CLAMP_QUANT": (EnvBool, False),
     "SGLANG_HCU_FUSED_MHC_BOUNDARY": (EnvBool, False),
+    "SGLANG_HCU_DSV41_W4A8_HIPC_TUNING": (EnvBool, False),
     "SGLANG_OPT_DSV41_SMALL_OP_FUSION": (EnvBool, False),
     "SGLANG_HCU_OPT_QNORM_STRIDED": (EnvBool, True),
     'SGLANG_HCU_OPT_DSV41_CP_POOL_NORM': (EnvBool, True),

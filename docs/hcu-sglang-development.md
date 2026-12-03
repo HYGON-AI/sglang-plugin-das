@@ -2909,3 +2909,10 @@ modified.
 - 核对原生 DAS `50249499f9` 和其容器中的 LightOp。DAS 的常规 LightOp GEMM 使用调优的 ASM，原生 SGLang 仅将完整 CP8 chunk 的 `wq_b` 送入 channelwise hipBLASLt。Plugin 在 Unified Prefill 的动态对称 CT INT8 路径采用同款 channelwise 入口。其余命中当前 LightOp 缓存表的形状由 ASM 或已配置的 Triton 处理。修复落在 Plugin 量化分派，沿用现有启动开关和镜像依赖。
 - gfx936 单卡对照各 11 个算例，检查的 BF16 输出切片与数学参考逐元素一致。原路径触发 6 次来自 LightOp Plan 构造的 handle 创建，修复路径为 0。该结果覆盖所测形状和调用入口。
 - 隔离 P/D 复测在有效 full KV 1522688、静态比例 0.80 下完成 Weiguan 的 20 个单请求档和 20 个并发档。并发档均为 128/128，包含 98304 和 112540 token 的 93% 前缀命中档。未重现原 OOM。与历史 DAS JSON 相比，32K 并发吞吐差 −1.55%（无前缀命中）和 −4.55%（93% 命中）。GSM8K 1278/1319，HumanEval 159/164，均为本次全量实测。
+
+## 2026-12-03 DeepSeek V4.1 P/D 部署配置迁移
+
+- DAS 对照范围为 `3a5a23806f..7bc57984ac`，Plugin 基线为 `e1ecb3e`。两项迁移落在 Plugin，分别为 `3fc886dc9b` 的 HCU D-Spark RoPE 两块余量和 `32c8f5702c` 的 gfx936 masked HIPC 调度。
+- RoPE 初始化以运行时解析出的最大 draft 宽度计算缓存长度，meta 分配和实际频率预计算使用同一长度。HIPC 调参默认关闭。启用后仅对已知 48 专家、W13/W2 形状和 `expected_m` 生效，保留已有 Prefill tail Graph 的调度。
+- L0 和 14 项 CPU 分支及尺寸验证通过。隔离源码启动的 P/D 通过 HTTP 健康检查，D 完成八个 DP rank 的预热。真实 Decode 性能用两组模拟接收配置分别测试，单独抓取 trace。整体性能对齐和未迁移的缓存布局改动仍需验证。
+- 同一隔离源码在 P/D 真实 DSPARK block 5 下各跑一轮 GSM8K 和 HumanEval。GSM8K 1282/1319（97.19%，相对历史 DAS 两轮 2569/2638 下降 0.19%），HumanEval 160/164（97.56%，相对历史 DAS 157/164 提升 1.91%）。1483 条响应成功，HumanEval 164 条 prompt token 数一致。GSM8K 的 4 条长度截断响应参与评分。
