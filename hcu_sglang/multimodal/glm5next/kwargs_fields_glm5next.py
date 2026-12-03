@@ -64,6 +64,12 @@ def _key(node):
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
+def _compares(node, operators):
+    return (
+        isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], operators)
+    )
+
+
 def _raises_assertion(statements):
     if len(statements) != 1 or not isinstance(statements[0], ast.Raise):
         return False
@@ -195,17 +201,19 @@ class _Reads(ast.NodeVisitor):
 
     def update(self, mapping, key, *, remove=False):
         if mapping is not None and key is not None:
-            edited = mapping.edit({key}, remove=remove)
-            for name, value in self.scope.items():
-                if value is mapping:
-                    self.scope[name] = edited
+            self.replace_mapping(mapping, mapping.edit({key}, remove=remove))
+
+    def replace_mapping(self, original, edited):
+        for name, value in self.scope.items():
+            if value is original:
+                self.scope[name] = edited
 
     def name(self, node):
         if isinstance(node, ast.Name):
             return self.scope.get(node.id, self.method.function.__globals__.get(node.id))
         return None
 
-    def resolve(self, node):
+    def resolve(self, node, receiver=None):
         if isinstance(node, ast.Name):
             value = self.name(node)
             if isinstance(value, _Method):
@@ -215,6 +223,17 @@ class _Reads(ast.NodeVisitor):
             return _Method(unwrap(value)) if isfunction(value) else None
         if isinstance(node, ast.Attribute):
             owner = node.value
+            if node.attr == "__func__" and isinstance(owner, ast.Attribute):
+                method = self.resolve(owner)
+                if (
+                    method is not None
+                    and method.owner is not None
+                    and isinstance(receiver, type)
+                    and method.cls in receiver.__mro__
+                    and isinstance(vars(method.owner).get(owner.attr), classmethod)
+                ):
+                    return method._replace(cls=receiver)
+                return None
             if isinstance(owner, ast.Call) and isinstance(owner.func, ast.Name):
                 if owner.func.id == "super":
                     cls, start = self.method.cls, self.method.owner
@@ -229,9 +248,14 @@ class _Reads(ast.NodeVisitor):
     def visit_Call(self, node):
         self.generic_visit(node)
         function = node.func
-        if isinstance(function, ast.Attribute) and node.args:
+        if isinstance(function, ast.Attribute):
             mapping = self.mapping(function.value)
-            if mapping is not None and function.attr in ("get", "pop", "setdefault"):
+            if mapping is not None and function.attr == "update" and len(node.args) <= 1:
+                source = self.mapping(node.args[0]) if node.args else None
+                edited = self.unpack(node.keywords, mapping.overlay(source) if source else mapping)
+                self.replace_mapping(mapping, edited)
+                return
+            if mapping is not None and node.args and function.attr in ("get", "pop", "setdefault"):
                 key = _key(node.args[0])
                 self.fields.read(mapping, key)
                 if function.attr == "pop":
@@ -240,11 +264,13 @@ class _Reads(ast.NodeVisitor):
         if isinstance(function, ast.Name) and function.id == "setattr" and len(node.args) == 3:
             self.attribute(node.args[0], _key(node.args[1]))
             return
-        method = self.resolve(function)
+        explicit = isinstance(function, ast.Attribute) and function.attr == "__func__"
+        receiver = self.name(node.args[0]) if explicit and node.args else None
+        method = self.resolve(function, receiver)
         if method is None:
             return
         forwarded = self.unpack(item for item in node.keywords if item.arg is None)
-        args = tuple(map(self.mapping, node.args))
+        args = tuple(map(self.mapping, node.args[1:] if explicit else node.args))
         keywords = {item.arg: self.mapping(item.value) for item in node.keywords if item.arg}
         has_mapping = forwarded.forwarded or any((*args, *keywords.values()))
         if has_mapping or method.cls and method.function.__name__ == "__init__":
@@ -259,6 +285,8 @@ class _Reads(ast.NodeVisitor):
                 self.update(mapping, _key(node.slice), remove=True)
 
     def test(self, node, valid=None):
+        if valid is True and self.isolation_assert(node):
+            return
         if isinstance(node, ast.Compare):
             self.visit_Compare(node, valid)
         elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
@@ -275,7 +303,7 @@ class _Reads(ast.NodeVisitor):
 
     def visit_Compare(self, node, valid=None):
         self.generic_visit(node)
-        if len(node.ops) != 1 or not isinstance(node.ops[0], (ast.In, ast.NotIn)):
+        if not _compares(node, (ast.In, ast.NotIn)):
             return
         if valid is not None and valid != isinstance(node.ops[0], ast.In):
             return
@@ -285,6 +313,40 @@ class _Reads(ast.NodeVisitor):
         mapping = self.mapping(target)
         if mapping is not None:
             self.fields.read(mapping, _key(node.left))
+
+    def isolation_assert(self, node):
+        missing = None
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or) and len(node.values) == 2:
+            missing, node = node.values
+            if not _compares(missing, ast.NotIn):
+                return False
+        if _compares(node, ast.Is) and isinstance(node.comparators[0], ast.Constant):
+            if node.comparators[0].value is not None:
+                return False
+            access = node.left
+        elif missing is None and isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            access = node.operand
+        else:
+            return False
+        if isinstance(access, ast.Subscript) and missing is not None:
+            receiver, key = access.value, _key(access.slice)
+        elif isinstance(access, ast.Call) and isinstance(access.func, ast.Attribute):
+            if access.func.attr != "get" or access.keywords or not 1 <= len(access.args) <= 2:
+                return False
+            if len(access.args) == 2 and not (
+                isinstance(access.args[1], ast.Constant) and access.args[1].value is None
+            ):
+                return False
+            receiver, key = access.func.value, _key(access.args[0])
+        else:
+            return False
+        if key is None or not isinstance(receiver, ast.Name):
+            return False
+        mapping = self.mapping(receiver)
+        return mapping is not None and (
+            missing is None
+            or (key == _key(missing.left) and self.mapping(missing.comparators[0]) is mapping)
+        )
 
     def visit_BoolOp(self, node):
         self.test(node)

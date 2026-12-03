@@ -2525,6 +2525,10 @@ class BertConfig(MarkupLMConfig):
             del options["obsolete"]
             options.get("obsolete")
             options.pop("budget")
+            options.update(**kwargs.get("overrides", {}))
+            assert options.get("positive_guard")
+            assert options["non_null"] is not None
+            assert options.get("required_with_default", 0) is None
             merged = {**options, "local": True} | {"format": "native"}
             if "required" not in merged:
                 return merged["indexed"]
@@ -2532,7 +2536,18 @@ class BertConfig(MarkupLMConfig):
 
         self.assertEqual(
             _kwargs_lookup_keys(loader),
-            {"defaulted", "obsolete", "budget", "required", "indexed", "inline"},
+            {
+                "budget",
+                "defaulted",
+                "indexed",
+                "inline",
+                "non_null",
+                "obsolete",
+                "overrides",
+                "positive_guard",
+                "required",
+                "required_with_default",
+            },
         )
 
     def test_kwargs_fields_follow_explicit_helpers(self):
@@ -2577,6 +2592,52 @@ class BertConfig(MarkupLMConfig):
                 tokenizer("中文", add_special_tokens=False)["input_ids"], [5]
             )
 
+    def write_budget_isolation_checkpoint(self, directory, variant):
+        load, checkpoint, _ = self.write_two_stage_budget_checkpoint(directory, "kwargs")
+        body = {
+            "update_fixed": """options = kwargs.copy()
+        options.update(max_width=128)
+        assert options.pop("max_width") == 128
+        budget = options.pop("checkpoint_text_budget")""",
+            "update_literal": """options = kwargs.copy()
+        options.update({"max_width": 128})
+        assert options["max_width"] == 128
+        budget = options.pop("checkpoint_text_budget")""",
+            "assert": """assert "max_width" not in kwargs or kwargs["max_width"] is None
+        budget = kwargs.pop("checkpoint_text_budget")""",
+            "assert_get_none": """assert kwargs.get("max_width") is None
+        budget = kwargs.pop("checkpoint_text_budget")""",
+            "assert_or_get_none": """assert "max_width" not in kwargs or kwargs.get("max_width") is None
+        budget = kwargs.pop("checkpoint_text_budget")""",
+            "assert_not_get": """assert not kwargs.get("max_width")
+        budget = kwargs.pop("checkpoint_text_budget")""",
+        }[variant]
+        (checkpoint / "budget_config.py").write_text(f"""from transformers import PreTrainedConfig
+
+class BudgetConfig(PreTrainedConfig):
+    @classmethod
+    def from_pretrained(cls, path, **kwargs):
+        {body}
+        assert "max_width" not in kwargs
+        assert budget == 17
+        return cls(checkpoint_text_budget=budget)
+""")
+        return load
+
+    def test_literal_dict_update_keeps_media_width_isolated(self):
+        for variant in ("update_fixed", "update_literal"):
+            with self.subTest(variant=variant), TemporaryDirectory() as folder:
+                load = self.write_budget_isolation_checkpoint(Path(folder), variant)
+                self.check_budget_routing(folder, load, max_width=64)
+
+    def test_optional_assertions_keep_media_width_isolated(self):
+        for variant in (
+            "assert", "assert_get_none", "assert_or_get_none", "assert_not_get"
+        ):
+            with self.subTest(variant=variant), TemporaryDirectory() as folder:
+                load = self.write_budget_isolation_checkpoint(Path(folder), variant)
+                self.check_budget_routing(folder, load, max_width=64)
+
     def write_loader_mro_checkpoint(self, directory, variant):
         load, checkpoint, _ = self.write_two_stage_budget_checkpoint(
             directory, "kwargs"
@@ -2599,9 +2660,13 @@ class BudgetConfig(ParentConfig):
         return super().from_pretrained(path, **kwargs)
 """)
         else:
+            forward = {
+                "skip_super": "super(SkippedTokenizer, cls).from_pretrained(path, **kwargs)",
+                "skip_explicit": "BertTokenizer.from_pretrained.__func__(cls, path, **kwargs)",
+            }[variant]
             (
                 checkpoint / "selection_tokenizer.py"
-            ).write_text("""from transformers import BertTokenizer
+            ).write_text(f"""from transformers import BertTokenizer
 from tokenizers.normalizers import BertNormalizer
 
 class SkippedTokenizer(BertTokenizer):
@@ -2612,7 +2677,7 @@ class SkippedTokenizer(BertTokenizer):
 class CheckpointTokenizer(SkippedTokenizer):
     @classmethod
     def from_pretrained(cls, path, **kwargs):
-        return super(SkippedTokenizer, cls).from_pretrained(path, **kwargs)
+        return {forward}
 
     def __init__(self, *, checkpoint_text_budget, **kwargs):
         super().__init__(**kwargs)
@@ -2622,7 +2687,7 @@ class CheckpointTokenizer(SkippedTokenizer):
         return load
 
     def test_loader_mro_tracks_forwarded_and_skipped_methods(self):
-        for variant in ("config_super", "skip_super"):
+        for variant in ("config_super", "skip_super", "skip_explicit"):
             with self.subTest(variant=variant), TemporaryDirectory() as folder:
                 load = self.write_loader_mro_checkpoint(Path(folder), variant)
                 media = (
