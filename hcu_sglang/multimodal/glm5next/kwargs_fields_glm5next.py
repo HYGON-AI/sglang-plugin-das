@@ -10,7 +10,7 @@ from inspect import Parameter, getsource, isfunction, signature, unwrap
 from symtable import symtable
 from textwrap import dedent
 from types import ModuleType
-from typing import NamedTuple, Union
+from typing import NamedTuple
 
 
 _POSITIONAL_KINDS = (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
@@ -62,6 +62,7 @@ def _const_truth(node):
 @dataclass(frozen=True)
 class _AliasMap:
     shadowed: frozenset[str] = frozenset()
+    removed: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -69,14 +70,41 @@ class _LocalMap:
     keys: frozenset[str] = frozenset()
 
 
+@dataclass(frozen=True, eq=False)
+class _DictCellRef:
+    pass
+
+
 @dataclass(frozen=True)
 class _KeysView:
-    mapping: _AliasMap
+    mapping: object
 
 
 @dataclass(frozen=True)
 class _Context:
     value: object
+
+
+@dataclass(frozen=True)
+class _SequenceVal:
+    items: tuple
+
+
+@dataclass(frozen=True)
+class _ClassRef:
+    cls: type
+    instance: bool = False
+
+
+@dataclass(frozen=True)
+class _SuperRef:
+    start: type
+    receiver: type
+
+
+@dataclass(frozen=True)
+class _BoolVal:
+    truth: bool
 
 
 class _Method(NamedTuple):
@@ -94,75 +122,201 @@ class _CallableRef:
     closure_env: dict = None
     defaults: dict = None
     explicit_receiver: int = 0
-    bound_alias: _AliasMap = None
+    bound_alias: object = None
     bound_attr: str = None
     special: object = None
 
 
 @dataclass(frozen=True)
-class _CallChoices:
-    choices: tuple
+class _UnionVal:
+    variants: tuple
 
 
-_AbstractVal = Union[
-    _AliasMap, _LocalMap, _KeysView, _Context, _CallableRef, _CallChoices, None
-]
-_Env = dict[str, _AbstractVal]
+def _variants(value):
+    return value.variants if isinstance(value, _UnionVal) else (value,)
 
 
-def _join_value(left: _AbstractVal, right: _AbstractVal) -> _AbstractVal:
-    if left is right:
+def _join_value(left, right):
+    if left == right:
         return left
-    if isinstance(left, _AliasMap) and isinstance(right, _AliasMap):
-        return _AliasMap(left.shadowed & right.shadowed)
-    if isinstance(left, _AliasMap) or isinstance(right, _AliasMap):
-        return left if isinstance(left, _AliasMap) else right
-    if isinstance(left, _LocalMap) and isinstance(right, _LocalMap):
-        return _LocalMap(left.keys & right.keys)
-    if isinstance(left, _LocalMap) or isinstance(right, _LocalMap):
-        return None
-    if isinstance(left, _KeysView) and isinstance(right, _KeysView):
-        return _KeysView(_join_value(left.mapping, right.mapping))
-    if isinstance(left, _KeysView) or isinstance(right, _KeysView):
-        return left if isinstance(left, _KeysView) else right
-    if isinstance(left, _Context) and isinstance(right, _Context):
-        return _Context(_join_value(left.value, right.value))
-    if isinstance(left, (_CallableRef, _CallChoices)) or isinstance(
-        right, (_CallableRef, _CallChoices)
-    ):
-        choices = []
-        for value in (left, right):
-            if isinstance(value, _CallChoices):
-                choices.extend(value.choices)
-            elif isinstance(value, _CallableRef):
-                choices.append(value)
-        unique = tuple(dict.fromkeys(choices))
-        return unique[0] if len(unique) == 1 else _CallChoices(unique)
-    return left if right is None else right if left is None else None
+    choices = list(dict.fromkeys((*_variants(left), *_variants(right))))
+    for kind, fields in ((_AliasMap, ("shadowed", "removed")), (_LocalMap, ("keys",))):
+        maps = [item for item in choices if isinstance(item, kind)]
+        if maps:
+            choices = [item for item in choices if not isinstance(item, kind)]
+            choices.append(
+                kind(
+                    *(
+                        frozenset.intersection(*(getattr(item, field) for item in maps))
+                        for field in fields
+                    )
+                )
+            )
+    return choices[0] if len(choices) == 1 else _UnionVal(tuple(choices))
 
 
-def _join_env(*states: _Env) -> _Env:
+class _State(dict):
+    def __init__(self, values=(), *, store=None):
+        super().__init__(values)
+        self.store = {} if store is None else store
+
+    def copy(self):
+        return _State(self, store=self.store.copy())
+
+    def replace(self, state):
+        if state is self:
+            return
+        self.clear()
+        self.update(state)
+        if self.store is not state.store:
+            self.store.clear()
+            self.store.update(state.store)
+
+    def allocate(self, payload):
+        cell = _DictCellRef()
+        self.store[cell] = payload
+        return cell
+
+    def payload(self, value):
+        return reduce(
+            _join_value,
+            (
+                self.store.get(item) if isinstance(item, _DictCellRef) else item
+                for item in _variants(value)
+            ),
+        )
+
+    def write(self, target, operation):
+        choices = _variants(target)
+        for cell in choices:
+            if isinstance(cell, _DictCellRef):
+                old = self.store[cell]
+                updated = operation(old)
+                self.store[cell] = (
+                    updated if len(choices) == 1 else _join_value(old, updated)
+                )
+
+    def freeze(self, value):
+        if isinstance(value, _DictCellRef):
+            return self.freeze(self.store[value])
+        if isinstance(value, _UnionVal):
+            return frozenset(self.freeze(item) for item in value.variants)
+        if isinstance(value, _SequenceVal):
+            return tuple(self.freeze(item) for item in value.items)
+        if isinstance(value, _KeysView):
+            return (_KeysView, self.freeze(value.mapping))
+        if isinstance(value, _Context):
+            return (_Context, self.freeze(value.value))
+        if isinstance(value, _CallableRef):
+            return (
+                value.method,
+                id(value.local_def),
+                value.special,
+                value.bound_attr,
+                self.freeze(value.bound_alias),
+            )
+        return value
+
+
+def _join_env(*states):
     names = set().union(*(state.keys() for state in states))
-    return {
-        name: reduce(_join_value, (state.get(name) for state in states))
-        for name in names
-    }
+    store = {}
+    for state in states:
+        for cell, payload in state.store.items():
+            store[cell] = (
+                _join_value(store[cell], payload) if cell in store else payload
+            )
+    return _State(
+        {
+            name: reduce(_join_value, (state.get(name) for state in states))
+            for name in names
+        },
+        store=store,
+    )
 
 
 def _mask(mapping, keys):
+    if isinstance(mapping, _UnionVal):
+        return reduce(_join_value, (_mask(item, keys) for item in mapping.variants))
     if isinstance(mapping, _AliasMap):
-        return _AliasMap(mapping.shadowed | keys)
+        return _AliasMap(mapping.shadowed | keys, mapping.removed - keys)
     if isinstance(mapping, _LocalMap):
         return _LocalMap(mapping.keys | keys)
     return None
 
 
+def _without(mapping, keys):
+    if isinstance(mapping, _UnionVal):
+        return reduce(_join_value, (_without(item, keys) for item in mapping.variants))
+    if isinstance(mapping, _AliasMap):
+        return _AliasMap(mapping.shadowed | keys, mapping.removed | keys)
+    if isinstance(mapping, _LocalMap):
+        return _LocalMap(mapping.keys - keys)
+    return None
+
+
 def _overlay(left, right):
+    if isinstance(right, _UnionVal):
+        return reduce(_join_value, (_overlay(left, item) for item in right.variants))
     if isinstance(right, _AliasMap):
-        return _AliasMap(right.shadowed)
+        if right.removed:
+            if isinstance(left, _UnionVal):
+                return reduce(
+                    _join_value, (_overlay(item, right) for item in left.variants)
+                )
+            if isinstance(left, _AliasMap):
+                restored = right.removed - left.shadowed
+                return _AliasMap(
+                    right.shadowed - restored, right.removed & left.removed
+                )
+            if isinstance(left, _LocalMap):
+                return _AliasMap(right.shadowed, right.removed - left.keys)
+        return right
     if isinstance(right, _LocalMap):
         return _mask(left, right.keys) if left is not None else right
     return left
+
+
+def _stmt_may_raise(node):
+    if isinstance(node, (ast.Raise, ast.Assert, ast.AugAssign, ast.Delete)):
+        return True
+    if isinstance(node, (ast.If, ast.While)):
+        roots = [node.test]
+    elif isinstance(node, (ast.For, ast.AsyncFor)):
+        roots = [node.iter]
+    elif isinstance(node, (ast.With, ast.AsyncWith)):
+        return True
+    elif hasattr(ast, "Match") and isinstance(node, ast.Match):
+        roots = [node.subject]
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        roots = [*node.decorator_list, *node.args.defaults, *node.args.kw_defaults]
+    elif isinstance(node, ast.ClassDef):
+        return True
+    else:
+        roots = list(ast.iter_child_nodes(node))
+    effectful = (
+        ast.Call,
+        ast.Attribute,
+        ast.Subscript,
+        ast.BinOp,
+        ast.Compare,
+        ast.Starred,
+    )
+    return any(
+        isinstance(item, effectful)
+        for root in roots
+        if isinstance(root, ast.expr)
+        for item in ast.walk(root)
+    )
+
+
+def _truth(node, value=None):
+    if isinstance(value, _BoolVal):
+        return value.truth
+    if isinstance(value, _UnionVal):
+        values = {_truth(node, item) for item in value.variants}
+        return next(iter(values)) if len(values) == 1 else None
+    return _const_truth(node)
 
 
 def _find_method(receiver, name, *, after=None):
@@ -210,58 +364,94 @@ def _local_parameters(args):
 
 
 class _FieldDiscovery:
-    def __init__(self, *, config=False):
+    def __init__(self, *, config=False, metadata=()):
         self.config = config
+        self.metadata = set(metadata)
         self.fields = set()
         self.active = set()
+        self.instance_attributes = {}
 
-    def read(self, mapping, key):
-        if isinstance(mapping, _KeysView):
-            mapping = mapping.mapping
-        if (
-            isinstance(mapping, _AliasMap)
-            and key is not None
-            and key not in mapping.shadowed
-        ):
-            self.fields.add(key)
+    def read(self, value, key, env):
+        for variant in _variants(value):
+            mapping = variant.mapping if isinstance(variant, _KeysView) else variant
+            if key is not None and any(
+                isinstance(item, _AliasMap) and key not in item.shadowed
+                for item in _variants(env.payload(mapping))
+            ):
+                self.fields.add(key)
 
     def bind(self, params, args, keywords, unpack, env):
         positional = [param.name for param in params if param.kind in _POSITIONAL_KINDS]
         supplied = set(positional[: len(args)]) | keywords.keys()
         named = {param.name for param in params if param.kind in _KEYWORD_KINDS}
-        if isinstance(unpack, _AliasMap):
-            self.fields.update(named - supplied - unpack.shadowed)
+        payload = env.payload(unpack)
+        for mapping in _variants(payload):
+            if isinstance(mapping, _AliasMap):
+                self.fields.update(named - supplied - mapping.shadowed)
         env.update(zip(positional, args))
         env.update((name, value) for name, value in keywords.items() if name in named)
         for param in params:
             if param.kind == Parameter.VAR_KEYWORD:
-                env[param.name] = _mask(unpack, frozenset(named | keywords.keys()))
+                keys = frozenset(keywords.keys() - named)
+                rest = (
+                    _without(payload, frozenset(named))
+                    if payload is not None
+                    else _LocalMap()
+                )
+                env[param.name] = env.allocate(_overlay(rest, _LocalMap(keys)))
 
-    def visit(self, method, *, unpack=None, args=(), keywords=None):
+    @staticmethod
+    def call_key(target, args, keywords, unpack, env):
+        return (
+            target,
+            tuple(env.freeze(value) for value in args),
+            frozenset((name, env.freeze(value)) for name, value in keywords.items()),
+            env.freeze(unpack),
+        )
+
+    def visit(self, method, *, env, unpack=None, args=(), keywords=None):
         if method is None or not isfunction(method.function):
             return None
         function = unwrap(method.function)
         if not isfunction(function):
             return None
-        key = (function.__code__, method.owner, method.receiver)
+        keywords = keywords or {}
+        target = (function.__code__, method.owner, method.receiver)
+        key = self.call_key(target, args, keywords, unpack, env)
         if key in self.active:
             return None
         self.active.add(key)
         try:
-            return self.function_body(method, function, args, keywords or {}, unpack)
+            return self.function_body(method, function, args, keywords, unpack, env)
         finally:
             self.active.remove(key)
 
-    def function_body(self, method, function, args, keywords, unpack):
+    def function_body(self, method, function, args, keywords, unpack, caller):
         params = list(signature(function).parameters.values())
         receiver = (
             params.pop(0).name if method.receiver is not None and params else None
         )
-        env = {}
+        env = _State(store=caller.store)
+        if receiver is not None:
+            env[receiver] = _ClassRef(
+                method.receiver, instance=not method.class_receiver
+            )
         self.bind(params, args, keywords, unpack, env)
         if _is_transformers(function.__module__):
-            if isinstance(unpack, _AliasMap) and method.receiver is not None:
-                self.visit_transformers(method, function.__name__, unpack)
+            if (
+                any(
+                    isinstance(item, _AliasMap)
+                    for item in _variants(env.payload(unpack))
+                )
+                and method.receiver is not None
+            ):
+                self.visit_transformers(method, function.__name__, unpack, env, args)
+            elif (
+                self.config
+                and function.__name__ == "__init__"
+                and method.receiver is not None
+            ):
+                self.visit_transformers(method, "__init__", unpack, env, args)
             return None
         try:
             source = dedent(getsource(function))
@@ -281,9 +471,9 @@ class _FieldDiscovery:
         body.block(definition.body, env)
         return body.returned
 
-    def local_body(self, ref, args, keywords, unpack, closure):
+    def local_body(self, ref, args, keywords, unpack, closure, caller):
         node = ref.local_def
-        key = id(node)
+        key = self.call_key(id(node), args, keywords, unpack, caller)
         if key in self.active:
             return None
         self.active.add(key)
@@ -297,7 +487,10 @@ class _FieldDiscovery:
                 name,
                 tuple(param.name for param in params),
             )
-            env = {key: value for key, value in closure.items() if key not in locals_}
+            env = _State(
+                ((key, value) for key, value in closure.items() if key not in locals_),
+                store=caller.store,
+            )
             env.update(ref.defaults)
             self.bind(params, args, keywords, unpack, env)
             receiver = (
@@ -311,24 +504,59 @@ class _FieldDiscovery:
         finally:
             self.active.remove(key)
 
-    def visit_transformers(self, method, name, unpack):
+    def visit_transformers(self, method, name, unpack, env, args):
         cls = method.receiver
         if name == "from_pretrained":
             if self.config:
                 self.visit(
-                    _find_method(cls, "get_config_dict"), unpack=unpack, args=(None,)
+                    _find_method(cls, "get_config_dict"),
+                    unpack=unpack,
+                    args=(None,),
+                    env=env,
                 )
-                self.visit(_find_method(cls, "from_dict"), unpack=unpack, args=(None,))
+                self.visit(
+                    _find_method(cls, "from_dict"), unpack=unpack, args=(None,), env=env
+                )
             else:
                 self.visit(
                     _find_method(cls, "_from_pretrained"),
                     unpack=unpack,
                     args=(None, None, None),
+                    env=env,
                 )
-        elif name in {"from_dict", "_from_pretrained"}:
-            self.visit(_find_method(cls, "__init__"), unpack=unpack)
+        elif name == "from_dict" and self.config:
+            fields = self.metadata.copy()
+            if args:
+                for part in _variants(env.payload(args[0])):
+                    if isinstance(part, _LocalMap):
+                        fields.update(part.keys)
+            self.visit(
+                _find_method(cls, "__init__"),
+                unpack=env.allocate(_LocalMap(frozenset(fields))),
+                env=env,
+            )
+            fields.update(self.instance_attributes.get(cls, ()))
+            fields.update(
+                key
+                for base in cls.__mro__
+                for key, value in vars(base).items()
+                if not key.startswith("_") and not callable(value)
+            )
+            mapping = getattr(cls, "attribute_map", {})
+            fields.update(mapping.get(field, field) for field in fields.copy())
+            fields.update(
+                alias for alias, target in mapping.items() if target in fields
+            )
+            for field in fields:
+                self.read(unpack, field, env)
+        elif name == "_from_pretrained":
+            self.visit(_find_method(cls, "__init__"), unpack=unpack, env=env)
         elif name == "__init__":
-            self.visit(_find_method(cls, "__init__", after=method.owner), unpack=unpack)
+            self.visit(
+                _find_method(cls, "__init__", after=method.owner),
+                unpack=unpack,
+                env=env,
+            )
 
 
 class _Body:
@@ -343,7 +571,7 @@ class _Body:
         self.exception_states = []
 
     @property
-    def returned(self) -> _AbstractVal:
+    def returned(self):
         return reduce(_join_value, self.returns) if self.returns else None
 
     def lookup(self, name):
@@ -359,14 +587,11 @@ class _Body:
 
     def block(self, statements, env):
         for node in statements:
-            for states in self.exception_states:
-                states.append(env.copy())
+            if self.exception_states and _stmt_may_raise(node):
+                for states in self.exception_states:
+                    states.append(env.copy())
             after, stops = self.statement(node, env)
-            if after is not env:
-                env.clear()
-                env.update(after)
-            for states in self.exception_states:
-                states.append(env.copy())
+            env.replace(after)
             if stops:
                 return env, True
         return env, False
@@ -381,8 +606,7 @@ class _Body:
                 if _const_truth(node.test) is True:
                     return env, True
                 return self.block(node.orelse, env)
-            self.expr(node.test, env)
-            truth = _const_truth(node.test)
+            truth = _truth(node.test, self.expr(node.test, env))
             if truth is not None:
                 return self.block(node.body if truth else node.orelse, env)
             return self.merge(
@@ -394,7 +618,13 @@ class _Body:
         if isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 value = self.expr(item.context_expr, env)
-                bound = value.value if isinstance(value, _Context) else None
+                bound = reduce(
+                    _join_value,
+                    (
+                        part.value if isinstance(part, _Context) else None
+                        for part in _variants(value)
+                    ),
+                )
                 self.assign(item.optional_vars, bound, env)
             return self.block(node.body, env)
         if isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
@@ -412,24 +642,21 @@ class _Body:
             return env, False
         if isinstance(node, ast.AugAssign):
             if isinstance(node.target, ast.Subscript):
-                mapping = self.expr(node.target.value, env)
-                self.expr(node.target.slice, env)
-                key = _string_key(node.target.slice)
-                self.discovery.read(mapping, key)
-                self.expr(node.value, env)
-                self.mask_item(mapping, key, env)
-                return env, False
-            previous = self.expr(node.target, env)
-            value = self.expr(node.value, env)
-            if isinstance(node.op, ast.BitOr):
-                value = _overlay(previous, value)
+                self.change_item(node.target, env, rhs=node.value, read=True)
             else:
-                value = None
-            self.assign(node.target, value, env)
+                target = self.expr(node.target, env)
+                value = self.expr(node.value, env)
+                if isinstance(node.op, ast.BitOr):
+                    env.write(target, lambda old: _overlay(old, env.payload(value)))
+                else:
+                    self.assign(node.target, None, env)
             return env, False
         if isinstance(node, ast.Delete):
             for target in node.targets:
-                self.assign(target, None, env)
+                if isinstance(target, ast.Subscript):
+                    self.change_item(target, env, read=True, remove=True)
+                else:
+                    self.assign(target, None, env)
         elif isinstance(node, ast.Return):
             self.returns.append(self.expr(node.value, env))
         else:
@@ -444,17 +671,67 @@ class _Body:
         error = error.func if isinstance(error, ast.Call) else error
         return isinstance(error, ast.Name) and error.id == "AssertionError"
 
-    def guard(self, node, env, *, valid):
+    def guard(self, node, env, *, valid, present=frozenset()):
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            self.guard(node.operand, env, valid=not valid)
+            self.guard(node.operand, env, valid=not valid, present=present)
         elif isinstance(node, ast.BoolOp):
-            self.boolean(
-                node, env, lambda expr, state: self.guard(expr, state, valid=valid)
-            )
+            facts = set(present)
+
+            def evaluate(expr, state):
+                self.guard(expr, state, valid=valid, present=facts)
+                facts.update(
+                    self.present_facts(expr, isinstance(node.op, ast.And), state)
+                )
+
+            self.boolean(node, env, evaluate)
         elif isinstance(node, ast.Compare):
-            self.comparison(node, env, valid=valid)
+            self.comparison(node, env, valid=valid, present=present)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and self.lookup(node.func.id) is bool
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            self.guard(node.args[0], env, valid=valid, present=present)
         else:
-            self.expr(node, env)
+            self.guard_operand(node, env, valid, present, allow_subscript=False)
+
+    def present_facts(self, node, truth, env):
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return self.present_facts(node.operand, not truth, env)
+        if isinstance(node, ast.BoolOp) and truth == isinstance(node.op, ast.And):
+            return set().union(
+                *(self.present_facts(part, truth, env) for part in node.values)
+            )
+        if isinstance(node, ast.Compare) and len(node.ops) == 1:
+            op = node.ops[0]
+            key = _string_key(node.left)
+            if (
+                key is not None
+                and isinstance(op, (ast.In, ast.NotIn))
+                and truth == isinstance(op, ast.In)
+            ):
+                target = node.comparators[0]
+                if (
+                    isinstance(target, ast.Call)
+                    and isinstance(target.func, ast.Attribute)
+                    and target.func.attr == "keys"
+                    and not (target.args or target.keywords)
+                ):
+                    target = target.func.value
+                return {(self.guard_target(target, env), key)}
+        return set()
+
+    @staticmethod
+    def guard_target(node, env):
+        if isinstance(node, ast.Name):
+            value = env.get(node.id)
+            if isinstance(value, _KeysView):
+                value = value.mapping
+            if isinstance(value, _DictCellRef):
+                return value
+        return ast.dump(node)
 
     @staticmethod
     def merge(*exits):
@@ -462,42 +739,51 @@ class _Body:
         return _join_env(*(surviving or [env for env, _ in exits])), not surviving
 
     def loop(self, node, env):
+        local = env.copy()
         if isinstance(node, ast.While):
-            self.expr(node.test, env)
-            if _const_truth(node.test) is False:
-                return self.block(node.orelse, env)
-            local = env.copy()
+            if _truth(node.test, self.expr(node.test, local)) is False:
+                return self.block(node.orelse, local)
         else:
-            self.expr(node.iter, env)
-            local = {
-                name: value
-                for name, value in env.items()
-                if name not in _target_names(node.target)
-            }
+            iterable = self.expr(node.iter, local)
+            elements = []
+            for variant in _variants(iterable):
+                elements.extend(
+                    variant.items if isinstance(variant, _SequenceVal) else (None,)
+                )
+            if not elements:
+                return self.block(node.orelse, local)
+            self.assign(node.target, reduce(_join_value, elements), local)
         body, _ = self.block(node.body, local)
         after, _ = self.block(node.orelse, _join_env(env, body))
         return _join_env(env, body, after), False
 
     def try_block(self, node, env):
-        states = [env]
+        states = []
+        pending = len(self.returns)
         self.exception_states.append(states)
         try:
             body, body_stops = self.block(node.body, env.copy())
         finally:
             self.exception_states.pop()
-        may_env = _join_env(*states)
         exits = [(body, True) if body_stops else self.block(node.orelse, body.copy())]
-        for handler in node.handlers:
-            local = may_env.copy()
-            self.expr(handler.type, local)
-            local.pop(handler.name, None)
-            after, stops = self.block(handler.body, local)
-            after.pop(handler.name, None)
-            exits.append((after, stops))
+        if states:
+            may_env = _join_env(*states)
+            for handler in node.handlers:
+                local = may_env.copy()
+                self.expr(handler.type, local)
+                local.pop(handler.name, None)
+                after, stops = self.block(handler.body, local)
+                after.pop(handler.name, None)
+                exits.append((after, stops))
         merged, stops = self.merge(*exits)
         if not node.finalbody:
             return merged, stops
-        self.block(node.finalbody, _join_env(may_env, *(state for state, _ in exits)))
+        final_start = len(self.returns)
+        all_paths = _join_env(*states, *(state for state, _ in exits))
+        final, final_stops = self.block(node.finalbody, all_paths)
+        if final_stops:
+            del self.returns[pending:final_start]
+            return final, True
         after, final_stops = self.block(node.finalbody, merged)
         return after, stops or final_stops
 
@@ -511,32 +797,39 @@ class _Body:
                     local.pop(item.name, None)
                 elif isinstance(item, ast.MatchMapping):
                     local.pop(item.rest, None)
-            local.update(self.pattern_values(case.pattern, subject))
-            self.expr(case.guard, local)
-            if _const_truth(case.guard) is not False:
+            local.update(self.pattern_values(case.pattern, subject, local))
+            guard = _truth(case.guard, self.expr(case.guard, local))
+            if guard is not False:
                 exits.append(self.block(case.body, local))
-            if case.guard is None and self.irrefutable(case.pattern):
+            if (case.guard is None or guard is True) and self.irrefutable(case.pattern):
                 return self.merge(*exits)
         return self.merge(*exits, (env, False))
 
-    def pattern_values(self, pattern, subject):
+    def pattern_values(self, pattern, subject, env):
         if isinstance(pattern, ast.MatchAs):
-            values = self.pattern_values(pattern.pattern, subject)
+            values = self.pattern_values(pattern.pattern, subject, env)
             if pattern.name is not None:
                 values[pattern.name] = subject
             return values
         if isinstance(pattern, ast.MatchOr):
-            return _join_env(
-                *(self.pattern_values(branch, subject) for branch in pattern.patterns)
-            )
-        if isinstance(pattern, ast.MatchMapping) and isinstance(subject, _AliasMap):
+            branches = [
+                self.pattern_values(branch, subject, env) for branch in pattern.patterns
+            ]
+            names = set().union(*(branch.keys() for branch in branches))
+            return {
+                name: reduce(_join_value, (branch.get(name) for branch in branches))
+                for name in names
+            }
+        if isinstance(pattern, ast.MatchMapping):
             keys = frozenset(
                 key for item in pattern.keys if (key := _string_key(item)) is not None
             )
             for key in keys:
-                self.discovery.read(subject, key)
+                self.discovery.read(subject, key, env)
             if pattern.rest is not None:
-                return {pattern.rest: _mask(subject, keys)}
+                return {
+                    pattern.rest: env.allocate(_without(env.payload(subject), keys))
+                }
         return {}
 
     def irrefutable(self, pattern):
@@ -547,36 +840,82 @@ class _Body:
         return False
 
     def assign(self, target, value, env):
-        if isinstance(target, ast.Name) and value is not None:
+        if isinstance(target, ast.Name):
             env[target.id] = value
             return
+        if isinstance(target, (ast.Tuple, ast.List)):
+            values = [
+                self.unpack_target(target.elts, part) for part in _variants(value)
+            ]
+            for item, candidates in zip(target.elts, zip(*values)):
+                bound = reduce(_join_value, candidates)
+                self.assign(
+                    item.value if isinstance(item, ast.Starred) else item, bound, env
+                )
+            return
         if isinstance(target, ast.Subscript):
-            mapping = self.expr(target.value, env)
-            self.expr(target.slice, env)
-            self.mask_item(mapping, _string_key(target.slice), env)
+            self.change_item(target, env)
+            return
+        if isinstance(target, ast.Attribute):
+            receiver = self.expr(target.value, env)
+            if (
+                self.discovery.config
+                and isinstance(receiver, _ClassRef)
+                and receiver.instance
+            ):
+                self.discovery.instance_attributes.setdefault(receiver.cls, set()).add(
+                    target.attr
+                )
             return
         self.expr(target, env)
         for name in _target_names(target):
-            env.pop(name, None)
+            env[name] = None
 
     @staticmethod
-    def mask_item(mapping, key, env):
-        if not isinstance(mapping, (_AliasMap, _LocalMap)) or key is None:
-            return
-        masked = _mask(mapping, frozenset({key}))
-        for name, item in env.items():
-            if item is mapping:
-                env[name] = masked
-            elif isinstance(item, _KeysView) and item.mapping is mapping:
-                env[name] = _KeysView(masked)
-            elif isinstance(item, _CallableRef) and item.bound_alias is mapping:
-                env[name] = _CallableRef(bound_alias=masked, bound_attr=item.bound_attr)
+    def unpack_target(targets, value):
+        if not isinstance(value, _SequenceVal):
+            return [None] * len(targets)
+        items = value.items
+        for index, target in enumerate(targets):
+            if isinstance(target, ast.Starred):
+                suffix = len(targets) - index - 1
+                if len(items) >= index + suffix:
+                    end = len(items) - suffix
+                    return (
+                        *items[:index],
+                        _SequenceVal(items[index:end]),
+                        *items[end:],
+                    )
+                return [None] * len(targets)
+        return items if len(items) == len(targets) else [None] * len(targets)
 
-    def expr(self, node, env: _Env) -> _AbstractVal:
+    def change_item(self, target, env, *, rhs=None, read=False, remove=False):
+        mapping = self.expr(target.value, env)
+        self.expr(target.slice, env)
+        key = _string_key(target.slice)
+        if read:
+            self.discovery.read(mapping, key, env)
+        self.expr(rhs, env)
+        if key is not None:
+            operation = _without if remove else _mask
+            env.write(mapping, lambda payload: operation(payload, frozenset({key})))
+
+    def expr(self, node, env):
         if node is None:
             return None
         if isinstance(node, ast.Name):
-            return env[node.id] if node.id in env else self.reference(node)
+            return (
+                env[node.id]
+                if node.id in env
+                else self.reference_value(self.lookup(node.id))
+            )
+        if isinstance(node, ast.Constant):
+            return None if node.value is None else _BoolVal(bool(node.value))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            truth = _truth(node.operand, self.expr(node.operand, env))
+            return None if truth is None else _BoolVal(not truth)
+        if isinstance(node, (ast.Tuple, ast.List)):
+            return _SequenceVal(tuple(self.expr(part, env) for part in node.elts))
         if isinstance(node, ast.Attribute):
             return self.attribute(node, env)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
@@ -600,16 +939,14 @@ class _Body:
             self.assign(node.target, value, env)
             return value
         if isinstance(node, ast.IfExp):
-            self.expr(node.test, env)
-            truth = _const_truth(node.test)
+            truth = _truth(node.test, self.expr(node.test, env))
             if truth is not None:
                 return self.expr(node.body if truth else node.orelse, env)
             then, other = env.copy(), env.copy()
             result = _join_value(
                 self.expr(node.body, then), self.expr(node.orelse, other)
             )
-            env.clear()
-            env.update(_join_env(then, other))
+            env.replace(_join_env(then, other))
             return result
         if isinstance(node, ast.BoolOp):
             return self.boolean(node, env, self.expr)
@@ -622,12 +959,22 @@ class _Body:
             mapping = self.expr(node.value, env)
             self.expr(node.slice, env)
             if isinstance(node.ctx, ast.Load):
-                self.discovery.read(mapping, _string_key(node.slice))
+                self.discovery.read(mapping, _string_key(node.slice), env)
+                if (
+                    isinstance(mapping, _SequenceVal)
+                    and isinstance(node.slice, ast.Constant)
+                    and type(node.slice.value) is int
+                ):
+                    index = node.slice.value
+                    if -len(mapping.items) <= index < len(mapping.items):
+                        return mapping.items[index]
             return None
         if isinstance(node, ast.Dict):
             return self.mapping_literal(node, env)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-            return _overlay(self.expr(node.left, env), self.expr(node.right, env))
+            left = env.payload(self.expr(node.left, env))
+            right = env.payload(self.expr(node.right, env))
+            return env.allocate(_overlay(left, right))
         for child in ast.iter_child_nodes(node):
             self.expr(child, env)
         return None
@@ -657,14 +1004,13 @@ class _Body:
         results = []
         for index, expr in enumerate(node.values):
             value = evaluate(expr, local)
-            truth = _const_truth(expr)
+            truth = _truth(expr, value)
             if truth is None or truth == short or index == len(node.values) - 1:
                 exits.append(local.copy())
                 results.append(value)
             if truth == short:
                 break
-        env.clear()
-        env.update(_join_env(*exits))
+        env.replace(_join_env(*exits))
         return reduce(_join_value, results)
 
     def mapping_literal(self, node, env):
@@ -673,10 +1019,10 @@ class _Body:
             self.expr(key, env)
             part = self.expr(value, env)
             if key is None:
-                result = _overlay(result, part)
+                result = _overlay(result, env.payload(part))
             elif (name := _string_key(key)) is not None:
                 result = _mask(result, frozenset({name}))
-        return result
+        return env.allocate(result)
 
     def comprehension(self, node, env):
         outer = self.comprehension_bindings
@@ -687,9 +1033,14 @@ class _Body:
                 self.expr(gen.iter, local)
                 names = _target_names(gen.target)
                 self.comprehension_bindings.update(names)
-                local = {
-                    name: value for name, value in local.items() if name not in names
-                }
+                local = _State(
+                    (
+                        (name, value)
+                        for name, value in local.items()
+                        if name not in names
+                    ),
+                    store=local.store,
+                )
                 for condition in gen.ifs:
                     self.expr(condition, local)
             if isinstance(node, ast.DictComp):
@@ -700,7 +1051,7 @@ class _Body:
         finally:
             self.comprehension_bindings = outer
 
-    def comparison(self, node, env, *, valid=None):
+    def comparison(self, node, env, *, valid=None, present=frozenset()):
         left = node.left
         for index, (op, right) in enumerate(zip(node.ops, node.comparators)):
             if isinstance(op, (ast.In, ast.NotIn)):
@@ -708,178 +1059,214 @@ class _Body:
                     self.expr(left, env)
                 mapping = self.expr(right, env)
                 if valid is None or valid == isinstance(op, ast.In):
-                    self.discovery.read(mapping, _string_key(left))
-            elif valid is not None and isinstance(
-                op, (ast.Is, ast.IsNot, ast.Eq, ast.NotEq)
+                    self.discovery.read(mapping, _string_key(left), env)
+            elif (
+                valid is not None
+                and isinstance(op, (ast.Is, ast.IsNot, ast.Eq, ast.NotEq))
+                and (
+                    isinstance(left, ast.Constant)
+                    and left.value is None
+                    or isinstance(right, ast.Constant)
+                    and right.value is None
+                )
             ):
                 presence = valid == isinstance(op, (ast.IsNot, ast.NotEq))
                 if index == 0:
-                    self.guard_operand(left, right, env, presence)
-                self.guard_operand(right, left, env, presence)
+                    self.guard_operand(left, env, presence, present)
+                self.guard_operand(right, env, presence, present)
             else:
                 if index == 0:
                     self.expr(left, env)
                 self.expr(right, env)
             left = right
 
-    def guard_operand(self, operand, other, env, presence):
-        if (
-            not presence
-            and isinstance(other, ast.Constant)
-            and other.value is None
-            and isinstance(operand, ast.Call)
-        ):
+    def guard_operand(self, operand, env, presence, present, *, allow_subscript=True):
+        if not presence and isinstance(operand, ast.Call):
             ref = self.expr(operand.func, env)
-            if isinstance(ref, _CallableRef) and ref.bound_attr == "get":
-                for arg in (*operand.args, *(kw.value for kw in operand.keywords)):
+            default = (
+                operand.args[1] if len(operand.args) > 1 else ast.Constant(value=None)
+            )
+            if (
+                isinstance(ref, _CallableRef)
+                and ref.bound_attr == "get"
+                and (
+                    isinstance(default, ast.Constant)
+                    and default.value is None
+                    and not operand.keywords
+                )
+            ):
+                for arg in operand.args:
                     self.expr(arg, env)
+                return
+        if not presence and allow_subscript and isinstance(operand, ast.Subscript):
+            if (
+                self.guard_target(operand.value, env),
+                _string_key(operand.slice),
+            ) in present:
+                self.expr(operand.value, env)
+                self.expr(operand.slice, env)
                 return
         self.expr(operand, env)
 
     def call(self, node, env):
-        ref = self.expr(node.func, env)
+        target = self.expr(node.func, env)
         args = tuple(self.expr(arg, env) for arg in node.args)
         keywords = {}
-        unpack = None
+        payload = None
         for keyword in node.keywords:
             value = self.expr(keyword.value, env)
             if keyword.arg is None:
-                unpack = _overlay(unpack, value)
+                payload = _overlay(payload, env.payload(value))
             else:
                 keywords[keyword.arg] = value
-        if isinstance(ref, _CallChoices):
-            return reduce(
-                _join_value,
-                (
-                    self.invoke(choice, node, args, keywords, unpack, env)
-                    for choice in ref.choices
-                ),
-            )
-        if isinstance(ref, _CallableRef):
-            return self.invoke(ref, node, args, keywords, unpack, env)
-        return None
+        unpack = env.allocate(payload) if payload is not None else None
+        variants = _variants(target)
+        if len(variants) == 1:
+            return self.invoke(target, node, args, keywords, unpack, env)
+        paths = [env.copy() for _ in variants]
+        values = [
+            self.invoke(choice, node, args, keywords, unpack, path)
+            for choice, path in zip(variants, paths)
+        ]
+        env.replace(_join_env(*paths))
+        return reduce(_join_value, values)
 
     def invoke(self, ref, node, args, keywords, unpack, env):
+        if isinstance(ref, _ClassRef) and not ref.instance:
+            self.discovery.visit(
+                _find_method(ref.cls, "__init__"),
+                args=args,
+                keywords=keywords,
+                unpack=unpack,
+                env=env,
+            )
+            return _ClassRef(ref.cls, instance=True)
+        if not isinstance(ref, _CallableRef):
+            return None
         if ref.special is dict:
-            base = _overlay(_LocalMap(), args[0]) if args else _LocalMap()
-            return _mask(_overlay(base, unpack), frozenset(keywords))
+            base = _overlay(_LocalMap(), env.payload(args[0])) if args else _LocalMap()
+            return env.allocate(
+                _mask(_overlay(base, env.payload(unpack)), frozenset(keywords))
+            )
         if ref.special is nullcontext:
             return _Context(args[0] if args else keywords.get("enter_result"))
+        if ref.special is super:
+            if (
+                not args
+                and self.method.owner is not None
+                and self.method.receiver is not None
+            ):
+                return _SuperRef(self.method.owner, self.method.receiver)
+            if len(args) == 2 and all(isinstance(arg, _ClassRef) for arg in args):
+                return _SuperRef(args[0].cls, args[1].cls)
+            return None
         if ref.bound_attr is not None:
-            if ref.bound_attr == "copy":
-                return _AliasMap(ref.bound_alias.shadowed)
-            if ref.bound_attr == "keys":
-                return _KeysView(ref.bound_alias)
-            if node.args:
-                self.discovery.read(ref.bound_alias, _string_key(node.args[0]))
-            return None
-        if (
-            not isinstance(unpack, _AliasMap)
-            and not any(value is not None for value in (*args, *keywords.values()))
-            and ref.local_def is None
-        ):
-            return None
+            return self.mapping_call(ref, node, args, keywords, unpack, env)
         if ref.local_def is not None:
             closure = env if ref.scope is self else ref.closure_env
-            return self.discovery.local_body(ref, args, keywords, unpack, closure)
+            return self.discovery.local_body(ref, args, keywords, unpack, closure, env)
         method = ref.method
-        if ref.explicit_receiver and node.args:
-            receiver = self.resolve_class(node.args[0])
-            if receiver is not None and method.owner in receiver.__mro__:
+        if ref.explicit_receiver and args and isinstance(args[0], _ClassRef):
+            receiver = args[0].cls
+            if method.owner in receiver.__mro__:
                 method = method._replace(receiver=receiver)
         return self.discovery.visit(
-            method, args=args[ref.explicit_receiver :], keywords=keywords, unpack=unpack
+            method,
+            args=args[ref.explicit_receiver :],
+            keywords=keywords,
+            unpack=unpack,
+            env=env,
         )
 
-    def reference(self, node):
-        if self.method.class_receiver and self.is_receiver(node):
-            return _CallableRef(method=_find_method(self.method.receiver, "__init__"))
-        return self.reference_value(self.lookup(node.id))
+    def mapping_call(self, ref, node, args, keywords, unpack, env):
+        target = ref.bound_alias
+        name = ref.bound_attr
+        if name == "copy":
+            return env.allocate(env.payload(target))
+        if name == "keys":
+            return _KeysView(target)
+        if name == "update":
+            updated = env.payload(args[0]) if args else None
+            updated = _overlay(updated, env.payload(unpack))
+            updated = _overlay(updated, _LocalMap(frozenset(keywords)))
+            env.write(target, lambda old: _overlay(old, updated))
+            return None
+        if node.args:
+            key = _string_key(node.args[0])
+            self.discovery.read(target, key, env)
+            if key is not None and name == "pop":
+                env.write(target, lambda old: _without(old, frozenset({key})))
+        return None
 
     @staticmethod
     def reference_value(value):
-        if value is dict or value is nullcontext:
+        if value is dict or value is nullcontext or value is super:
             return _CallableRef(special=value)
         if isinstance(value, type):
-            return _CallableRef(method=_find_method(value, "__init__"))
+            return _ClassRef(value)
         if isfunction(value) and not _is_transformers(value.__module__):
             return _CallableRef(method=_Method(value))
         return None
 
     def attribute(self, node, env):
         receiver = self.expr(node.value, env)
-        if isinstance(receiver, _AliasMap) and node.attr in {
+        if isinstance(node.value, ast.Name) and node.value.id not in env:
+            module = self.lookup(node.value.id)
+            if isinstance(module, ModuleType):
+                return self.reference_value(vars(module).get(node.attr))
+        return reduce(
+            _join_value,
+            (self.bound_attribute(part, node.attr) for part in _variants(receiver)),
+        )
+
+    @staticmethod
+    def bound_attribute(receiver, name):
+        if isinstance(receiver, _DictCellRef) and name in {
             "get",
             "pop",
             "setdefault",
             "copy",
             "keys",
+            "update",
         }:
-            return _CallableRef(bound_alias=receiver, bound_attr=node.attr)
+            return _CallableRef(bound_alias=receiver, bound_attr=name)
         if (
-            node.attr == "__func__"
+            name == "__func__"
             and isinstance(receiver, _CallableRef)
             and receiver.method is not None
         ):
             return _CallableRef(method=receiver.method, explicit_receiver=1)
-        if isinstance(node.value, ast.Name) and node.value.id not in env:
-            module = self.lookup(node.value.id)
-            if isinstance(module, ModuleType):
-                return self.reference_value(vars(module).get(node.attr))
-        cls = self.method.receiver
-        if (
-            isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Name)
-            and node.value.func.id == "super"
-        ):
-            args = node.value.args
-            if (
-                cls is None
-                or args
-                and (len(args) != 2 or self.resolve_class(args[1]) is not cls)
-            ):
-                return None
-            start = self.method.owner if not args else self.resolve_class(args[0])
-            if start is not None:
-                return _CallableRef(method=_find_method(cls, node.attr, after=start))
+        if isinstance(receiver, _SuperRef):
+            method = _find_method(receiver.receiver, name, after=receiver.start)
+            return _CallableRef(method=method) if method is not None else None
+        if not isinstance(receiver, _ClassRef):
             return None
-        base = self.resolve_class(node.value)
-        if base is None:
-            return None
-        method = _find_method(base, node.attr)
+        method = _find_method(receiver.cls, name)
         if method is None:
             return None
-        descriptor = vars(method.owner)[node.attr]
-        unbound = not self.is_receiver(node.value) and not isinstance(
+        descriptor = vars(method.owner)[name]
+        unbound = not receiver.instance and not isinstance(
             descriptor, (classmethod, staticmethod)
         )
         return _CallableRef(method=method, explicit_receiver=int(unbound))
-
-    def resolve_class(self, expr):
-        if not isinstance(expr, ast.Name):
-            return None
-        if self.is_receiver(expr):
-            return self.method.receiver
-        value = self.lookup(expr.id)
-        return value if isinstance(value, type) else None
-
-    def is_receiver(self, expr):
-        return (
-            isinstance(expr, ast.Name)
-            and expr.id == self.receiver_name
-            and expr.id not in self.comprehension_bindings
-        )
 
 
 def _kwargs_lookup_keys(method):
     if isinstance(method, (classmethod, staticmethod)):
         method = method.__func__
     discovery = _FieldDiscovery()
-    discovery.visit(_Method(method), unpack=_AliasMap())
+    env = _State()
+    discovery.visit(_Method(method), unpack=env.allocate(_AliasMap()), env=env)
     return discovery.fields
 
 
-def _loader_fields(cls, *, config=False, entry="from_pretrained"):
-    discovery = _FieldDiscovery(config=config)
-    discovery.visit(_find_method(cls, entry), unpack=_AliasMap(), args=(None,))
+def _loader_fields(cls, *, config=False, entry="from_pretrained", metadata=()):
+    discovery = _FieldDiscovery(config=config, metadata=metadata)
+    env = _State()
+    discovery.visit(
+        _find_method(cls, entry),
+        unpack=env.allocate(_AliasMap()),
+        args=(None,),
+        env=env,
+    )
     return discovery.fields

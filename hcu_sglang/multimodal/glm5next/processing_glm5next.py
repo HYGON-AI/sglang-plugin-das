@@ -473,11 +473,11 @@ def _tokenizer_constructor_fields(tokenizer_class):
     return fields
 
 
-def _dynamic_config_fields(config_class, *, entry="from_pretrained"):
+def _dynamic_config_fields(config_class, *, entry="from_pretrained", metadata=()):
     from transformers import PreTrainedConfig
 
     return (
-        _loader_fields(config_class, config=True, entry=entry)
+        _loader_fields(config_class, config=True, entry=entry, metadata=metadata)
         - _keyword_parameters(getattr(PreTrainedConfig, entry))
         - vars(PreTrainedConfig).keys()
         - {"model_type"}
@@ -525,12 +525,13 @@ def _checkpoint_tokenizer_config(model_path, options, excluded):
     config_ref = (metadata.get("auto_map") or {}).get("AutoConfig")
     model_type = metadata.get("model_type")
     local_class = CONFIG_MAPPING[model_type] if model_type in CONFIG_MAPPING else None
-    config_class = (
-        local_class
-        if local_class is not None
-        and not local_class.__module__.startswith("transformers.")
-        else None
+    explicit_local = local_class is not None and not local_class.__module__.startswith(
+        "transformers."
     )
+    dict_type = (
+        "ministral" if model_type == "mistral" and "layer_types" in metadata else model_type
+    )
+    config_class = CONFIG_MAPPING[dict_type] if dict_type in CONFIG_MAPPING else None
     config_entry = "from_dict"
     if config_ref and trust is not False:
         upstream_repo = config_ref.split("--", 1)[0] if "--" in config_ref else None
@@ -542,7 +543,8 @@ def _checkpoint_tokenizer_config(model_path, options, excluded):
             resolved_trust = False
         if trust is not None or local_class is None:
             config_options["trust_remote_code"] = resolved_trust
-        if resolved_trust and config_class is None:
+        if resolved_trust and not explicit_local:
+            config_class = None
             try:
                 config_class = _dynamic_class(config_ref, model_path, options)
                 config_entry = "from_pretrained"
@@ -554,7 +556,9 @@ def _checkpoint_tokenizer_config(model_path, options, excluded):
             {
                 key: options[key]
                 for key in excluded
-                & _dynamic_config_fields(config_class, entry=config_entry)
+                & _dynamic_config_fields(
+                    config_class, entry=config_entry, metadata=metadata
+                )
             }
         )
     config, reuse_config = _tokenizer_model_config(model_path, config_options)
