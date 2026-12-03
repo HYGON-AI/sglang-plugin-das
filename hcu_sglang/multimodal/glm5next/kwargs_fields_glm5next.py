@@ -3,8 +3,8 @@
 
 import ast
 import builtins
-from contextlib import nullcontext
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from functools import reduce
 from inspect import Parameter, getsource, isfunction, signature, unwrap
 from symtable import symtable
@@ -103,8 +103,8 @@ class _SuperRef:
 
 
 @dataclass(frozen=True)
-class _BoolVal:
-    truth: bool
+class _ConstVal:
+    value: object
 
 
 class _Method(NamedTuple):
@@ -132,6 +132,18 @@ class _UnionVal:
     variants: tuple
 
 
+class _Exit(NamedTuple):
+    kind: str
+    value: object
+    state: object
+
+
+_UNKNOWN_ARGS = object()
+_DEEP_VALUE = object()
+_MAX_REENTRY = 6
+_MAX_ACTIVE_CALLS = 40
+
+
 def _variants(value):
     return value.variants if isinstance(value, _UnionVal) else (value,)
 
@@ -153,6 +165,42 @@ def _join_value(left, right):
                 )
             )
     return choices[0] if len(choices) == 1 else _UnionVal(tuple(choices))
+
+
+def _remap_value(value, substitute, *, closures=False, seen=None):
+    mapped = substitute(value)
+    if mapped is not value:
+        return mapped
+    if seen is None:
+        seen = {}
+
+    def remap(item):
+        return _remap_value(item, substitute, closures=closures, seen=seen)
+
+    if isinstance(value, _UnionVal):
+        return reduce(_join_value, (remap(item) for item in value.variants))
+    if isinstance(value, _SequenceVal):
+        return _SequenceVal(tuple(remap(item) for item in value.items))
+    if isinstance(value, _Context):
+        return _Context(remap(value.value))
+    if isinstance(value, _KeysView):
+        return _KeysView(remap(value.mapping))
+    if isinstance(value, _CallableRef):
+        if id(value) not in seen:
+            bound = remap(value.bound_alias)
+            if not closures and bound is value.bound_alias:
+                return value
+            result = replace(value, bound_alias=bound)
+            seen[id(value)] = result
+            if closures and value.local_def is not None:
+                result.closure_env = {
+                    name: remap(item) for name, item in value.closure_env.items()
+                }
+                result.defaults = {
+                    name: remap(item) for name, item in value.defaults.items()
+                }
+        return seen[id(value)]
+    return value
 
 
 class _State(dict):
@@ -181,39 +229,55 @@ class _State(dict):
         return reduce(
             _join_value,
             (
-                self.store.get(item) if isinstance(item, _DictCellRef) else item
+                self.store[item] if isinstance(item, _DictCellRef) else item
                 for item in _variants(value)
             ),
         )
 
     def write(self, target, operation):
         choices = _variants(target)
+        updates = {}
         for cell in choices:
             if isinstance(cell, _DictCellRef):
                 old = self.store[cell]
                 updated = operation(old)
+                updates[cell] = updated
                 self.store[cell] = (
                     updated if len(choices) == 1 else _join_value(old, updated)
                 )
+        if len(updates) > 1 and len(updates) == len(choices):
+            strong = self.allocate(reduce(_join_value, updates.values()))
+            cells = frozenset(updates)
 
-    def freeze(self, value):
+            def substitute(value):
+                if isinstance(value, _UnionVal) and frozenset(value.variants) == cells:
+                    return strong
+                return value
+
+            for name, value in self.items():
+                self[name] = _remap_value(value, substitute)
+
+    def freeze(self, value, depth=0):
+        if depth >= 4:
+            return _DEEP_VALUE
+        level = depth + 1
         if isinstance(value, _DictCellRef):
-            return self.freeze(self.store[value])
+            return self.freeze(self.store[value], level)
         if isinstance(value, _UnionVal):
-            return frozenset(self.freeze(item) for item in value.variants)
+            return frozenset(self.freeze(item, level) for item in value.variants)
         if isinstance(value, _SequenceVal):
-            return tuple(self.freeze(item) for item in value.items)
+            return tuple(self.freeze(item, level) for item in value.items)
         if isinstance(value, _KeysView):
-            return (_KeysView, self.freeze(value.mapping))
+            return (_KeysView, self.freeze(value.mapping, level))
         if isinstance(value, _Context):
-            return (_Context, self.freeze(value.value))
+            return (_Context, self.freeze(value.value, level))
         if isinstance(value, _CallableRef):
             return (
                 value.method,
                 id(value.local_def),
                 value.special,
                 value.bound_attr,
-                self.freeze(value.bound_alias),
+                self.freeze(value.bound_alias, level),
             )
         return value
 
@@ -278,7 +342,9 @@ def _overlay(left, right):
 
 
 def _stmt_may_raise(node):
-    if isinstance(node, (ast.Raise, ast.Assert, ast.AugAssign, ast.Delete)):
+    if isinstance(node, ast.Raise):
+        return False
+    if isinstance(node, (ast.Assert, ast.AugAssign, ast.Delete)):
         return True
     if isinstance(node, (ast.If, ast.While)):
         roots = [node.test]
@@ -310,11 +376,25 @@ def _stmt_may_raise(node):
     )
 
 
-def _truth(node, value=None):
-    if isinstance(value, _BoolVal):
-        return value.truth
+def _literal(value):
+    if value is None or type(value) in (bool, int, float, str, bytes):
+        return _ConstVal(value)
+    if type(value) is tuple:
+        return _SequenceVal(tuple(_literal(item) for item in value))
+    return None
+
+
+def _truth(node, value=None, env=None):
+    if isinstance(value, _ConstVal):
+        return bool(value.value)
+    if isinstance(value, _SequenceVal):
+        return bool(value.items)
+    if isinstance(value, _DictCellRef) and env is not None:
+        value = env.payload(value)
+    if isinstance(value, _LocalMap):
+        return bool(value.keys)
     if isinstance(value, _UnionVal):
-        values = {_truth(node, item) for item in value.variants}
+        values = {_truth(node, item, env) for item in value.variants}
         return next(iter(values)) if len(values) == 1 else None
     return _const_truth(node)
 
@@ -369,6 +449,7 @@ class _FieldDiscovery:
         self.metadata = set(metadata)
         self.fields = set()
         self.active = set()
+        self.depth = {}
         self.instance_attributes = {}
 
     def read(self, value, key, env):
@@ -382,23 +463,42 @@ class _FieldDiscovery:
 
     def bind(self, params, args, keywords, unpack, env):
         positional = [param.name for param in params if param.kind in _POSITIONAL_KINDS]
+        uncertain = _UNKNOWN_ARGS in args
+        if uncertain:
+            args = args[: args.index(_UNKNOWN_ARGS)]
         supplied = set(positional[: len(args)]) | keywords.keys()
         named = {param.name for param in params if param.kind in _KEYWORD_KINDS}
         payload = env.payload(unpack)
-        for mapping in _variants(payload):
+        parts = _variants(payload)
+        for mapping in parts:
             if isinstance(mapping, _AliasMap):
                 self.fields.update(named - supplied - mapping.shadowed)
         env.update(zip(positional, args))
         env.update((name, value) for name, value in keywords.items() if name in named)
         for param in params:
-            if param.kind == Parameter.VAR_KEYWORD:
+            name = param.name
+            if param.kind == Parameter.VAR_POSITIONAL:
+                env[name] = None if uncertain else _SequenceVal(args[len(positional) :])
+            elif param.kind == Parameter.VAR_KEYWORD:
                 keys = frozenset(keywords.keys() - named)
                 rest = (
                     _without(payload, frozenset(named))
                     if payload is not None
                     else _LocalMap()
                 )
-                env[param.name] = env.allocate(_overlay(rest, _LocalMap(keys)))
+                env[name] = env.allocate(_overlay(rest, _LocalMap(keys)))
+            elif name not in supplied:
+                possible_keyword = param.kind in _KEYWORD_KINDS and any(
+                    isinstance(part, _AliasMap)
+                    and name not in part.removed
+                    or isinstance(part, _LocalMap)
+                    and name in part.keys
+                    for part in parts
+                )
+                if possible_keyword or uncertain and param.kind in _POSITIONAL_KINDS:
+                    env[name] = None
+                elif param.default is not Parameter.empty:
+                    env[name] = _literal(param.default)
 
     @staticmethod
     def call_key(target, args, keywords, unpack, env):
@@ -409,29 +509,86 @@ class _FieldDiscovery:
             env.freeze(unpack),
         )
 
+    @contextmanager
+    def activation(self, target, args, keywords, unpack, env):
+        depth = self.depth.get(target, 0)
+        if depth >= _MAX_REENTRY or len(self.active) >= _MAX_ACTIVE_CALLS:
+            yield None
+            return
+        if depth == _MAX_REENTRY - 1:
+
+            def widen(value):
+                return (
+                    None
+                    if isinstance(value, _ConstVal) and type(value.value) is int
+                    else value
+                )
+
+            args = tuple(widen(value) for value in args)
+            keywords = {name: widen(value) for name, value in keywords.items()}
+        key = self.call_key(target, args, keywords, unpack, env)
+        if key in self.active:
+            yield None
+            return
+        self.active.add(key)
+        self.depth[target] = depth + 1
+        try:
+            yield args, keywords
+        finally:
+            self.active.remove(key)
+            if depth:
+                self.depth[target] = depth
+            else:
+                del self.depth[target]
+
+    @staticmethod
+    def finish(caller, normal, exits):
+        returns = [exit for exit in exits if exit.kind == "return"]
+        stores = [exit.state.store for exit in returns]
+        if normal is not None:
+            stores.append(normal.store)
+        if not stores:
+            return None
+        shared = set(caller.store)
+        for cell in shared:
+            caller.store[cell] = reduce(_join_value, (store[cell] for store in stores))
+
+        values = [None] if normal is not None else []
+        for exit in returns:
+            imported = {}
+
+            def substitute(value):
+                if not isinstance(value, _DictCellRef):
+                    return value
+                payload = exit.state.store[value]
+                if value in shared and caller.store[value] == payload:
+                    return value
+                if value not in imported:
+                    imported[value] = caller.allocate(payload)
+                return imported[value]
+
+            values.append(_remap_value(exit.value, substitute, closures=True))
+        return reduce(_join_value, values)
+
     def visit(self, method, *, env, unpack=None, args=(), keywords=None):
         if method is None or not isfunction(method.function):
             return None
         function = unwrap(method.function)
         if not isfunction(function):
             return None
-        keywords = keywords or {}
         target = (function.__code__, method.owner, method.receiver)
-        key = self.call_key(target, args, keywords, unpack, env)
-        if key in self.active:
-            return None
-        self.active.add(key)
-        try:
+        with self.activation(target, args, keywords or {}, unpack, env) as bound:
+            if bound is None:
+                return None
+            args, keywords = bound
             return self.function_body(method, function, args, keywords, unpack, env)
-        finally:
-            self.active.remove(key)
 
     def function_body(self, method, function, args, keywords, unpack, caller):
         params = list(signature(function).parameters.values())
         receiver = (
             params.pop(0).name if method.receiver is not None and params else None
         )
-        env = _State(store=caller.store)
+        env = _State(store=caller.store.copy())
         if receiver is not None:
             env[receiver] = _ClassRef(
                 method.receiver, instance=not method.class_receiver
@@ -452,7 +609,7 @@ class _FieldDiscovery:
                 and method.receiver is not None
             ):
                 self.visit_transformers(method, "__init__", unpack, env, args)
-            return None
+            return self.finish(caller, env, ())
         try:
             source = dedent(getsource(function))
             definition = ast.parse(source).body[0]
@@ -468,16 +625,15 @@ class _FieldDiscovery:
             code.co_varnames + code.co_cellvars,
         )
         body = _Body(self, method, receiver, function, locals_)
-        body.block(definition.body, env)
-        return body.returned
+        normal, exits = body.paths(definition.body, env)
+        return self.finish(caller, normal, exits)
 
     def local_body(self, ref, args, keywords, unpack, closure, caller):
         node = ref.local_def
-        key = self.call_key(id(node), args, keywords, unpack, caller)
-        if key in self.active:
-            return None
-        self.active.add(key)
-        try:
+        with self.activation(id(node), args, keywords, unpack, caller) as bound:
+            if bound is None:
+                return None
+            args, keywords = bound
             params = _local_parameters(node.args)
             parent = ref.scope
             name = "lambda" if isinstance(node, ast.Lambda) else node.name
@@ -489,7 +645,7 @@ class _FieldDiscovery:
             )
             env = _State(
                 ((key, value) for key, value in closure.items() if key not in locals_),
-                store=caller.store,
+                store=caller.store.copy(),
             )
             env.update(ref.defaults)
             self.bind(params, args, keywords, unpack, env)
@@ -498,11 +654,13 @@ class _FieldDiscovery:
             )
             body = _Body(self, parent.method, receiver, parent.function, locals_)
             if isinstance(node, ast.Lambda):
-                return body.expr(node.body, env)
-            body.block(node.body, env)
-            return body.returned
-        finally:
-            self.active.remove(key)
+                value = body.expr(node.body, env)
+                return self.finish(caller, None, (_Exit("return", value, env),))
+            normal, exits = body.paths(node.body, env)
+            return self.finish(caller, normal, exits)
+
+    def config_dict(self, env):
+        return env.allocate(_LocalMap(frozenset(self.metadata)))
 
     def visit_transformers(self, method, name, unpack, env, args):
         cls = method.receiver
@@ -515,7 +673,10 @@ class _FieldDiscovery:
                     env=env,
                 )
                 self.visit(
-                    _find_method(cls, "from_dict"), unpack=unpack, args=(None,), env=env
+                    _find_method(cls, "from_dict"),
+                    unpack=unpack,
+                    args=(self.config_dict(env),),
+                    env=env,
                 )
             else:
                 self.visit(
@@ -525,11 +686,15 @@ class _FieldDiscovery:
                     env=env,
                 )
         elif name == "from_dict" and self.config:
-            fields = self.metadata.copy()
-            if args:
-                for part in _variants(env.payload(args[0])):
-                    if isinstance(part, _LocalMap):
-                        fields.update(part.keys)
+            payload = env.payload(args[0]) if args else None
+            fields = set()
+            for part in _variants(payload):
+                if isinstance(part, _LocalMap):
+                    fields.update(part.keys)
+                elif isinstance(part, _AliasMap):
+                    fields.update(part.shadowed - part.removed)
+                else:
+                    fields.update(self.metadata)
             self.visit(
                 _find_method(cls, "__init__"),
                 unpack=env.allocate(_LocalMap(frozenset(fields))),
@@ -567,12 +732,9 @@ class _Body:
         self.function = function
         self.locals = locals_
         self.comprehension_bindings = set()
-        self.returns = []
-        self.exception_states = []
-
-    @property
-    def returned(self):
-        return reduce(_join_value, self.returns) if self.returns else None
+        self.exits = []
+        self.try_depth = 0
+        self.caught = []
 
     def lookup(self, name):
         if name in self.locals or name in self.comprehension_bindings:
@@ -585,11 +747,20 @@ class _Body:
                 return None
         return self.function.__globals__.get(name, vars(builtins).get(name))
 
+    def paths(self, statements, env):
+        start = len(self.exits)
+        env, stops = self.block(statements, env)
+        exits = self.exits[start:]
+        del self.exits[start:]
+        return (None if stops else env), exits
+
+    def exit(self, kind, value, env):
+        self.exits.append(_Exit(kind, value, env.copy()))
+
     def block(self, statements, env):
         for node in statements:
-            if self.exception_states and _stmt_may_raise(node):
-                for states in self.exception_states:
-                    states.append(env.copy())
+            if self.try_depth and _stmt_may_raise(node):
+                self.exit("raise", None, env)
             after, stops = self.statement(node, env)
             env.replace(after)
             if stops:
@@ -599,14 +770,20 @@ class _Body:
     def statement(self, node, env):
         if isinstance(node, ast.Assert):
             self.guard(node.test, env, valid=True)
-            return env, _const_truth(node.test) is False
+            if _const_truth(node.test) is False:
+                self.exit("raise", (AssertionError,), env)
+                return env, True
+            return env, False
         if isinstance(node, ast.If):
             if self.assertion_branch(node.body):
                 self.guard(node.test, env, valid=False)
-                if _const_truth(node.test) is True:
+                truth = _const_truth(node.test)
+                if truth is not False and self.try_depth:
+                    self.exit("raise", (AssertionError,), env)
+                if truth is True:
                     return env, True
                 return self.block(node.orelse, env)
-            truth = _truth(node.test, self.expr(node.test, env))
+            truth = _truth(node.test, self.expr(node.test, env), env)
             if truth is not None:
                 return self.block(node.body if truth else node.orelse, env)
             return self.merge(
@@ -625,7 +802,8 @@ class _Body:
                         for part in _variants(value)
                     ),
                 )
-                self.assign(item.optional_vars, bound, env)
+                if not self.assign(item.optional_vars, bound, env):
+                    return env, True
             return self.block(node.body, env)
         if isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
             return self.try_block(node, env)
@@ -638,7 +816,8 @@ class _Body:
                     node.targets if isinstance(node, ast.Assign) else (node.target,)
                 )
                 for target in targets:
-                    self.assign(target, value, env)
+                    if not self.assign(target, value, env):
+                        return env, True
             return env, False
         if isinstance(node, ast.AugAssign):
             if isinstance(node.target, ast.Subscript):
@@ -647,7 +826,8 @@ class _Body:
                 target = self.expr(node.target, env)
                 value = self.expr(node.value, env)
                 if isinstance(node.op, ast.BitOr):
-                    env.write(target, lambda old: _overlay(old, env.payload(value)))
+                    payload = env.payload(value)
+                    env.write(target, lambda old: _overlay(old, payload))
                 else:
                     self.assign(node.target, None, env)
             return env, False
@@ -657,11 +837,25 @@ class _Body:
                     self.change_item(target, env, read=True, remove=True)
                 else:
                     self.assign(target, None, env)
-        elif isinstance(node, ast.Return):
-            self.returns.append(self.expr(node.value, env))
+            return env, False
+        if isinstance(node, ast.Return):
+            value = self.expr(node.value, env)
+            self.exit("return", value, env)
+        elif isinstance(node, ast.Raise):
+            self.expr(node.cause, env)
+            if node.exc is None:
+                types = self.caught[-1] if self.caught else None
+            else:
+                types = self.exception_types(self.expr(node.exc, env))
+            self.exit("raise", types, env)
+        elif isinstance(node, ast.Break):
+            self.exit("break", None, env)
+        elif isinstance(node, ast.Continue):
+            self.exit("continue", None, env)
         else:
             self.expr(node, env)
-        return env, isinstance(node, (ast.Return, ast.Raise, ast.Break, ast.Continue))
+            return env, False
+        return env, True
 
     @staticmethod
     def assertion_branch(statements):
@@ -738,54 +932,165 @@ class _Body:
         surviving = [env for env, stops in exits if not stops]
         return _join_env(*(surviving or [env for env, _ in exits])), not surviving
 
+    def loop_iteration(self, node, env, element=None):
+        if isinstance(node, (ast.For, ast.AsyncFor)) and not self.assign(
+            node.target, element, env
+        ):
+            return None, []
+        normal, exits = self.paths(node.body, env)
+        back = [exit.state for exit in exits if exit.kind == "continue"]
+        if normal is not None:
+            back.append(normal)
+        self.exits.extend(
+            exit for exit in exits if exit.kind not in {"break", "continue"}
+        )
+        return (_join_env(*back) if back else None), [
+            exit.state for exit in exits if exit.kind == "break"
+        ]
+
     def loop(self, node, env):
-        local = env.copy()
         if isinstance(node, ast.While):
-            if _truth(node.test, self.expr(node.test, local)) is False:
-                return self.block(node.orelse, local)
+            test = self.expr(node.test, env)
+            if _truth(node.test, test, env) is False:
+                return self.block(node.orelse, env)
+            after, breaks = self.loop_iteration(node, env.copy())
+            normal = [env]
+            if after is not None:
+                normal.append(after)
         else:
-            iterable = self.expr(node.iter, local)
-            elements = []
-            for variant in _variants(iterable):
-                elements.extend(
-                    variant.items if isinstance(variant, _SequenceVal) else (None,)
-                )
-            if not elements:
-                return self.block(node.orelse, local)
-            self.assign(node.target, reduce(_join_value, elements), local)
-        body, _ = self.block(node.body, local)
-        after, _ = self.block(node.orelse, _join_env(env, body))
-        return _join_env(env, body, after), False
+            variants = _variants(self.expr(node.iter, env))
+            normal, breaks = [], []
+            for variant in variants:
+                local = env.copy()
+                if isinstance(variant, _SequenceVal) and len(variant.items) <= 8:
+                    for element in variant.items:
+                        local, stopped = self.loop_iteration(node, local, element)
+                        breaks.extend(stopped)
+                        if local is None:
+                            break
+                else:
+                    elements = (
+                        variant.items if isinstance(variant, _SequenceVal) else (None,)
+                    )
+                    local, stopped = self.loop_iteration(
+                        node, local, reduce(_join_value, elements)
+                    )
+                    breaks.extend(stopped)
+                    if not isinstance(variant, _SequenceVal):
+                        normal.append(env)
+                if local is not None:
+                    normal.append(local)
+        if normal:
+            after, stops = self.block(node.orelse, _join_env(*normal))
+            if not stops:
+                breaks.append(after)
+        return (_join_env(*breaks), False) if breaks else (env, True)
+
+    @staticmethod
+    def exception_types(value):
+        if isinstance(value, _SequenceVal):
+            classes = [_Body.exception_types(item) for item in value.items]
+            return (
+                None
+                if any(item is None for item in classes)
+                else tuple(cls for item in classes for cls in item)
+            )
+        variants = _variants(value)
+        if all(
+            isinstance(item, _ClassRef) and issubclass(item.cls, BaseException)
+            for item in variants
+        ):
+            return tuple(item.cls for item in variants)
+        return None
+
+    @staticmethod
+    def partition_exceptions(raised, catches):
+        matched, remaining = [], []
+        for exit in raised:
+            if catches is None or exit.value is None:
+                matched.append(exit)
+                if catches is None or BaseException not in catches:
+                    remaining.append(exit)
+                continue
+            yes = tuple(cls for cls in exit.value if issubclass(cls, catches))
+            no = tuple(cls for cls in exit.value if not issubclass(cls, catches))
+            if yes:
+                matched.append(exit._replace(value=yes))
+            if no:
+                remaining.append(exit._replace(value=no))
+        return matched, remaining
 
     def try_block(self, node, env):
-        states = []
-        pending = len(self.returns)
-        self.exception_states.append(states)
+        self.try_depth += 1
         try:
-            body, body_stops = self.block(node.body, env.copy())
+            return self.try_paths(node, env)
         finally:
-            self.exception_states.pop()
-        exits = [(body, True) if body_stops else self.block(node.orelse, body.copy())]
-        if states:
-            may_env = _join_env(*states)
-            for handler in node.handlers:
-                local = may_env.copy()
-                self.expr(handler.type, local)
-                local.pop(handler.name, None)
-                after, stops = self.block(handler.body, local)
-                after.pop(handler.name, None)
-                exits.append((after, stops))
-        merged, stops = self.merge(*exits)
-        if not node.finalbody:
-            return merged, stops
-        final_start = len(self.returns)
-        all_paths = _join_env(*states, *(state for state, _ in exits))
-        final, final_stops = self.block(node.finalbody, all_paths)
-        if final_stops:
-            del self.returns[pending:final_start]
-            return final, True
-        after, final_stops = self.block(node.finalbody, merged)
-        return after, stops or final_stops
+            self.try_depth -= 1
+
+    def try_paths(self, node, env):
+        normal, exits = self.paths(node.body, env.copy())
+        raised = [exit for exit in exits if exit.kind == "raise"]
+        pending = [exit for exit in exits if exit.kind != "raise"]
+        if normal is not None:
+            normal, else_exits = self.paths(node.orelse, normal)
+            pending.extend(else_exits)
+        live = [normal] if normal is not None else []
+        for handler in node.handlers:
+            if not raised:
+                break
+            if handler.type is None:
+                matched, raised = raised, []
+            else:
+                type_env = _join_env(*(exit.state for exit in raised))
+                catches = self.exception_types(self.expr(handler.type, type_env))
+                matched, raised = self.partition_exceptions(raised, catches)
+            if not matched:
+                continue
+            local = _join_env(*(exit.state for exit in matched))
+            if handler.name is not None:
+                local[handler.name] = None
+            types = [exit.value for exit in matched]
+            self.caught.append(
+                None
+                if None in types
+                else tuple(dict.fromkeys(cls for group in types for cls in group))
+            )
+            try:
+                handled, handler_exits = self.paths(handler.body, local)
+            finally:
+                self.caught.pop()
+            if handler.name is not None:
+                for state in ([handled] if handled is not None else []) + [
+                    exit.state for exit in handler_exits
+                ]:
+                    state.pop(handler.name, None)
+            if handled is not None:
+                live.append(handled)
+            pending.extend(handler_exits)
+        pending.extend(raised)
+        if node.finalbody:
+            live, pending = self.finally_paths(node.finalbody, live, pending)
+        self.exits.extend(pending)
+        return (_join_env(*live), False) if live else (env, True)
+
+    def finally_paths(self, statements, live, pending):
+        normal, exits = [], []
+        for entry in [*(_Exit("normal", None, state) for state in live), *pending]:
+            state = entry.state.copy()
+            marker = object()
+            state[marker] = entry.value
+            surviving, overrides = self.paths(statements, state)
+            for override in overrides:
+                override.state.pop(marker, None)
+            exits.extend(overrides)
+            if surviving is None:
+                continue
+            value = surviving.pop(marker)
+            if entry.kind == "normal":
+                normal.append(surviving)
+            else:
+                exits.append(_Exit(entry.kind, value, surviving))
+        return normal, exits
 
     def match_block(self, node, env):
         subject = self.expr(node.subject, env)
@@ -798,7 +1103,7 @@ class _Body:
                 elif isinstance(item, ast.MatchMapping):
                     local.pop(item.rest, None)
             local.update(self.pattern_values(case.pattern, subject, local))
-            guard = _truth(case.guard, self.expr(case.guard, local))
+            guard = _truth(case.guard, self.expr(case.guard, local), local)
             if guard is not False:
                 exits.append(self.block(case.body, local))
             if (case.guard is None or guard is True) and self.irrefutable(case.pattern):
@@ -842,34 +1147,41 @@ class _Body:
     def assign(self, target, value, env):
         if isinstance(target, ast.Name):
             env[target.id] = value
-            return
-        if isinstance(target, (ast.Tuple, ast.List)):
-            values = [
-                self.unpack_target(target.elts, part) for part in _variants(value)
-            ]
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            values = []
+            for part in _variants(value):
+                items = self.unpack_target(target.elts, part)
+                if items is None:
+                    self.exit("raise", (ValueError,), env)
+                else:
+                    if not isinstance(part, _SequenceVal) and self.try_depth:
+                        self.exit("raise", None, env)
+                    values.append(items)
+            if not values:
+                return False
             for item, candidates in zip(target.elts, zip(*values)):
                 bound = reduce(_join_value, candidates)
-                self.assign(
+                if not self.assign(
                     item.value if isinstance(item, ast.Starred) else item, bound, env
-                )
-            return
-        if isinstance(target, ast.Subscript):
+                ):
+                    return False
+        elif isinstance(target, ast.Subscript):
             self.change_item(target, env)
-            return
-        if isinstance(target, ast.Attribute):
-            receiver = self.expr(target.value, env)
-            if (
-                self.discovery.config
-                and isinstance(receiver, _ClassRef)
-                and receiver.instance
-            ):
-                self.discovery.instance_attributes.setdefault(receiver.cls, set()).add(
-                    target.attr
-                )
-            return
-        self.expr(target, env)
-        for name in _target_names(target):
-            env[name] = None
+        elif isinstance(target, ast.Attribute):
+            self.instance_attribute(self.expr(target.value, env), target.attr)
+        else:
+            self.expr(target, env)
+            for name in _target_names(target):
+                env[name] = None
+        return True
+
+    def instance_attribute(self, receiver, name):
+        if self.discovery.config and isinstance(name, str):
+            for variant in _variants(receiver):
+                if isinstance(variant, _ClassRef) and variant.instance:
+                    self.discovery.instance_attributes.setdefault(
+                        variant.cls, set()
+                    ).add(name)
 
     @staticmethod
     def unpack_target(targets, value):
@@ -886,8 +1198,8 @@ class _Body:
                         _SequenceVal(items[index:end]),
                         *items[end:],
                     )
-                return [None] * len(targets)
-        return items if len(items) == len(targets) else [None] * len(targets)
+                return None
+        return items if len(items) == len(targets) else None
 
     def change_item(self, target, env, *, rhs=None, read=False, remove=False):
         mapping = self.expr(target.value, env)
@@ -910,10 +1222,10 @@ class _Body:
                 else self.reference_value(self.lookup(node.id))
             )
         if isinstance(node, ast.Constant):
-            return None if node.value is None else _BoolVal(bool(node.value))
+            return _literal(node.value)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            truth = _truth(node.operand, self.expr(node.operand, env))
-            return None if truth is None else _BoolVal(not truth)
+            truth = _truth(node.operand, self.expr(node.operand, env), env)
+            return None if truth is None else _ConstVal(not truth)
         if isinstance(node, (ast.Tuple, ast.List)):
             return _SequenceVal(tuple(self.expr(part, env) for part in node.elts))
         if isinstance(node, ast.Attribute):
@@ -939,7 +1251,7 @@ class _Body:
             self.assign(node.target, value, env)
             return value
         if isinstance(node, ast.IfExp):
-            truth = _truth(node.test, self.expr(node.test, env))
+            truth = _truth(node.test, self.expr(node.test, env), env)
             if truth is not None:
                 return self.expr(node.body if truth else node.orelse, env)
             then, other = env.copy(), env.copy()
@@ -953,21 +1265,27 @@ class _Body:
         if isinstance(node, ast.Call):
             return self.call(node, env)
         if isinstance(node, ast.Compare):
-            self.comparison(node, env)
-            return None
+            return self.compare_values(node, env)
         if isinstance(node, ast.Subscript):
             mapping = self.expr(node.value, env)
             self.expr(node.slice, env)
             if isinstance(node.ctx, ast.Load):
                 self.discovery.read(mapping, _string_key(node.slice), env)
                 if (
-                    isinstance(mapping, _SequenceVal)
-                    and isinstance(node.slice, ast.Constant)
+                    isinstance(node.slice, ast.Constant)
                     and type(node.slice.value) is int
                 ):
                     index = node.slice.value
-                    if -len(mapping.items) <= index < len(mapping.items):
-                        return mapping.items[index]
+                    return reduce(
+                        _join_value,
+                        (
+                            part.items[index]
+                            if isinstance(part, _SequenceVal)
+                            and -len(part.items) <= index < len(part.items)
+                            else None
+                            for part in _variants(mapping)
+                        ),
+                    )
             return None
         if isinstance(node, ast.Dict):
             return self.mapping_literal(node, env)
@@ -975,6 +1293,19 @@ class _Body:
             left = env.payload(self.expr(node.left, env))
             right = env.payload(self.expr(node.right, env))
             return env.allocate(_overlay(left, right))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+            left, right = self.expr(node.left, env), self.expr(node.right, env)
+            if all(
+                isinstance(item, _ConstVal) and type(item.value) is int
+                for item in (left, right)
+            ):
+                result = (
+                    left.value + right.value
+                    if isinstance(node.op, ast.Add)
+                    else left.value - right.value
+                )
+                return _ConstVal(result)
+            return None
         for child in ast.iter_child_nodes(node):
             self.expr(child, env)
         return None
@@ -1004,7 +1335,7 @@ class _Body:
         results = []
         for index, expr in enumerate(node.values):
             value = evaluate(expr, local)
-            truth = _truth(expr, value)
+            truth = _truth(expr, value, local)
             if truth is None or truth == short or index == len(node.values) - 1:
                 exits.append(local.copy())
                 results.append(value)
@@ -1051,14 +1382,40 @@ class _Body:
         finally:
             self.comprehension_bindings = outer
 
-    def comparison(self, node, env, *, valid=None, present=frozenset()):
+    def compare_values(self, node, env):
+        left = self.expr(node.left, env)
+        previous = node.left
+        certain = True
+        for op, operand in zip(node.ops, node.comparators):
+            right = self.expr(operand, env)
+            if isinstance(op, (ast.In, ast.NotIn)):
+                self.discovery.read(right, _string_key(previous), env)
+            elif isinstance(left, _ConstVal) and isinstance(right, _ConstVal):
+                if isinstance(op, (ast.Eq, ast.NotEq)):
+                    equal = left.value == right.value
+                    if equal == isinstance(op, ast.NotEq):
+                        return _ConstVal(False)
+                    left, previous = right, operand
+                    continue
+                if isinstance(op, (ast.Is, ast.IsNot)) and (
+                    left.value is None or right.value is None
+                ):
+                    if (left.value is right.value) == isinstance(op, ast.IsNot):
+                        return _ConstVal(False)
+                    left, previous = right, operand
+                    continue
+            certain = False
+            left, previous = right, operand
+        return _ConstVal(True) if certain else None
+
+    def comparison(self, node, env, *, valid, present=frozenset()):
         left = node.left
         for index, (op, right) in enumerate(zip(node.ops, node.comparators)):
             if isinstance(op, (ast.In, ast.NotIn)):
                 if index == 0:
                     self.expr(left, env)
                 mapping = self.expr(right, env)
-                if valid is None or valid == isinstance(op, ast.In):
+                if valid == isinstance(op, ast.In):
                     self.discovery.read(mapping, _string_key(left), env)
             elif (
                 valid is not None
@@ -1082,22 +1439,8 @@ class _Body:
 
     def guard_operand(self, operand, env, presence, present, *, allow_subscript=True):
         if not presence and isinstance(operand, ast.Call):
-            ref = self.expr(operand.func, env)
-            default = (
-                operand.args[1] if len(operand.args) > 1 else ast.Constant(value=None)
-            )
-            if (
-                isinstance(ref, _CallableRef)
-                and ref.bound_attr == "get"
-                and (
-                    isinstance(default, ast.Constant)
-                    and default.value is None
-                    and not operand.keywords
-                )
-            ):
-                for arg in operand.args:
-                    self.expr(arg, env)
-                return
+            self.call(operand, env, ignore_falsy_get=True)
+            return
         if not presence and allow_subscript and isinstance(operand, ast.Subscript):
             if (
                 self.guard_target(operand.value, env),
@@ -1108,9 +1451,25 @@ class _Body:
                 return
         self.expr(operand, env)
 
-    def call(self, node, env):
+    def call(self, node, env, *, ignore_falsy_get=False):
         target = self.expr(node.func, env)
-        args = tuple(self.expr(arg, env) for arg in node.args)
+        args = []
+        for arg in node.args:
+            if isinstance(arg, ast.Starred):
+                variants = _variants(self.expr(arg.value, env))
+                if (
+                    all(isinstance(part, _SequenceVal) for part in variants)
+                    and len({len(part.items) for part in variants}) == 1
+                ):
+                    args.extend(
+                        reduce(_join_value, items)
+                        for items in zip(*(part.items for part in variants))
+                    )
+                else:
+                    args.append(_UNKNOWN_ARGS)
+            else:
+                args.append(self.expr(arg, env))
+        args = tuple(args)
         keywords = {}
         payload = None
         for keyword in node.keywords:
@@ -1121,17 +1480,28 @@ class _Body:
                 keywords[keyword.arg] = value
         unpack = env.allocate(payload) if payload is not None else None
         variants = _variants(target)
+        if ignore_falsy_get:
+            default = (
+                args[1] if len(args) > 1 else keywords.get("default", _ConstVal(None))
+            )
+            if unpack is None and _truth(None, default, env) is False:
+                variants = tuple(
+                    None
+                    if isinstance(ref, _CallableRef) and ref.bound_attr == "get"
+                    else ref
+                    for ref in variants
+                )
         if len(variants) == 1:
-            return self.invoke(target, node, args, keywords, unpack, env)
+            return self.invoke(variants[0], args, keywords, unpack, env)
         paths = [env.copy() for _ in variants]
         values = [
-            self.invoke(choice, node, args, keywords, unpack, path)
+            self.invoke(choice, args, keywords, unpack, path)
             for choice, path in zip(variants, paths)
         ]
         env.replace(_join_env(*paths))
         return reduce(_join_value, values)
 
-    def invoke(self, ref, node, args, keywords, unpack, env):
+    def invoke(self, ref, args, keywords, unpack, env):
         if isinstance(ref, _ClassRef) and not ref.instance:
             self.discovery.visit(
                 _find_method(ref.cls, "__init__"),
@@ -1150,6 +1520,10 @@ class _Body:
             )
         if ref.special is nullcontext:
             return _Context(args[0] if args else keywords.get("enter_result"))
+        if ref.special is setattr:
+            if len(args) >= 2 and isinstance(args[1], _ConstVal):
+                self.instance_attribute(args[0], args[1].value)
+            return _ConstVal(None)
         if ref.special is super:
             if (
                 not args
@@ -1157,11 +1531,21 @@ class _Body:
                 and self.method.receiver is not None
             ):
                 return _SuperRef(self.method.owner, self.method.receiver)
-            if len(args) == 2 and all(isinstance(arg, _ClassRef) for arg in args):
-                return _SuperRef(args[0].cls, args[1].cls)
+            if len(args) == 2:
+                found = [
+                    _SuperRef(start.cls, receiver.cls)
+                    for start in _variants(args[0])
+                    for receiver in _variants(args[1])
+                    if isinstance(start, _ClassRef)
+                    and not start.instance
+                    and isinstance(receiver, _ClassRef)
+                    and start.cls in receiver.cls.__mro__
+                ]
+                if found:
+                    return reduce(_join_value, found)
             return None
         if ref.bound_attr is not None:
-            return self.mapping_call(ref, node, args, keywords, unpack, env)
+            return self.mapping_call(ref, args, keywords, unpack, env)
         if ref.local_def is not None:
             closure = env if ref.scope is self else ref.closure_env
             return self.discovery.local_body(ref, args, keywords, unpack, closure, env)
@@ -1178,7 +1562,7 @@ class _Body:
             env=env,
         )
 
-    def mapping_call(self, ref, node, args, keywords, unpack, env):
+    def mapping_call(self, ref, args, keywords, unpack, env):
         target = ref.bound_alias
         name = ref.bound_attr
         if name == "copy":
@@ -1191,8 +1575,8 @@ class _Body:
             updated = _overlay(updated, _LocalMap(frozenset(keywords)))
             env.write(target, lambda old: _overlay(old, updated))
             return None
-        if node.args:
-            key = _string_key(node.args[0])
+        if args and isinstance(args[0], _ConstVal) and isinstance(args[0].value, str):
+            key = args[0].value
             self.discovery.read(target, key, env)
             if key is not None and name == "pop":
                 env.write(target, lambda old: _without(old, frozenset({key})))
@@ -1200,7 +1584,7 @@ class _Body:
 
     @staticmethod
     def reference_value(value):
-        if value is dict or value is nullcontext or value is super:
+        if any(value is item for item in (dict, nullcontext, super, setattr)):
             return _CallableRef(special=value)
         if isinstance(value, type):
             return _ClassRef(value)
@@ -1266,7 +1650,7 @@ def _loader_fields(cls, *, config=False, entry="from_pretrained", metadata=()):
     discovery.visit(
         _find_method(cls, entry),
         unpack=env.allocate(_AliasMap()),
-        args=(None,),
+        args=(discovery.config_dict(env) if entry == "from_dict" else None,),
         env=env,
     )
     return discovery.fields
