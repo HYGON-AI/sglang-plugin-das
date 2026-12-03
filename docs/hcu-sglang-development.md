@@ -6191,3 +6191,16 @@ forward 移到线程后并发接收请求的 ingress 优化未接入。
 tenant 和 SSD 放置参数缺失时明确失败。历史抽取哈希保留，适配后的
 定义另记哈希。18 项纯 CPU 包协商用例通过，真实 wheel 与 Master RPC
 仍需在部署环境验证。
+
+### DAS !45 的预取、加载与客户端指标
+
+等待队列记录入队、提交、跳过、任务结果和 ready-to-claim 延迟。Direct
+Linker 记录逻辑恢复 token 与加载耗时。SGLang HTTP 和 gRPC sidecar 暴露
+内嵌 client 推送的累计快照。接收流程继承官方 API key，保留序列去重、原子
+写入、过期摘除与失败日志。Master 统计通过原生服务端点注册接入，真实
+物理读和消费指标依赖配套原生 RPC。
+
+7 项 CPU 测试覆盖序列、非法内容、过期、TLS 参数、日志、HTTP 和 gRPC
+sidecar 认证。HTTP/gRPC 用例使用官方 v0.5.22 的真实轻量 auth 模块。
+官方 v0.5.22 的健康请求使用单请求和响应时间戳，保留其现有 heartbeat 语义。
+当前没有 forward-ingress 路径，故无此来源的 `forward_received` 样本。

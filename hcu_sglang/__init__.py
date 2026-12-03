@@ -213,6 +213,7 @@ def register() -> None:
     from hcu_sglang.mem_cache import (
         mooncake_dfs_integration,
         mooncake_load_back,
+        mooncake_metrics,
         mooncake_prefetch,
         mooncake_reads,
         qwen_direct_linker,
@@ -223,6 +224,7 @@ def register() -> None:
     qwen_direct_linker.register_hooks()
     mooncake_reads.register_hooks()
     mooncake_prefetch.register_hooks()
+    mooncake_metrics.register_hooks()
     mla.register_hooks()
     dsa.register_hooks()
     dsv4.register_hooks()

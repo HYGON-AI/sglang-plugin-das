@@ -98,6 +98,9 @@ def around_load_back(original, self, req):
     indices = transfers[0][1].device_indices
     self.private_load_indices[req.rid] = indices
     self.inflight_load_rids.append(req.rid)
+    queue = getattr(linker, "_hcu_waiting_queue", None)
+    if queue is not None:
+        queue.claim(req.rid)
     return len(indices), req.last_node
 
 

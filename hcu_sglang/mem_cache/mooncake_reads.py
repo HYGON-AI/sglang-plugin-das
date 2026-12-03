@@ -1,6 +1,7 @@
 import logging
 import os
 import threading
+import time
 
 from hcu_sglang.mem_cache.mooncake_compat import (
     resolve_read_plan_options,
@@ -28,7 +29,12 @@ def around_init(original, linker, server_args, params, **kwargs):
         page_wise, threshold, read_plan, reuse, supports_feature(store, "read_layout")
     )
     from hcu_sglang.mem_cache.mooncake_prefetch import initialize
+    from hcu_sglang.mem_cache.mooncake_metrics import MooncakeLoadMetrics
 
+    linker._hcu_l4_metrics = (
+        MooncakeLoadMetrics(getattr(linker.storage, "_hcu_storage_config", None) or params)
+        if getattr(server_args, "enable_metrics", False) else None
+    )
     initialize(linker, server_args, params)
     return result
 
@@ -165,7 +171,7 @@ def _read_plan(linker, batches, batch_id, page_wise, reuse, borrowed=False):
         raise errors[0]
 
 
-def around_load_layer_wise(original, linker, counter_index, request_transfers):
+def _load_layer_wise(original, linker, counter_index, request_transfers):
     options = getattr(linker, "_hcu_mooncake_read_options", None)
     if options is None:
         return original(linker, counter_index, request_transfers)
@@ -242,6 +248,25 @@ def around_load_layer_wise(original, linker, counter_index, request_transfers):
             counter.complete(counter_index, layer)
     if last >= 0:
         counter.complete(counter_index, last)
+
+
+def around_load_layer_wise(original, linker, counter_index, request_transfers):
+    metrics = getattr(linker, "_hcu_l4_metrics", None)
+    if metrics is None:
+        return _load_layer_wise(original, linker, counter_index, request_transfers)
+    start = time.monotonic()
+    success = False
+    try:
+        result = _load_layer_wise(original, linker, counter_index, request_transfers)
+        success = True
+        return result
+    finally:
+        tokens = sum(
+            len({key for transfer in transfers for key in transfer.keys}) * linker.page_size
+            for transfers in request_transfers
+        )
+        if tokens:
+            metrics.load(tokens, time.monotonic() - start, success)
 
 
 def register_hooks():

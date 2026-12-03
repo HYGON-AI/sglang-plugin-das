@@ -3,6 +3,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from threading import RLock
+from typing import NamedTuple
 
 from hcu_sglang.mem_cache.mooncake_compat import supports_feature
 from hcu_sglang.mem_cache.mooncake_dfs_integration import observe_timeout
@@ -11,13 +12,20 @@ from hcu_sglang.mem_cache.mooncake_load_back import _all_ranks
 logger = logging.getLogger(__name__)
 
 
+class PrefetchResult(NamedTuple):
+    keys: tuple
+    ready_at: float
+
+
 class WaitingQueuePrefetch:
-    def __init__(self, storage, max_requests, workers):
+    def __init__(self, storage, max_requests, workers, metrics=None):
         self.storage = storage
         self.store = storage.store
+        self.metrics = metrics
         self.max_requests = max_requests
         self.executor = ThreadPoolExecutor(max_workers=min(workers, max_requests))
         self.jobs = {}
+        self.claimed = set()
         self.refs = Counter()
         self.lock = RLock()
 
@@ -70,42 +78,63 @@ class WaitingQueuePrefetch:
             acquired, dfs_keys = self.acquire(keys, with_sources=True)
             if not dfs_keys:
                 status = "no_prefetch_needed"
-                return ()
+                return PrefetchResult((), 0)
             results = list(self.store.batch_get_session_prefetch(dfs_keys))
             observe_timeout(self.storage, results, "read")
             retained = results == [0] * len(dfs_keys)
             if retained:
                 status = "dfs_prefetched"
-                return acquired
-            return ()
+                return PrefetchResult(acquired, time.monotonic())
+            return PrefetchResult((), 0)
         except Exception:
             logger.warning("Mooncake waiting-queue prefetch failed", exc_info=True)
-            return ()
+            return PrefetchResult((), 0)
         finally:
             if not retained and acquired:
                 self.release(acquired)
-            metrics = getattr(self, "metrics", None)
-            if metrics is not None:
-                metrics.result(status, time.monotonic() - submitted)
+            if self.metrics is not None:
+                self.metrics.result(status, time.monotonic() - submitted)
 
     def submit(self, rid, keys):
         if rid in self.jobs or len(self.jobs) >= self.max_requests or not keys:
             return False
         self.jobs[rid] = self.executor.submit(self._prefetch, keys, time.monotonic())
+        if self.metrics is not None:
+            self.metrics.event("submitted")
         return True
 
     def pending(self, rid):
         future = self.jobs.get(rid)
         return future is not None and not future.done()
 
+    def claim(self, rid):
+        future = self.jobs.get(rid)
+        if future is None or not future.done() or future.exception() is not None:
+            return
+        result = future.result()
+        if not result.keys or rid in self.claimed:
+            return
+        self.claimed.add(rid)
+        if self.metrics is not None:
+            self.metrics.claim(time.monotonic() - result.ready_at)
+
     def release_request(self, rid):
         future = self.jobs.pop(rid, None)
-        if future is None or future.cancel():
+        claimed = rid in self.claimed
+        self.claimed.discard(rid)
+        if future is None:
+            return
+        if future.cancel():
+            if self.metrics is not None:
+                self.metrics.result("cancelled", 0)
             return
 
         def end_session(done):
             try:
-                self.release(done.result())
+                keys = done.result().keys
+                if keys and not claimed and self.metrics is not None:
+                    self.metrics.event("discarded_ready")
+                self.release(keys)
             except Exception:
                 logger.exception("Mooncake prefetched session cleanup failed for %s", rid)
 
@@ -161,7 +190,9 @@ def initialize(linker, server_args, params):
     flag = torch.tensor(int(capable), dtype=torch.int)
     _reduce_groups(groups, flag, torch.distributed.ReduceOp.MIN)
     if flag.item():
-        linker._hcu_waiting_queue = WaitingQueuePrefetch(linker.storage, maximum, workers)
+        linker._hcu_waiting_queue = WaitingQueuePrefetch(
+            linker.storage, maximum, workers, linker._hcu_l4_metrics
+        )
     else:
         logger.warning("Mooncake waiting-queue prefetch disabled by rank capability or topology")
 
@@ -222,7 +253,10 @@ def around_build_prefill(original, scheduler, prefill_delayer_single_pass, runni
         rid = req.rid
         if rid not in queue.jobs and not getattr(req, "_hcu_l4_prefetch_attempted", False):
             req._hcu_l4_prefetch_attempted = True
+            if queue.metrics is not None:
+                queue.metrics.scheduler("enqueued")
             eligible = len(queue.jobs) < queue.max_requests
+            accepted = False
             if _all_ranks(wrapper.cache, eligible):
                 try:
                     keys = _matching_keys(wrapper, scheduler, req)
@@ -231,8 +265,11 @@ def around_build_prefill(original, scheduler, prefill_delayer_single_pass, runni
                     keys = ()
                 if _all_ranks(wrapper.cache, bool(keys)):
                     submitted = queue.submit(rid, keys)
-                    if not _all_ranks(wrapper.cache, submitted):
+                    accepted = _all_ranks(wrapper.cache, submitted)
+                    if not accepted:
                         queue.release_request(rid)
+            if queue.metrics is not None:
+                queue.metrics.scheduler("submitted" if accepted else "skipped")
         if not _all_ranks(wrapper.cache, not queue.pending(rid)):
             withheld.add(id(req))
 

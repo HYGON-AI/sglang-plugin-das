@@ -78,7 +78,7 @@ class MooncakeNativeReadsTest(unittest.TestCase):
         queue = WaitingQueuePrefetch(self.storage, 8, 2)
         self.addCleanup(queue.close)
         self.assertTrue(queue.submit("r", ["p"]))
-        self.assertEqual(queue.jobs["r"].result(timeout=2), ("p",))
+        self.assertEqual(queue.jobs["r"].result(timeout=2).keys, ("p",))
         self.linker._hcu_mooncake_read_options = (False, 10, False, False, False)
         self.linker._hcu_waiting_queue = queue
         around_load_layer_wise(None, self.linker, 0, self.transfers)
