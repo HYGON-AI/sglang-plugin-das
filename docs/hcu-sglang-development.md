@@ -43,6 +43,7 @@
 - [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
 - [2026-12-04 DeepSeek V4.1 W4A8 合入后起服与精度复验](#2026-12-04-deepseek-v41-w4a8-合入后起服与精度复验)
 - [2026-12-05 DeepSeek V4.1 HCU P/D SBO 启动兼容](#2026-12-05-deepseek-v41-hcu-pd-sbo-启动兼容)
+- [2026-12-05 Mooncake L4 合入 dev4.1](#2026-12-05-mooncake-l4-合入-dev41)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -6227,3 +6228,30 @@ cargo test --manifest-path sgl-model-gateway/Cargo.toml routers::streaming_utils
 当前机器缺 Cargo，未执行编译、Rust 测试及 Router wheel 构建。实际交付时
 从同一源码构建和安装独立 Router wheel，再跑单侧失败及正常流。只更新
 Python Engine wheel 的部署继续使用当前 Router 的行为。
+
+## 2026-12-05 Mooncake L4 合入 dev4.1
+
+目标分支为 `sglang_v0.5.22_dev4.1`，合入前基线为 `fca5b3e`。
+按原顺序逐条迁入 `L4_hi_cache` 上的 `d839038`、`a712e5c`、`ff367b9`、
+`1fd5633`、`7a441dc`、`298abb7`、`fd2485c` 和 `4c9d834`。
+每笔目标提交保留来源 SHA。已有 DeepSeek V4.1 的 PD 退队、SWA 请求窗口和量化改动随目标基线保留。
+
+目标分支的运行入口未注册旧 CPU Cache Hook 组。迁入 Store 参数协商时，
+在现有 Mooncake DFS 集成入口注册官方 `MooncakeStore.__init__` 的 AROUND Hook。
+它复用缓存配置的装饰逻辑，接通初始化参数协商及诊断端口配置。
+其余 CPU Cache Hook 沿用目标分支的启用状态。
+
+在 Windows 上对本次整合执行了 49 项 Mooncake 测试、3 项 Store 源码及注册入口测试、
+10 项 PD 退队测试和 6 项离线导览测试，全部通过。L0 门禁通过。
+同一环境中的全量测试由基线的 271 项增至候选分支的 323 项，
+两次运行的 3 项失败、53 项错误和 37 项跳过均对应同一批测试。
+Router 补丁在官方 v0.5.22 文件上通过应用检查与实际应用，涉及的 6 个 Rust 文件通过语法解析。
+
+真实 HCU 多卡、Mooncake DFS 读写与缓存命中、Rust Cargo 编译和独立 Router wheel 的运行仍待验证。
+参数、回退与分层部署说明见 [Mooncake L4 与 PD Router 迁移说明](mooncake-l4-migration.md)。
+
+`sglang_v0.5.22_L4_hicache` 在 release 的 `7d11ad2` 上重放 `fca5b3e` 之后的八笔 L4 提交。
+release 已压缩合入旧分支的 DeepSeek V4.1 历史，同时带有 HCU SBO 启动修复和部署示例更新。
+重放时合并两份开发记录和时间索引，按 release 的文档和测试重新生成离线导览。
+本地 L0 和 68 项 L4、PD 与导览定向用例通过。相同 Windows 环境中，
+全量测试的失败、错误和跳过项与 release 基线逐项一致。SBO 专项运行测试需要 PyTorch，本次环境缺少该依赖。

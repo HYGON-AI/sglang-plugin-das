@@ -16,7 +16,9 @@ class TestMooncakeClientMetrics(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.enterContext(patch.dict(os.environ, {"PROMETHEUS_MULTIPROC_DIR": self.directory.name}))
+        env = patch.dict(os.environ, {"PROMETHEUS_MULTIPROC_DIR": self.directory.name})
+        env.start()
+        self.addCleanup(env.stop)
 
     def payload(self, sequence=1, count=10):
         identifier = "a" * 32

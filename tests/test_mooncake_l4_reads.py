@@ -74,6 +74,35 @@ class MooncakeNativeReadsTest(unittest.TestCase):
             around_load_layer_wise(None, self.linker, 0, self.transfers)
         self.assertEqual(self.store.events, [("end", ("p",))])
 
+    def test_read_plan_publishes_first_layer_before_run_returns(self):
+        self.linker._hcu_mooncake_read_options = (False, 10, True, False, False)
+        pool = self.linker.pools["kv"]
+        pool.packed = True
+        pool.layer_mapping = {0: 0, 1: 1}
+        pool.buffer_meta = [[(100, 8, 4), (104, 8, 4)]]
+        pool._component_offsets = [[0, 4]]
+        first_ready = threading.Event()
+        started = threading.Event()
+
+        def complete(batch, layer):
+            self.store.events.append(("ready", batch, layer))
+            if layer == 0:
+                first_ready.set()
+
+        def run():
+            started.set()
+            self.assertTrue(first_ready.wait(2))
+            self.store.events.append(("run_done",))
+
+        def wait(layer):
+            self.assertEqual(layer, 0)
+            self.assertTrue(started.wait(2))
+
+        self.linker.layer_done_counter.complete = complete
+        self.store.create_read_plan = lambda *args, **kwargs: SimpleNamespace(run=run, wait=wait)
+        around_load_layer_wise(None, self.linker, 8, self.transfers)
+        self.assertEqual(self.store.events, [("ready", 8, 0), ("run_done",), ("ready", 8, 1)])
+
     def test_prefetch_session_shared_with_formal_load_until_both_release(self):
         queue = WaitingQueuePrefetch(self.storage, 8, 2)
         self.addCleanup(queue.close)
