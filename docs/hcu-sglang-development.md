@@ -6204,3 +6204,26 @@ Linker 记录逻辑恢复 token 与加载耗时。SGLang HTTP 和 gRPC sidecar �
 sidecar 认证。HTTP/gRPC 用例使用官方 v0.5.22 的真实轻量 auth 模块。
 官方 v0.5.22 的健康请求使用单请求和响应时间戳，保留其现有 heartbeat 语义。
 当前没有 forward-ingress 路径，故无此来源的 `forward_received` 样本。
+
+### DAS !45 的独立 Router 源码补丁
+
+以官方 v0.5.22 的 `baa9befa381511cd4d56f83980951e5a45fffc6d` 为基线，
+重放 `6c193ad8ef` 相对第一父提交的 7 个 `sgl-model-gateway` 文件。
+PD 选择与结果收敛采用 !45 的一次双派发，保留官方派发阶段的
+WorkerLoadGuard。SSE outcome、worker 归因与日志限流随 Router 原生包交付。
+
+在官方 SGLang 源码仓按以下步骤应用并测试。补丁文件为
+[`sglang-v0.5.22-router-mr45.patch`](../patches/sglang-v0.5.22-router-mr45.patch)。
+
+```bash
+test "$(git rev-parse HEAD)" = baa9befa381511cd4d56f83980951e5a45fffc6d
+git apply --check "$ROUTER_PATCH"
+git apply "$ROUTER_PATCH"
+cargo test --manifest-path sgl-model-gateway/Cargo.toml routers::http::pd_router
+cargo test --manifest-path sgl-model-gateway/Cargo.toml routers::streaming_utils
+```
+
+本轮在原样官方文件上执行了 `git apply --check`，并解析了 6 个 Rust 文件。
+当前机器缺 Cargo，未执行编译、Rust 测试及 Router wheel 构建。实际交付时
+从同一源码构建和安装独立 Router wheel，再跑单侧失败及正常流。只更新
+Python Engine wheel 的部署继续使用当前 Router 的行为。
