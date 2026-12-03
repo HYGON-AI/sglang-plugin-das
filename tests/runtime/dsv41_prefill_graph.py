@@ -149,5 +149,113 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
                 arena.dispatch(normal, x, ids, None, None)
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "requires a device for workspace views and stream events")
+class PrefillWorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        self.device = torch.device("cuda", 0)
+        self.arena = NS(
+            a=torch.empty((256, G.H), dtype=torch.int8, device=self.device),
+            scale=torch.empty((256, 1), device=self.device),
+            down=torch.empty((256, G.H), dtype=torch.bfloat16, device=self.device),
+            active=False, stream=None, event=torch.cuda.Event(),
+        )
+        self.arena.gate = self.arena.down.view(-1)[:256 * 2 * G.I].view(256, 2 * G.I)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(G._arenas, {0: self.arena}, clear=True))
+        stack.enter_context(patch.object(G, "is_capturing", return_value=False))
+
+    def test_contiguous_core_uses_workspace_and_returns_private_result(self):
+        from hcu_sglang.layers.moe import deepep_fp8, deepep_w4a8
+
+        x = torch.ones((2, G.H), dtype=torch.int8, device=self.device)
+        scales = torch.ones((2, 1), device=self.device)
+        layer = NS(w13_weight=None, w13_weight_scale=torch.empty(1, 2 * G.I),
+                   w2_weight=None, w2_weight_scale=torch.empty(1, G.H),
+                   moe_runner_config=NS(swiglu_limit=None))
+        dispatch = (x, scales, None, None, [256])
+
+        def scatter(x, scale, ids, counts, grouped, grouped_scale, rows, **kwargs):
+            self.assertEqual(grouped.data_ptr(), self.arena.a.data_ptr())
+            self.assertEqual(grouped_scale.data_ptr(), self.arena.scale.data_ptr())
+            grouped.fill_(1)
+            grouped_scale.fill_(1)
+            return None, None
+
+        def gemm(inputs, weights, output, indices):
+            self.assertEqual(output.data_ptr(), self.arena.down.data_ptr())
+            output.fill_(2)
+
+        def gather(down, ids, weights, indices, output):
+            self.assertTrue(self.arena.active)
+            output.copy_(down[:len(x)])
+
+        with (
+            patch.object(deepep_fp8, "get_offloader", return_value=NS(forbid_copy_engine_usage=True)),
+            patch.object(deepep_fp8, "copy_list_to_gpu_no_ce"),
+            patch.object(deepep_fp8, "_ep_scatter_with_optional_lightop", side_effect=scatter),
+            patch.object(deepep_fp8, "_ep_gather_with_optional_lightop", side_effect=gather),
+            patch("deepgemm.m_grouped_w4a8_gemm_nt_contiguous_hipc", side_effect=gemm),
+            patch("lightop.activation.fuse_silu_mul_quant", return_value=(x, scales)),
+        ):
+            result = deepep_w4a8.run_contiguous_moe_core(layer, dispatch).hidden_states
+        self.assertFalse(self.arena.active)
+        self.arena.down.zero_()
+        torch.testing.assert_close(result, torch.full_like(result, 2))
+
+    def test_masked_core_keeps_combine_input_independent(self):
+        from hcu_sglang.layers.moe import deepep_w4a8
+
+        x = torch.ones((G.E, 2, G.H), dtype=torch.int8, device=self.device)
+        scales = torch.ones((*x.shape[:-1], 1), device=self.device)
+        layer = NS(w13_weight=None, w13_weight_scale=torch.empty((G.E, 2 * G.I, 1)),
+                   w2_weight=None, w2_weight_scale=torch.empty((G.E, G.H, 1)),
+                   moe_runner_config=NS(swiglu_limit=None))
+        calls = []
+
+        def gemm(inputs, weights, output, mask, expected):
+            calls.append((output.data_ptr(), self.arena.active))
+            output.fill_(len(calls))
+
+        with (
+            patch("deepgemm.m_grouped_w4a8_gemm_nt_masked_hipc", side_effect=gemm),
+            patch("lightop.activation.fuse_silu_mul_quant_ep", return_value=(x, scales)),
+        ):
+            output = deepep_w4a8.run_masked_moe_core(layer, (x, scales, None, None, None, 2)).hidden_states
+        self.assertEqual(calls, [(self.arena.down.data_ptr(), True), (output.data_ptr(), False)])
+        self.assertNotEqual(output.data_ptr(), self.arena.down.data_ptr())
+        self.arena.down.zero_()
+        torch.testing.assert_close(output, torch.full_like(output, 2))
+
+    def test_cp_view_orders_consumers_and_rejects_overlapping_leases(self):
+        from sglang.srt import layers
+        from sglang.srt.distributed.device_communicators import pynccl_allocator
+        from sglang.srt.layers import dp_attention
+
+        cp = NS(ranks=list(range(8)))
+        parallel = NS(attn_cp_size=8, moe_ep_size=8, tp_group=cp,
+                      attn_cp_group=cp, moe_ep_group=cp)
+        x = torch.empty((8, 3 * G.H), dtype=torch.bfloat16, device=self.device)
+        producer, consumer = (torch.cuda.Stream(device=self.device) for _ in range(2))
+        with (
+            patch.object(G, "get_parallel", return_value=parallel),
+            patch.object(layers.moe, "is_tbo_enabled", return_value=False),
+            patch.object(dp_attention, "is_allocation_symmetric", return_value=False),
+            patch.object(pynccl_allocator, "is_symmetric_memory_enabled", return_value=False),
+        ):
+            with torch.cuda.stream(producer), G.reusable_cp_workspace(x, 8) as first:
+                self.assertEqual(first.shape, (64, 3 * G.H))
+                first.fill_(7)
+                with G.reusable_cp_workspace(x, 8) as concurrent:
+                    self.assertIsNone(concurrent)
+            with torch.cuda.stream(consumer), G.reusable_cp_workspace(x, 8) as second:
+                self.assertEqual(second.data_ptr(), first.data_ptr())
+                observed = second.clone()
+            consumer.synchronize()
+            torch.testing.assert_close(observed, torch.full_like(observed, 7))
+            with patch.object(G, "is_capturing", return_value=True), G.reusable_cp_workspace(x, 8) as capture:
+                self.assertIsNone(capture)
+
+
 if __name__ == "__main__":
     unittest.main()

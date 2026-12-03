@@ -8,6 +8,7 @@ import functools
 import itertools
 import logging
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple, TypeVar, Union
 import msgspec
@@ -1886,14 +1887,42 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 and x.shape[0] == 4096 and total == 4096 * get_parallel().attn_cp_size
             )
             payload = layer.compressor.project_packed(x) if project_local else x
-            gathered = cp_materialize_global_token_order(
-                payload.contiguous(), forward_batch, torch.cuda.current_stream()
-            )[:total]
+            payload = payload.contiguous()
+            stream = torch.cuda.current_stream()
             projected = None
-            if project_local:
-                projected = (gathered, None) if layer.compress_ratio == 1 else gathered.chunk(2, dim=-1)
+            borrow = nullcontext()
+            if (
+                _is_hcu and x.is_cuda and not project_local
+                and getattr(forward_batch, "encoder_swa_compress_rows", None) is None
+                and getattr(cp_meta, "gather_index", None) is None
+            ):
+                from hcu_sglang.cp_token_counts import enable_cp_v2
+                from hcu_sglang.layers.moe.dsv41_prefill_graph import reusable_cp_workspace
+                from .compat import is_dsa_prefill_cp_round_robin_split
+                from .hcu_cp_utils import _use_inplace_cp_output, cp_all_gather_rerange_output
+
+                cp_size = get_parallel().attn_cp_size
+                if (
+                    not enable_cp_v2() and is_dsa_prefill_cp_round_robin_split()
+                    and _use_inplace_cp_output(payload, payload.shape[0] * cp_size, cp_size)
+                ):
+                    borrow = reusable_cp_workspace(payload, cp_size)
+            with borrow as workspace:
+                if workspace is not None:
+                    gathered = cp_all_gather_rerange_output(
+                        payload, cp_size, forward_batch, stream, output_buffer=workspace
+                    )[:total]
+                    projected = layer.compressor.project(gathered)
+                    compressor_input = x
+                    del gathered
+                else:
+                    gathered = cp_materialize_global_token_order(payload, forward_batch, stream)[:total]
+                    compressor_input = gathered
+                    if project_local:
+                        projected = (gathered, None) if layer.compress_ratio == 1 else gathered.chunk(2, dim=-1)
+                        compressor_input = x
             self._low_ratio_compress_torch(
-                layer, x if project_local else gathered, req_global, pos_global,
+                layer, compressor_input, req_global, pos_global,
                 projected=projected, fuse_index_store=x.is_cuda and _supports_index_k_rope_pack(),
                 fuse_rope_fq_store=True,
             )

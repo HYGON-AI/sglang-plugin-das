@@ -2893,3 +2893,19 @@ modified.
 - P 静态显存比例 0.80 的测试跑完无前缀命中的 10 个并发档，随后在 93% 前缀命中的 112540-token 单请求档再次遇到 hipBLASLt OOM。该轮在 32K 无前缀命中档完成 16/128 时触发采集，8 个 rank 各有 5 个 32K step。Rank 4 GPU 中位数 455.284 ms，原生 DAS 446.739 ms，差 1.91%。第 3 步 GPU 活动未覆盖时间为 2.012 ms，DAS 为 2.070 ms。
 - P 静态显存比例 0.75 的测试通过 20 个单请求档和 15 个完整并发档。第 16 个并发档为 32K、93% 前缀命中，完成 89/128 后退出码为 1。P 的多个 rank 分配失败，随后 hipBLASLt 报 OOM。退出前批次出现 15～16 条请求、32768 个新 token。无前缀命中的 32K 并发档完成 128/128；该档另取 8 rank 各 5 个稳态 step，Rank 4 GPU 中位数为 454.756 ms，较 DAS 的 446.739 ms 高 1.79%。
 - DAS 源码参照 `50249499f9`，预留 workspace 复用参照 `89beebaee6`。两侧 `_profile_available_bytes` 的函数 AST 相同。原生启动记录为 0.88、full KV 容量 1522688、SWA 容量 104704，Rank 0 就绪时可用显存 7.32 GB。Plugin 此轮为 0.75、1163008、104704 和 15.04 GB。两侧的静态显存比例只是 KV 预算的输入之一。DAS Normal Graph 支持配置中的多请求和更多行数档位，多个档位共享 Graph 临时池。DAS 还允许 masked/contiguous HIPC 回退和 CP compressor 借用已预留的 MoE buffer。Plugin 当前 Graph 仅接单请求 32K 完整 extend，CP aux 借用也限定为每 rank 4096 行。该源码差异解释了需要优先检查的运行时分配路径，触发 hipBLASLt OOM 的具体上游调用仍待测量。
+
+### Prefill 临时显存复用
+
+- 参考节点 DAS `50249499f9` 上的 `ebeb52f6d9` 和 `89beebaee6`。在现有 Unified Prefill 的 Normal Graph arena 上加入 HIPC eager 路径与 CP gather 借用。借用按设备检查容量、别名和 Graph 捕获状态，沿用 arena stream event 排序。
+- contiguous HIPC 复用激活、scale 及共享底层存储的 gate/up 和 down 缓冲。借用覆盖 scatter、两次 GEMM 与最终 gather，输出由独立缓冲承载。masked HIPC 的 gate/up 可复用，供后续 DeepEP combine 的输出仍由独立缓冲承载。
+- legacy interleave CP 将 compressor 的全局行汇集到预留 buffer，投影在作用域内完成。已有本地投影、带索引的汇集、CP v2、TBO 和对称显存保留原路径。D-Spark aux 可按实际行数借用预留空间，使用可用的原地重排或分块 gather。是否借用与 collective 次数解耦。借用持续到 draft KV 消费结束。
+- gfx936 节点的 8 项定向测试通过，包含 3 个本轮回归。MoE 调用验证使用真实设备存储和指针，GEMM、量化、scatter/gather 使用测试替身。跨流测试使用实际设备 stream 与 event。新回归在变更前的节点运行副本失败。单请求 32K Normal/LL Graph 的准入范围沿用现有实现。
+- 在隔离 P 使用 `mem-fraction-static=0.80` 和 `max-total-tokens=1522688`，启动日志确认实际 full KV 容量为 1522688、Rank 0 可用显存 14.84 GB。原版 `bench.sh` 通过 20 个单请求档和 18 个并发档。32K、93% 前缀命中的 128 请求全部完成。98K、93% 前缀命中档到 113/128 时 P 端出现 hipBLASLt OOM。原路由 P 同一失败窗口恢复健康，控制器终止本轮客户端并移除本次临时 worker；整套矩阵仍待通过。
+- 无前缀命中的 32K→1 档完成 128/128，在第 16 个请求完成后触发采集。8 个 rank 的 trace 均通过 SHA 核对并含 5 个匹配 step。Rank 4 GPU 中位数为 459.569 ms，原生 DAS 为 446.739 ms，差 2.87%。第 3 步 GPU 活动未覆盖时间为 2.002 ms，DAS 为 2.070 ms。此数据对应采集窗口和当前容器依赖。
+
+### Prefill INT8 GEMM handle 分配
+
+- 复现中，112540 token、93% 前缀并发档的 fatal 栈为 LightOp `scaled_mm → Plan::Plan → hipblasLtCreate → hipMalloc`。DTK 在创建每个 handle 时申请 25 MiB。故障 rank 三次申请返回状态 2。即使 `hipMemGetInfo` 报告约 5.47 GiB 空闲，该分配仍失败，原因尚未由抓取确定。
+- 核对原生 DAS `50249499f9` 和其容器中的 LightOp。DAS 的常规 LightOp GEMM 使用调优的 ASM，原生 SGLang 仅将完整 CP8 chunk 的 `wq_b` 送入 channelwise hipBLASLt。Plugin 在 Unified Prefill 的动态对称 CT INT8 路径采用同款 channelwise 入口。其余命中当前 LightOp 缓存表的形状由 ASM 或已配置的 Triton 处理。修复落在 Plugin 量化分派，沿用现有启动开关和镜像依赖。
+- gfx936 单卡对照各 11 个算例，检查的 BF16 输出切片与数学参考逐元素一致。原路径触发 6 次来自 LightOp Plan 构造的 handle 创建，修复路径为 0。该结果覆盖所测形状和调用入口。
+- 隔离 P/D 复测在有效 full KV 1522688、静态比例 0.80 下完成 Weiguan 的 20 个单请求档和 20 个并发档。并发档均为 128/128，包含 98304 和 112540 token 的 93% 前缀命中档。未重现原 OOM。与历史 DAS JSON 相比，32K 并发吞吐差 −1.55%（无前缀命中）和 −4.55%（93% 命中）。GSM8K 1278/1319，HumanEval 159/164，均为本次全量实测。

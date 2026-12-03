@@ -173,31 +173,24 @@ def reserve_for_model(model):
 
 
 @contextmanager
-def reusable_cp_aux_workspace(x, cp_size):
-    arena = _arenas.get(x.device.index)
-    rows = x.shape[0] * cp_size
+def _borrow_workspace(x, rows, width, dtype):
+    arena = _arenas.get(x.device.index) if x.is_cuda else None
     if (
         arena is None
         or arena.active
-        or cp_size != WORLD
-        or x.shape != (FULL_ROWS, 3 * H)
-        or x.dtype != torch.bfloat16
+        or x.ndim not in (2, 3)
+        or x.shape[-1] != width
+        or x.dtype != dtype
         or not x.is_contiguous()
         or x.requires_grad
         or arena.down.device != x.device
-        or rows * 3 > arena.down.shape[0]
-        or x.untyped_storage().data_ptr() == arena.down.untyped_storage().data_ptr()
+        or not 0 < rows <= arena.down.shape[0]
+        or x.untyped_storage().data_ptr() in (
+            arena.a.untyped_storage().data_ptr(),
+            arena.down.untyped_storage().data_ptr(),
+        )
         or is_capturing()
         or torch.cuda.is_current_stream_capturing()
-    ):
-        yield None
-        return
-    parallel = get_parallel()
-    if (
-        parallel.attn_cp_size != WORLD
-        or parallel.moe_ep_size != WORLD
-        or parallel.tp_group.ranks != parallel.attn_cp_group.ranks
-        or parallel.tp_group.ranks != parallel.moe_ep_group.ranks
     ):
         yield None
         return
@@ -206,7 +199,7 @@ def reusable_cp_aux_workspace(x, cp_size):
         stream.wait_event(arena.event)
     arena.active = True
     try:
-        yield arena.down[: rows * 3].view(rows, 3 * H)
+        yield arena
     finally:
         try:
             stream = torch.cuda.current_stream(x.device)
@@ -214,6 +207,66 @@ def reusable_cp_aux_workspace(x, cp_size):
             arena.stream = stream.cuda_stream
         finally:
             arena.active = False
+
+
+@contextmanager
+def reusable_contiguous_workspace(x, scales, rows, gate_width, down_width):
+    if (
+        not x.is_cuda
+        or x.ndim != 2
+        or (gate_width, down_width) != (2 * I, H)
+        or (arena := _arenas.get(x.device.index)) is None
+        or scales.untyped_storage().data_ptr() == arena.scale.untyped_storage().data_ptr()
+    ):
+        yield None
+        return
+    with _borrow_workspace(x, rows, H, torch.int8) as workspace:
+        if workspace is None:
+            yield None
+        else:
+            yield workspace.a[:rows], workspace.scale[:rows], workspace.gate[:rows], workspace.down[:rows]
+
+
+@contextmanager
+def reusable_masked_gate_workspace(layer, x):
+    if (
+        x.ndim != 3
+        or x.shape[0] != E
+        or getattr(layer, "_dsv41_tail_graph", False)
+        or tuple(layer.w13_weight_scale.shape) != (E, 2 * I, 1)
+        or tuple(layer.w2_weight_scale.shape) != (E, H, 1)
+    ):
+        yield None
+        return
+    rows = x.shape[0] * x.shape[1]
+    with _borrow_workspace(x, rows, H, torch.int8) as workspace:
+        yield None if workspace is None else workspace.gate[:rows].view(*x.shape[:2], 2 * I)
+
+
+@contextmanager
+def reusable_cp_workspace(x, cp_size):
+    if not x.is_cuda or x.ndim != 2 or x.shape[1] not in (H, 3 * H) or cp_size != WORLD:
+        yield None
+        return
+    from sglang.srt.distributed.device_communicators.pynccl_allocator import is_symmetric_memory_enabled
+    from sglang.srt.layers.dp_attention import is_allocation_symmetric
+    from sglang.srt.layers.moe import is_tbo_enabled
+
+    parallel = get_parallel()
+    if (
+        is_tbo_enabled()
+        or (is_allocation_symmetric() and is_symmetric_memory_enabled())
+        or parallel.attn_cp_size != WORLD
+        or parallel.moe_ep_size != WORLD
+        or parallel.tp_group.ranks != parallel.attn_cp_group.ranks
+        or parallel.tp_group.ranks != parallel.moe_ep_group.ranks
+    ):
+        yield None
+        return
+    rows, width = x.shape[0] * cp_size, x.shape[1]
+    capacity = rows * (width // H)
+    with _borrow_workspace(x, capacity, width, torch.bfloat16) as workspace:
+        yield None if workspace is None else workspace.down[:capacity].view(rows, width)
 
 
 def _warmup_capture(run, pool, result=None):
