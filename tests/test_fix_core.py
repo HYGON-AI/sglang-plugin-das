@@ -33,6 +33,8 @@ class SourceHardwareDecisionTests(unittest.TestCase):
             ('6.4', 'gfx936:sramecc+:xnack-', True, False),
             ('6.4', 'gfx938:sramecc+:xnack-', True, True),
             ('6.4', 'gfx928', True, False),
+            ('6.4', 'gfx92a', True, False),
+            ('6.4', 'gfx946:sramecc+:xnack-', True, True),
             ('6.4', 'gfx942', False, False),
             ('6.4', '', False, False),
         ]:
@@ -43,6 +45,30 @@ class SourceHardwareDecisionTests(unittest.TestCase):
                 self.assertEqual(module.is_hcu_native_fp8_supported(), fp8)
                 if hip is None:
                     query.assert_not_called()
+
+    def test_pre_context_detection_uses_infra_hcu_env_when_available(self):
+        torch = SimpleNamespace(
+            version=SimpleNamespace(hip='6.4'),
+            cuda=SimpleNamespace(
+                is_initialized=lambda: False,
+                get_device_properties=Mock(side_effect=AssertionError('unexpected context init')),
+            ),
+        )
+        infra_env = SimpleNamespace(arch_name=Mock(return_value='gfx946'))
+        adapter_pkg = SimpleNamespace(infra=SimpleNamespace(hcu_env=infra_env))
+        spec = importlib.util.spec_from_file_location(
+            'isolated_hcu_detection_pre_ctx', ROOT / 'hcu_sglang/utils/detection.py')
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict('sys.modules', {
+            'torch': torch,
+            'hcu_adapter': adapter_pkg,
+            'hcu_adapter.infra': adapter_pkg.infra,
+            'hcu_adapter.infra.hcu_env': infra_env,
+        }):
+            spec.loader.exec_module(module)
+            self.assertTrue(module.is_hcu())
+            self.assertTrue(module.is_hcu_native_fp8_supported())
+        self.assertEqual(infra_env.arch_name.call_count, 2)
 
     def test_initial_detection_failure_remains_a_non_hcu_result(self):
         module = load_detection('6.4', Mock(side_effect=RuntimeError('no device')))
@@ -81,7 +107,7 @@ class SourceKernelDispatchTests(unittest.TestCase):
     def test_jit_fp8_macro_follows_the_current_device_architecture(self):
         for arch, hcu, expected in [
             ('gfx928', True, 'E4M3'), ('gfx936', True, 'FNUZ'),
-            ('gfx938', True, 'FNUZ'), ('gfx90a', False, 'FNUZ'),
+            ('gfx938', True, 'FNUZ'), ('gfx946', True, 'FNUZ'), ('gfx90a', False, 'FNUZ'),
             ('gfx940', False, 'FNUZ'), ('gfx941', False, 'FNUZ'),
             ('gfx942', False, 'FNUZ'), ('gfx1100', False, 'E4M3'),
         ]:

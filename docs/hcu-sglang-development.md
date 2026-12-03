@@ -6191,3 +6191,9 @@ DeepSeek V4 缓存池按同一规则解析迁移到 `kvcache` 的主 KV 写入�
 入口。CPU 回归覆盖两种 DSA 模块的读写参数、Hook 归属及依赖异常传播。
 MiniMax 的模型专用入口保持原有选择。全量 `hcu` 入口与 HCU Graph、模型服务
 仍需在目标环境分别复验。
+
+## 2026-12-03 HCU gfx946 架构代号准入对齐
+
+对照 `sglang-das` `#681`（`0a1a19a74b`），在 `hcu_sglang/utils/detection.py` 将 `_SUPPORTED_ARCHS` 扩展为包含 `gfx946`、`_FP8_ARCHS` 扩展为包含 `gfx946`，并优先从 `hcu_adapter.infra.hcu_env` 读取未初始化上下文时的架构代号；在 `hcu_sglang/kernel_compat.py` 的 `after_get_default_target_flags` 中将 `gfx946` 纳入 `-DHIP_FP8_TYPE_FNUZ=1` 映射；同步更新 `hcu_linear_bf16_fp32.py` 的架构提示文本。硬编码 CU 数量或 `gfx938` 实测调优的专项路径保持原门控不变。
+
+CPU 契约单测 `tests/test_fix_core.py` 覆盖 `gfx92a` / `gfx946` 检测矩阵、未初始化上下文下的 `hcu_adapter.infra.hcu_env` 探测及 JIT FP8 宏选择，仓库 L0 与网页导览快照检查通过。`shaobo-4`（`gfx946`）真机算子编译、数值及 Graph 行为待按单测矩阵独立验证。

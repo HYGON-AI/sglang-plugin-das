@@ -10,19 +10,27 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-_SUPPORTED_ARCHS = ("gfx936", "gfx938", "gfx928", "gfx92a")
-_FP8_ARCHS = ("gfx938",)
+_SUPPORTED_ARCHS = ("gfx936", "gfx938", "gfx928", "gfx92a", "gfx946")
+_FP8_ARCHS = ("gfx938", "gfx946")
 
 
 def _detection_arch(*, require_arch=False):
     if not getattr(torch.cuda, "is_initialized", lambda: True)():
-        try:
-            from hcu_adapter.hcu_env import arch_name
-        except ModuleNotFoundError as exc:
-            if exc.name not in {"hcu_adapter", "hcu_adapter.hcu_env"}:
-                raise
-        else:
-            return arch_name()
+        for module_name in ("hcu_adapter.infra.hcu_env", "hcu_adapter.hcu_env"):
+            try:
+                from importlib import import_module
+
+                arch_name = import_module(module_name).arch_name
+            except ModuleNotFoundError as exc:
+                if exc.name not in {
+                    "hcu_adapter",
+                    "hcu_adapter.infra",
+                    "hcu_adapter.infra.hcu_env",
+                    "hcu_adapter.hcu_env",
+                }:
+                    raise
+            else:
+                return arch_name()
     properties = torch.cuda.get_device_properties(0)
     return properties.gcnArchName if require_arch else getattr(properties, "gcnArchName", "")
 
