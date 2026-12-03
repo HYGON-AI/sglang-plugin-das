@@ -292,7 +292,7 @@ def process_weights_after_loading_block_quant(self, layer: Module) -> None:
 
     if (
         P.is_xpu()
-        and self.w8a8_block_fp8_linear is P.torch_w8a8_block_fp8_linear
+        and self.w8a8_block_fp8_linear is N.torch_w8a8_block_fp8_linear
         and self.weight_block_size in ([1, 128], [128, 128])
         and layer.weight_scale_inv.ndim == 2
     ):
