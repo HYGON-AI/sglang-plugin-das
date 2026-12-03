@@ -382,6 +382,49 @@ class TestKeywordPassthrough(unittest.TestCase):
         # the registry's patch propagation follows; a lazy alias would not do.
         self.assertIn(name, vars(defining))
 
+    def test_around_lm_head_forwards_release_out_keyword(self):
+        from hcu_sglang.layers import glm53_decode
+
+        seen = []
+
+        def orig_v0522(processor, hidden, lm_head, bias=None):
+            seen.append(("v0522", bias))
+            return "logits"
+
+        def orig_v0523(processor, hidden, lm_head, bias=None, *, out=None):
+            seen.append(("v0523", out))
+            return "logits_out"
+
+        proc = types.SimpleNamespace(config=object(), use_fp32_lm_head=False, rl_on_policy_target=None)
+        with patch.object(glm53_decode, "hcu_gemm", lambda: None):
+            self.assertEqual(glm53_decode.around_lm_head(orig_v0522, proc, "h", "w"), "logits")
+            self.assertEqual(seen[-1], ("v0522", None))
+            buf = object()
+            self.assertEqual(
+                glm53_decode.around_lm_head(orig_v0523, proc, "h", "w", out=buf),
+                "logits_out",
+            )
+            self.assertEqual(seen[-1], ("v0523", buf))
+
+    def test_deepep_capture_delegates_to_release_original_and_ends_capture(self):
+        from hcu_sglang import deepep_graph
+
+        events = []
+        runner = types.SimpleNamespace(
+            deepep_adapter=types.SimpleNamespace(capture_end=lambda: events.append("capture_end"))
+        )
+
+        def orig_v100(self, size, forward, variant_label=None, attention_variant=None):
+            events.append(("orig_v100", size, variant_label))
+            return "done"
+
+        with device(deepep_graph, True):
+            self.assertEqual(
+                deepep_graph.around_capture(orig_v100, runner, 4, lambda: None, variant_label="v"),
+                "done",
+            )
+        self.assertEqual(events, [("orig_v100", 4, "v"), "capture_end"])
+
 
 if __name__ == "__main__":
     unittest.main()
