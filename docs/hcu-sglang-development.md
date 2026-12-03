@@ -6161,3 +6161,19 @@ Mooncake 构造与 warmup，并通过 UnifiedRadixCache 和 Decode offload 的�
 显式嵌套配置先于 CLI 和环境变量。SGLang 的原生 BatchGet/BatchPut 超时码可
 立即收紧策略。本步骤保留 !27 单次探测 5 秒的配置，以便 !39 独立迁移。
 来源的 15 个 CPU 状态机用例已适配导入并通过。
+
+### DAS !27 的设备读取和等待队列 DFS 预取
+
+支持可选的按页聚合与原生 ReadPlan，并沿用官方设备读取线程和 layer-ready
+counter。目标宿主的 range metadata 继续负责目标指针，部分会话启动失败会
+执行清理，最后一层完成标志延至普通读会话释放后。兼容协商和逐层 ReadLayout
+采用 DAS !45 的公开接口，留旧包的 range 回退。
+
+等待队列通过 `Scheduler._get_new_batch_prefill_raw` 接入。调度线程形成共同
+RID 顺序并裁决准入，后台线程提前读取 DFS。预取会话用引用计数和正式读共享，
+取消的任务在底层调用结束后才释放。此实现覆盖等待队列阶段，DAS 将模型
+forward 移到线程后并发接收请求的 ingress 优化未接入。
+
+4 项 CPU 回归验证整页 I/O 元数据、部分会话启动清理、预取的会话复用和取消
+时序。HCU/DFS、ReadPlan 原生执行、各 attention rank 消息序和 GPU 数据正确性
+需在部署镜像内验证。

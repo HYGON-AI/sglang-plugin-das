@@ -232,6 +232,17 @@ def after_add_cli_args(result: Any, parser: Any) -> Any:
         flag = "--" + arg_name.replace("_", "-")
         if flag not in existing:
             parser.add_argument(flag, type=int, default=None)
+    if "--mooncake-enable-page-wise-load" not in existing:
+        parser.add_argument("--mooncake-enable-page-wise-load", action="store_true")
+    if "--mooncake-page-wise-load-threshold" not in existing:
+        parser.add_argument("--mooncake-page-wise-load-threshold", type=int, default=10)
+    for flag, options in (
+        ("--mooncake-enable-waiting-queue-dfs-prefetch", {"action": "store_true"}),
+        ("--mooncake-waiting-queue-dfs-prefetch-max-requests", {"type": int, "default": 8}),
+        ("--mooncake-waiting-queue-dfs-prefetch-workers", {"type": int, "default": 2}),
+    ):
+        if flag not in existing:
+            parser.add_argument(flag, **options)
     # The user's serving recipe uses the pre-split decode graph flag.
     # An exact alias also prevents argparse's ambiguous-prefix rejection.
     if "--cuda-graph-max-bs" not in existing and "--cuda-graph-max-bs-decode" in existing:
@@ -302,6 +313,22 @@ def after_from_cli_args(result: Any, cls: Any, args: Any) -> Any:
             if value <= 0:
                 raise ValueError(f"{arg_name} must be positive")
             setattr(result, "_hcu_" + arg_name, value)
+    result._hcu_mooncake_enable_page_wise_load = getattr(args, "mooncake_enable_page_wise_load", False)
+    result._hcu_mooncake_page_wise_load_threshold = getattr(args, "mooncake_page_wise_load_threshold", 10)
+    result._hcu_mooncake_enable_waiting_queue_dfs_prefetch = getattr(
+        args, "mooncake_enable_waiting_queue_dfs_prefetch", False
+    )
+    result._hcu_mooncake_waiting_queue_dfs_prefetch_max_requests = getattr(
+        args, "mooncake_waiting_queue_dfs_prefetch_max_requests", 8
+    )
+    result._hcu_mooncake_waiting_queue_dfs_prefetch_workers = getattr(
+        args, "mooncake_waiting_queue_dfs_prefetch_workers", 2
+    )
+    if result._hcu_mooncake_enable_waiting_queue_dfs_prefetch and min(
+        result._hcu_mooncake_waiting_queue_dfs_prefetch_max_requests,
+        result._hcu_mooncake_waiting_queue_dfs_prefetch_workers,
+    ) <= 0:
+        raise ValueError("Mooncake waiting-queue prefetch limits must be positive")
     configure_custom_all_reduce_backend(getattr(args, "custom_all_reduce_backend", None))
     configure_minimax_opt(getattr(args, "minimax_opt", None))
     configure_hy3_sp(getattr(args, "hy3_sp", None))
