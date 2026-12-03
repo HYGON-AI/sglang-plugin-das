@@ -210,8 +210,13 @@ def register() -> None:
     swa.register_hooks()
     hcu_host_pool.register_hooks()
     hcu_mha_pool.register_hooks()
-    from hcu_sglang.mem_cache import mooncake_load_back, qwen_direct_linker
+    from hcu_sglang.mem_cache import (
+        mooncake_dfs_integration,
+        mooncake_load_back,
+        qwen_direct_linker,
+    )
 
+    mooncake_dfs_integration.register_hooks()
     mooncake_load_back.register_hooks()
     qwen_direct_linker.register_hooks()
     mla.register_hooks()

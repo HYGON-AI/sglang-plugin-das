@@ -6152,3 +6152,12 @@ daemon 预打包权重后，在当前进程重新配置 DeepGEMM W8A8 的 decode
 
 Windows Python 3.13 上通过 4 项目标行为测试和 9 项现有 PD 退队契约检查。
 真实 Hook apply、HCU collective、Mooncake 原生传输与生成路径需在目标镜像验证。
+
+### DAS !27 的 DFS 健康门控
+
+从 `00d6c63895` 保留独立的读写探测、超时和有效策略状态机。接入现有
+Mooncake 构造与 warmup，并通过 UnifiedRadixCache 和 Decode offload 的现有
+轮询边界同步策略。仅在实际配置 distributed DFS 时启用探测。
+显式嵌套配置先于 CLI 和环境变量。SGLang 的原生 BatchGet/BatchPut 超时码可
+立即收紧策略。本步骤保留 !27 单次探测 5 秒的配置，以便 !39 独立迁移。
+来源的 15 个 CPU 状态机用例已适配导入并通过。
