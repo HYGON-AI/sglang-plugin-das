@@ -132,9 +132,14 @@ def register_hooks():
     if not is_hcu():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from hcu_sglang.mem_cache.cpu_cache import _make_hook
+    from hcu_sglang.mem_cache.cpu_cache_methods import MooncakeStore
 
-    store = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store.MooncakeStore"
+    store_module = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store"
+    store = store_module + ".MooncakeStore"
+    store_init = _make_hook(store_module, "MooncakeStore", MooncakeStore, "__init__", ())
     for target, fn, kind in (
+        (store + ".__init__", store_init, HookType.AROUND),
         (store + ".warmup", around_warmup, HookType.AROUND),
         (store + ".close", around_close, HookType.AROUND),
         (store + "._get_batch_zero_copy_impl", after_read, HookType.AFTER),
