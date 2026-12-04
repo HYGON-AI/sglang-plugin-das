@@ -3,6 +3,7 @@
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.token_dispatcher.deepep import (
     DeepEPLLCombineInput,
     DeepEPNormalCombineInput,
@@ -89,6 +90,24 @@ def _fuse_silu_mul_clamp_quant(gateup, limit, **kwargs):
     return fuse_silu_mul_clamp_quant(gateup, float(limit), **kwargs)
 
 
+def _masked_hipc_launch_kwargs(x, output, expected_m, tail_graph):
+    if tail_graph:
+        return {"config": {"MODE": 1162, "PERSISTENT_MULTIPLIER": 0}}
+    if (
+        envs.SGLANG_HCU_DSV41_W4A8_HIPC_TUNING.get()
+        and x.device.type == "cuda"
+        and x.ndim == output.ndim == 3
+        and x.shape[0] == output.shape[0] == 48
+        and (expected_m == 4 or 7 <= expected_m <= 13)
+        and (output.shape[2], x.shape[2]) in ((4608, 5120), (5120, 2304))
+    ):
+        from hcu_sglang.layers.quantization.hcu_deepgemm_w8a8_utils import is_hcu_gfx936
+
+        if is_hcu_gfx936():
+            return {"config": {"MODE": 1322, "PERSISTENT_MULTIPLIER": 2}}
+    return {}
+
+
 def run_masked_moe_core(layer, dispatch):
     from deepgemm import m_grouped_w4a8_gemm_nt_masked_hipc
     from lightop.activation import fuse_silu_mul_quant_ep
@@ -100,11 +119,7 @@ def run_masked_moe_core(layer, dispatch):
 
     num_experts, capacity, _ = x.shape
     expected_m = min(capacity, expected_m)
-    gemm_kwargs = (
-        {"config": {"MODE": 1162, "PERSISTENT_MULTIPLIER": 0}}
-        if getattr(layer, "_dsv41_tail_graph", False)
-        else {}
-    )
+    tail_graph = getattr(layer, "_dsv41_tail_graph", False)
     with reusable_masked_gate_workspace(layer, x) as gateup:
         if gateup is None:
             gateup = x.new_empty(
@@ -117,7 +132,7 @@ def run_masked_moe_core(layer, dispatch):
             gateup,
             masked_m,
             expected_m,
-            **gemm_kwargs,
+            **_masked_hipc_launch_kwargs(x, gateup, expected_m, tail_graph),
         )
 
         limit = layer.moe_runner_config.swiglu_limit
@@ -139,7 +154,7 @@ def run_masked_moe_core(layer, dispatch):
         output,
         masked_m,
         expected_m,
-        **gemm_kwargs,
+        **_masked_hipc_launch_kwargs(quantized[0], output, expected_m, tail_graph),
     )
     return DeepEPLLCombineInput(output, topk_ids, topk_weights)
 

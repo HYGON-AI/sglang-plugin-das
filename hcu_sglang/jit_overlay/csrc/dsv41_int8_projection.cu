@@ -155,14 +155,21 @@ extern "C" void* woa_plan(int device, int64_t m, int64_t groups, int64_t n, int6
         if (!count) throw std::runtime_error("No hipBLASLt INT8 algorithm for this grouped shape");
         check(result.state, "heuristic_state");
         p->algo = result.algo; p->workspace = result.workspaceSize;
-        if (m == 4096 && groups == 8 && n == 1024 && k == 4096) {
+        const char* preferred = nullptr;
+        if (groups == 8 && n == 1024 && k == 4096) {
+            if (m == 4096)
+                preferred = "Cijk_Alik_Bljk_I8II_BH_Bias_AI_MT256x256x32_MI16x16x1_SN_AFC1_DTL1_EPS1_GRVWA16_GRVWB16_GSU1_GSUAMB_K1_LRVW8_MIWT8_4_NLCA1_NLCB1_OBAFM1_OLDSR0_ONLL1_PGR4_PLR1_SU0_SUS0_TLDS1_ULDSWM1_USFGRO0_USSB1_WSS1_WG32_16_1_WGM5";
+            if (m == 40 || m == 48)
+                preferred = "Cijk_Alik_Bljk_I8II_BH_Bias_AI_MT128x128x64_MI16x16x1_SN_AFC1_DTL1_EPS1_GRVWA16_GRVWB16_GSU1_GSUAMB_K1_LRVW8_MIWT4_4_NLCA1_NLCB1_OBAFM1_OLDSR0_ONLL1_PGR1_PLR1_SU0_SUS0_TLDS1_ULDSWM1_USFGRO0_USSB1_WSS0_WG32_8_1_WGM1";
+        }
+        if (preferred) {
             std::vector<hipblasLtMatmulHeuristicResult_t> candidates;
             auto status = hipblaslt_ext::getAllAlgos(p->handle(), hipblaslt_ext::GemmType::HIPBLASLT_GEMM,
                 HIPBLAS_OP_T, HIPBLAS_OP_N, HIP_R_8I, HIP_R_8I, HIP_R_32I, HIP_R_32I,
                 HIPBLAS_COMPUTE_32I, candidates);
             if (status == HIPBLAS_STATUS_SUCCESS) {
                 for (auto& candidate : candidates) {
-                    if (hipblaslt_ext::getKernelNameFromAlgo(p->handle(), candidate.algo) != "Cijk_Alik_Bljk_I8II_BH_Bias_AI_MT256x256x32_MI16x16x1_SN_AFC1_DTL1_EPS1_GRVWA16_GRVWB16_GSU1_GSUAMB_K1_LRVW8_MIWT8_4_NLCA1_NLCB1_OBAFM1_OLDSR0_ONLL1_PGR4_PLR1_SU0_SUS0_TLDS1_ULDSWM1_USFGRO0_USSB1_WSS1_WG32_16_1_WGM5") continue;
+                    if (hipblaslt_ext::getKernelNameFromAlgo(p->handle(), candidate.algo) != preferred) continue;
                     int32_t alpha = 1, beta = 0;
                     size_t workspace = 0;
                     status = hipblaslt_ext::matmulIsAlgoSupported(p->handle(), p->op, &alpha, p->a, p->b,
