@@ -2925,3 +2925,11 @@ modified.
 - gfx936 单卡 Graph 下，M40 完整投影从 173.79 降到 68.36 μs，M48 从 177.47 降到 70.88 μs，验证输出逐元素一致。BF16 MLA 的四组测试包含变化的 KV 索引和有效长度，对 FP32 参考的最大绝对误差为 0.00267。
 - 128K→1024、BS8/C64、模拟接受长度 3.2，每版完成 128 请求。未开启 profiler 时，Plugin 吞吐从 2260.80 升至 2545.31 tok/s，平均 TPOT 从 25.27 降至 21.81 ms。DAS 基线为 3563.45 tok/s 和 16.35 ms。单独采集的八卡 trace 确认每 rank 40 层中有 38 层 Verify attention 使用 BF16 compact 路径。
 - DeepEP combine 仍是最大的已测 kernel 差异。当前 DeepGEMM masked HIPC 拒绝对行 stride 为 5200 的张量直接输出。整体 Decode 性能对齐和本候选的 GSM8K、HumanEval 复测待完成。
+
+## 2026-12-04 DeepSeek V4.1 P/D INT8 Indexer
+
+- 对照 DAS `7bc57984ac` 接入 `SGLANG_DSV41_HCU_INT8_INDEXER`。Plugin 默认关闭该开关。启用后，C1/C2 使用原生 LightOp 的 INT8 RoPE 和量化，Index-K 每槽 132 字节，KV 容量按该布局计入。P/D 传输校验包含 Index-K 布局标识。
+- Prefill 使用 INT8 候选稀疏算子或有显存上限的 INT8 dense logits。Decode 和 Verify 使用 INT8 全量及候选分页打分，绕过 FP4 schedule。关闭开关沿用已有 FP4 路径。
+- 原容器的 LightOp 缺少此 INT8 ABI。使用 LightOp `9c42524b663228ca2140a734cf23ee46144fad73` 构建 gfx936、Python 3.12、Torch 2.13、DTK 2610 wheel，SHA256 为 `12d6530822c404c164dfe8956f2a9b9bb7324a7c2ba7f6a7fdb5f26a658924e4`。`12-03/p.sh` 和 `12-03/d.sh` 默认启用，在开启 INT8 时优先加载该 wheel 的独立目录。
+- P/D 两节点分别用真实 gfx936 单卡验证了 C1/C2 的 Index-K 写入、Prefill dense、Decode 全量与候选打分和 Graph 回放。LightOp 官方 INT8 算子测试通过 164 项，15 项其它长上下文组合未选中。两份脚本在开关 0 和 1 下的入口、依赖路径和 P/D 角色检查通过，部署后的脚本通过双端 SHA256 和 `bash -n` 核对。
+- 切换配置在下次以同一开关值启动 P/D 时生效。本次未重启运行中的模型服务，整模型精度和吞吐待复测。

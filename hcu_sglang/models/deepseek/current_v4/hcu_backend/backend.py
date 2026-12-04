@@ -17,7 +17,10 @@ import torch.nn.functional as F
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import can_use_swapab_attention
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.dequant_k_cache import cast_q_fp8_for_q8kv8_prefill, dequantize_k_cache_paged, fp8_dtype, gather_dequant_requant_fp8_paged, gather_upconvert_k_cache_paged, q8kv8_padded_num_heads
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.fp4_indexer import fp4_index_logits_decode
-from hcu_sglang.models.deepseek.current_v4.hcu_backend.lightop_indexer import lightop_paged_indexer_available, lightop_paired_rows_available
+from hcu_sglang.models.deepseek.current_v4.hcu_backend.lightop_indexer import (
+    lightop_paged_indexer_available, lightop_paired_rows_available, mqa_logits_int8_chunk,
+    paged_mqa_logits_int8, validate_int8_indexer,
+)
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.metadata_kernel import fill_all_compressed_indices
 from sglang.kernels.ops.attention.dsv4.metadata_kernel import init_compression_metadata as _init_compression_metadata_triton
@@ -855,6 +858,11 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         self.has_c128: bool = 128 in self.present_ratios
         cfg = model_runner.model_config.hf_text_config
         self.is_dsv41: bool = getattr(cfg, 'model_type', None) == 'deepseek_v41'
+        self.native_int8_indexer = (
+            self.is_dsv41 and bool(self.low_ratios) and envs.SGLANG_DSV41_HCU_INT8_INDEXER.get()
+        )
+        if self.native_int8_indexer:
+            validate_int8_indexer()
         self.fuse_indexer_q_prep = _is_hcu and self.is_dsv41 and envs.SGLANG_HCU_OPT_INDEXER_PREP.get()
         self.fuse_small_ops = bool(
             _is_hcu
@@ -871,6 +879,8 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             init_candidate_stream()
         self.candidate_indexer = make_hcu_candidate_indexer(candidate_topk_blocks, getattr(cfg, 'candidate_block_size', 0)) if _is_hcu else None
         self.use_lightop_paged_indexer: bool = _is_hcu and lightop_paged_indexer_available() and (candidate_topk_blocks <= 0 or self.candidate_indexer is not None)
+        if self.native_int8_indexer and not self.use_lightop_paged_indexer:
+            raise RuntimeError("DSV4.1 INT8 Indexer requires the native LightOp paged/candidate path")
         self.MAX_SEQ_LEN_FOR_CAPTURE = self.req_to_token.shape[1]
         assert isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
         self.index_topk = getattr(model_runner.model_config.hf_text_config, 'index_topk', DEFAULT_INDEX_TOPK)
@@ -1951,6 +1961,8 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             if self._use_dense_fp4_prefill_indexer(forward_batch):
                 self._low_ratio_index_topk_extend(layer, x_local, q_lora_local, pos_local, forward_batch, q_lens=q_lens, q_lens_cpu=q_lens_cpu)
             else:
+                if self.native_int8_indexer:
+                    raise RuntimeError("DSV4.1 INT8 Indexer requires native Prefill metadata")
                 req_order = forward_batch.req_pool_indices.to(torch.int64)
                 req_local = torch.repeat_interleave(req_order, q_lens.to(torch.int64), output_size=num_local)
                 self._low_ratio_index_topk_torch(layer, x_local, q_lora_local, req_local, pos_local, req_order=req_order)
@@ -2066,6 +2078,10 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         indexer = layer.indexer
         if indexer is not None and indexer.owns_k:
             assert out_loc is not None
+            if self.native_int8_indexer:
+                return self._store_low_ratio_index_k_int8(
+                    pool, layer, latent, pos, out_loc, layer.compress_ratio,
+                )
             if pool.low_ratio_index_k_is_split(layer_id):
                 from hcu_sglang.models.deepseek.current_v4.hcu_backend.low_ratio_backend_hip import store_index_k_split
                 return store_index_k_split(pool, layer, indexer, latent, freqs_cis, pos, out_loc, layer_id)
@@ -2140,12 +2156,37 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         state.set_state_by_state_loc(state.translate_from_req_position_to_state_loc(req, write_pos), KVAndScore.from_kv_score(kv=kv, score=score))
         return (partner_kv, partner_score)
 
+    @staticmethod
+    def _store_low_ratio_index_k_int8(pool, layer, latent, positions, locations, ratio=1):
+        from lightop.attention import dsv41_indexer_rope_int8
+
+        indexer = layer.indexer
+        k = indexer.forward_wk(latent).view(-1, 1, 128)
+        dsv41_indexer_rope_int8(
+            k, layer.freqs_cis, positions,
+            cache=pool.get_index_k_with_scale_buffer(layer.layer_id), locations=locations,
+            page_size=pool.get_index_k_page_size(layer.compress_ratio), ratio=ratio,
+            norm_weight=indexer.k_norm.weight.data, epsilon=indexer.k_norm.eps,
+        )
+
+    @staticmethod
+    def _prepare_low_ratio_index_q_int8(indexer, q_lora, x, frequencies, positions):
+        from lightop.attention import dsv41_indexer_rope_int8
+
+        q, _ = indexer.wq_b(q_lora)
+        q = q.view(q.shape[0], indexer.n_local_heads, 128)
+        return dsv41_indexer_rope_int8(
+            q, frequencies, positions, indexer.head_weights_raw(x), indexer.head_weight_scale,
+        )
+
     def _low_ratio_write_group(self, layer, pooled, slots, group_pos, *, fuse_index_store=False, fuse_rope_fq_store=False, normalized_latent=None) -> None:
         pool = self.token_to_kv_pool
         latent = layer.compressor.finish(pooled) if normalized_latent is None else normalized_latent
         freqs = layer.freqs_cis[group_pos]
         if layer.indexer is not None and layer.indexer.owns_k:
-            if fuse_index_store and latent.is_cuda and _supports_index_k_rope_pack() and (latent.dtype == torch.bfloat16) and (layer.indexer.index_head_dim == 128):
+            if self.native_int8_indexer:
+                self._store_low_ratio_index_k_int8(pool, layer, latent, group_pos, slots)
+            elif fuse_index_store and latent.is_cuda and _supports_index_k_rope_pack() and (latent.dtype == torch.bfloat16) and (layer.indexer.index_head_dim == 128):
                 from hcu_sglang.models.deepseek.current_v4.hcu_backend.fp4_indexer import index_k_rope_pack
                 indexer = layer.indexer
                 k = indexer.k_norm(indexer.forward_wk(latent))
@@ -2298,11 +2339,19 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         elif self._use_dense_fp4_prefill_indexer(forward_batch) and (_is_hcu or _is_sm100_or_newer()):
             self._low_ratio_index_topk_extend(layer, x, q_lora, pos, forward_batch)
         else:
+            if self.native_int8_indexer:
+                raise RuntimeError("DSV4.1 INT8 Indexer requires native Prefill metadata")
             self._low_ratio_index_topk_torch(layer, x, q_lora, req, pos)
 
     @staticmethod
     def _use_dense_fp4_prefill_indexer(forward_batch) -> bool:
-        return not envs.SGLANG_DSV41_TORCH_PREFILL_INDEXER.get() and _has_dense_fp4_indexer() and forward_batch.forward_mode.is_extend() and (forward_batch.seq_lens_cpu is not None) and (forward_batch.extend_seq_lens_cpu is not None)
+        return (
+            not envs.SGLANG_DSV41_TORCH_PREFILL_INDEXER.get()
+            and (envs.SGLANG_DSV41_HCU_INT8_INDEXER.get() or _has_dense_fp4_indexer())
+            and forward_batch.forward_mode.is_extend()
+            and forward_batch.seq_lens_cpu is not None
+            and forward_batch.extend_seq_lens_cpu is not None
+        )
 
     def _low_ratio_index_topk_extend(self, layer, x, q_lora, pos, forward_batch, *, q_lens=None, q_lens_cpu=None) -> None:
         if q_lens is None:
@@ -2354,20 +2403,45 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             return
         if _is_hcu and indexer.uses_candidates and (not indexer.is_candidate_source):
             from hcu_sglang.models.deepseek.current_v4.hcu_backend.prefill_sparse_lightop import consume_prefill_candidate_sparse, prefill_paged_sparse_enabled
-            if prefill_paged_sparse_enabled() and consume_prefill_candidate_sparse(pool=pool, indexer=indexer, layer_id=layer.layer_id, x=x, q_lora=q_lora, freqs_cis=layer.freqs_cis, positions=pos, req_to_token=self.req_to_token, request_pool_indices=forward_batch.req_pool_indices, lc_per_request=lc_per_req, rows_per_request=q_lens_cpu, candidate_metadata=self.forward_metadata.candidate_metadata, compress_ratio=ratio, page_indices=page_indices, raw_indices=raw_indices, budget_bytes=_TORCH_INDEXER_SCORE_BUDGET_BYTES):
+            if prefill_paged_sparse_enabled() and consume_prefill_candidate_sparse(pool=pool, indexer=indexer, layer_id=layer.layer_id, x=x, q_lora=q_lora, freqs_cis=layer.freqs_cis, positions=pos, req_to_token=self.req_to_token, request_pool_indices=forward_batch.req_pool_indices, lc_per_request=lc_per_req, rows_per_request=q_lens_cpu, candidate_metadata=self.forward_metadata.candidate_metadata, compress_ratio=ratio, page_indices=page_indices, raw_indices=raw_indices, budget_bytes=_TORCH_INDEXER_SCORE_BUDGET_BYTES, native_int8=self.native_int8_indexer):
                 return
         page_indices.fill_(-1)
         if raw_indices is not None:
             raw_indices.fill_(-1)
         use_hcu_prep = isinstance(self.forward_metadata, DSV4Metadata) and self.forward_metadata.low_ratio_query_lens is not None and (q_lens is self.forward_metadata.low_ratio_query_lens)
-        if use_hcu_prep:
-            metadata = self.forward_metadata.low_ratio_dense_metadata.get(ratio)
+        if use_hcu_prep or self.native_int8_indexer:
+            metadata = self.forward_metadata.low_ratio_dense_metadata.get(ratio) if use_hcu_prep else None
             if metadata is None:
                 from lightop import dsv41_mqa_prefill_metadata
-                metadata = _LowRatioDenseMetadata(*dsv41_mqa_prefill_metadata(forward_batch.seq_lens, q_lens, pos, forward_batch.req_pool_indices, self.req_to_token, ratio, sum(lc_per_req), max(max(q_lens_cpu, default=0), max(lc_per_req))))
-                self.forward_metadata.low_ratio_dense_metadata[ratio] = metadata
+                metadata = _LowRatioDenseMetadata(*dsv41_mqa_prefill_metadata(
+                    forward_batch.seq_lens, q_lens.to(torch.int32).contiguous(),
+                    pos.to(torch.int64).contiguous(), forward_batch.req_pool_indices,
+                    self.req_to_token, ratio, sum(lc_per_req), max(max(q_lens_cpu, default=0), max(lc_per_req)),
+                ))
+                if use_hcu_prep:
+                    self.forward_metadata.low_ratio_dense_metadata[ratio] = metadata
             k_slots = metadata.k_slots
             (ks, ke, compress_lens) = (metadata.ks, metadata.ke, metadata.compress_lens)
+            if self.native_int8_indexer:
+                from lightop.attention import dsv41_gather_index_k_int8
+                from hcu_sglang.models.deepseek.current_v4.hcu_backend.mqa_logits_utils import (
+                    dsv41_mqa_logits_rows_per_chunk,
+                )
+
+                kv = dsv41_gather_index_k_int8(pool.get_index_k_with_scale_buffer(layer.layer_id), k_slots)
+                q, _, weights = self._prepare_low_ratio_index_q_int8(indexer, q_lora, x, layer.freqs_cis, pos)
+                width = ceil_align(max(lc_per_req), 4)
+                rows_per_chunk = dsv41_mqa_logits_rows_per_chunk(
+                    num_rows=num_tokens, num_cols=width, device_index=device.index,
+                )
+                rows_per_chunk = min(
+                    rows_per_chunk or num_tokens, max(1, _TORCH_INDEXER_SCORE_BUDGET_BYTES // (width * 4)),
+                )
+                return self._low_ratio_index_topk_chunked(
+                    indexer, q, kv, weights, ks, ke, compress_lens, k_slots,
+                    lc_per_req, q_lens_cpu, page_indices, raw_indices, None, rows_per_chunk,
+                    native_int8=True,
+                )
             (k_fp4, k_sf) = pool.get_low_ratio_index_k_fp4(layer.layer_id, k_slots, use_hcu_fused_gather=True)
         elif _is_hcu and self.is_dsv41:
             k_slots, starts = _extend_k_slots(self.req_to_token, ratio, lc_per_req, forward_batch.req_pool_indices)
@@ -2480,6 +2554,8 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         raw_indices,
         candidate_blocks,
         rows_per_chunk,
+        *,
+        native_int8=False,
     ) -> None:
         from lightop.attention import dsv41_ragged_topk_postprocess
 
@@ -2530,6 +2606,10 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 requests.append((request, lc, offset, offset + count))
             offset += count
         step = rows_per_chunk
+        key_starts = [0]
+        if native_int8:
+            for length in lc_per_req:
+                key_starts.append(key_starts[-1] + length)
         if candidate_blocks is not None:
             step = min(step, 65535)
         elif step >= 32:
@@ -2550,22 +2630,27 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 if candidate_blocks is not None
                 else None
             )
-            logits = _hcu_dense_fp4_mqa_logits(
-                (q[rows].contiguous(), None),
-                kv,
-                weights[rows].contiguous(),
-                ks[rows].contiguous(),
-                ke[rows].contiguous(),
-                width,
-                output=self._dense_mqa_workspace.view(end - start, width)
-                if self._dense_mqa_workspace is not None else None,
-                output_operation=self._dense_mqa_workspace.operation
-                if self._dense_mqa_workspace is not None else None,
-                candidate_blocks=blocks,
-                candidate_query_lens=[hi - lo for _, _, _, lo, hi in segments]
-                if blocks is not None
-                else None,
-            )
+            if native_int8:
+                logits = mqa_logits_int8_chunk(
+                    q, kv, weights, compress_lens, key_starts, segments, start, end, width,
+                )
+            else:
+                logits = _hcu_dense_fp4_mqa_logits(
+                    (q[rows].contiguous(), None),
+                    kv,
+                    weights[rows].contiguous(),
+                    ks[rows].contiguous(),
+                    ke[rows].contiguous(),
+                    width,
+                    output=self._dense_mqa_workspace.view(end - start, width)
+                    if self._dense_mqa_workspace is not None else None,
+                    output_operation=self._dense_mqa_workspace.operation
+                    if self._dense_mqa_workspace is not None else None,
+                    candidate_blocks=blocks,
+                    candidate_query_lens=[hi - lo for _, _, _, lo, hi in segments]
+                    if blocks is not None
+                    else None,
+                )
             for request, lc, base, lo, hi in segments:
                 if not lc:
                     continue
@@ -2822,7 +2907,12 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             and layer.freqs_cis.is_contiguous() and pos.dtype in (torch.int32, torch.int64)
             and pos.is_contiguous() and not _has_native_hcu_rope_fake_quant()
         )
-        if use_hcu_pack:
+        if self.native_int8_indexer:
+            q_fp4, q_sf, weights = self._prepare_low_ratio_index_q_int8(
+                indexer, q_lora, x, layer.freqs_cis, pos,
+            )
+            q = q_fp4
+        elif use_hcu_pack:
             from hcu_sglang.models.deepseek.current_v4.hcu_backend.fp4_indexer import index_q_rope_pack_weights_hcu
 
             q, _ = indexer.wq_b(q_lora)
@@ -2840,22 +2930,29 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             (q_fp4, q_sf) = quantize_fp4_indexer_tensor(q.flatten(0, 1), rne=True)
             weights = indexer.head_weights(x).float()
         bs = q.shape[0]
-        q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, 64)
+        q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, 128 if self.native_int8_indexer else 64)
         q_sf = q_sf.view(bs, 1, indexer.n_local_heads)
         k_cache = pool.get_index_k_with_scale_buffer(layer.layer_id)
         assert k_cache.dim() == 2
         page_size = metadata.compressed_page_size
-        k_cache = k_cache.view(k_cache.shape[0], page_size, 1, 68)
+        k_cache = k_cache.view(k_cache.shape[0], page_size, 1, 132 if self.native_int8_indexer else 68)
         page_indices = core.sparse_page_indices(ratio)
         raw_indices = core.sparse_raw_indices(ratio)
-        inputs = IndexerInputs(q_fp4, q_sf, k_cache, weights, metadata, request_ids=req)
+        inputs = IndexerInputs(q_fp4, q_sf, k_cache, weights, metadata,
+                              request_ids=req, native_int8=self.native_int8_indexer)
         candidate_layer = not _every_request_fits()
         if indexer.uses_candidates and candidate_layer:
             return self.candidate_indexer.select_decode(self.forward_metadata.candidate_metadata, inputs, page_indices, raw_indices)
         if indexer.is_candidate_source and candidate_layer:
             self.forward_metadata.candidate_metadata = self.candidate_indexer.publish_decode(inputs, page_indices, raw_indices)
             return
-        logits = deep_gemm_fp4_paged_mqa_logits((q_fp4, q_sf), k_cache, weights, metadata.compressed_seq_lens, metadata.page_table, metadata.deep_gemm_metadata, metadata.max_compressed_seq_len, table_block_size=metadata.compressed_page_size, rows_per_request=metadata.rows_per_request)
+        if self.native_int8_indexer:
+            logits = paged_mqa_logits_int8(
+                q_fp4, k_cache, weights, metadata.compressed_seq_lens, metadata.page_table,
+                metadata.max_compressed_seq_len, metadata.compressed_page_size,
+            )
+        else:
+            logits = deep_gemm_fp4_paged_mqa_logits((q_fp4, q_sf), k_cache, weights, metadata.compressed_seq_lens, metadata.page_table, metadata.deep_gemm_metadata, metadata.max_compressed_seq_len, table_block_size=metadata.compressed_page_size, rows_per_request=metadata.rows_per_request)
         topk_transform_paged_from_metadata(logits, metadata, page_indices, raw_indices)
 
     def _low_ratio_index_topk_sm90_decode(self, layer, x, q_lora, req, pos) -> None:
