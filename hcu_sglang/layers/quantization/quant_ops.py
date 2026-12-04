@@ -17,6 +17,7 @@ import os
 from typing import Optional
 
 import torch
+from sglang.srt.environ import envs
 
 from hcu_sglang.utils.detection import is_hcu as is_hcu
 
@@ -142,10 +143,15 @@ def triton_scaled_mm(
     *,
     dsv41_prefill: bool = False,
 ) -> torch.Tensor:
+    if a.dim() == 2 and b.dim() == 2 and a.shape[0] == 0 and a.shape[1] == b.shape[0]:
+        return torch.empty((0, b.shape[1]), device=a.device, dtype=out_dtype)
+
+    native_gemm = getattr(envs, "SGLANG_HCU_W8A8_USE_LIGHTOP", None)
     # w8a8 decode with small M is not covered by the smooth GEMM tuning table;
     # explicit slide values avoid excessive padding in the default heuristic.
     if (
         _is_hcu
+        and (native_gemm is None or not native_gemm.get())
         and best_config is None
         and bias is None
         and a.dim() == 2

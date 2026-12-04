@@ -57,7 +57,8 @@ def around_qwen4_fa3_fp8_fallback(original, view):
             and envs.SGLANG_KV_LAYOUT_HCU_FA.get()
             and _model_arch(view) in (
                 "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP",
-                "Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM")):
+                "Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM",
+                "Qwen3_5MoeForConditionalGeneration")):
         logger.info("HCU FA keeps fp8_e5m2 KV with BF16 attention")
         return {}
     return original(view)
@@ -152,6 +153,21 @@ def _resolving_view(server_args):
     return resolving_view(server_args)
 
 
+def around_check_mega_moe_compat(original: Callable[..., Any], server_args: Any) -> Any:
+    cfg = _resolving_view(server_args)
+    if (
+        is_hcu()
+        and cfg.moe_a2a_backend == "megamoe"
+        and not (cfg.enable_two_batch_overlap or cfg.enable_single_batch_overlap)
+    ):
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower() == "megamoe":
+            logger.info("HCU MegaMoE platform validation accepted.")
+            return None
+    return original(server_args)
+
+
 def handle_a2a_moe(result: Any, server_args: Any) -> Any:
     if not is_hcu():
         return result
@@ -207,6 +223,9 @@ def enforce_hcu_mla_page_size(result: Any, server_args: Any) -> Any:
 
 
 def after_add_cli_args(result: Any, parser: Any) -> Any:
+    from hcu_sglang.mem_cache.gdn_ssm_replay import add_cli_flag
+
+    add_cli_flag(parser)
     existing = parser._option_string_actions
     # The user's serving recipe uses the pre-split decode graph flag.
     # An exact alias also prevents argparse's ambiguous-prefix rejection.
@@ -268,6 +287,9 @@ def before_from_cli_args(cls, args):
 
 
 def after_from_cli_args(result: Any, cls: Any, args: Any) -> Any:
+    from hcu_sglang.mem_cache.gdn_ssm_replay import configure_from_cli
+
+    configure_from_cli(result, args)
     configure_custom_all_reduce_backend(getattr(args, "custom_all_reduce_backend", None))
     configure_minimax_opt(getattr(args, "minimax_opt", None))
     configure_hy3_sp(getattr(args, "hy3_sp", None))
@@ -321,12 +343,35 @@ def _hcu_post_process(view):
 
 
 def _model_resolution(server_args, previous):
+    if is_hcu() and _resolving_view(server_args).enable_dsa_cache_layer_split:
+        from hcu_sglang.layer_split_pipeline import adapt_model_adjustments
+
+        previous = adapt_model_adjustments(previous)
     return handle_model_specific_adjustments(previous, server_args)
 
 
 def _attention_resolution(server_args, previous):
     result = previous(server_args)
     return enforce_hcu_mla_page_size(result, server_args)
+
+
+def _load_balance_resolution(server_args, previous):
+    from sglang.srt.environ import envs
+
+    cfg = _resolving_view(server_args)
+    if (
+        envs.SGLANG_HCU_PD_BALANCE.get()
+        and cfg.disaggregation_mode in ("prefill", "decode")
+        and cfg.load_balance_method == "auto"
+    ):
+        _declare_values(
+            server_args,
+            "hcu_sglang:pd_balance",
+            load_balance_method=(
+                "round_robin" if cfg.disaggregation_mode == "prefill" else "total_requests"
+            ),
+        )
+    return previous(server_args)
 
 
 def _moe_resolution(server_args, previous):
@@ -401,6 +446,8 @@ def register() -> None:
     from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
     from sglang.srt.arg_groups.model_override_base import register_model_override_predicate
     from sglang.srt.arg_groups.overrides import register_post_process
+    from hcu_sglang.disagg.decode_routing import register_hooks as register_decode_routing
+    from hcu_sglang.disagg.glm53_dcp import around_dsa_dcp_overrides
 
     for target, hook, kind in (
         ("add_cli_args", before_add_cli_args, HookType.BEFORE),
@@ -410,18 +457,28 @@ def register() -> None:
     ):
         HookRegistry.register(f"sglang.srt.server_args.ServerArgs.{target}", hook, kind)
     HookRegistry.register(
+        "sglang.srt.arg_groups.model_overrides.deepseek_v2._dsa_dcp_overrides",
+        around_dsa_dcp_overrides, HookType.AROUND)
+    HookRegistry.register(
         "sglang.srt.arg_groups.overrides._attention_backend_fa3_fp8_fallback",
         around_qwen4_fa3_fp8_fallback, HookType.AROUND)
     HookRegistry.register(
         "sglang.srt.arg_groups.mega_moe_hook.check_mega_moe_compat",
         around_check_mega_moe_compat, HookType.AROUND)
+    register_decode_routing()
     if not _RESOLUTION_REGISTERED:
+        from hcu_sglang.disagg.glm53_decode_radix import resolve_pd_disaggregation
+        from hcu_sglang.mem_cache.gdn_ssm_replay import validate_resolution
+
         for name, wrapper in (
+            ("handle_pd_disaggregation", resolve_pd_disaggregation),
             ("handle_hicache_ratio_default", _cache_resolution),
             ("handle_cache_compatibility", _cache_resolution),
             ("handle_model_specific_adjustments", _model_resolution),
             ("handle_attention_backend_compatibility", _attention_resolution),
             ("handle_a2a_moe", _moe_resolution),
+            ("handle_load_balance_method", _load_balance_resolution),
+            ("handle_other_validations", validate_resolution),
             ("handle_load_format", _load_format_resolution),
         ):
             register_resolution_hook(name)(wrapper)

@@ -2,20 +2,78 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import sys
+from pathlib import PurePosixPath
 from typing import Any
 
 from sglang.srt.environ import EnvBool, EnvBoolWithAlias, EnvFloat, EnvInt, EnvStr, Envs, _default_hip
 from hcu_sglang.utils.detection import is_hcu
 
 
+logger = logging.getLogger(__name__)
+
+_QWEN36_BF16 = "qwen3.6-35b-a3b"
+_QWEN36_CHANNEL_FP8 = "qwen3.6-35b-a3b-channel-fp8"
+_QWEN36_SERVE_DEFAULTS = (
+    "SGLANG_ENABLE_SPEC_V2",
+    "SGLANG_USE_FUSED_TOPK_SOFTMAX",
+    "SGLANG_USE_LIGHTOP",
+    "SGLANG_USE_CAUSAL_CONV1D",
+    "SGLANG_USE_AITER_LINEAR_ATTN",
+    "SGLANG_ROCM_USE_AITER_MOE",
+)
+
+
+def apply_qwen36_serve_defaults() -> None:
+    entrypoint, *args = sys.argv or [""]
+    if args[:1] == ["serve"]:
+        args = args[1:]
+        positional_model = args[0] if args and not args[0].startswith("-") else ""
+    elif PurePosixPath(entrypoint).name == "launch_server.py":
+        positional_model = ""
+    else:
+        return
+
+    from sglang.cli.utils import try_get_model_path
+
+    model_path = positional_model or try_get_model_path(args)
+    model_name = PurePosixPath(model_path or "").name.lower()
+    if model_name not in (_QWEN36_BF16, _QWEN36_CHANNEL_FP8) or not is_hcu():
+        return
+
+    flags = _QWEN36_SERVE_DEFAULTS
+    if model_name == _QWEN36_CHANNEL_FP8:
+        flags += ("SGLANG_USE_MODELSCOPE",)
+
+    defaults = [flag for flag in flags if flag not in os.environ]
+    for flag in defaults:
+        os.environ.setdefault(flag, "1")
+    if defaults:
+        logger.info("Applied HCU Qwen3.6 serve defaults: %s", ", ".join(defaults))
+
+
 _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_MOE_C_NATIVE_SORT": (EnvBool, False),
+    "SGLANG_HCU_QWEN_SILU_INT8_FUSION": (EnvBool, False),
     "SGLANG_QWEN4_COMPACT_PREFILL": (EnvBool, False),
     "SGLANG_QWEN4_LOCAL_ROUTING": (EnvBool, False),
     "SGLANG_QWEN4_ROUTED_INT8": (EnvBool, False),
     "SGLANG_QWEN4_SPLIT_HC_MIX": (EnvBool, False),
     "SGLANG_QWEN4_FLAT_STATE_SCATTER": (EnvBool, False),
     "SGLANG_QWEN4_PREFILL_DIAGNOSTICS": (EnvBool, False),
+    "SGLANG_QWEN4_PREFILL_QSA_IMPL": (EnvStr, "triton"),
+    "SGLANG_HCU_QSA_DECODE_IMPL": (EnvStr, "triton"),
+    "SGLANG_HCU_QSA_PREFILL_LOGITS_MIB": (EnvInt, 0),
+    "SGLANG_HCU_QSA_PREFILL_KEY_SPAN": (EnvInt, 0),
+    "SGLANG_HCU_QSA_PREFILL_TP_ROWS": (EnvInt, 0),
+    "SGLANG_HCU_QSA_FUSED_SELECT": (EnvBool, False),
+    "SGLANG_HCU_PD_PREFILL_DRAIN_MODE": (EnvStr, "off"),
+    "SGLANG_HCU_PD_BALANCE": (EnvBool, False),
+    "SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT": (EnvInt, 0),
+    "SGLANG_HCU_PREFILL_MIXED_TIMEOUT": (EnvBool, False),
+    "SGLANG_QWEN4_PLE_PREFILL_INPLACE_SILU": (EnvBool, False),
     "SGLANG_ENABLE_DP_GATHER_INT8": (EnvBool, False),
     "SGLANG_PLE_ETP_REDUCE_SCATTER": (EnvBool, True),
     "SGLANG_PLE_ETP_REDUCE_SCATTER_MIN_TOKENS": (EnvInt, 2048),
@@ -24,8 +82,40 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     'SGLANG_EXPERIMENTAL_DSV4_DECODE_RADIX_CACHE': (EnvBool, False),
     'SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS': (EnvFloat, 0.0),
     'SGLANG_PD_HIDDEN_RECV_POOL_TOKENS': (EnvInt, -1),
+    "SGLANG_DCP_PACKED_TRANSFER": (EnvBool, False),
+    "SGLANG_DCP_PACK_BUFFER_MB": (EnvInt, 32),
     "SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP": (EnvBool, False),
     "SGLANG_ENABLE_CP_V2": (EnvBool, False),
+    "SGLANG_GLM_PREFILL_GATE_K1_VECTOR": (EnvBool, False),
+    "SGLANG_GLM_OPT_PREFILL": (EnvBool, False),
+    "SGLANG_GLM_PREFILL_SHARED_OVERLAP": (EnvBool, False),
+    "SGLANG_GLM_OPT_DECODE": (EnvBool, False),
+    "SGLANG_GLM_HCU_GEMM": (EnvBool, False),
+    "SGLANG_GLM_LIGHTOP_FUSIONS": (EnvBool, False),
+    "SGLANG_HISPARSE_HOST_REGISTER_CHUNK_MIB": (EnvInt, None),
+    "SGLANG_LIGHTOP_FUSION_PHASES": (EnvStr, "verify"),
+    "SGLANG_LIGHTOP_NORM_QUANT": (EnvBool, True),
+    "SGLANG_LIGHTOP_MLA_KV_FUSED": (EnvBool, True),
+    "SGLANG_HCU_DRAFT_CONCAT": (EnvBool, False),
+    "SGLANG_HCU_LIGHTOP_PAGED_MQA_NATIVE_SCHEDULE": (EnvBool, None),
+    "SGLANG_HCU_GLM53_FP8_DECODE_NATIVE_OPS": (EnvBool, False),
+    "SGLANG_HCU_GLM53_FP8_MTP_SEED_FROM_EXTEND": (EnvBool, False),
+    "SGLANG_HCU_GLM53_FP8_K1_INDIRECT": (EnvBool, False),
+    "SGLANG_HCU_GLM53_FP8_K1_AUTO_BUILD": (EnvBool, False),
+    "SGLANG_HCU_GLM53_FP8_K1_INDIRECT_SO": (EnvStr, None),
+    "SGLANG_HCU_GLM53_FP8_EXPERT_INVERSE": (EnvBool, False),
+    "SGLANG_HCU_GLM53_FP8_EXPERT_INVERSE_SO": (EnvStr, None),
+    "SGLANG_HCU_GLM53_FP8_EP_GATHER_K8": (EnvBool, False),
+    "SGLANG_HCU_GLM53_FP8_EP_GATHER_K8_SO": (EnvStr, None),
+    "SGLANG_HCU_GLM53_FP8_TOKEN_INVERSE": (EnvBool, False),
+    "SGLANG_HCU_GLM53_FP8_TOKEN_INVERSE_SO": (EnvStr, None),
+    "SGLANG_HCU_GLM53_FP8_PHYSICAL_KV_COMPACT": (EnvBool, False),
+    "SGLANG_HCU_GLM53_FP8_KV_ROPE_STORE": (EnvBool, False),
+    "SGLANG_HCU_GLM53_FP8_ADD_RMS_ALIGN16": (EnvBool, False),
+    "SGLANG_HCU_GLM53_FP8_ADD_RMS_ALIGN16_SO": (EnvStr, None),
+    "SGLANG_HCU_W8A8_USE_LIGHTOP": (EnvBool, False),
+    "SGLANG_HCU_GLM_CT_BF16_ROUTER": (EnvBool, False),
+    "SGLANG_HCU_USE_LIGHTOP_ROPE": (EnvBool, False),
     "SGLANG_LIGHTOP_KVALLOC_KERNEL": (EnvBool, False),
     "SGLANG_USE_FUSED_SILU_MUL_CLAMP_QUANT": (EnvBool, False),
     "SGLANG_HCU_FUSED_MHC_BOUNDARY": (EnvBool, False),
@@ -44,6 +134,9 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
 
     'SGLANG_OPT_USE_FUSED_CLAMP_ACT_MUL': (EnvBool, True),
     'SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT': (EnvBool, False),
+    "SGLANG_HCU_QWEN_ATTN_SIGMOID_FP8_FUSION": (EnvBool, False),
+    "SGLANG_HCU_QWEN_GDN_RMS_FP8_FUSION": (EnvBool, False),
+    "SGLANG_HCU_QWEN_RMS_FP8_FUSION": (EnvBool, False),
     'SGLANG_AITER_INTREE_GEMM_TUNE': (EnvBool, True),
     'SGLANG_AITER_INTREE_MHC_TILE_M16': (EnvBool, True),
     'SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS': (EnvInt, 2048),
@@ -61,6 +154,15 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_FORCE_AITER_MOE_C": (EnvBool, False),
     "SGLANG_DSPARK_FORCE_W4A8_TPMOE_BACKEND": (EnvStr, None),
     "SGLANG_NSA_MQA_LOGITS_MEMORY_BUDGET_GB": (EnvFloat, None),
+    "SGLANG_DSA_HCU_MQA_LOGITS_WORKSPACE_GB": (EnvFloat, 2.0),
+    "SGLANG_DSA_MQA_SPLIT_BY_SEQ": (EnvBool, False),
+    "SGLANG_DSA_MQA_SPLIT_MIN_SAVED_CELLS": (EnvInt, 2_000_000),
+    "SGLANG_DSA_ENABLE_MTP_PRECOMPUTE_METADATA": (EnvBool, True),
+    "SGLANG_DSA_HCU_USE_INT8_MQA_LOGITS": (EnvBool, True),
+    "SGLANG_DSA_HCU_USE_LIGHTOP_DECODE_GATHER": (EnvBool, True),
+    "SGLANG_DSA_HCU_USE_TRITON_PAGED_MQA": (EnvBool, False),
+    "SGLANG_DSA_KPOOL_AITER_TOPK": (EnvBool, False),
+    "SGLANG_DSA_KPOOL_LIGHTOP_TOPK": (EnvBool, False),
     "SGLANG_HCU_TOPK_V2_PAGED": (EnvBool, False),
     'SGLANG_DSV4_COMPRESS_RLC': (EnvBool, False),
     'SGLANG_DSV4_FP4_LOGITS_BUDGET_MB': (EnvInt, 2048),
@@ -116,7 +218,15 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_MEGA_MOE_RUNTIME": (EnvStr, "deep_gemm"),
     "SGLANG_K3_DENSE_MLP_ATTN_TP": (EnvBool, False),
     "SGLANG_K3_SHARED_EXPERTS_ATTN_TP": (EnvBool, False),
-    "SGLANG_KV_LAYOUT_HCU_FA": (EnvBool, True),
+    # HCU FA page-major KV layout: opt-in only. 2026-11 reversed the 2025
+    # default — official pool layouts (token-major 3D / official paged) are
+    # the default now; this layout stays for perf A/B with the vllm_-prefixed
+    # HCU FA attention kernels that consume it.
+    "SGLANG_KV_LAYOUT_HCU_FA": (EnvBool, False),
+    # Fork-source JIT overlay: opt-in only. The adapter already owns DTK
+    # compile-time shims for official sources; the overlay's global header
+    # shadowing breaks official-source JIT builds in stacked runs.
+    "SGLANG_HCU_JIT_OVERLAY": (EnvBool, False),
     "SGLANG_LIGHTOP_TOPK": (EnvBool, False),
     "SGLANG_NPU_FUSED_MOE_MODE": (EnvInt, 1),
     "SGLANG_OPT_DEEPGEMM_MEGA_MOE_USE_FP4_ACTS": (EnvBool, False),

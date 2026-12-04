@@ -10,6 +10,7 @@
 | 插件工程初始化 | [工程初始化指南](first-plugin.md) | [hcu-plugin-scaffold](../skills/hcu-plugin-scaffold/SKILL.md) |
 | 插件安装与加载验证 | [安装与启用指南](installation.md) | [hcu-plugin-install](../skills/hcu-plugin-install/SKILL.md) |
 | 当前运行时代码与迁入进展 | [hcu_sglang 开发迁移记录](hcu-sglang-development.md) | [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md) |
+| MoriDAS 后端插件开发 | [MoriDAS 插件化首版开发说明](moridas-plugin-v1-development.md) | [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md) |
 | 插件能力开发 | [能力开发指南](plugins.md) | [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md) |
 | 故障诊断与回归修复 | [故障诊断指南](troubleshooting.md) | [hcu-plugin-triage](../skills/hcu-plugin-triage/SKILL.md) |
 | 研发模块盘点与开发计划 | [迁移规划指南](sglang-das-migration-plan.md) / [网页](../migration-plan.html) | [sglang-hcu-plugin-migration](../skills/sglang-hcu-plugin-migration/SKILL.md) |
@@ -53,6 +54,7 @@ flowchart TB
 | [配置管理](configuration.md) | 路径变量、配置所有权、覆盖与记录 | 新增开关、组合运行 | 参数/默认值/来源变化 |
 | [开发经验与故障案例索引](development-methodology.md) | 上次故障的症状、检查方法、修复经验和适用边界 | 遇到相似问题时查询 | 有实证的新排障经验 |
 | [插件开发](plugins.md) | 新能力从设计、注册到验证的步骤 | 新增或修改能力 | seam、Hook 或状态契约变化 |
+| [MoriDAS 插件化首版开发说明](moridas-plugin-v1-development.md) | 首版架构、文件修改、配置、验证和后续开发路线 | 开发或验证 MoriDAS 后端 | MoriDAS Hook、协议、配置或验证结论变化 |
 | [DAS 模块盘点与迁移规划](sglang-das-migration-plan.md) | 全量目录/符号、当前差异、现有映射线索及研发建议计划 | 拆分 DAS 到 plugin 的研发任务 | 来源版本、模块边界或计划定义变化 |
 | [三方迁移](migration.md) | official/fork/plugin 审计、清单和台账 | 同步 fork、升级官方版本 | 工具参数或外部布局变化 |
 | [源码回溯](backtracking.md) | 生成内嵌源码树、保护与哈希核验 | 复现/交付 embedded 树 | 注入 anchor 或清单变化 |
@@ -67,6 +69,7 @@ flowchart TB
 | [版本升级与发版](upgrading.md) | 升级工作流、Skill 调用、补丁处置与验收 | 指定官方目标升级或发布交付 | 升级流程或验收契约变化 |
 | [vLLM Skill 迁移](vllm-skill-migration.md) | 方法取舍、SGLang 改写和新增升级发版入口 | 升级/发版、维护来源与能力边界 | 来源或方法迁入变化 |
 | [交付记录](delivery-validation.md) | 按版本保存范围、命令和验证结果 | 核对本次完成情况 | 一次交付实际完成后 |
+| [等价性验证报告](equivalence-validation-report.md) | A/B 逻辑、数值与性能一致性结论、结论边界与未验证项 | 交付验收、复核迁移等价性 | 精度/性能结论或验证范围变化 |
 
 浏览器导览为 [architecture.html](../architecture.html)，提供离线全文检索、内部文档跳转与窄屏导航。页面由 [网页模板](../templates/architecture.html) 和 [构建工具](../tools/build_guide.py) 生成；修改共享内容后运行 `python3 tools/build_guide.py`，通过 `--check` 检查快照是否最新。详细规则仍以 Markdown 原文为准。
 
@@ -106,3 +109,7 @@ flowchart TB
 操作细节与示例维护在对应文档，Skill 保留任务决策、约束和引用；二者互相链接。新增 Skill 同步任务导航、元信息、数量与结构检查，保持完整仓库的共享相对路径。
 
 当前逐路径差异处置见 [迁移执行台账](../plans/sglang-das-execution.json)，维护规则见 [三方迁移](migration.md#全量差异执行台账)；当前 Hook 合同见 [目标清单](hcu-sglang-development.md#历史-json-快照)（`hcu-sglang-targets.json`）。
+
+GLM5.2 INT4 的单实例配方、适配过程与历史结果边界见 [GLM5.2 INT4 适配与0518对照](glm52-int4-adaptation.md)。
+
+GLM5.2 Channel FP8 的固定版本、TP8/EP8/CP8 配方及验证范围见 [FP8 适配记录](glm52-fp8-adaptation.md)。

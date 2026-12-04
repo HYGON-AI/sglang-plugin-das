@@ -139,8 +139,29 @@ def _set_nvshmem_qp_depth(num_max_dispatch_tokens_per_rank: int) -> None:
 _DEEPEP_LL_DISPATCH_USES_QUANT_TYPE = (
     _is_hcu
     and use_deepep
-    and "quant_type" in inspect.signature(Buffer.low_latency_dispatch).parameters
+    and (
+        hasattr(Buffer.low_latency_dispatch, "_hcu_quant_type_dispatch")
+        or "quant_type" in inspect.signature(Buffer.low_latency_dispatch).parameters
+    )
 )
+
+
+def _deepep_ll_clean_accepts_num_topk() -> bool:
+    if not use_deepep:
+        return False
+    try:
+        parameter = inspect.signature(Buffer.clean_low_latency_buffer).parameters.get(
+            "num_topk"
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+_DEEPEP_LL_CLEAN_ACCEPTS_NUM_TOPK = _deepep_ll_clean_accepts_num_topk()
 
 
 def deepep_ll_dispatch_abi_error() -> Optional[str]:
@@ -178,6 +199,14 @@ def deepep_ll_dispatch_abi_error() -> Optional[str]:
     )
 
 
+def _quant_type_dispatch(buffer, *args, **kwargs):
+    dispatch = buffer.low_latency_dispatch
+    native = getattr(dispatch, "_hcu_quant_type_dispatch", None)
+    if native is not None:
+        return native(buffer, *args, **kwargs)
+    return dispatch(*args, **kwargs)
+
+
 def _low_latency_dispatch_compat(
     buffer,
     hidden_states: torch.Tensor,
@@ -206,7 +235,8 @@ def _low_latency_dispatch_compat(
         # Vendor quant types: 0=unquantized, 2=FP8 E4M3, 3=FP8 UE8M0.
         quant_type = 3 if use_ue8m0 else (2 if use_fp8 else 0)
         quant_group_size = 128 if use_ue8m0 else 0
-        return buffer.low_latency_dispatch(
+        return _quant_type_dispatch(
+            buffer,
             x=hidden_states,
             topk_idx=topk_ids,
             topk_weight=topk_weights,
@@ -737,10 +767,14 @@ class DeepEPBuffer:
         state = cls._state()
         if not state.buffer.low_latency_mode:
             return
+        kwargs = {}
+        if _DEEPEP_LL_CLEAN_ACCEPTS_NUM_TOPK:
+            kwargs["num_topk"] = state.num_topk
         state.buffer.clean_low_latency_buffer(
             state.num_max_dispatch_tokens_per_rank,
             state.hidden_size,
             state.num_experts,
+            **kwargs,
         )
 
     @classmethod
@@ -936,7 +970,10 @@ class _DeepEPDispatcherImplBase:
         if (
             _is_hcu
             and self.deepep_output_dtype == DispatcherOutputDtype.INT8
-            and (self.quant_config or {}).get("hcu_w4a8_int8_dispatch", False)
+            and (
+                (self.quant_config or {}).get("hcu_w4a8_int8_dispatch", False)
+                or (self.quant_config or {}).get("hcu_w8a8_int8_dispatch", False)
+            )
         ):
             return  # The HCU DeepEP W4A8 kernels support INT8 communication.
         if _is_npu and self.deepep_output_dtype == DispatcherOutputDtype.FP8:
@@ -1006,6 +1043,12 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         if self.quant_config.get("preserve_input_dtype", False):
             # BF16 drafts must not inherit target activation quantization.
             pass
+        elif _is_hcu and self.quant_config.get("hcu_w8a8_int8_dispatch", False):
+            from sglang.kernels.ops.quantization.int8_kernel import (
+                per_token_quant_int8 as triton_per_token_quant_int8,
+            )
+
+            hidden_states = triton_per_token_quant_int8(hidden_states)
         elif _is_hcu and self.quant_config.get("hcu_w4a8_int8_dispatch", False):
             hidden_states = per_token_quant_int8(hidden_states)
         elif (
@@ -1142,7 +1185,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
         _deepep_precompile_tp_barrier()
         npu_quantization_opts = self._get_quantization_kwargs(buffer)
-        needs_256_alignment = _hcu_deepgemm_is_selected() or (
+        needs_256_alignment = self.quant_config.get("normal_expert_alignment") == 256 or _hcu_deepgemm_is_selected() or (
             use_groupgemm
             and (
                 self.quant_config.get("hcu_slimquant_w4a8_contiguous_hipc", False)
@@ -1287,6 +1330,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 "hcu_legacy_groupgemm": True,
             }
         super().set_quant_config(quant_config)
+        if _is_hcu and quant_config.get("hcu_w4a8_int8_dispatch", False):
+            self.return_recv_hook = True
         if (
             _is_hcu
             and quant_config.get("hcu_w4a8_deepep_ll_producer_event", False)
@@ -1396,11 +1441,17 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 not _hcu_deepgemm_is_selected()
                 # DeepEPMoE kept the HCU groupgemm kernels: vendor quant_type.
                 or self.quant_config.get("hcu_legacy_groupgemm", False)
+                or self.quant_config.get("hcu_w4a8_int8_dispatch", False)
+                or self.quant_config.get("hcu_w8a8_int8_dispatch", False)
             )
         ):
-            if _is_hcu and self.quant_config.get("hcu_w4a8_int8_dispatch", False):
+            if _is_hcu and (
+                self.quant_config.get("hcu_w4a8_int8_dispatch", False)
+                or self.quant_config.get("hcu_w8a8_int8_dispatch", False)
+            ):
                 packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-                    buffer.low_latency_dispatch(
+                    _quant_type_dispatch(
+                        buffer,
                         hidden_states,
                         topk_ids,
                         topk_weights,
@@ -1414,7 +1465,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 )
             elif _use_fp8_w8a8_moe and not preserve_input_dtype:
                 packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-                    buffer.low_latency_dispatch(
+                    _quant_type_dispatch(
+                        buffer,
                         hidden_states,
                         topk_ids,
                         topk_weights,
@@ -1433,7 +1485,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 or _use_marlin_w4a16_moe
             ):
                 packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-                    buffer.low_latency_dispatch(
+                    _quant_type_dispatch(
+                        buffer,
                         hidden_states,
                         topk_ids,
                         topk_weights,
@@ -1447,7 +1500,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 )
             else:
                 packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-                    buffer.low_latency_dispatch(
+                    _quant_type_dispatch(
+                        buffer,
                         hidden_states,
                         topk_ids,
                         topk_weights,
@@ -1473,6 +1527,11 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                     input_global_scale=input_global_scale,
                     round_scale=fp8_deepgemm_scale_opts.get("round_scale", False),
                     use_ue8m0=fp8_deepgemm_scale_opts.get("use_ue8m0", False),
+                    **(
+                        {"quant_group_size": 0}
+                        if _is_hcu and self.quant_config.get("hcu_legacy_groupgemm", False)
+                        else {}
+                    ),
                     **npu_mxfp_quantization_opts,
                     async_finish=not self.return_recv_hook,
                     return_recv_hook=self.return_recv_hook,
@@ -1720,7 +1779,13 @@ class DeepEPDispatcher(BaseDispatcher):
         self._update_stage(_Stage.AFTER_DISPATCH_A, _Stage.AFTER_DISPATCH_B)
         inner_state = self._dispatch_intermediate_state
         del self._dispatch_intermediate_state
-        return self._get_impl().dispatch_b(*inner_state)
+        impl = self._get_impl()
+        output = impl.dispatch_b(*inner_state)
+        if isinstance(impl, _DeepEPDispatcherImplLowLatency) and impl.quant_config.get(
+            "hcu_w4a8_deepep_ll_producer_event", False
+        ):
+            self._combine_input_dispatch_output = output
+        return output
 
     def combine(
         self,
@@ -1784,13 +1849,18 @@ class DeepEPDispatcher(BaseDispatcher):
         if self.deepep_mode.enable_normal():
             self._normal_dispatcher.set_quant_config(quant_config)
 
-    def record_combine_input_ready_event(self) -> None:
+    def record_combine_input_ready_event(self, dispatch_output=None) -> None:
+        if dispatch_output is not None and getattr(
+            self, "_combine_input_dispatch_output", None
+        ) is not dispatch_output:
+            raise RuntimeError("Combine-input event does not own this dispatch output")
         impl = self._get_impl()
         if not isinstance(impl, _DeepEPDispatcherImplLowLatency):
             raise RuntimeError(
                 "Combine-input ready events require DeepEP low-latency mode"
             )
         impl.record_combine_input_ready_event()
+        self._combine_input_dispatch_output = None
 
     def set_overlap_args(
         self, combine_overlap_args: CombineOverlapArgs, meta_overlap_args: dict
@@ -1828,6 +1898,23 @@ class DeepEPDispatcher(BaseDispatcher):
         return self._deepep_combine_hooks.register_hook(hook)
 
 
+def record_combine_input_ready_event(dispatcher, dispatch_output):
+    inners = (
+        [dispatcher]
+        if isinstance(dispatcher, DeepEPDispatcher)
+        else getattr(dispatcher, "_inners", ())
+    )
+    owners = [
+        inner
+        for inner in inners
+        if isinstance(inner, DeepEPDispatcher)
+        and getattr(inner, "_combine_input_dispatch_output", None) is dispatch_output
+    ]
+    if len(owners) != 1:
+        raise RuntimeError("Combine-input event requires exactly one dispatch owner")
+    owners[0].record_combine_input_ready_event(dispatch_output)
+
+
 import sglang.srt.layers.moe.token_dispatcher.deepep as _native
 DeepEPPDispatchHooks = _native.DeepEPPDispatchHooks
 DeepEPNormalDispatchOutput = _native.DeepEPNormalDispatchOutput
@@ -1845,3 +1932,4 @@ def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     HookRegistry.register("sglang.srt.layers.moe.token_dispatcher.deepep.DeepEPBuffer", DeepEPBuffer, HookType.REPLACE)
     HookRegistry.register("sglang.srt.layers.moe.token_dispatcher.deepep.DeepEPDispatcher", DeepEPDispatcher, HookType.REPLACE)
+    HookRegistry.register("sglang.srt.batch_overlap.two_batch_overlap.DeepEPDispatcher", DeepEPDispatcher, HookType.REPLACE)

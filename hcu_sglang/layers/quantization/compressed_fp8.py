@@ -11,6 +11,7 @@ import torch
 from sglang.srt.layers.quantization import fp8_utils as U
 from sglang.srt.layers.quantization.compressed_tensors.schemes import compressed_tensors_w8a8_fp8 as Q
 from sglang.srt.utils import get_bool_env_var
+from hcu_sglang.layers import qwen_rms_fp8
 from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.layers.quantization import fp8_block as B, fp8_linear as L
 
@@ -213,6 +214,10 @@ def apply_weights(
     input_quant_args: Optional[list[torch.Tensor]] = None,
     silu_quant_args: Optional[list[torch.Tensor]] = None,
 ) -> torch.Tensor:
+    if qwen_rms_fp8.enabled and isinstance(x, torch.Tensor):
+        prequantized = qwen_rms_fp8.take_prequantized_input(layer, x)
+        if prequantized is not None:
+            x = prequantized
     if _use_lightop_channel_fp8 and self.strategy == Q.QuantizationStrategy.CHANNEL:
         return apply_fp8_lightop_channelwise_linear(
             input=x,
@@ -271,6 +276,21 @@ def apply_weights(
             compressed_tensor_quant=True,
         )
     else:
+        from sglang.srt.environ import envs
+
+        if envs.SGLANG_HCU_GLM53_FP8_TOKEN_INVERSE.get():
+            from hcu_sglang.layers.quantization.glm53_fp8_token_inverse import projection_scope
+
+            with projection_scope(self, layer, x):
+                return Q.apply_fp8_linear(
+                    input=x,
+                    weight=layer.weight,
+                    weight_scale=layer.weight_scale,
+                    input_scale=layer.input_scale,
+                    bias=bias,
+                    use_per_token_if_dynamic=True,
+                    compressed_tensor_quant=True,
+                )
         return (L.apply_fp8_linear if _is_hcu else Q.apply_fp8_linear)(
             input=x,
             weight=layer.weight,
@@ -350,15 +370,11 @@ def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     if not is_hcu():
         return
-    previous = getattr(U, "apply_fp8_lightop_channelwise_linear", apply_fp8_lightop_channelwise_linear)
-    if previous is not apply_fp8_lightop_channelwise_linear:
-        raise RuntimeError("Native LightOp channelwise FP8 helper already exists; re-review the source contract")
-    U.apply_fp8_lightop_channelwise_linear = apply_fp8_lightop_channelwise_linear
+    if not hasattr(U, "apply_fp8_lightop_channelwise_linear"):
+        U.apply_fp8_lightop_channelwise_linear = apply_fp8_lightop_channelwise_linear
     cls = Q.CompressedTensorsW8A8Fp8
-    previous = cls.__dict__.get("supports_fp8_prequantized_input", _PREQUANTIZED_CAPABILITY)
-    if previous is not _PREQUANTIZED_CAPABILITY:
-        raise RuntimeError("Native compressed FP8 capability already exists; re-review the source contract")
-    cls.supports_fp8_prequantized_input = _PREQUANTIZED_CAPABILITY
+    if not hasattr(cls, "supports_fp8_prequantized_input"):
+        cls.supports_fp8_prequantized_input = _PREQUANTIZED_CAPABILITY
     HookRegistry.register(
         "sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8.CompressedTensorsW8A8Fp8.process_weights_after_loading",
         around_process_weights, HookType.AROUND,

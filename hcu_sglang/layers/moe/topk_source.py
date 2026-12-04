@@ -280,7 +280,9 @@ def moe_fused_gate_hcu(
     routed_scaling_factor: float,
     apply_routed_scaling_factor_on_output: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    topk_weights, topk_ids = op.moe_fused_gate(
+    from lightop import moe as lightop_moe
+
+    topk_weights, topk_ids = lightop_moe.moe_fused_gate(
         gating_output,
         correction_bias,
         num_expert_group,
@@ -314,8 +316,9 @@ def moe_fused_gate_fake(
     )
 
 
+# The base module already owns its import-time op; keep this provider distinct.
 direct_register_custom_op(
-    op_name="moe_fused_gate_hcu",
+    op_name="hcu_moe_fused_gate",
     op_func=moe_fused_gate_hcu,
     mutates_args=[],
     fake_impl=moe_fused_gate_fake,
@@ -1818,6 +1821,14 @@ def _can_use_lightop_sqrtsoftplus_gate(
     )
 
 
+def _is_mori_das_backend(backend=None) -> bool:
+    """Whether CUSTOMIZED currently denotes the pluginized MoriDAS backend."""
+    from hcu_sglang.layers.moe import mori_das
+
+    backend = get_moe_a2a_backend() if backend is None else backend
+    return mori_das.is_enabled() and backend.is_customized()
+
+
 def _can_use_lightop_moe_gate_pad_int64_fusion(
     gating_output: torch.Tensor,
     topk: int,
@@ -1831,6 +1842,7 @@ def _can_use_lightop_moe_gate_pad_int64_fusion(
         and not _use_aiter
         and not _skip_hip_pad_mask
         and get_moe_a2a_backend().is_deepep()
+        and not _is_mori_das_backend()
         and get_deepep_mode().is_low_latency()
         and num_fused_shared_experts == 0
         and topk == 6
@@ -2056,7 +2068,8 @@ def _mask_topk_ids_padded_region(
     if num_token_non_padded is None:
         return
     # TODO: let the kernel support other dtypes
-    if _is_cuda and topk_ids.dtype == torch.int32 and fill_value == -1:
+    use_cuda_mask = _is_cuda and not (_is_hcu and num_token_non_padded.is_cuda)
+    if use_cuda_mask and topk_ids.dtype == torch.int32 and fill_value == -1:
         mask_topk_ids(topk_ids, num_token_non_padded)
     elif _is_npu:
         return
@@ -2396,8 +2409,10 @@ def biased_grouped_topk_gpu(
             True,
             apply_routed_scaling_factor_on_output,
         )
-    elif _use_lightop:
-        topk_weights, topk_ids = torch.ops.sglang.moe_fused_gate_hcu(
+    elif _use_lightop or (
+        envs.SGLANG_LIGHTOP_TOPK.get() and renormalize and not dynamic_bias
+    ):
+        topk_weights, topk_ids = torch.ops.sglang.hcu_moe_fused_gate(
             gating_output,
             correction_bias,
             num_expert_group,
@@ -2773,12 +2788,26 @@ def _post_process_topk_ids(
     recorder_was_fused = False
     # HCU W8A8 deployments can select DeepGEMM through the legacy env while
     # the global runner backend remains AUTO, so recognize both selectors.
+    # MoriDAS reuses DeepEPMoE through is_deepep(), but its native dispatcher
+    # requires int32 IDs. Distinguish the marker-backed CUSTOMIZED backend here
+    # so the first padding pass emits the final dtype for each dispatcher.
+    moe_a2a_backend = get_moe_a2a_backend()
+    use_deep_gemm_moe = (
+        get_moe_runner_backend().is_deep_gemm() or _use_deepgemm_moe
+    )
+    skip_mori_das_padded_tokens = (
+        _is_hcu and _is_mori_das_backend(moe_a2a_backend) and use_deep_gemm_moe
+    )
     skip_deepep_padded_tokens = (
         _is_hcu
-        and get_moe_a2a_backend().is_deepep()
-        and (get_moe_runner_backend().is_deep_gemm() or _use_deepgemm_moe)
+        and not skip_mori_das_padded_tokens
+        and moe_a2a_backend.is_deepep()
+        and use_deep_gemm_moe
     )
-    hip_deepep_postprocessed = False
+    skip_negative_id_padding = (
+        skip_deepep_padded_tokens or skip_mori_das_padded_tokens
+    )
+    hip_negative_padding_postprocessed = False
     hip_fused_remap_and_pad = False
     _fold_pad_weights_into_append = False
     log2phy_prob = None
@@ -2787,19 +2816,25 @@ def _post_process_topk_ids(
         if expert_location_dispatch_info is not None
         else None
     )
+    lp_has_shared_cols = _gate_appended or (
+        use_per_rank_shared_slots and not _use_aiter
+    )
+    lp_routed_ids = (
+        topk_ids[:, :-num_fused_shared_experts] if lp_has_shared_cols else topk_ids
+    )
     if dispatch_algorithm in ("lp", "load_aware"):
         from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
 
         lplb_solver = get_global_lplb_solver(layer_id)
         if lplb_solver is not None:
             log2phy_prob = (
-                lplb_solver.solve(topk_ids, num_token_non_padded=num_token_non_padded)
+                lplb_solver.solve(lp_routed_ids, num_token_non_padded=num_token_non_padded)
                 if dispatch_algorithm == "load_aware" or (
                     skip_deepep_padded_tokens and not use_per_rank_shared_slots
                 )
-                else lplb_solver.solve(topk_ids)
+                else lplb_solver.solve(lp_routed_ids)
             )
-    if (_is_hip or _is_hcu) and log2phy_prob is None and not skip_deepep_padded_tokens:
+    if (_is_hip or _is_hcu) and log2phy_prob is None and not skip_negative_id_padding:
         remap_info = (
             expert_location_dispatch_info if is_expert_remapping_enabled() else None
         )
@@ -2833,13 +2868,20 @@ def _post_process_topk_ids(
                 num_token_non_padded,
                 zero_weights=not _skip_hip_pad_mask,
             )
-    if _is_cuda and not hip_fused_remap_and_pad:
+    if _is_cuda and not skip_negative_id_padding:
         # LP path: solve LP outside torch.compile (the solver contains an
         # EP all-reduce that can't run inside compiled regions).
         if log2phy_prob is not None:
-            topk_ids = topk_ids_logical_to_physical(
-                topk_ids, expert_location_dispatch_info, log2phy_prob
+            dispatched_ids = expert_location_dispatch.topk_ids_logical_to_physical(
+                lp_routed_ids, expert_location_dispatch_info, log2phy_prob
             )
+            topk_ids = (
+                torch.cat([dispatched_ids, topk_ids[:, -num_fused_shared_experts:]], dim=-1)
+                if lp_has_shared_cols
+                else dispatched_ids
+            )
+            if lp_has_shared_cols:
+                recorder_topk_ids = dispatched_ids
             _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
         elif num_fused_shared_experts > 0:
             # Shared IDs are outside EPLB's routed-expert table for both global
@@ -2867,53 +2909,46 @@ def _post_process_topk_ids(
     elif (_is_hip or _is_hcu) and not hip_fused_remap_and_pad:
         # On AMD HIP the aiter MoE kernels do not handle topk_ids=-1 safely
         # (negative indices cause illegal memory access). Keep their padded IDs
-        # in range and zero their weights below. HCU DeepEP + DeepGEMM instead
-        # masks the final IDs to -1 after shared-expert remapping so dispatch can
-        # omit padded tokens, matching the pre-forward-port behavior.
+        # in range and zero their weights below. HCU DeepEP/MoriDAS + DeepGEMM
+        # instead masks final IDs to -1 so dispatch can omit padded routes.
+        # DeepEP emits int64 IDs; MoriDAS keeps mori::moe::index_t (int32).
         # Regression: skipping this mask when EPLB is disabled caused garbage
         # MoE routing for models like DeepSeek-R1-MXFP4 (accuracy ~0.09 vs 0.94+).
         eplb_remap_enabled = is_expert_remapping_enabled()
         remap_info = (
             expert_location_dispatch_info if is_expert_remapping_enabled() else None
         )
-        if skip_deepep_padded_tokens and not use_per_rank_shared_slots:
-            # DeepEP disables shared-expert fusion by default. On that main HCU
-            # path no later operation can introduce another route, so remap and
-            # the final -1 padding mask can be compiled into one kernel. Emit
-            # int64 from that kernel as well because DeepEP requires int64 IDs;
-            # otherwise its dispatcher adds one copy kernel per MoE layer. Keep
-            # the post-shared-expert mask below for the explicitly forced fused
-            # shared-expert configuration.
-            if remap_info is not None and remap_info.ep_dispatch_algorithm in (
-                "lp",
-                "load_aware",
-            ):
-                # LP dispatch uses a separate HIP kernel. Resolve probabilities
-                # before entering the compiled padding/dtype postprocess.
-                from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
-
-                solver = get_global_lplb_solver(layer_id)
-                if solver is None:
-                    raise RuntimeError(f"Missing HIP LPLB solver for layer {layer_id}")
-                probabilities = log2phy_prob
-                if hasattr(solver, "static_dispatch_map"):
-                    from sglang.kernels.ops.lplb import cuda_solver
-
-                    topk_ids = cuda_solver.dispatch_probability(
-                        topk_ids, probabilities, solver.static_dispatch_map
-                    )
-                else:
-                    topk_ids = topk_ids_logical_to_physical(
-                        topk_ids, remap_info, probabilities
-                    )
-                remap_info = None  # IDs are physical; do not remap a second time.
+        if remap_info is not None and remap_info.ep_dispatch_algorithm in (
+            "lp",
+            "load_aware",
+        ):
+            if log2phy_prob is None:
+                raise RuntimeError(f"Missing HIP LPLB solver for layer {layer_id}")
+            dispatched_ids = expert_location_dispatch.topk_ids_logical_to_physical(
+                lp_routed_ids, remap_info, log2phy_prob
+            )
+            topk_ids = (
+                torch.cat([dispatched_ids, topk_ids[:, -num_fused_shared_experts:]], dim=-1)
+                if lp_has_shared_cols
+                else dispatched_ids
+            )
+            if lp_has_shared_cols:
+                recorder_topk_ids = dispatched_ids
+            remap_info = None
+        if skip_negative_id_padding and not use_per_rank_shared_slots:
+            # DeepEP and MoriDAS disable shared-expert fusion by default. On
+            # that main HCU path no later operation can introduce another route,
+            # so remap, padding mask, and dtype conversion share one compiled
+            # kernel. DeepEP requests int64 IDs, while MoriDAS preserves its
+            # native int32 index type. Keep the post-shared-expert mask below
+            # for the explicitly forced fused shared-expert configuration.
             topk_ids = _biased_grouped_topk_postprocess(
                 topk_ids,
                 remap_info,
                 num_token_non_padded,
-                output_int64=True,
+                output_int64=skip_deepep_padded_tokens,
             )
-            hip_deepep_postprocessed = True
+            hip_negative_padding_postprocessed = True
         else:
             # Let append kernels materialize padded ids when remapping is disabled.
             eplb_remap_enabled = is_expert_remapping_enabled()
@@ -2925,7 +2960,11 @@ def _post_process_topk_ids(
             _fold_pad_weights_into_append = (
                 _fold_pad_into_append and not use_per_rank_shared_slots
             )
-        if not skip_deepep_padded_tokens and not _fold_pad_into_append and not padded_rows_masked:
+        if (
+            not skip_negative_id_padding
+            and not _fold_pad_into_append
+            and not padded_rows_masked
+        ):
             _mask_topk_ids_padded_region(topk_ids, num_token_non_padded, fill_value=0)
         if (
             envs.SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY.get()
@@ -2955,7 +2994,7 @@ def _post_process_topk_ids(
         # the map is identity so the remap can be skipped safely.
         if (
             remap_info is not None
-            and not hip_deepep_postprocessed
+            and not hip_negative_padding_postprocessed
             and not recorder_was_fused
         ):
             topk_ids = topk_ids_logical_to_physical(topk_ids, remap_info, log2phy_prob)
@@ -3058,13 +3097,13 @@ def _post_process_topk_ids(
             fused_shared_experts_scaling_factor
         )
 
-    if skip_deepep_padded_tokens and not hip_deepep_postprocessed:
+    if skip_negative_id_padding and not hip_negative_padding_postprocessed:
         # Apply this after shared-expert remapping so every padded route,
-        # including appended shared slots, is omitted by DeepEP dispatch.
+        # including appended shared slots, is omitted by DeepEP/MoriDAS.
         _mask_topk_ids_padded_region(topk_ids, num_token_non_padded, fill_value=-1)
     elif (
         (_is_hip or _is_hcu)
-        and not skip_deepep_padded_tokens
+        and not skip_negative_id_padding
         and not hip_fused_remap_and_pad
         and not _skip_hip_pad_mask
         and not _fold_pad_weights_into_append
@@ -3415,17 +3454,6 @@ def select_experts(
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
                 **_fused_topk_kwargs,
             )
-            # HCU does not enter the CUDA-only common postprocess below.  Keep
-            # the fused TopK path consistent with the existing HCU biased and
-            # grouped TopK paths by applying EPLB logical-to-physical mapping
-            # here exactly once.
-            if _is_hcu and (
-                expert_location_dispatch_info is not None
-                or num_token_non_padded is not None
-            ):
-                topk_ids = _topk_ids_postprocess(
-                    topk_ids, expert_location_dispatch_info, num_token_non_padded
-                )
     else:
         # custom_routing_function itself is padding-unaware; its output on
         # padded rows is garbage. That is fine because _post_process_topk_ids

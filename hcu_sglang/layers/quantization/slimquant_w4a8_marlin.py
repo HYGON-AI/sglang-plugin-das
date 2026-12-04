@@ -65,6 +65,9 @@ _is_hcu = is_hcu()
 logger = logging.getLogger(__name__)
 
 W4A8_TPMOE_BACKEND_ENV = "SGLANG_W4A8_TPMOE_BACKEND"
+W4A8_TPMOE_FUSED_ACT_QUANT = (
+    os.environ.get("SGLANG_W4A8_TPMOE_FUSED_ACT_QUANT", "0") == "1"
+)
 
 _lmslim_w4a8_marlin_available = False
 _lmslim_w4a8_triton_available = False
@@ -74,6 +77,7 @@ w4a8_triton = None
 moe_align_block_size_lightop = None
 get_moe_cache = None
 per_token_quant_int8 = None
+fuse_silu_mul_per_token_quant = None
 MoeQuantType = None
 aiter_moe = None
 get_aiter_moe_config = None
@@ -112,7 +116,8 @@ def _ensure_lightop_w4a8_triton_available() -> None:
         w4a8_triton, \
         moe_align_block_size_lightop, \
         get_moe_cache, \
-        per_token_quant_int8
+        per_token_quant_int8, \
+        fuse_silu_mul_per_token_quant
 
     if _lmslim_w4a8_triton_available:
         return
@@ -125,6 +130,11 @@ def _ensure_lightop_w4a8_triton_available() -> None:
             get_moe_cache as _get_moe_cache,
         )
         from lightop.quant import per_token_quant_int8 as _per_token_quant_int8
+
+        try:
+            from lightop import fuse_silu_mul_per_token_quant as _fuse_act_quant
+        except ImportError:
+            _fuse_act_quant = None
     except Exception as e:
         raise RuntimeError(
             "triton backend is selected for w4a8 tpmoe, but lightop triton "
@@ -135,6 +145,7 @@ def _ensure_lightop_w4a8_triton_available() -> None:
     moe_align_block_size_lightop = _moe_align_block_size_lightop
     get_moe_cache = _get_moe_cache
     per_token_quant_int8 = _per_token_quant_int8
+    fuse_silu_mul_per_token_quant = _fuse_act_quant
     _lmslim_w4a8_triton_available = True
 
 
@@ -160,6 +171,10 @@ def _ensure_aiter_w4a8_marlin_available() -> None:
         ) from e
 
     MoeQuantType = _MoeQuantType
+    if _is_hcu and W4A8_TPMOE_FUSED_ACT_QUANT:
+        from hcu_sglang.layers.quantization.aiter_act_quant import lazy_aiter_act_quant
+
+        _aiter_moe = lazy_aiter_act_quant(_aiter_moe)
     aiter_moe = _aiter_moe
     get_aiter_moe_config = _get_aiter_moe_config
     w4a8_moe_layout_shuffle_gemm2 = _w4a8_moe_layout_shuffle_gemm2
@@ -303,7 +318,7 @@ def _patch_moe_c_align_non_cub_to_triton() -> None:
 
     def moe_align_block_size(topk_ids, block_size, num_experts, expert_map=None):
         if (
-            native_sort and num_experts == 129 and expert_map is not None
+            native_sort and num_experts in (129, 257) and expert_map is not None
             and expert_map.numel() == num_experts and topk_ids.ndim == 2
             and topk_ids.shape[1] == 10 and 0 < topk_ids.shape[0] < 2**24
             and topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
@@ -579,6 +594,7 @@ def fused_experts_impl_w4a8_triton(
     w1_scale: torch.Tensor,
     w2_scale: torch.Tensor,
     routed_scaling_factor: float,
+    swiglu_limit: Optional[float] = None,
     num_local_tokens: Optional[torch.Tensor] = None,
     shared_output: Optional[torch.Tensor] = None,
     swiglu_limit: Optional[float] = None,
@@ -677,23 +693,35 @@ def fused_experts_impl_w4a8_triton(
             compute_type=compute_type,
         )
 
-        gate, up = cache1.chunk(2, dim=-1)
-        if activation == "silu":
-            if swiglu_limit is None:
-                activated = F.silu(gate) * up
+        qactivated = None
+        activated_scale = None
+        if (
+            activation == "silu"
+            and fuse_silu_mul_per_token_quant is not None
+            and W4A8_TPMOE_FUSED_ACT_QUANT
+            and swiglu_limit is None
+        ):
+            qactivated, activated_scale = fuse_silu_mul_per_token_quant(
+                cache1.view(token_count * top_k, n1), dtype=torch.int8
+            )
+        if qactivated is None:
+            gate, up = cache1.chunk(2, dim=-1)
+            if activation == "silu":
+                if swiglu_limit is None:
+                    activated = F.silu(gate) * up
+                else:
+                    activated = (
+                        F.silu(gate.float().clamp(max=swiglu_limit))
+                        * up.float().clamp(-swiglu_limit, swiglu_limit)
+                    ).to(cache1.dtype)
+            elif activation == "gelu":
+                activated = F.gelu(gate) * up
             else:
-                activated = (
-                    F.silu(gate.float().clamp(max=swiglu_limit))
-                    * up.float().clamp(-swiglu_limit, swiglu_limit)
-                ).to(cache1.dtype)
-        elif activation == "gelu":
-            activated = F.gelu(gate) * up
-        else:
-            raise ValueError(f"Unsupported FusedMoE activation: {activation}")
+                raise ValueError(f"Unsupported FusedMoE activation: {activation}")
 
-        qactivated, activated_scale = per_token_quant_int8(
-            activated.reshape(token_count * top_k, n1 // 2)
-        )
+            qactivated, activated_scale = per_token_quant_int8(
+                activated.reshape(token_count * top_k, n1 // 2)
+            )
         if expert_map is not None:
             # The EP align only schedules this rank's slots, so the second
             # GEMM never writes the rows of slots routed to other ranks.
@@ -725,6 +753,8 @@ def fused_experts_impl_w4a8_triton(
 
     return output
 
+
+HY4_CT_W4A8_FORMAT = "hy4_compressed_tensors_w4a8"
 
 _QWEN4_EXP_ARCHS = (
     "Qwen4ExpForConditionalGeneration",
@@ -797,6 +827,8 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
         w8a8_include: Optional[list[str]] = None,
         packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
         compressed_tensors_packed: bool = False,
+        checkpoint_format: Optional[str] = None,
+        linear_targets: Optional[list[str]] = None,
     ):
         super().__init__()
         self.ignore = ignore
@@ -808,6 +840,8 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
         self.w8a8_include = list(w8a8_include or [])
         self.packed_modules_mapping = packed_modules_mapping or {}
         self.compressed_tensors_packed = compressed_tensors_packed
+        self.checkpoint_format = checkpoint_format
+        self.linear_targets = linear_targets
 
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
@@ -831,40 +865,80 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
         experts_only_linear = any(arch in _QWEN4_EXP_ARCHS for arch in archs)
         mixed = config.get("mixed_precision") or {}
         w8a8 = mixed.get("w8a8_include") or {}
+        checkpoint_format = config.get("checkpoint_format")
+        linear_targets = None
+        is_hyv4 = any(arch.startswith("HYV4") for arch in archs)
+        has_int8_group = any(
+            (group.get("weights") or {}).get("num_bits") == 8
+            for group in (config.get("config_groups") or {}).values()
+        )
+        if config.get("quant_method") == "compressed-tensors" and (
+            is_hyv4 or has_int8_group
+        ):
+            if not cls._supports_compressed_config(config):
+                raise ValueError("Unsupported compressed-tensors W4A8 scheme")
+            if not is_hyv4:
+                raise ValueError(
+                    "Mixed INT4/INT8 compressed-tensors slimquant_w4a8_marlin "
+                    "requires an HYV4 architecture, got %r" % (archs,)
+                )
+            checkpoint_format = HY4_CT_W4A8_FORMAT
+            linear_targets = [
+                target
+                for group in config["config_groups"].values()
+                if group["weights"]["num_bits"] == 8
+                for target in group["targets"]
+            ]
         return cls(
             ignore=config.get("ignore"),
             experts_only_linear=experts_only_linear,
             w8a8_include=list(w8a8.get("modules") or []),
             packed_modules_mapping=config.get("packed_modules_mapping") or {},
             compressed_tensors_packed=config.get("format") == "pack-quantized",
+            checkpoint_format=checkpoint_format,
+            linear_targets=linear_targets,
         )
+
+    @staticmethod
+    def _supports_compressed_config(config) -> bool:
+        groups = config.get("config_groups") or {}
+        if not groups:
+            return False
+        has_int4 = False
+        for group in groups.values():
+            weight = group.get("weights") or {}
+            act = group.get("input_activations") or {}
+            bits = weight.get("num_bits")
+            if not (
+                bits in (4, 8)
+                and weight.get("type") == "int"
+                and weight.get("strategy") == "channel"
+                and weight.get("symmetric") is True
+                and not weight.get("dynamic")
+                and weight.get("group_size") in (None, -1)
+                and weight.get("actorder") is None
+                and act.get("num_bits") == 8
+                and act.get("type") == "int"
+                and act.get("strategy") == "token"
+                and act.get("symmetric") is True
+                and act.get("dynamic") is True
+                and group.get("output_activations") is None
+                and group.get("format", config.get("format"))
+                == ("pack-quantized" if bits == 4 else "int-quantized")
+                and group.get("targets")
+            ):
+                return False
+            has_int4 |= bits == 4
+        return has_int4
 
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant) -> Optional[str]:
         if (
             user_quant == cls.get_name()
             and hf_quant_cfg.get("quant_method") == "compressed-tensors"
-            and hf_quant_cfg.get("format") == "pack-quantized"
+            and cls._supports_compressed_config(hf_quant_cfg)
         ):
-            groups = hf_quant_cfg.get("config_groups", {})
-            for group in groups.values():
-                weight = group.get("weights") or {}
-                activation = group.get("input_activations") or {}
-                if not (
-                    weight.get("num_bits") == 4
-                    and weight.get("type") == "int"
-                    and weight.get("strategy") == "channel"
-                    and weight.get("symmetric") is True
-                    and weight.get("dynamic") is False
-                    and activation.get("num_bits") == 8
-                    and activation.get("type") == "int"
-                    and activation.get("strategy") == "token"
-                    and activation.get("symmetric") is True
-                    and activation.get("dynamic") is True
-                ):
-                    return None
-            if groups:
-                return cls.get_name()
+            return cls.get_name()
         if hf_quant_cfg.get("quant_method") == "slimquant_w4a8" and user_quant in (
             "slimquant_w4a8_marlin",
             "slimquant_marlin",
@@ -895,6 +969,14 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
                 ignore=self.ignore,
                 fused_mapping=fused_mapping,
             ):
+                return UnquantizedLinearMethod()
+            if self.linear_targets is not None:
+                if should_ignore_layer(
+                    layer_name=prefix,
+                    ignore=self.linear_targets,
+                    fused_mapping=fused_mapping,
+                ):
+                    return SlimQuantW4A8Int8LinearMethod(self)
                 return UnquantizedLinearMethod()
             # Qwen3.8 Flash-Next: MoE experts are W4; denselinears are BF16
             # unless listed in mixed_precision.w8a8_include (W8A8). Without
@@ -981,6 +1063,15 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
 
     def get_scaled_act_names(self) -> List[str]:
         return []
+
+    def normalize_checkpoint_weights(self, layer: torch.nn.Module) -> None:
+        if self.checkpoint_format != HY4_CT_W4A8_FORMAT:
+            return
+        for name in ("w13_weight", "w2_weight"):
+            packed = getattr(layer, name).data.view(torch.uint8)
+            packed.bitwise_xor_(0x88)
+            packed.copy_((packed << 4) | (packed >> 4))
+            getattr(layer, name + "_scale").data.div_(16.0)
 
 
 class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
@@ -1198,6 +1289,56 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
         return SlimQuantW4A8Int8MarlinMoEMethod.apply_ep(self, **kwargs)
 
 
+@torch._dynamo.disable()
+def apply_w4a8_marlin_lightop(
+    layer: torch.nn.Module,
+    dispatch_output,
+    moe_runner_config,
+    fused_experts,
+):
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+    from sglang.srt.layers.moe.topk import apply_topk_weights_cpu
+
+    x = dispatch_output.hidden_states
+    topk_output = dispatch_output.topk_output
+    topk_weights, topk_ids, _ = topk_output
+    x, topk_weights = apply_topk_weights_cpu(
+        moe_runner_config.apply_router_weight_on_input, topk_weights, x
+    )
+    workspace, global_reduce_buffer = MarlinMoeWorkspace(x.device).get_buffers()
+    routed_scaling_factor = (
+        moe_runner_config.routed_scaling_factor
+        if moe_runner_config.routed_scaling_factor is not None
+        else 1.0
+    )
+    output = fused_experts(
+        x,
+        layer.w13_weight,
+        layer.w2_weight,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        workspace=workspace,
+        global_reduce_buffer=global_reduce_buffer,
+        # Honor the caller's inplace setting: the fused shared-expert gate
+        # re-reads hidden_states after the routed experts, so the routed
+        # output must not alias the MoE input buffer.
+        inplace=moe_runner_config.inplace,
+        use_int4_w4a8=True,
+        per_channel_quant=True,
+        activation=layer.moe_runner_config.activation,
+        expert_map=getattr(layer, "expert_map", None),
+        apply_router_weight_on_input=moe_runner_config.apply_router_weight_on_input,
+        global_num_experts=layer.moe_runner_config.num_experts,
+        w1_scale=(layer.w13_weight_scale),
+        w2_scale=(layer.w2_weight_scale),
+        a1_scale=layer.w13_input_scale,
+        a2_scale=layer.w2_input_scale,
+        use_nn_moe=False,
+        routed_scaling_factor=routed_scaling_factor,
+    )
+    return StandardCombineInput(hidden_states=output)
+
+
 class SlimQuantW4A8Int8MarlinMoEMethod:
     """MoE method for W4A8INT8 Marlin.
     Supports loading INT8 checkpoints with static weight scale and
@@ -1291,6 +1432,7 @@ class SlimQuantW4A8Int8MarlinMoEMethod:
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self.quant_config.normalize_checkpoint_weights(layer)
         if get_moe_a2a_backend().is_megamoe():
             from sglang.srt.layers.moe.mega_moe import (
                 build_hcu_w4a8_mega_moe_experts_weights,
@@ -1301,6 +1443,11 @@ class SlimQuantW4A8Int8MarlinMoEMethod:
         if not _use_lightop_w4a8_marlin_moe:
             if self.use_deepep:
                 from deepgemm import pack_w4a8_moe_hipc_weight
+
+                if _is_hcu and get_bool_env_var("SGLANG_USE_W4A8_CONTIGUOUS_HIPC"):
+                    from hcu_sglang.layers.moe.deepep_w4a8 import pad_contiguous_hipc_weights
+
+                    pad_contiguous_hipc_weights(layer)
 
                 layer.w13_weight = Parameter(
                     pack_w4a8_moe_hipc_weight(layer.w13_weight.data),
@@ -1436,55 +1583,9 @@ class SlimQuantW4A8Int8MarlinMoEMethod:
     ):
         if not _use_lightop_w4a8_marlin_moe:
             return self.runner.run(dispatch_output, self._get_triton_quant_info(layer))
-        return self._apply_w4a8_marlin_lightop(layer, dispatch_output)
-
-    @torch._dynamo.disable()
-    def _apply_w4a8_marlin_lightop(
-        self,
-        layer: torch.nn.Module,
-        dispatch_output,
-    ):
-        from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
-        from sglang.srt.layers.moe.topk import apply_topk_weights_cpu
-
-        x = dispatch_output.hidden_states
-        topk_output = dispatch_output.topk_output
-        topk_weights, topk_ids, _ = topk_output
-        x, topk_weights = apply_topk_weights_cpu(
-            self.moe_runner_config.apply_router_weight_on_input, topk_weights, x
+        return apply_w4a8_marlin_lightop(
+            layer, dispatch_output, self.moe_runner_config, self.fused_experts_impl_w4a8_marlin
         )
-        workspace, global_reduce_buffer = MarlinMoeWorkspace(x.device).get_buffers()
-        routed_scaling_factor = (
-            self.moe_runner_config.routed_scaling_factor
-            if self.moe_runner_config.routed_scaling_factor is not None
-            else 1.0
-        )
-        output = self.fused_experts_impl_w4a8_marlin(
-            x,
-            layer.w13_weight,
-            layer.w2_weight,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            workspace=workspace,
-            global_reduce_buffer=global_reduce_buffer,
-            # Honor the caller's inplace setting: the fused shared-expert gate
-            # re-reads hidden_states after the routed experts, so the routed
-            # output must not alias the MoE input buffer.
-            inplace=self.moe_runner_config.inplace,
-            use_int4_w4a8=True,
-            per_channel_quant=True,
-            activation=layer.moe_runner_config.activation,
-            expert_map=getattr(layer, "expert_map", None),
-            apply_router_weight_on_input=self.moe_runner_config.apply_router_weight_on_input,
-            global_num_experts=layer.moe_runner_config.num_experts,
-            w1_scale=(layer.w13_weight_scale),
-            w2_scale=(layer.w2_weight_scale),
-            a1_scale=layer.w13_input_scale,
-            a2_scale=layer.w2_input_scale,
-            use_nn_moe=False,
-            routed_scaling_factor=routed_scaling_factor,
-        )
-        return StandardCombineInput(hidden_states=output)
 
     @torch._dynamo.disable()
     def apply_with_shared_output(
@@ -1710,6 +1811,7 @@ class SlimQuantW4A8Int8TritonMoEMethod:
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self.quant_config.normalize_checkpoint_weights(layer)
         layer.w13_weight = Parameter(layer.w13_weight, requires_grad=False)
         layer.w2_weight = Parameter(layer.w2_weight, requires_grad=False)
         layer.w13_weight_scale = Parameter(
@@ -1760,6 +1862,7 @@ class SlimQuantW4A8Int8TritonMoEMethod:
             w1_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
             routed_scaling_factor=routed_scaling_factor,
+            swiglu_limit=self.moe_runner_config.swiglu_limit,
             shared_output=shared_output,
         )
 
@@ -1874,6 +1977,7 @@ class SlimQuantW4A8Int8TritonMoEMethod:
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             routed_scaling_factor=float(routed_scaling_factor),
+            swiglu_limit=self.moe_runner_config.swiglu_limit,
             num_local_tokens=num_local_tokens,
             shared_output=None,
         )
@@ -1967,6 +2071,7 @@ class SlimQuantW4A8Int8AiterMoEMethod:
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        self.quant_config.normalize_checkpoint_weights(layer)
         if self.use_deepep:
             # DeepEP grouped GEMM consumes the HIPC pack, not the Aiter TP
             # shuffle layout. The HIPC kernel applies the checkpoint's x16
@@ -2033,7 +2138,7 @@ class SlimQuantW4A8Int8AiterMoEMethod:
         i_s: Optional[torch.Tensor] = None,
         use_int8_prequant: bool = False,
     ):
-        from aiter.moe import MoeQuantType, aiter_moe, get_aiter_moe_config
+        from aiter.moe import MoeQuantType, get_aiter_moe_config
 
         from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 

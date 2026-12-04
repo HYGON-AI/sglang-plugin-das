@@ -404,6 +404,33 @@ class CommonKVManagerMethods:
         return src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage
 
 class CommonKVSenderMethods:
+    def _register_prefill_dp_rank(self):
+        url = f"http://{self.bootstrap_server_url}/register_dp_rank"
+        payload = {
+            "bootstrap_room": self.bootstrap_room,
+            "dp_rank": self.kv_mgr.attn_dp_rank,
+        }
+        reason = ""
+        for _ in range(3):
+            try:
+                response = N.requests.post(url, json=payload, timeout=5)
+                if response.status_code == 200:
+                    return
+                reason = f"HTTP {response.status_code}: {response.text}"
+            except N.requests.RequestException as exc:
+                reason = str(exc)
+        error_message = (
+            f"Failed to register prefill DP rank after 3 attempts: "
+            f"bootstrap_room={self.bootstrap_room}, "
+            f"dp_rank={self.kv_mgr.attn_dp_rank}, "
+            f"bootstrap_addr={self.bootstrap_server_url}: {reason}"
+        )
+        self.kv_mgr.record_failure(self.bootstrap_room, error_message)
+        self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+        self.conclude_state = KVPoll.Failed
+        logger.error(error_message)
+
+
     def _prepare_send_indices(
         self,
         kv_indices: npt.NDArray[np.int32],
@@ -517,6 +544,20 @@ class BaseKVReceiverMethods:
         """
         ...
 
+def around_fake_send_metadata(
+    original,
+    receiver,
+    kv_indices,
+    aux_index=None,
+    state_indices=None,
+    decode_prefix_len=None,
+    spec_metadata=None,
+):
+    return original(
+        receiver, kv_indices, aux_index, state_indices, decode_prefix_len
+    )
+
+
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from sglang.srt.disaggregation.common import utils as U
@@ -556,6 +597,7 @@ def register_hooks():
         HookRegistry.register("sglang.srt.disaggregation.common.conn.CommonKVManager.get_mha_kv_ptrs_with_pp", CommonKVManagerMethods.__dict__['get_mha_kv_ptrs_with_pp'], HookType.REPLACE)
     else:
         setattr(N.CommonKVManager, 'get_mha_kv_ptrs_with_pp', CommonKVManagerMethods.__dict__['get_mha_kv_ptrs_with_pp'])
+    HookRegistry.register("sglang.srt.disaggregation.common.conn.CommonKVSender._register_prefill_dp_rank", CommonKVSenderMethods.__dict__["_register_prefill_dp_rank"], HookType.REPLACE)
     if hasattr(N.CommonKVSender, '_prepare_send_indices'):
         HookRegistry.register("sglang.srt.disaggregation.common.conn.CommonKVSender._prepare_send_indices", CommonKVSenderMethods.__dict__['_prepare_send_indices'], HookType.REPLACE)
     else:
@@ -575,3 +617,8 @@ def register_hooks():
     if not hasattr(B.BaseKVSender, 'set_pd_hidden_chunk_meta'):
         setattr(B.BaseKVSender, 'set_pd_hidden_chunk_meta', BaseKVSenderMethods.__dict__['set_pd_hidden_chunk_meta'])
     HookRegistry.register("sglang.srt.disaggregation.base.conn.BaseKVReceiver.send_metadata", BaseKVReceiverMethods.__dict__["send_metadata"], HookType.REPLACE)
+    HookRegistry.register(
+        "sglang.srt.disaggregation.fake.conn.FakeKVReceiver.send_metadata",
+        around_fake_send_metadata,
+        HookType.AROUND,
+    )

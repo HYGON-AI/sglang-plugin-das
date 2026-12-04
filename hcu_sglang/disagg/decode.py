@@ -49,6 +49,7 @@ from sglang.srt.disaggregation.checksum import (
     state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
+from hcu_sglang.disagg.common import prefill_bootstrap_timeout
 from hcu_sglang.disagg.common_utils import (
     PDHiddenChunk,
     PDHiddenRequestState,
@@ -118,6 +119,7 @@ from hcu_sglang.mem_cache.hcu_v4_pool import (
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from hcu_sglang.mem_cache.cache_builder import decode_retraction_max_tokens
 from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
     HybridReqToTokenPool,
     KVCache,
     ReqToTokenPool,
@@ -395,6 +397,7 @@ class DecodeRequest:
     req: Req
     kv_receiver: CommonKVReceiver
     waiting_for_input: bool = False
+    rank_query_start_time: float = field(default_factory=time.monotonic)
     metadata_buffer_index: int = -1
     is_rebootstrap: bool = False
     host_staged: bool = False
@@ -477,6 +480,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self._prefill_dp_rank_queries: Dict[
             str, Tuple[Tuple[int, ...], Future[Dict[str, int]]]
         ] = {}
+        self._prefill_rank_query_retry_after: Dict[str, float] = {}
         self._ensure_retry_count: Dict[str, int] = {}
         self._max_ensure_retries: int = 15  # scheduling cycles
         self._ensure_last_attempt_time: Dict[str, float] = {}
@@ -496,6 +500,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 "(e.g. GQA, MHA). MLA models should not set this flag."
             )
         self.kv_manager = self._init_kv_manager()
+        if getattr(self.kv_manager, "glm53_mooncake_dcp", False):
+            self.max_total_num_tokens = self.token_to_kv_pool_allocator.size
         self.transfer_queue.kv_manager = self.kv_manager
         if self.enable_staging:
             self.transfer_queue._init_staging_handler(self.kv_manager)
@@ -636,19 +642,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
         )
 
+    def _uses_glm53_decode_radix_mtp(self) -> bool:
+        if (
+            not get_disagg().disaggregation_decode_enable_radix_cache
+            or not isinstance(self.token_to_kv_pool, DSATokenToKVPool)
+        ):
+            return False
+        from hcu_sglang.disagg.glm53_decode_radix import supports_decode_radix_mtp
+        from hcu_sglang.layers.glm53_decode import model_matches
+        from sglang.srt.arg_groups.overrides import resolved_view
+
+        return (
+            supports_decode_radix_mtp(resolved_view(self.scheduler.server_args))
+            and model_matches(self.scheduler.model_config.hf_config)
+        )
+
     def _dsv4_safe_prefix_len(self, prefix_len: int) -> int:
-        """Avoid splitting reused prefixes through compressed DSV4 blocks."""
-        if not self._uses_dsv4_decode_radix_cache() or prefix_len <= 0:
+        """Align reused prefixes to pages and, for DSV4, compression blocks."""
+        if prefix_len <= 0 or not (
+            self._uses_dsv4_decode_radix_cache() or self._uses_glm53_decode_radix_mtp()
+        ):
             return prefix_len
 
-        compression_ratios = self.token_to_kv_pool.compression_ratios
+        compression_ratios = getattr(self.token_to_kv_pool, "compression_ratios", (1,))
         max_compression_ratio = max([r for r in compression_ratios if r > 0], default=1)
         page_size = self.token_to_kv_pool_allocator.page_size
         alignment = math.lcm(page_size, max_compression_ratio)
         return (prefix_len // alignment) * alignment
 
     def _dsv4_singleflight_min_prefix_len(self) -> int:
-        compression_ratios = self.token_to_kv_pool.compression_ratios
+        compression_ratios = getattr(self.token_to_kv_pool, "compression_ratios", (1,))
         max_compression_ratio = max([r for r in compression_ratios if r > 0], default=1)
         alignment = math.lcm(
             self.token_to_kv_pool_allocator.page_size, max_compression_ratio
@@ -665,23 +688,27 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _dsv4_inflight_prompt_reqs(
         self, preallocated_reqs: List[DecodeRequest]
     ) -> List[Req]:
-        if not self._uses_dsv4_decode_radix_cache():
+        if self._uses_dsv4_decode_radix_cache():
+            prompt_field = "dsv4_decode_radix_cache_prompt_once"
+        elif self._uses_glm53_decode_radix_mtp():
+            prompt_field = "glm53_decode_radix_prompt_len"
+        else:
             return []
 
         inflight_reqs = [
             decode_req.req
             for decode_req in self.transfer_queue.queue
-            if getattr(decode_req.req, "dsv4_decode_radix_cache_prompt_once", False)
+            if getattr(decode_req.req, prompt_field, False)
         ]
         inflight_reqs.extend(
             req
             for req in self.scheduler.running_batch.reqs
-            if getattr(req, "dsv4_decode_radix_cache_prompt_once", False)
+            if getattr(req, prompt_field, False)
         )
         inflight_reqs.extend(
             decode_req.req
             for decode_req in preallocated_reqs
-            if getattr(decode_req.req, "dsv4_decode_radix_cache_prompt_once", False)
+            if getattr(decode_req.req, prompt_field, False)
         )
         return inflight_reqs
 
@@ -692,13 +719,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         prefix_len: int,
         preallocated_reqs: List[DecodeRequest],
     ) -> bool:
-        # Guard before touching DSV4-only pool attributes. With a decode-side
-        # radix cache enabled on a non-DSV4 model (e.g. Qwen3.8 QSA pools),
-        # `self.token_to_kv_pool` has no `compression_ratios`, and this path is
-        # reached on every prealloc once the cache is on. `_dsv4_inflight_prompt_reqs`
-        # already returns early in that case; this function must too, or
-        # `_dsv4_singleflight_min_prefix_len` raises AttributeError.
-        if not self._uses_dsv4_decode_radix_cache():
+        if not (
+            self._uses_dsv4_decode_radix_cache() or self._uses_glm53_decode_radix_mtp()
+        ):
             return False
         min_prefix_len = self._dsv4_singleflight_min_prefix_len()
         for inflight_req in self._dsv4_inflight_prompt_reqs(preallocated_reqs):
@@ -901,6 +924,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     kv_args.host_state_item_lens,
                 ) = ([values] for values in host_state)
         if isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
+            # Keep this helper plugin-owned: it type-checks the plugin V4 pool
+            # and emits the plugin PD transfer metadata ABI.
             from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import (
                 configure_v4_transfer,
             )
@@ -1527,10 +1552,60 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             future.cancel()
         self._prefill_dp_rank_queries.clear()
 
+    def _consume_prefill_rank_query(self, bootstrap_addr, rooms, now):
+        queries = self._prefill_dp_rank_queries
+        query = queries.get(bootstrap_addr)
+        if query is None:
+            if now < self._prefill_rank_query_retry_after.get(bootstrap_addr, 0):
+                return {}
+            future = self.kv_manager._ensure_prefill_recompute_executor().submit(
+                CommonKVReceiver.query_prefill_dp_ranks, bootstrap_addr, rooms
+            )
+            queries[bootstrap_addr] = (tuple(rooms), future)
+            return {}
+
+        queried_rooms, future = query
+        if not future.done():
+            return {}
+
+        queries.pop(bootstrap_addr)
+        result = future.result()
+        if any(str(room) not in result for room in queried_rooms):
+            self._prefill_rank_query_retry_after[bootstrap_addr] = now + 0.02
+        return result
+
     def _resolve_pending_reqs(self) -> None:
         """Batch-resolve prefill_dp_ranks for pending requests and initialize receivers."""
+        now = time.monotonic()
+        timeout = prefill_bootstrap_timeout()
+        async_rank_query = envs.SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT.get() > 0
+        pending_reqs = []
+        for decode_req in self.pending_reqs:
+            receiver = decode_req.kv_receiver
+            if receiver is None or receiver.conclude_state == KVPoll.Failed:
+                continue
+            if now - decode_req.rank_query_start_time >= timeout:
+                error_message = (
+                    f"Timed out resolving prefill DP rank after {timeout}s: "
+                    f"rid={decode_req.req.rid}, "
+                    f"bootstrap_room={decode_req.req.bootstrap_room}, "
+                    f"bootstrap_addr={_bootstrap_addr(decode_req.req)}"
+                )
+                receiver.kv_mgr.record_failure(
+                    decode_req.req.bootstrap_room, error_message
+                )
+                receiver.kv_mgr.update_status(
+                    decode_req.req.bootstrap_room, KVPoll.Failed
+                )
+                receiver.conclude_state = KVPoll.Failed
+                receiver.ensure_abort_notified()
+                logger.error(error_message)
+            else:
+                pending_reqs.append(decode_req)
+        self.pending_reqs = pending_reqs
         if not self.pending_reqs:
             self._cancel_prefill_dp_rank_queries()
+            self._prefill_rank_query_retry_after.clear()
             return
 
         # Group pending requests by bootstrap_addr
@@ -1538,6 +1613,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req in self.pending_reqs:
             addr = _bootstrap_addr(decode_req.req)
             addr_to_reqs.setdefault(addr, []).append(decode_req)
+
+        if async_rank_query:
+            for addr in set(self._prefill_dp_rank_queries) - addr_to_reqs.keys():
+                _, future = self._prefill_dp_rank_queries.pop(addr)
+                future.cancel()
+            for addr in self._prefill_rank_query_retry_after.keys() - addr_to_reqs.keys():
+                del self._prefill_rank_query_retry_after[addr]
 
         # Pass 1: ensure parallel info for each addr
         ready_addrs, remaining = self._ensure_prefill_info(addr_to_reqs)
@@ -1555,26 +1637,31 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # Pass 2: resolve dp rank for addrs whose info is available
             if need_query:
                 rooms = [decode_req.req.bootstrap_room for decode_req in need_query]
-                prefetched = self._prefill_dp_rank_queries.pop(bootstrap_addr, None)
-                prefetched_rooms = prefetched[0] if prefetched is not None else ()
-                if (
-                    prefetched is not None
-                    and tuple(rooms[: len(prefetched_rooms)]) == prefetched_rooms
-                ):
-                    room_to_rank = prefetched[1].result()
-                    remaining_rooms = rooms[len(prefetched_rooms) :]
-                    if remaining_rooms:
-                        room_to_rank.update(
-                            CommonKVReceiver.query_prefill_dp_ranks(
-                                bootstrap_addr, remaining_rooms
-                            )
-                        )
-                else:
-                    if prefetched is not None:
-                        prefetched[1].cancel()
-                    room_to_rank = CommonKVReceiver.query_prefill_dp_ranks(
-                        bootstrap_addr, rooms
+                if async_rank_query:
+                    room_to_rank = _METHODS["DecodePreallocQueue._consume_prefill_rank_query"](
+                        self, bootstrap_addr, rooms, now
                     )
+                else:
+                    prefetched = self._prefill_dp_rank_queries.pop(bootstrap_addr, None)
+                    prefetched_rooms = prefetched[0] if prefetched is not None else ()
+                    if (
+                        prefetched is not None
+                        and tuple(rooms[: len(prefetched_rooms)]) == prefetched_rooms
+                    ):
+                        room_to_rank = prefetched[1].result()
+                        remaining_rooms = rooms[len(prefetched_rooms) :]
+                        if remaining_rooms:
+                            room_to_rank.update(
+                                CommonKVReceiver.query_prefill_dp_ranks(
+                                    bootstrap_addr, remaining_rooms
+                                )
+                            )
+                    else:
+                        if prefetched is not None:
+                            prefetched[1].cancel()
+                        room_to_rank = CommonKVReceiver.query_prefill_dp_ranks(
+                            bootstrap_addr, rooms
+                        )
                 for decode_req in need_query:
                     prefill_dp_rank = room_to_rank.get(
                         str(decode_req.req.bootstrap_room)
@@ -2990,6 +3077,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req.dsv4_decode_radix_cache_prompt_len = req.kv.kv_committed_len
             req.dsv4_decode_radix_cache_prompt_once = True
             req.skip_radix_cache_insert = True
+        elif self._uses_glm53_decode_radix_mtp():
+            req.glm53_decode_radix_prompt_len = (
+                0 if _is_fake_transfer(req)
+                else min(req.kv.kv_committed_len, len(req.origin_input_ids))
+            )
+            req.skip_radix_cache_insert = True
         # Decode-disagg allocates before batch assembly, so it binds the prefix
         # here instead of in init_next_round_input.
         req.prefix_len = prefix_len
@@ -4097,7 +4190,7 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Pending rooms from the prior cycle can overlap request intake and
             # the tail of the in-flight decode graph.
-            if not self._engine_paused:
+            if not self._engine_paused and envs.SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT.get() <= 0:
                 self.disagg_decode_prealloc_queue.prefetch_prefill_dp_rank_queries()
             # Receive requests
             self.ingest_requests()
@@ -4134,11 +4227,19 @@ class SchedulerDisaggregationDecodeMixin:
 
     @torch.no_grad()
     def event_loop_overlap_disagg_decode(self: Scheduler):
+        from hcu_sglang.disagg.glm53_decode_radix import has_pending_glm53_radix_prompt
+
         self.result_queue = deque()
         self.last_batch: Optional[ScheduleBatch] = None
 
-        def pop_and_process():
+        def pop_and_process(*, next_forward_launched=False):
             tmp_batch, tmp_result = self.result_queue.popleft()
+            if (
+                next_forward_launched
+                and tmp_batch.forward_mode.is_decode()
+                and any(has_pending_glm53_radix_prompt(req) for req in tmp_batch.reqs)
+            ):
+                self.forward_stream.synchronize()
             self.process_batch_result(tmp_batch, tmp_result)
 
         while True:
@@ -4147,7 +4248,7 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Pending rooms from the prior cycle can overlap request intake and
             # the tail of the in-flight decode graph.
-            if not self._engine_paused:
+            if not self._engine_paused and envs.SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT.get() <= 0:
                 self.disagg_decode_prealloc_queue.prefetch_prefill_dp_rank_queries()
             # Receive requests
             self.ingest_requests()
@@ -4189,7 +4290,7 @@ class SchedulerDisaggregationDecodeMixin:
             # Process the last batch
             if self.last_batch:
                 if not disable_overlap_for_batch:
-                    pop_and_process()
+                    pop_and_process(next_forward_launched=batch is not None)
             elif batch is None:
                 self.on_idle()
 
@@ -4468,6 +4569,7 @@ _METHODS["DecodePreallocQueue.__init__"] = DecodePreallocQueue.__init__
 _METHODS["DecodePreallocQueue._uses_swa_tail_prealloc"] = DecodePreallocQueue._uses_swa_tail_prealloc
 _METHODS["DecodePreallocQueue._release_matched_prefix_lock"] = DecodePreallocQueue._release_matched_prefix_lock
 _METHODS["DecodePreallocQueue._uses_dsv4_decode_radix_cache"] = DecodePreallocQueue._uses_dsv4_decode_radix_cache
+_METHODS["DecodePreallocQueue._uses_glm53_decode_radix_mtp"] = DecodePreallocQueue._uses_glm53_decode_radix_mtp
 _METHODS["DecodePreallocQueue._dsv4_safe_prefix_len"] = DecodePreallocQueue._dsv4_safe_prefix_len
 _METHODS["DecodePreallocQueue._dsv4_singleflight_min_prefix_len"] = DecodePreallocQueue._dsv4_singleflight_min_prefix_len
 _METHODS["DecodePreallocQueue._common_prefix_len"] = DecodePreallocQueue._common_prefix_len
@@ -4480,6 +4582,8 @@ _METHODS["DecodePreallocQueue.drop_by_rids"] = DecodePreallocQueue.drop_by_rids
 _METHODS["DecodePreallocQueue.abort_matching"] = DecodePreallocQueue.abort_matching
 _METHODS["DecodePreallocQueue._match_prefix_and_lock"] = DecodePreallocQueue._match_prefix_and_lock
 _METHODS["DecodePreallocQueue._create_receiver_and_enqueue"] = DecodePreallocQueue._create_receiver_and_enqueue
+_METHODS["DecodePreallocQueue._consume_prefill_rank_query"] = DecodePreallocQueue._consume_prefill_rank_query
+_METHODS["DecodePreallocQueue._resolve_pending_reqs"] = DecodePreallocQueue._resolve_pending_reqs
 _METHODS["DecodePreallocQueue.pop_preallocated"] = DecodePreallocQueue.pop_preallocated
 _METHODS["DecodePreallocQueue._send_kv_metadata"] = DecodePreallocQueue._send_kv_metadata
 _METHODS["DecodePreallocQueue._pre_alloc"] = DecodePreallocQueue._pre_alloc
@@ -4508,12 +4612,25 @@ _METHODS["SchedulerDisaggregationDecodeMixin.process_decode_queue"] = SchedulerD
 SchedulerDisaggregationDecodeMixin = _NATIVE.SchedulerDisaggregationDecodeMixin
 
 
+def around_init_receiver(original, queue, decode_req, prefill_dp_rank):
+    decode_req.req.disagg_prefill_dp_rank = prefill_dp_rank
+    return original(queue, decode_req, prefill_dp_rank)
+
+
 def register_hooks():
     if not is_hcu():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from hcu_sglang.disagg import decode_hicache, scheduler
+    from hcu_sglang.disagg.glm53_decode_radix import after_decode_outputs
+
+    HookRegistry.register(
+        "sglang.srt.managers.scheduler_components.batch_result_processor.SchedulerBatchResultProcessor._normalize_decode_outputs",
+        after_decode_outputs,
+        HookType.AFTER,
+    )
     decode_hicache.register_hooks()
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._init_receiver", around_init_receiver, HookType.AROUND)
     scheduler.register_hooks()
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeRequest", _REPLACEMENTS["DecodeRequest"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeReqToTokenPool.__init__", _METHODS["DecodeReqToTokenPool.__init__"], HookType.REPLACE)
@@ -4523,6 +4640,7 @@ def register_hooks():
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._init_kv_manager", _METHODS["DecodePreallocQueue._init_kv_manager"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._match_prefix_and_lock", _METHODS["DecodePreallocQueue._match_prefix_and_lock"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._create_receiver_and_enqueue", _METHODS["DecodePreallocQueue._create_receiver_and_enqueue"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._resolve_pending_reqs", _METHODS["DecodePreallocQueue._resolve_pending_reqs"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue.pop_preallocated", _METHODS["DecodePreallocQueue.pop_preallocated"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._send_kv_metadata", _METHODS["DecodePreallocQueue._send_kv_metadata"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._pre_alloc", _METHODS["DecodePreallocQueue._pre_alloc"], HookType.REPLACE)
@@ -4537,6 +4655,7 @@ def register_hooks():
     HookRegistry.register("sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.process_decode_queue", _METHODS["SchedulerDisaggregationDecodeMixin.process_decode_queue"], HookType.REPLACE)
     _NATIVE.DecodePreallocQueue._release_matched_prefix_lock = _METHODS["DecodePreallocQueue._release_matched_prefix_lock"]
     _NATIVE.DecodePreallocQueue._uses_dsv4_decode_radix_cache = _METHODS["DecodePreallocQueue._uses_dsv4_decode_radix_cache"]
+    _NATIVE.DecodePreallocQueue._uses_glm53_decode_radix_mtp = _METHODS["DecodePreallocQueue._uses_glm53_decode_radix_mtp"]
     _NATIVE.DecodePreallocQueue._dsv4_safe_prefix_len = _METHODS["DecodePreallocQueue._dsv4_safe_prefix_len"]
     _NATIVE.DecodePreallocQueue._dsv4_singleflight_min_prefix_len = _METHODS["DecodePreallocQueue._dsv4_singleflight_min_prefix_len"]
     _NATIVE.DecodePreallocQueue._common_prefix_len = _METHODS["DecodePreallocQueue._common_prefix_len"]
