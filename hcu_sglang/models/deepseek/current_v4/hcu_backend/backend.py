@@ -917,6 +917,18 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         self._verify_mask = None
         self.cuda_graph_swa_out_cache_loc: Optional[torch.Tensor] = None
         configure_bf16_decode_gather(self, _is_hcu)
+        self._compact_verify_gather = None
+        if (
+            _is_hcu
+            and self.is_dsv41
+            and not self.is_draft_runner
+            and self.speculative_num_draft_tokens == 6
+            and get_disagg().disaggregation_mode == 'decode'
+            and envs.SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER.get()
+        ):
+            from lightop.kvcache import dsv4_gather_upconvert_compact_k_cache_paged
+
+            self._compact_verify_gather = dsv4_gather_upconvert_compact_k_cache_paged
         self._dense_mqa_workspace = None
         if _is_hcu and self.is_dsv41 and self.low_ratios and not self.is_draft_runner and self.enable_decoder_swa_bounded_replay and get_parallel().attn_cp_size > 1 and get_disagg().disaggregation_mode == 'prefill':
             from hcu_sglang.models.deepseek.current_v4.hcu_backend.dense_mqa_out import make_dense_mqa_output_workspace
@@ -3151,6 +3163,43 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         if extra_indices is not None and extra_indices.ndim == 2:
             extra_indices = extra_indices.unsqueeze(1)
         logical_forward_mode = _get_logical_forward_mode(forward_batch)
+        if (
+            self._compact_verify_gather is not None
+            and logical_forward_mode.is_target_verify()
+            and q.shape == (48, 1, 64, 512)
+            and q.dtype == torch.bfloat16
+            and swa_k_cache.shape[1:] == (256, 1, 584)
+            and swa_page_indices.shape == (48, 1, 128)
+            and extra_k_cache is not None
+            and extra_k_cache.shape[1] in (128, 256)
+            and extra_k_cache.shape[2:] == (1, 584)
+            and extra_indices is not None
+            and extra_indices.shape == (48, 1, 512)
+            and extra_topk_lengths is not None
+            and swa_page_indices.dtype == extra_indices.dtype == torch.int32
+            and swa_topk_lengths.dtype == extra_topk_lengths.dtype == torch.int32
+            and swa_topk_lengths.numel() == extra_topk_lengths.numel() == 48
+            and swa_k_cache.dtype in (torch.uint8, torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+            and extra_k_cache.dtype in (torch.uint8, torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+        ):
+            # Allocate on the current stream so overlapping forwards do not share scratch.
+            cache = torch.empty((48, 640, 1, 512), dtype=torch.bfloat16, device=q.device)
+            indices = torch.empty((48, 1, 640), dtype=torch.int32, device=q.device)
+            swa_lens = swa_topk_lengths.reshape(-1).contiguous()
+            extra_lens = extra_topk_lengths.reshape(-1).contiguous()
+            self._compact_verify_gather(
+                swa_k_cache.view(torch.uint8), swa_page_indices[:, 0, :].contiguous(), swa_lens,
+                extra_k_cache.view(torch.uint8), extra_indices[:, 0, :].contiguous(), extra_lens,
+                cache, indices, extra_k_cache.shape[1], reuse_group=6,
+            )
+            input_dict = self._build_flash_mla_input_dict(
+                q=q, swa_k_cache=cache, swa_page_indices=indices, swa_topk_lengths=swa_lens + extra_lens,
+                flashmla_metadata=flashmla_metadata, attn_sink=attn_sink,
+                extra_k_cache=None, extra_indices=None, extra_topk_lengths=None,
+            )
+            return self._call_flash_mla_with_kvcache(
+                input_dict=input_dict, compress_ratio=compress_ratio, layer_id=layer_id,
+            ).squeeze(1)
         use_bf16_gather = use_bf16_decode_gather(self, logical_forward_mode)
         if use_bf16_gather and swa_k_cache.dtype != torch.bfloat16:
             (swa_k_cache, swa_page_indices, swa_topk_lengths, extra_k_cache, extra_indices, extra_topk_lengths) = self._prepare_dsv4_bf16_flashmla_inputs(swa_k_cache=swa_k_cache, swa_indices=swa_page_indices, swa_topk_lengths=swa_topk_lengths, extra_k_cache=extra_k_cache, extra_indices=extra_indices, extra_topk_lengths=extra_topk_lengths, dedup=self._use_dsv4_bf16_gather_dedup(forward_batch, swa_page_indices.shape[0]))

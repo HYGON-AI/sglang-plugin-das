@@ -2916,3 +2916,12 @@ modified.
 - RoPE 初始化以运行时解析出的最大 draft 宽度计算缓存长度，meta 分配和实际频率预计算使用同一长度。HIPC 调参默认关闭。启用后仅对已知 48 专家、W13/W2 形状和 `expected_m` 生效，保留已有 Prefill tail Graph 的调度。
 - L0 和 14 项 CPU 分支及尺寸验证通过。隔离源码启动的 P/D 通过 HTTP 健康检查，D 完成八个 DP rank 的预热。真实 Decode 性能用两组模拟接收配置分别测试，单独抓取 trace。整体性能对齐和未迁移的缓存布局改动仍需验证。
 - 同一隔离源码在 P/D 真实 DSPARK block 5 下各跑一轮 GSM8K 和 HumanEval。GSM8K 1282/1319（97.19%，相对历史 DAS 两轮 2569/2638 下降 0.19%），HumanEval 160/164（97.56%，相对历史 DAS 157/164 提升 1.91%）。1483 条响应成功，HumanEval 164 条 prompt token 数一致。GSM8K 的 4 条长度截断响应参与评分。
+
+## 2026-12-04 DeepSeek V4.1 Decode 投影与 Verify MLA 优化
+
+- 将以 `7dacdba` 为基线的隔离候选同步到本仓。三个运行时文件与节点八卡复测的源码一致。此前 P/D 精度结果对应 `7dacdba`。
+- `wo_a` 在 M40 Draft 和 M48 Verify 的 G8、N1024、K4096 分组 INT8 投影优先选择已验证的 hipBLASLt 算法。保留已有权重布局、workspace 校验和默认 heuristic 回退。M4096 的算法选择沿用原逻辑。
+- `SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER` 默认关闭。在 HCU D 端显式开启后，DeepSeek V4.1 的目标 Verify 在 48 行、64 heads 和受支持的 KV 形状下调用 LightOp compact gather 和 FlashMLA BF16 稀疏 attention。每次调用在当前 stream 分配临时缓冲。其它形状保留原有分派。
+- gfx936 单卡 Graph 下，M40 完整投影从 173.79 降到 68.36 μs，M48 从 177.47 降到 70.88 μs，验证输出逐元素一致。BF16 MLA 的四组测试包含变化的 KV 索引和有效长度，对 FP32 参考的最大绝对误差为 0.00267。
+- 128K→1024、BS8/C64、模拟接受长度 3.2，每版完成 128 请求。未开启 profiler 时，Plugin 吞吐从 2260.80 升至 2545.31 tok/s，平均 TPOT 从 25.27 降至 21.81 ms。DAS 基线为 3563.45 tok/s 和 16.35 ms。单独采集的八卡 trace 确认每 rank 40 层中有 38 层 Verify attention 使用 BF16 compact 路径。
+- DeepEP combine 仍是最大的已测 kernel 差异。当前 DeepGEMM masked HIPC 拒绝对行 stride 为 5200 的张量直接输出。整体 Decode 性能对齐和本候选的 GSM8K、HumanEval 复测待完成。
