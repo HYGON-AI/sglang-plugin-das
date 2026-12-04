@@ -225,7 +225,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             self._swa_global_to_local,
             key=lambda layer_id: self._swa_global_to_local[layer_id],
         )
-        swa_layers = swa_layers[: len(self.swa_kv_pool.kv_buffer)]
+        swa_layers = [] if self.request_window is not None else swa_layers[: len(self.swa_kv_pool.kv_buffer)]
         layout.extend((DSV4_TRANSFER_SWA_KV, layer_id) for layer_id in swa_layers)
 
         layout.extend(
@@ -241,6 +241,9 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             and self._owns_indexer_state_layer_id(layer_id)
         )
         return layout
+
+    def get_swa_window_layer_ids(self):
+        return sorted(self._swa_global_to_local, key=self._swa_global_to_local.get)
 
     def get_c128_state_transfer_layout(self) -> list:
         """Descriptors parallel to this rank's C128 state buffer list."""
@@ -263,7 +266,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         swa_layers_sorted = sorted(
             self._swa_global_to_local.items(), key=lambda kv: kv[1]
         )
-        swa_layers_kept = swa_layers_sorted[: len(self.swa_kv_pool.kv_buffer)]
+        swa_layers_kept = [] if self.request_window is not None else swa_layers_sorted[: len(self.swa_kv_pool.kv_buffer)]
         swa_map: dict[int, int] = {
             gid - pp_start: local_id for gid, local_id in swa_layers_kept
         }

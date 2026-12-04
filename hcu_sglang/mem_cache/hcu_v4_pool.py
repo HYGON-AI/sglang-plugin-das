@@ -1566,6 +1566,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 )
         return layout
 
+    def get_swa_window_layer_ids(self):
+        return range(self._stage_start, self._stage_end)
+
     def get_state_transfer_layout(self) -> List[Tuple[str, int]]:
         """Descriptors for SWA and token-addressed compression state."""
         layout: List[Tuple[str, int]] = []
