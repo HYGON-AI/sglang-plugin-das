@@ -1274,7 +1274,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             self.request_window = RequestWindow(
                 make_window_pool,
                 num_slots=self.num_req_slots,
-                layers=stage_layer_num,
+                layers=swa_layer_num,
                 page_size=swa_page_size,
                 capacity=self.sliding_window + (online_mtp_max_draft_tokens or 0),
                 workspace_rows=(self.num_req_slots + 1) * self.sliding_window
@@ -1577,6 +1577,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     (f"c{ratio}_indexer_scale", source) for source in sources
                 )
         return layout
+
+    def get_swa_window_layer_ids(self):
+        return range(self._stage_start, self._stage_end)
 
     def get_state_transfer_layout(self) -> List[Tuple[str, int]]:
         """Descriptors for SWA and token-addressed compression state."""

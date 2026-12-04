@@ -2933,3 +2933,18 @@ modified.
 - 原容器的 LightOp 缺少此 INT8 ABI。使用 LightOp `9c42524b663228ca2140a734cf23ee46144fad73` 构建 gfx936、Python 3.12、Torch 2.13、DTK 2610 wheel，SHA256 为 `12d6530822c404c164dfe8956f2a9b9bb7324a7c2ba7f6a7fdb5f26a658924e4`。`12-03/p.sh` 和 `12-03/d.sh` 默认启用，在开启 INT8 时优先加载该 wheel 的独立目录。
 - P/D 两节点分别用真实 gfx936 单卡验证了 C1/C2 的 Index-K 写入、Prefill dense、Decode 全量与候选打分和 Graph 回放。LightOp 官方 INT8 算子测试通过 164 项，15 项其它长上下文组合未选中。两份脚本在开关 0 和 1 下的入口、依赖路径和 P/D 角色检查通过，部署后的脚本通过双端 SHA256 和 `bash -n` 核对。
 - 切换配置在下次以同一开关值启动 P/D 时生效。本次未重启运行中的模型服务，整模型精度和吞吐待复测。
+
+## 2026-12-04 DeepSeek V4.1 Mooncake PD 的启动契约
+
+在 HCU interleave prefill 中，官方参数记录由权重缓存子进程重新解析。插件 CLI 将
+`--enable-cp-cache-layer-split` 写入随 spawn 继承的配置。replay 校验和目标模型 KV
+pool 读取同一个 `cp_cache_layer_split_enabled()`。draft worker 保持自己的 KV pool。
+该组合沿用 Mooncake、Compressor V2、禁用 prefill graph 等 LayerSplit 门禁。
+DeepGEMM W8A8 逐通道专家在权重构建与已构建权重复用入口按每 rank 的 token 容量
+配置 decode kernel，和参考 fork 的 W8A8 路径一致。
+
+有界 replay 将每个请求的持久 KV 和位置 tag 放在同一个槽位对应的 ring，CP
+prefill 只持有本 rank 所属层。Mooncake `dsv41_swa_window` 传输由全局层号与
+KV/tag 类别配对，按 P、D 各自的请求槽位寻址；零行、sink 和本次 forward 的
+读写 workspace 不上网。启动准入校验 ring 容量与 KV 格式。IPC client 映射
+daemon 预打包权重后，在当前进程重新配置 DeepGEMM W8A8 的 decode 阈值。

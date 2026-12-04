@@ -3066,7 +3066,7 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         if self.token_to_kv_pool.request_window is not None:
             layout = metadata.core_attn_metadata.request_window_layout
             self.token_to_kv_pool.request_window.activate(layout)
-            return layout.write_loc
+            return metadata.core_attn_metadata.swa_out_cache_loc
         if isinstance(metadata, DSV4Metadata) and metadata.late_layer_tail is not None:
             return metadata.late_layer_tail.swa_out_cache_loc
         out_cache_loc = forward_batch.out_cache_loc
@@ -3309,9 +3309,14 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
 
     def forward(self, q, k, v, layer, forward_batch, *args, **kwargs):
         result = self._forward_attention(q, k, v, layer, forward_batch, *args, **kwargs)
-        window = self.token_to_kv_pool.request_window
-        if window is not None and (not self.is_dspark_draft) and (not forward_batch.forward_mode.is_idle()):
-            window.commit(self.token_to_kv_pool._swa_local_layer_id(layer.layer_id))
+        pool = self.token_to_kv_pool
+        if (
+            pool.request_window is not None
+            and not self.is_dspark_draft
+            and not forward_batch.forward_mode.is_idle()
+            and (not is_cp_cache_layer_split_deepseek_v4_pool(pool) or pool._owns_swa_layer_id(layer.layer_id))
+        ):
+            pool.request_window.commit(pool._swa_local_layer_id(layer.layer_id))
         return result
 
     def _forward_attention(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer: RadixAttention, forward_batch: ForwardBatch, compress_ratio: Literal[0, 1, 2, 4, 128], save_kv_cache: bool=True, attn_sink: Optional[torch.Tensor]=None, cos_sin_cache: Optional[torch.Tensor]=None, **_) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
@@ -3417,7 +3422,11 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             if forward_batch.forward_mode.is_decode_or_idle() or forward_batch.forward_mode.is_target_verify():
                 return self._forward_flash_mla_decode(q=q, swa_k_cache=swa_k_cache, swa_page_indices=swa_page_indices, swa_topk_lengths=swa_topk_lengths, flashmla_metadata=flashmla_metadata, attn_sink=attn_sink, extra_k_cache=extra_k_cache, extra_indices=extra_indices, extra_topk_lengths=extra_topk_lengths, compress_ratio=compress_ratio, layer_id=layer_id, forward_batch=forward_batch)
             if forward_batch.forward_mode.is_prefill(include_draft_extend_v2=True):
-                if self.forward_metadata.late_layer_tail is None and _should_use_sparse_prefill(q, forward_batch, allow_cp=self.is_dsv41):
+                if (
+                    self.forward_metadata.late_layer_tail is None
+                    and token_to_kv_pool.request_window is None
+                    and _should_use_sparse_prefill(q, forward_batch, allow_cp=self.is_dsv41)
+                ):
                     return self._forward_prefill_sparse(q=q, layer_id=layer_id, compress_ratio=compress_ratio, forward_batch=forward_batch, token_to_kv_pool=token_to_kv_pool, core_attn_metadata=core_attn_metadata, attn_sink=attn_sink)
                 return self._forward_flash_mla_prefill(q=q, swa_k_cache=swa_k_cache, swa_page_indices=swa_page_indices, swa_topk_lengths=swa_topk_lengths, flashmla_metadata=flashmla_metadata, attn_sink=attn_sink, extra_k_cache=extra_k_cache, extra_indices=extra_indices, extra_topk_lengths=extra_topk_lengths, forward_batch=forward_batch, compress_ratio=compress_ratio, layer_id=layer_id)
             raise NotImplementedError(f'unsupported mode forward_batch.forward_mode={forward_batch.forward_mode!r} for DeepSeekV4 FlashMLA')
@@ -3600,11 +3609,24 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 swa_replay_start = raw_positions - (offset - group_first)
             elif swa_replay_start is None and self.encoder_row_floor is not None:
                 swa_replay_start = _pad_rows(self.encoder_row_floor, num_rows=raw_positions.shape[0])
-            live = request_window_live_rows
-            request_layout = window_layout(req_pool_indices_repeated[:live], raw_positions[:live], capacity=self.token_to_kv_pool.request_window.capacity, floor=None if swa_replay_start is None else swa_replay_start[:live], num_groups=num_groups, padded_rows=None if live is None else raw_positions.numel())
+            # CP query metadata includes execution padding. Only live global
+            # rows advance persistent ring tags; graph capture owns its padding.
+            live = request_window_live_rows if request_window_live_rows is not None else num_tokens
+            request_layout = window_layout(
+                req_pool_indices_repeated[:live], raw_positions[:live],
+                capacity=self.token_to_kv_pool.request_window.capacity,
+                floor=None if swa_replay_start is None else swa_replay_start[:live],
+                num_groups=num_groups,
+                padded_rows=raw_positions.numel() if request_window_live_rows is not None else None,
+            )
             swa_page_indices = _pad_last_dim(request_layout.indices)
             swa_topk_lengths = request_layout.lengths
+            if raw_positions.shape[0] != swa_topk_lengths.shape[0]:
+                swa_page_indices = _pad_tensor_to_size(swa_page_indices, raw_positions.shape[0], value=-1)
+                swa_topk_lengths = _pad_tensor_to_size(swa_topk_lengths, raw_positions.shape[0], value=1)
             swa_out_cache_loc = request_layout.write_loc
+            if out_loc.shape[0] != swa_out_cache_loc.shape[0]:
+                swa_out_cache_loc = _pad_tensor_to_size(swa_out_cache_loc, out_loc.shape[0], value=request_layout.size)
         elif dspark_block_size is not None:
             assert self.is_dspark_draft and dspark_block_size == self.speculative_num_draft_tokens - 1, f'dspark_block_size={dspark_block_size} must equal gamma = speculative_num_draft_tokens-1={self.speculative_num_draft_tokens - 1} and is only valid on the DSpark draft backend (is_dspark_draft={self.is_dspark_draft}).'
             assert swa_replay_start is None, 'swa_replay_start is not wired for the DSpark draft window'

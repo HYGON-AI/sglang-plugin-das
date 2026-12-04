@@ -92,7 +92,7 @@ from hcu_sglang.mem_cache.common import (
     release_kv_cache,
     suffix_page_indices,
 )
-from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
+from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool, uses_draft_swa_ring
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
@@ -3006,7 +3006,7 @@ class SchedulerDisaggregationPrefillMixin:
                 )
                 window_start = max(req.disagg_decode_prefix_len, seq_len - window_size)
                 window_start = (window_start // page_size) * page_size
-                if request_window is not None:
+                if request_window is not None and uses_draft_swa_ring():
                     return request_window.page_indices(
                         int(req.kv.req_pool_idx), window_start, seq_len
                     )
@@ -3100,6 +3100,7 @@ class SchedulerDisaggregationPrefillMixin:
                     StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
                     StateType.SWA_RING: _swa_ring_payload,
                     StateType.DSV4_REQUEST_STATE: _request_state_payload,
+                    StateType.DSV41_SWA_WINDOW: _request_row_payload,
                     StateType.REQUEST_ROW: _request_row_payload,
                     StateType.BLOCK_SCALE: _full_kv_pages_payload,
                     StateType.BLOCK_SCALE_SWA: _swa_payload,
