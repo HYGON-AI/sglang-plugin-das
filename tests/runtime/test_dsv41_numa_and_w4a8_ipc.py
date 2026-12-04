@@ -131,6 +131,21 @@ class TestDsv41W4a8IpcAndMegaMoeAndNuma(unittest.TestCase):
             mega_moe.build_mega_moe_experts_weights(experts)
         self.assertEqual(captured, [256])
 
+    def test_channel_fp8_sets_decode_limit_before_reusing_packed_experts(self):
+        from hcu_sglang.layers.moe import mega_moe
+
+        fake_dg = types.ModuleType("deepgemm")
+        fake_dg.mega = types.ModuleType("deepgemm.mega")
+        setter = fake_dg.mega.set_megamoe_w8a8_decode_opt_max_tokens = mock.Mock()
+        experts = SimpleNamespace(_mega_moe_weights_built=True, _mega_moe_hcu_runtime="deep_gemm")
+        with (
+            mock.patch.dict(sys.modules, {"deepgemm": fake_dg, "deepgemm.mega": fake_dg.mega}),
+            mock.patch.dict(os.environ, {"SGLANG_HCU_MEGA_MOE_RUNTIME": "deep_gemm",
+                                         "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK": "128"}),
+        ):
+            mega_moe.build_hcu_w8a8_mega_moe_experts_weights(experts)
+        setter.assert_called_once_with(128)
+
     def test_hcu_numa_utils_pci_bdf_and_hooks(self):
         from sglang.srt.environ import envs
         from hcu_sglang import numa_utils

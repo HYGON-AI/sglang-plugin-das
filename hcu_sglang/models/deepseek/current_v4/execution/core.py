@@ -2420,6 +2420,12 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         from hcu_sglang.models.deepseek.current_v4.hcu_backend.bf16_fp32 import prepare_hcu_nn_weights
 
         prepare_hcu_nn_weights(self)
+        if any(getattr(m, "_mega_moe_hcu_w8a8_weights", False)
+               and getattr(m, "_mega_moe_hcu_runtime", None) == "deep_gemm"
+               for m in self.modules()):
+            from hcu_sglang.layers.moe.mega_moe import _configure_deepgemm_w8a8_decode_limit
+
+            _configure_deepgemm_w8a8_decode_limit()
         # The daemon already produced norm/packed operands. extra_state installs
         # them on the canonical layers before this hook. Rebuild the immutable
         # HcSubLayer objects with those operands and this process's parameters.

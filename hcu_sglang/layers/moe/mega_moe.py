@@ -1245,7 +1245,7 @@ def _transpose_mega_moe_sf_for_utccp(sf: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(sf).copy_(result)
 
 
-def build_mega_moe_experts_weights(experts) -> None:
+def _configure_deepgemm_w8a8_decode_limit() -> None:
     try:
         import deepgemm.mega as _dg_mega
     except ImportError:
@@ -1254,6 +1254,9 @@ def build_mega_moe_experts_weights(experts) -> None:
     if set_opt is not None:
         set_opt(envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get())
 
+
+def build_mega_moe_experts_weights(experts) -> None:
+    _configure_deepgemm_w8a8_decode_limit()
     if _use_amd_flydsl_mega_moe():
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             build_mega_moe_experts_weights as build_flydsl_mega_moe_weights,
@@ -1358,6 +1361,8 @@ def _hcu_channelwise_scale(experts, names, rows: int, label: str) -> torch.Tenso
 
 def build_hcu_w8a8_mega_moe_experts_weights(experts) -> None:
     runtime = get_hcu_mega_moe_runtime()
+    if runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM:
+        _configure_deepgemm_w8a8_decode_limit()
 
     if getattr(experts, "_mega_moe_weights_built", False):
         built_runtime = getattr(experts, "_mega_moe_hcu_runtime", None)
