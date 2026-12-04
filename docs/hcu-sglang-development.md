@@ -2909,3 +2909,18 @@ modified.
 - 核对原生 DAS `50249499f9` 和其容器中的 LightOp。DAS 的常规 LightOp GEMM 使用调优的 ASM，原生 SGLang 仅将完整 CP8 chunk 的 `wq_b` 送入 channelwise hipBLASLt。Plugin 在 Unified Prefill 的动态对称 CT INT8 路径采用同款 channelwise 入口。其余命中当前 LightOp 缓存表的形状由 ASM 或已配置的 Triton 处理。修复落在 Plugin 量化分派，沿用现有启动开关和镜像依赖。
 - gfx936 单卡对照各 11 个算例，检查的 BF16 输出切片与数学参考逐元素一致。原路径触发 6 次来自 LightOp Plan 构造的 handle 创建，修复路径为 0。该结果覆盖所测形状和调用入口。
 - 隔离 P/D 复测在有效 full KV 1522688、静态比例 0.80 下完成 Weiguan 的 20 个单请求档和 20 个并发档。并发档均为 128/128，包含 98304 和 112540 token 的 93% 前缀命中档。未重现原 OOM。与历史 DAS JSON 相比，32K 并发吞吐差 −1.55%（无前缀命中）和 −4.55%（93% 命中）。GSM8K 1278/1319，HumanEval 159/164，均为本次全量实测。
+
+## 2026-12-04 DeepSeek V4.1 Mooncake PD 的启动契约
+
+在 HCU interleave prefill 中，官方参数记录由权重缓存子进程重新解析。插件 CLI 将
+`--enable-cp-cache-layer-split` 写入随 spawn 继承的配置。replay 校验和目标模型 KV
+pool 读取同一个 `cp_cache_layer_split_enabled()`。draft worker 保持自己的 KV pool。
+该组合沿用 Mooncake、Compressor V2、禁用 prefill graph 等 LayerSplit 门禁。
+DeepGEMM W8A8 逐通道专家在权重构建与已构建权重复用入口按每 rank 的 token 容量
+配置 decode kernel，和参考 fork 的 W8A8 路径一致。
+
+有界 replay 将每个请求的持久 KV 和位置 tag 放在同一个槽位对应的 ring，CP
+prefill 只持有本 rank 所属层。Mooncake `dsv41_swa_window` 传输由全局层号与
+KV/tag 类别配对，按 P、D 各自的请求槽位寻址；零行、sink 和本次 forward 的
+读写 workspace 不上网。启动准入校验 ring 容量与 KV 格式。IPC client 映射
+daemon 预打包权重后，在当前进程重新配置 DeepGEMM W8A8 的 decode 阈值。
