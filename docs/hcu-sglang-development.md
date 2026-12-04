@@ -2910,6 +2910,30 @@ modified.
 - gfx936 单卡对照各 11 个算例，检查的 BF16 输出切片与数学参考逐元素一致。原路径触发 6 次来自 LightOp Plan 构造的 handle 创建，修复路径为 0。该结果覆盖所测形状和调用入口。
 - 隔离 P/D 复测在有效 full KV 1522688、静态比例 0.80 下完成 Weiguan 的 20 个单请求档和 20 个并发档。并发档均为 128/128，包含 98304 和 112540 token 的 93% 前缀命中档。未重现原 OOM。与历史 DAS JSON 相比，32K 并发吞吐差 −1.55%（无前缀命中）和 −4.55%（93% 命中）。GSM8K 1278/1319，HumanEval 159/164，均为本次全量实测。
 
+## 2026-12-03 DeepSeek V4.1 P/D 部署配置迁移
+
+- DAS 对照范围为 `3a5a23806f..7bc57984ac`，Plugin 基线为 `e1ecb3e`。两项迁移落在 Plugin，分别为 `3fc886dc9b` 的 HCU D-Spark RoPE 两块余量和 `32c8f5702c` 的 gfx936 masked HIPC 调度。
+- RoPE 初始化以运行时解析出的最大 draft 宽度计算缓存长度，meta 分配和实际频率预计算使用同一长度。HIPC 调参默认关闭。启用后仅对已知 48 专家、W13/W2 形状和 `expected_m` 生效，保留已有 Prefill tail Graph 的调度。
+- L0 和 14 项 CPU 分支及尺寸验证通过。隔离源码启动的 P/D 通过 HTTP 健康检查，D 完成八个 DP rank 的预热。真实 Decode 性能用两组模拟接收配置分别测试，单独抓取 trace。整体性能对齐和未迁移的缓存布局改动仍需验证。
+- 同一隔离源码在 P/D 真实 DSPARK block 5 下各跑一轮 GSM8K 和 HumanEval。GSM8K 1282/1319（97.19%，相对历史 DAS 两轮 2569/2638 下降 0.19%），HumanEval 160/164（97.56%，相对历史 DAS 157/164 提升 1.91%）。1483 条响应成功，HumanEval 164 条 prompt token 数一致。GSM8K 的 4 条长度截断响应参与评分。
+
+## 2026-12-04 DeepSeek V4.1 Decode 投影与 Verify MLA 优化
+
+- 将以 `7dacdba` 为基线的隔离候选同步到本仓。三个运行时文件与节点八卡复测的源码一致。此前 P/D 精度结果对应 `7dacdba`。
+- `wo_a` 在 M40 Draft 和 M48 Verify 的 G8、N1024、K4096 分组 INT8 投影优先选择已验证的 hipBLASLt 算法。保留已有权重布局、workspace 校验和默认 heuristic 回退。M4096 的算法选择沿用原逻辑。
+- `SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER` 默认关闭。在 HCU D 端显式开启后，DeepSeek V4.1 的目标 Verify 在 48 行、64 heads 和受支持的 KV 形状下调用 LightOp compact gather 和 FlashMLA BF16 稀疏 attention。每次调用在当前 stream 分配临时缓冲。其它形状保留原有分派。
+- gfx936 单卡 Graph 下，M40 完整投影从 173.79 降到 68.36 μs，M48 从 177.47 降到 70.88 μs，验证输出逐元素一致。BF16 MLA 的四组测试包含变化的 KV 索引和有效长度，对 FP32 参考的最大绝对误差为 0.00267。
+- 128K→1024、BS8/C64、模拟接受长度 3.2，每版完成 128 请求。未开启 profiler 时，Plugin 吞吐从 2260.80 升至 2545.31 tok/s，平均 TPOT 从 25.27 降至 21.81 ms。DAS 基线为 3563.45 tok/s 和 16.35 ms。单独采集的八卡 trace 确认每 rank 40 层中有 38 层 Verify attention 使用 BF16 compact 路径。
+- DeepEP combine 仍是最大的已测 kernel 差异。当前 DeepGEMM masked HIPC 拒绝对行 stride 为 5200 的张量直接输出。整体 Decode 性能对齐和本候选的 GSM8K、HumanEval 复测待完成。
+
+## 2026-12-04 DeepSeek V4.1 P/D INT8 Indexer
+
+- 对照 DAS `7bc57984ac` 接入 `SGLANG_DSV41_HCU_INT8_INDEXER`。Plugin 默认关闭该开关。启用后，C1/C2 使用原生 LightOp 的 INT8 RoPE 和量化，Index-K 每槽 132 字节，KV 容量按该布局计入。P/D 传输校验包含 Index-K 布局标识。
+- Prefill 使用 INT8 候选稀疏算子或有显存上限的 INT8 dense logits。Decode 和 Verify 使用 INT8 全量及候选分页打分，绕过 FP4 schedule。关闭开关沿用已有 FP4 路径。
+- 原容器的 LightOp 缺少此 INT8 ABI。使用 LightOp `9c42524b663228ca2140a734cf23ee46144fad73` 构建 gfx936、Python 3.12、Torch 2.13、DTK 2610 wheel，SHA256 为 `12d6530822c404c164dfe8956f2a9b9bb7324a7c2ba7f6a7fdb5f26a658924e4`。`12-03/p.sh` 和 `12-03/d.sh` 默认启用，在开启 INT8 时优先加载该 wheel 的独立目录。
+- P/D 两节点分别用真实 gfx936 单卡验证了 C1/C2 的 Index-K 写入、Prefill dense、Decode 全量与候选打分和 Graph 回放。LightOp 官方 INT8 算子测试通过 164 项，15 项其它长上下文组合未选中。两份脚本在开关 0 和 1 下的入口、依赖路径和 P/D 角色检查通过，部署后的脚本通过双端 SHA256 和 `bash -n` 核对。
+- 切换配置在下次以同一开关值启动 P/D 时生效。本次未重启运行中的模型服务，整模型精度和吞吐待复测。
+
 ## 2026-12-04 DeepSeek V4.1 Mooncake PD 的启动契约
 
 在 HCU interleave prefill 中，官方参数记录由权重缓存子进程重新解析。插件 CLI 将

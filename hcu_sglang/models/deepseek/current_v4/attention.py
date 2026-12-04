@@ -345,9 +345,18 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
+        rope_cache_len = config.max_position_embeddings
+        if _is_hcu:
+            from sglang.srt.runtime_context import get_spec, max_speculative_num_draft_tokens
+
+            if get_spec().speculative_algorithm == "DSPARK":
+                speculative_width = max_speculative_num_draft_tokens()
+                if speculative_width is None or speculative_width <= 0:
+                    raise ValueError("DSPARK RoPE requires a resolved positive draft width")
+                rope_cache_len += 2 * int(speculative_width)
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=rope_cache_len,
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),
@@ -356,7 +365,7 @@ class MqaAttentionBase(nn.Module):
         )
         if torch.empty(0).is_meta:
             freqs_cis = torch.empty(
-                (config.max_position_embeddings, self.qk_rope_head_dim // 2),
+                (rope_cache_len, self.qk_rope_head_dim // 2),
                 dtype=torch.complex64, device="meta",
             )
         else:
