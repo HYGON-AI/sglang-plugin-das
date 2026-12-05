@@ -6194,3 +6194,13 @@ decode 和 FA selector。TP4 和 TP4/EP4 也记录到 FA FP8 paged prefill。
 每种布局文本 10/10、原生图像 1/1、性能请求 24/24。OpenAI Chat
 图像用例仍受镜像的模板丢图问题影响。L0 通过。全量 unittest 中的
 MiniMax H3 USP 导入错误与此前的 upstream 基线复现一致。
+
+## 2026-12-04 GLM PP NextN 与草稿词表并行
+
+对照官方 SGLang v0.5.22 `baa9befa3815` 和原生提交 `c5c988a649`、`c783b42e4a`。PP Prefill 使用宿主的末段单层 NextN 和跨 stage 草稿元数据传递。末段按实际持有的参数加载词嵌入。DeepGEMM 按启动时的 PP 拓扑在本段统计可用显存。HCU 的 LayerSplit 在末段共享目标池的 scratch，并为只拥有草稿层的 CP rank 登记全局 KV 层号。
+
+GLM DSA、DeepSeek V3/V3.2 在 PP 大于 1、同一 checkpoint 和 revision、EAGLE top-1 下支持 eager IFB。目标模型每轮采样一个 token，末段用相同 KV 槽更新草稿缓存。宿主显式打开 `SGLANG_ENABLE_PP_SPEC=1` 时沿用其多 token verify 及原有限制。PP 单层 NextN 在 presharded draft 或显式要求 graph 时会报错。
+
+GLM-5.3 W4A8 Decode、Channel FP8 Decode 和 FP8 IFB DP8 配方默认设置 `SGLANG_HCU_DRAFT_VP_AITER_GATHER=1`。省略 VP 组大小时，插件在符合 EAGLE top-1、DP LM-head 及节点内分组条件的拓扑上优先选择 VP8，其次 VP4。显式组大小优先。初始化时用 Gloo 交换 IPC 信息，组内确认支持后预热 AITER 固定缓冲区。运行时由 AITER 收集隐藏状态、RCCL 汇总候选分数与 token ID。对照两种通信后端时固定 `--speculative-draft-lm-head-vp-size`，把环境变量设为 0 即可使用 RCCL。
+
+本地检查覆盖启动脚本与 YAML 的参数传递、VP 分组选择、末段显存查询组以及 IFB 空闲 rank 的草稿批次。目标 HCU 上的逐 rank 调用、同址换输入的图重放、真实请求性能及端到端精度仍待验证。
