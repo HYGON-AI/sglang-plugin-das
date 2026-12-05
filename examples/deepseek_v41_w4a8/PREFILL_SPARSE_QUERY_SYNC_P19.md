@@ -62,7 +62,7 @@ P19 三轮吞吐：`55102.360901 / 55206.683120 / 55214.737987`。相对 P18 **+
 
 ## 5. 源码、产物与回退
 
-节点源码：`/home/sglang/sglang-plugin-das`。CPU wheel 为实验 `0.3.2.dev77`，SHA `18042f8d6c54fe5f46145b6ac2599498248b2350428867a054514720f7a25d15`；只验证构建/RECORD，运行服务使用实际源码，未用 wheel 覆盖环境。
+节点源码：`$PLUGIN_ROOT`。CPU wheel 为实验 `0.3.2.dev77`，SHA `18042f8d6c54fe5f46145b6ac2599498248b2350428867a054514720f7a25d15`；只验证构建/RECORD，运行服务使用实际源码，未用 wheel 覆盖环境。
 
 独立资格包 `p19-sparse-query-qualification01.zip`：SHA `60e4cd6fdafa2b341627d19100a687840c1df6ba8c2e4d2968f3d1f342b9ef11`，120 成员。最终模型包 `prefill-opt-model19-evidence01.zip` 和本地 `independent-proof01.json` 另绑定完整来源、报告、20 响应重评、384 输入、两窗 16 raw、实际八 scheduler native maps 和所有前置失败。
 

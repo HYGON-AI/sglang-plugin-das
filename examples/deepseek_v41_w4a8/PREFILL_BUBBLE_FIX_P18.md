@@ -1,6 +1,6 @@
 # DeepSeek V4.1 W4A8 Prefill：空泡修复与 DAS 对照（P18）
 
-采集：2026-11-16 UTC；整理：2026-11-17。对照用户 P09 截图及历史 DAS trace，修改落在 P 节点 `/home/sglang/sglang-plugin-das`。adapter、D 服务、router及原启动预算均未改变。
+采集：2026-11-16 UTC；整理：2026-11-17。对照用户 P09 截图及历史 DAS trace，修改落在 P 节点 `$PLUGIN_ROOT`。adapter、D 服务、router及原启动预算均未改变。
 
 ## 1. 结果与交付边界
 
@@ -16,7 +16,7 @@ LayerSplit 后半段 19 个 attention 层的 GPU 包络中位数 **46.941→38.3
 
 ## 2. 固定条件与采集口径
 
-- P：a12r4n16；D：a14r4n13；容器 `sglang_deepseek_V4.1_LC_adapter`。只重启自有 P 服务；D/router保持原 PID/start_ticks。
+- P：`$PREFILL_HOST`；D：`$DECODE_HOST`；容器 `sglang_deepseek_V4.1_LC_adapter`。只重启自有 P 服务；D/router保持原 PID/start_ticks。
 - 原启动脚本 SHA256：`2c4655a103679d40d3f5b8bc1575fa2f297b0bd83d185731da9a3466379f3dc9`；实际 bench 源 SHA256：`f288a12ec4ede07fc81ac50c09fc856ed5825bfc4be30cc9b1567846c4615986`。
 - TP8/CP8/EP8、LayerSplit、bounded replay、DSPARK、MegaMoE不变；seed55965328、chunk/max-prefill32768、mem0.85、KV262144、max-running32；Prefill Graph disabled。
 - 同128条完整32768输入IDs→1输出，客户端并发128；调度batch以trace为准。三轮无prof输入逐SHA与P09一致；单请求另测三次。原脚本已有 logits free-memory fraction `.05`，没有新增或调大预算。
@@ -39,7 +39,7 @@ LayerSplit 后半段 19 个 attention 层的 GPU 包络中位数 **46.941→38.3
 
 ### native out来源与数值
 
-实际供应源取自 `/home/sglang/lightop` commit `c4811f65e9724d978cfd5cb779faff8a2d7a1307` 的四个自包含文件；保留Apache/SPDX/LICENSE及ORIGIN。已安装LightOp为 `0.6.0+dtk2610.torch2130.2611122137.gf4f79d`，不把源码commit冒称安装binary身份。仅隔离namespace、新增必需out入口、host侧验证和fill；device数学/launch逆变换回原字节。
+实际供应源取自 `$LIGHTOP_SOURCE_ROOT` commit `c4811f65e9724d978cfd5cb779faff8a2d7a1307` 的四个自包含文件；保留Apache/SPDX/LICENSE及ORIGIN。已安装LightOp为 `0.6.0+dtk2610.torch2130.2611122137.gf4f79d`，不把源码commit冒称安装binary身份。仅隔离namespace、新增必需out入口、host侧验证和fill；device数学/launch逆变换回原字节。
 
 实际Torch distribution：`2.13.0+dtk2610.2611091606.ge8aa84`；runtime版本单独核验。使用实际Torch COMMON_HIP_FLAGS/HIPCC_FLAGS、torch_hip/c10_hip、gfx936编译，未用假的兼容头。
 
@@ -104,7 +104,7 @@ P17 standalone build01缺少真实Torch HIP编译flags，失败保留；build02�
 
 ## 7. 源码、回退与产物
 
-- 节点源码：`/home/sglang/sglang-plugin-das`。新native入口：`hcu_sglang/models/deepseek/current_v4/hcu_backend/dense_mqa_out.py`；native源位于`hcu_sglang/jit_overlay/csrc/dsv41_mqa_out/`。
+- 节点源码：`$PLUGIN_ROOT`。新native入口：`hcu_sglang/models/deepseek/current_v4/hcu_backend/dense_mqa_out.py`；native源位于`hcu_sglang/jit_overlay/csrc/dsv41_mqa_out/`。
 - CPU共识：`hcu_sglang/disagg/hidden_capture_consensus.py`、`bootstrap_vote.py`；持久化回归位于`tests/runtime/pd_hidden_capture_consensus.py`、`bootstrap_vote.py`、`dense_mqa_output_{dispatch,native}.py`以及既有async/view测试。
 - P18运行policy：`prefill-opt-change18/policy.json`，SHA256 `fb58e6b398fe02c9bde725896c19149999a607c113d6a5289682ccb7b277325d`，53源。最终交付policy另绑定报告/guide更新，运行源和测量前文档的原始字节另存，不混写身份。
 - 回退bootstrap省略：按`prefill-opt-change18/before`恢复该轮prefill方法，保留之前修复并重启P复验。回退native out须成套恢复P17前的backend/预算helper和模块引用，退回P16已验证路径，**会恢复cold大分配风险**；不能退到P15失败试验。不修改在运行进程的模块对象。

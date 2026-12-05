@@ -103,7 +103,7 @@ export SGLANG_HACK_FLASHMLA_BACKEND=kernel
 }
 ```
 
-`output_dir` 指定本次独立目录，服务地址使用实际 P 端；在 `/home/run/test/weiguan_test/bench.sh` 对应的 32K 档位触发采集。本次复测复用了其 `prefill_throughput.py` 的固定 128 请求和完整 IDs，不把默认整套压测描述为已经重新运行。
+`output_dir` 指定本次独立目录，服务地址使用实际 P 端；在 `/path/to/weiguan_test/bench.sh` 对应的 32K 档位触发采集。本次复测复用了其 `prefill_throughput.py` 的固定 128 请求和完整 IDs，不把默认整套压测描述为已经重新运行。
 
 回退本轮后端修改时，仅 P 改回 `SGLANG_HACK_FLASHMLA_BACKEND=torch`，核对实际 PID/PGID/start_ticks 归属后重启 P。已加载 SO 不做热替换；共享 D 环境保持原值。回退私有 BF16 provider 属于上一阶段的独立操作，按对应历史报告执行。
 
