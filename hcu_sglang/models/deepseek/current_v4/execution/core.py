@@ -1934,8 +1934,17 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
                 )
 
             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
-            self.vision = ViT(args)
-            self.aligner = Aligner(args)
+            if self.encoder_only:
+                from hcu_sglang.multimodal.dsv41.vit import (
+                    Aligner as EncoderAligner,
+                    ViT as EncoderViT,
+                )
+
+                self.vision = EncoderViT(args)
+                self.aligner = EncoderAligner(args)
+            else:
+                self.vision = ViT(args)
+                self.aligner = Aligner(args)
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
@@ -2401,6 +2410,8 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
         if self.encoder_only:
+            if not is_nextn:
+                self.vision.warmup_cuda_graphs()
             return
         if _is_hcu:
             from hcu_sglang.models.deepseek.current_v4.hcu_backend.bf16_fp32 import prepare_hcu_nn_weights
@@ -2640,7 +2651,9 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
                 raise ValueError("Encoder-only cannot load speculative weights")
             from hcu_sglang.multimodal.dsv41.encoder import load_encoder_weights
 
-            return load_encoder_weights(self, weights)
+            loaded = load_encoder_weights(self, weights)
+            self.post_load_weights(weight_names=loaded)
+            return loaded
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
 

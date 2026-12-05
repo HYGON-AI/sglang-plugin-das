@@ -3067,8 +3067,15 @@ def _post_process_topk_ids(
         and not use_per_rank_shared_slots
         and topk_ids.shape[-1] == topk_config.top_k
     )
+    mega_has_shared_columns = (
+        num_fused_shared_experts > 0
+        and topk_ids.shape[-1] == topk_config.top_k
+        and get_moe_a2a_backend().is_megamoe()
+    )
     routed_topk_ids = (
-        topk_ids[:, :-num_fused_shared_experts] if _gate_appended else topk_ids
+        topk_ids[:, :-num_fused_shared_experts]
+        if _gate_appended or mega_has_shared_columns
+        else topk_ids
     )
     capture_routed_experts_if_allowed(topk_config, layer_id, routed_topk_ids)
     recorder_topk_ids = None
@@ -3077,6 +3084,10 @@ def _post_process_topk_ids(
         and _use_aiter
         and topk_ids.shape[-1] < topk_config.top_k
     )
+    shared_topk_ids = None
+    if mega_has_shared_columns:
+        shared_topk_ids = topk_ids[:, -num_fused_shared_experts:]
+        topk_ids = routed_topk_ids
     _fold_pad_into_append = False
     recorder_was_fused = False
     # HCU W8A8 deployments can select DeepGEMM through the legacy env while
@@ -3149,7 +3160,7 @@ def _post_process_topk_ids(
                 topk_ids, expert_location_dispatch_info, log2phy_prob
             )
             _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
-        elif num_fused_shared_experts > 0:
+        elif num_fused_shared_experts > 0 and shared_topk_ids is None:
             # Shared IDs are outside EPLB's routed-expert table for both global
             # and per-rank layouts, so remap only routed columns.
             shared_cols = topk_ids[:, -num_fused_shared_experts:]
@@ -3276,6 +3287,9 @@ def _post_process_topk_ids(
         recorder_topk_ids = (
             topk_ids[:, :-num_fused_shared_experts] if _gate_appended else topk_ids
         )
+
+    if shared_topk_ids is not None:
+        topk_ids = torch.cat([topk_ids, shared_topk_ids], dim=-1)
 
     if _aiter_append and use_per_rank_shared_slots:
         # Fused path: append shared experts AND apply the per-rank shared-slot

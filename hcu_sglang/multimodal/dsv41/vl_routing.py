@@ -102,14 +102,14 @@ def vision_topk(
             config.routed_scaling_factor,
             config.apply_routed_scaling_factor_on_output,
         )
-        weights = _scale_fused_shared_weights(
+        weights, indices = _finish_vision_topk(
+            moe,
+            logits,
             weights,
-            num_fused_shared_experts,
-            config.fused_shared_experts_scaling_factor,
+            indices,
+            num_token_non_padded,
+            expert_location_dispatch_info,
         )
-        if num_token_non_padded is not None:
-            _mask_topk_ids_padded_region(indices, num_token_non_padded)
-            _zero_topk_weights_padded_region(weights, num_token_non_padded)
         return StandardTopKOutput(weights, indices, logits)
 
     if is_cuda():
