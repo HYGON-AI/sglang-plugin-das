@@ -42,6 +42,7 @@
 - [2026-12-03 CT W4A8 masked HiPC 返回值兼容](#2026-12-03-ct-w4a8-masked-hipc-返回值兼容)
 - [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
 - [2026-12-04 DeepSeek V4.1 W4A8 合入后起服与精度复验](#2026-12-04-deepseek-v41-w4a8-合入后起服与精度复验)
+- [2026-12-05 DeepSeek V4.1 HCU P/D SBO 启动兼容](#2026-12-05-deepseek-v41-hcu-pd-sbo-启动兼容)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -6132,3 +6133,10 @@ daemon 预打包权重后，在当前进程重新配置 DeepGEMM W8A8 的 decode
 - gfx936 八卡 IFB 和跨节点 P/D 均通过起服及真实生成。IFB 并发 64 的 4K Prefill 和 Decode 吞吐较旧 Plugin 分别变化 +0.19% 和 +5.62%。P/D Prefill 完成 40 档，吞吐变化中位数 −1.12%。P/D Decode 128K→1024、并发 64 的吞吐为 2740.69 token/s，较旧 Plugin 提升 1.25%，平均 TPOT 为 20.02 ms。
 - IFB 的 GSM8K 1283/1319、HumanEval 156/164，P/D 的 GSM8K 1275/1319、HumanEval 155/164。四项达到相对降幅不超过 5% 的门槛。P/D 首次在长压后复用 P 进程时发生 hipBLASLt OOM。用相同配置重启 P 后，全量精度复测零请求错误。长压后在同进程切换精度负载的 OOM 原因仍待定位。
 - 定向 CPU 合同覆盖量化路由、空页源码选择与引用生命周期。三项容器单测在隐藏 GPU 时受设备初始化限制，未进入用例。节点运行时的六处源码改动与本地提交内容通过归档哈希核对，换行按 LF 归一化。
+
+## 2026-12-05 DeepSeek V4.1 HCU P/D SBO 启动兼容
+
+- 使用 SGLang 0.5.22、Plugin `fca5b3e` 和新镜像的原装依赖复测。P、D 在请求 `--enable-single-batch-overlap` 时，宿主 `initialize_moe_config` 把 HCU 的 CUDA 兼容能力值识别为 SM90，并在加载权重前报错。
+- 在 Plugin 的 `batch_overlap.py` 注册初始化 Hook。对已识别的宿主门禁，仅在该函数的私有命名空间内使用 HCU 的平台判定。保留原函数的 MoE 参数、SBO 状态和其他平台行为。容器的 SGLang 和 adapter 继续使用镜像原装文件。
+- 用镜像内的原始初始化函数和 HookRegistry 执行六项合同，覆盖原错误、HCU 上启用 SBO、已导入调用点、其他 MoE 标志和非 HCU 的 SM90／SM80 分支。同镜像运行新增的定向单测通过。实际 gfx936 P、D 八 rank 就绪时，`/server_info` 均报告 SBO 已启用。
+- Decode 使用 128K 输入、1,024 输出、并发 64 和模拟接受长度 3.2。关闭与开启 SBO 两轮均完成 128 个请求。开启后输出吞吐从 2,521.30 提升至 2,802.83 token/s，平均 TPOT 从 21.43 降至 19.90 ms。IFB 沿用原有配置，在相同镜像中完成六个场景和 292 个请求。本轮精度验证覆盖生成冒烟。

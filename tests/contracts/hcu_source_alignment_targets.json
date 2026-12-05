@@ -132,6 +132,7 @@
     "sglang.srt.batch_overlap.single_batch_overlap.SboFlags.enable_combine_down_gemm_two_stream_overlap",
     "sglang.srt.batch_overlap.two_batch_overlap.DeepEPDispatcher",
     "sglang.srt.batch_overlap.single_batch_overlap.compute_overlap_args",
+    "sglang.srt.layers.moe.utils.initialize_moe_config",
     "sglang.srt.batch_overlap.two_batch_overlap.TboForwardBatchPreparer.filter_batch",
     "sglang.srt.configs.deepseek_v41.normalize_deepseek_v41_config",
     "sglang.srt.configs.glm5_next.Glm5NextConfig.__init__",
