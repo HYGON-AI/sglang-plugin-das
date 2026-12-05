@@ -41,6 +41,7 @@
 - [2026-12-03 Qwen3.8 YAML 启动配方](#2026-12-03-qwen38-yaml-启动配方)
 - [2026-12-03 CT W4A8 masked HiPC 返回值兼容](#2026-12-03-ct-w4a8-masked-hipc-返回值兼容)
 - [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
+- [2026-12-04 DeepSeek V4.1 W4A8 合入后起服与精度复验](#2026-12-04-deepseek-v41-w4a8-合入后起服与精度复验)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -6123,3 +6124,11 @@ daemon 预打包权重后，在当前进程重新配置 DeepGEMM W8A8 的 decode
 - 保留 Prefill Graph 工作区借用和 gfx936 HIPC 调度，同时适配目标分支的输出宽度补齐与裁切。TopK 的公共路径每次只做一次 EPLB 映射，沿用 DeepEP 的 int64 与 MoriDAS 的 int32 padding 合同。
 - 合并 P/D KV 窗口传输、HiSparse 的 HIP 编译分支与宿主指针映射，保留服务参数与 Hook 清单两边的入口。离线导览以 LF 检出重建。
 - 本地 L0、导览一致性与 6 项导览单测通过，14 项定向检查使用明确的 CPU 替身验证分派与张量形状。Windows 全量 271 项测试与目标分支基线的失败、错误和跳过用例完全相同。整合版本的 GPU 实机、P/D 精度与性能留待目标镜像复验。
+
+## 2026-12-04 DeepSeek V4.1 W4A8 合入后起服与精度复验
+
+- 验证于 12 月 4 日开始，12 月 5 日完成。以合入提交 `8571858` 为基线。原版 IFB、P 和 D 均在权重加载时因 SlimQuant 的 `swiglu_limit` 重复声明退出。删除重复声明，并将通用 CT W4A8 HIPC 路由与 SlimQuant 的 masked 和 contiguous HIPC 路由区分开。gfx936 调优使用现有的架构查询。
+- P 端 LayerSplit 的无页 rank 使用 HCU C1/C2 空页保护，继续输出 latent 和更新 C2 状态。有页 rank 沿用宿主构建入口。DeepEP 在 combine 边界释放保留的 dispatch 输出引用，修复本次 IFB 的 Graph 捕获 OOM，保持生产者事件的既有行为。
+- gfx936 八卡 IFB 和跨节点 P/D 均通过起服及真实生成。IFB 并发 64 的 4K Prefill 和 Decode 吞吐较旧 Plugin 分别变化 +0.19% 和 +5.62%。P/D Prefill 完成 40 档，吞吐变化中位数 −1.12%。P/D Decode 128K→1024、并发 64 的吞吐为 2740.69 token/s，较旧 Plugin 提升 1.25%，平均 TPOT 为 20.02 ms。
+- IFB 的 GSM8K 1283/1319、HumanEval 156/164，P/D 的 GSM8K 1275/1319、HumanEval 155/164。四项达到相对降幅不超过 5% 的门槛。P/D 首次在长压后复用 P 进程时发生 hipBLASLt OOM。用相同配置重启 P 后，全量精度复测零请求错误。长压后在同进程切换精度负载的 OOM 原因仍待定位。
+- 定向 CPU 合同覆盖量化路由、空页源码选择与引用生命周期。三项容器单测在隐藏 GPU 时受设备初始化限制，未进入用例。节点运行时的六处源码改动与本地提交内容通过归档哈希核对，换行按 LF 归一化。

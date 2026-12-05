@@ -597,7 +597,6 @@ def fused_experts_impl_w4a8_triton(
     swiglu_limit: Optional[float] = None,
     num_local_tokens: Optional[torch.Tensor] = None,
     shared_output: Optional[torch.Tensor] = None,
-    swiglu_limit: Optional[float] = None,
 ) -> torch.Tensor:
     """Run SlimQuant W4A8 Triton MoE GEMMs without Marlin repack."""
     assert hidden_states.ndim == 2 and hidden_states.is_contiguous()

@@ -114,9 +114,9 @@ def _masked_hipc_launch_kwargs(x, output, expected_m, tail_graph):
         and (expected_m == 4 or 7 <= expected_m <= 13)
         and (output.shape[2], x.shape[2]) in ((4608, 5120), (5120, 2304))
     ):
-        from hcu_sglang.layers.quantization.hcu_deepgemm_w8a8_utils import is_hcu_gfx936
+        from hcu_sglang.layers.quantization.hcu_deepgemm_w8a8_utils import get_hcu_gfx_arch
 
-        if is_hcu_gfx936():
+        if get_hcu_gfx_arch() == "gfx936":
             return {"config": {"MODE": 1322, "PERSISTENT_MULTIPLIER": 2}}
     return {}
 

@@ -1805,6 +1805,9 @@ class DeepEPDispatcher(BaseDispatcher):
         topk_ids = combine_input.topk_ids
         topk_weights = combine_input.topk_weights
         self._update_stage(_Stage.AFTER_DISPATCH_B, _Stage.AFTER_COMBINE_A)
+        # A producer can combine without recording a ready event. Its input
+        # must not remain referenced across layers or CUDA graph captures.
+        self._combine_input_dispatch_output = None
         inner_state = self._get_impl().combine_a(
             hidden_states=hidden_states,
             topk_ids=topk_ids,

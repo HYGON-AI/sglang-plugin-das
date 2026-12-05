@@ -142,6 +142,7 @@ class HCUW4A8Int8TPMoEMethod(_HCUW4A8Int8MoEMethod):
 
 class HCUW4A8Int8DeepEPMoEMethod(_HCUW4A8Int8MoEMethod):
     hcu_w4a8_hipc = True
+    hcu_ct_w4a8_hipc = True
 
     def create_moe_runner(self, layer, moe_runner_config):
         if moe_runner_config.activation != "silu" or not moe_runner_config.is_gated:
