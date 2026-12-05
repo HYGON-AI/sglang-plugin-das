@@ -265,10 +265,19 @@ class EpdCpuTests(unittest.TestCase):
         owner.image_end = torch.full((4,), -2.)
         owner.image_newline = torch.full((4,), -3.)
         owner.encoder_only = True
-        spans = encoder.get_image_feature(owner, result.mm_items)
+        owner.tp_size = 1
+        local_vision, local_aligner = owner.vision, owner.aligner
+        owner.vision = S(forward_packed=lambda patches, grids: torch.cat([torch.arange(h*w*4).reshape(h*w, 4) for h, w in grids]))
+        owner.aligner = S(forward_packed=lambda features, grids: list(features.split([h*w for h, w in grids])))
+        vit_fixture = types.ModuleType("hcu_sglang.multimodal.dsv41.vit")
+        vit_fixture.MAX_PACKED_VIT_PATCHES = 65536
+        selected(vit_fixture, ROOT / "hcu_sglang/multimodal/dsv41/vit.py", ["split_vit_pack_groups"])
+        with patch.dict(sys.modules, {vit_fixture.__name__: vit_fixture}):
+            spans = encoder.get_image_feature(owner, result.mm_items)
         self.assertEqual(spans.shape, (11, 4))
         torch.testing.assert_close(spans[:5], torch.tensor([[-1.]*4, [0.,1.,2.,3.], [4.,5.,6.,7.], [-3.]*4, [-2.]*4]))
         owner.encoder_only = False
+        owner.vision, owner.aligner = local_vision, local_aligner
         self.assertEqual([span.shape[0] for span in encoder.get_image_feature(owner, result.mm_items)], [5, 6])
         owner.vision = None
         with self.assertRaises(ValueError):
@@ -453,6 +462,17 @@ class EpdCpuTests(unittest.TestCase):
         exec(compile(code, "actual-causal-constructor", "exec"), namespace)
         Host.__init__ = namespace["__init__"]
         Host.determine_num_fused_shared_experts = lambda self: None
+        encoder_vit = module("hcu_sglang.multimodal.dsv41.vit")
+        class FixtureVision(torch.nn.Identity):
+            def __init__(self, *args):
+                super().__init__()
+                self.warmup_calls = 0
+
+            def warmup_cuda_graphs(self):
+                self.warmup_calls += 1
+
+        encoder_vit.ViT = FixtureVision
+        encoder_vit.Aligner = lambda args: torch.nn.Identity()
         for role in ("encoder", "language", "decode"):
             config = S(model_type="deepseek_v41", encoder_only=role == "encoder", language_only=role == "language",
                        vision_n_layers=1, image_token_id=9, hidden_size=4, vocab_size=16, tie_word_embeddings=False, q_lora_rank=2)
@@ -476,6 +496,17 @@ class EpdCpuTests(unittest.TestCase):
         self.assertFalse(enc.wants_prefill_autotune())
         self.assertEqual(enc.autotune_prefill_kernels(4, dtype=torch.float32), 0)
         self.assertIsNone(enc.post_load_weights())
+        self.assertEqual(enc.vision.warmup_calls, 1)
+        self.assertIsNone(enc.post_load_weights(is_nextn=True))
+        self.assertEqual(enc.vision.warmup_calls, 1)
+        with patch.object(encoder, "load_encoder_weights", return_value={"vision.weight"}) as weight_loader:
+            self.assertEqual(enc.load_weights([]), {"vision.weight"})
+            weight_loader.assert_called_once_with(enc, [])
+        self.assertEqual(enc.vision.warmup_calls, 2)
+        with patch.object(encoder, "load_encoder_weights", side_effect=ValueError("missing weights")):
+            with self.assertRaisesRegex(ValueError, "missing weights"):
+                enc.load_weights([])
+        self.assertEqual(enc.vision.warmup_calls, 2)
         self.assertIsNone(enc._prewarm_mhc_kernels())
         self.assertIsNone(enc.precompile_kernels_after_loading())
         with self.assertRaises(ValueError):

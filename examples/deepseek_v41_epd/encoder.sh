@@ -15,6 +15,9 @@ readonly PORT=$EPD_PORT
 readonly MODEL_PATH=$EPD_MODEL_PATH
 readonly DIST_TIMEOUT=${DIST_TIMEOUT:-1800}
 
+export SGLANG_DSV41_VIT_FUSED_KERNELS="${SGLANG_DSV41_VIT_FUSED_KERNELS:-1}"
+export SGLANG_VIT_ENABLE_CUDA_GRAPH="${SGLANG_VIT_ENABLE_CUDA_GRAPH:-1}"
+
 the_host=${HOSTNAME:-node}
 
 epd_run encoder "running_dpsk-v41_EPD_E_TP1_${the_host}.log" sglang serve \

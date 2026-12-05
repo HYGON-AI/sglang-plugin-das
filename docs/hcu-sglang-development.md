@@ -7270,6 +7270,39 @@ adapter 负责已有 V41→V4 模型别名、host pointer 和平台/算子兼容
 - 当时实际验证：Windows CPU Torch venv，专家专项 8/8、FFN 9/9、stage 11/11、decode 20/20 通过；CPU 检查覆盖 loading/convert/pack/scale/GEMM 偏差区分、masked core 的 low_latency 和 expected_m、版本/layout 限制及 CLI 错误报告。反解与所提供 vendor pack 源函数做过 CPU 对照，但不构成真实 HCU pack/GEMM 验收。Git Bash `-n` 通过；注入请求和分析失败时仍保存报告并返回失败，回传归档排除 `.pt` 的检查通过，真实 HTTP/HCU 服务未执行。
 - 仓库检查与限制：当时 L0 通过（687 个 Python、8 个 Skill），系统 Python 全仓 unittest 135 项为 5 failures、7 errors、13 skipped；未做撤销本轮改动的基线重跑，不能记作全仓通过或失败全为既有问题。导览重建及 `--check`、相关 AST/结构和差异检查通过。无 HCU、完整 checkpoint 或远程服务，未证明实际专家加载、native 内部执行、Graph 或接受率恢复。浏览器 host 不可用，截图/交互/窄屏布局未验收。
 
+
+## 2026-12-02 EPD E 端多图打包、融合 ViT 与分桶 Graph 迁移
+
+- 输入与前置提交：按用户要求先提交当前共享专家融合、LightOp product-rounding、DeepEP producer event/dispatcher 生命周期、D 启动配置与回归，提交为 `5ded6ac`，提交信息只写修改内容。本轮提交前实际执行 decode CPU 23/23、mHC 生命周期 5/5、L0 和导览快照检查；原 ZIP 留在工作树。随后以该提交为 plugin 基线迁移 E 端优化，不将前置验证当成本轮 E 验收。
+- 固定来源：只读提取 DAS `6122bbbeb49f3efc931405a5bbc9c590d6028db1` 的 ViT、Graph runner、模型图像方法、VisionAttention 和环境字段；没有使用 DAS 的脏 attention/MoE 改动。宿主为既有 SGLang v0.5.22 源码快照，adapter 输入 HEAD `0d30a246e54002d0b2128794e3f8678cae816afc`。来源/宿主哈希、目标文件和有意适配见 [E 优化来源清单](../plans/dsv41-encoder-optimizations-source.json)，旧 EPD manifest 保持历史快照语义。
+- 模型与打包：新增 [E 端 ViT/Aligner](../hcu_sglang/multimodal/dsv41/vit.py)，仅 encoder-only 构造选用；P/D 和本地非 E 视觉模型继续使用原实现。[图像入口](../hcu_sglang/multimodal/dsv41/encoder.py) 沿既有 `get_image_feature` Hook 接入 E 专用 packed 路径，按来源 65536 patch 上限分组，单张超大图单独执行；ViT 通过 varlen 边界隔离图像，Aligner 合并投影后按图切分，预分配完整 start/rows/newline/end span 输出并保持原有 Tensor 返回合同。保留来源 IPC borrow、显式 consumer count 与 finally 释放逻辑。
+- 融合与宿主适配：迁入来源 mixed-dtype RMSNorm、residual-add RMSNorm Triton、FP32 RoPE、SiluAndMul 和 Aligner 拆分投影。固定官方 VisionAttention 接受额外 kwargs 但未消费 strided-QKV 准入参数，因此在 E 专用 Attention 子类按宿主 backend 白名单补设置 `pass_strided_qkv`/`pass_strided_v`，继续调用宿主实际构造与 forward，不全局替换其他模型的 VisionAttention。源注释与 docstring 保留，不新增生成标记、来源说明或 lint 抑制。
+- Graph 生命周期：新增 [ViT 分桶 Graph runner](../hcu_sglang/multimodal/dsv41/vit_graph.py)，按图片数及 padded patch 数匹配，padding 独立成段，复用宿主 graph pool。仅权重加载后的启动预热捕获，服务路径只 replay 或 eager。当前 plugin 的 E `load_weights` 原来直接 return，会绕过模型 post-load；已补齐严格加载成功后调用 `post_load_weights`，加载失败不预热，NextN 不触发。新增 warmup key 的图像数/patch 数及 bucket 对齐检查。
+- 参数与边界：[环境注册](../hcu_sglang/environ.py) 增加来源的融合开关、bucket/max patches/capacity/warmup packs，已有宿主 descriptor 保持不变。[E 启动脚本](../examples/deepseek_v41_epd/encoder.sh) 默认开启 `SGLANG_DSV41_VIT_FUSED_KERNELS=1` 与 `SGLANG_VIT_ENABLE_CUDA_GRAPH=1`，可显式设 0 回到原生算子或 eager；prefill/decode Graph backend 参数仍独立。E 准入继续 TP1/PP1；没有改 adapter、官方文件、P/D 配方、E→P hash 协议或 adaptive dispatch 行为。沿既有构造、图像入口和 post-load Hook 接入，没有新增 registry target。
+- 本轮实际回归：[E CPU 专项](../tests/runtime/dsv41_encoder_cpu.py) 11/11 通过，使用 SHA 固定的官方环境 descriptor、VisionAttention 实际构造/forward 和 RMSNorm 实际方法，昂贵 linear/通信接口及 attention 内核使用 CPU 分段参考。覆盖逐图与 packed 对照、改第二图不影响第一图、奇数 grid padding、BF16 residual 舍入顺序、完整 span、IPC 异常释放、分组上限、同 bucket 变输入/边界和未捕获形状 eager 回退。提交前 `5ded6ac` 的真实图像入口在同一双图用例失败：期望一次 packed 调用，实际两次；迁移后通过。既有 [EPD CPU](../tests/runtime/dsv41_epd_cpu.py) 19/19 通过，并补充 E 构造、加载成功/失败及 NextN 的 warmup 时序断言。
+- 设备与服务限制：新增 [设备回归入口](../tests/runtime/dsv41_encoder_gpu.py)，显式 `HCU_PLUGIN_RUN_GPU_TESTS=1` 后验证 residual norm、strided RoPE 和变输入/边界 Graph；本机无 HCU，此次 3 项全部 skip，不能记作 GPU 通过。未执行 Triton/HIP 设备编译、LightOp 数学、完整宿主加插件加载、真实 ViT 权重、E→P 传输、CP8/DSPARK 图像请求及性能。missing-embedding 异常的 adaptive dispatch 合同仍单独待处理，不能由本次 E 优化认定修复。
+- 交付与证据：本轮新代码留在工作树，未提交、推送或部署；证据位于 ignored `artifacts/epd-encoder-optimization-20261202/`。只更新本开发记录与生成导览，不新增其他 Markdown 或修改 Skill。浏览器 inventory 本次再次返回 `The browser access host is unavailable`，实际截图、交互与窄屏验收受阻，不以 CPU/DOM 检查代替。最终 L0 通过（679 个 Python、8 个 Skill），运行时结构/轻量导入与 spawn 6/6 通过，9 处本条相对链接/锚点、文档 fence、E Bash 语法、导览重建/快照与差异空白检查通过。导览工具回归 6 项中 5 项通过，1 项因 Windows 缺少创建 symlink 权限报 WinError 1314，未记为全绿；没有修改权限或测试。未改工具，不扩大到全仓工具 unittest。检查结果在同目录验证报告保存。
+
+
+## 2026-12-03 EPD ViT Graph 捕获流预热修复
+
+- 输入与现场：用户提供 E 端 11:11:28 日志，打印 bucket=256/max_patches=8192/capacity=24 及 warmup packs 后出现 `operation not permitted when stream is capturing (900)`，位置为 hipBLASLt `hipblaslt.cpp:202`。当前 plugin HEAD 为 `5ded6ac`，E 优化在既有脏工作树中；没有完整 Python/native traceback、DTK/Torch wheel 哈希或可访问的远程进程。保留原有修改和 ZIP，不清理其他仓库或现场服务。
+- 已确认的代码缺口与推断：旧 `vit_graph._capture` 在调用方当前流 eager 预热一次，随后未给 `torch.cuda.graph` 指定 stream。PyTorch 的 graph 上下文默认切入内部 side stream，当前流预热不保证捕获流的 BLAS handle/workspace 已初始化。真实机制与现场 hipBLASLt 捕获错误相符，但缺设备复现，不能认定已证明是唯一根因。参考 PyTorch 官方 [CUDA Graph 预热说明](https://docs.pytorch.org/docs/main/notes/cuda.html#cuda-graphs) 及 [graph stream 参数](https://docs.pytorch.org/docs/stable/generated/torch.cuda.graph.html)。此前新增的 Graph GPU 用例只有 RoPE/norm，没有 GEMM，未覆盖这类 BLAS 初始化边界。
+- 修改范围：仅调整 [ViT Graph runner](../hcu_sglang/multimodal/dsv41/vit_graph.py) 的捕获准备，复用宿主 `get_or_create_global_graph_capture_stream`，捕获流先等待调用流，在同一捕获流上显式初始化 `current_blas_handle`、执行三次完整 eager forward，再于 capture 外同步；`torch.cuda.graph` 显式传同一 stream，完成后调用流等待捕获流，再 replay。保留 global capture error mode、原生 GEMM、融合算子、分桶和 padding 语义，不以 relaxed capture 或全局改 BLAS 后端绕过错误。
+- 回归与证据：[CPU 专项](../tests/runtime/dsv41_encoder_cpu.py) 新增带独立调用流/隐式流/捕获流的 BLAS 懒初始化夹具，执行真实 `_capture`；修改前复现 `BLAS initialization not permitted when stream is capturing`，修改后验证三次预热、BLAS 初始化均在同一 capture stream 且位于 capture 外，双向 stream wait 与调用流恢复通过。E CPU 12/12、既有 EPD 19/19 通过。更新 [GPU 回归](../tests/runtime/dsv41_encoder_gpu.py)，让 bucket Graph 实际执行两次 BF16 Linear/GEMM，再改变输入、RoPE 和分段边界重放；本机没有 HCU，3 个 opt-in GPU 用例 skip，不能记作设备通过。
+- 交付与未验证项：只更新开发记录及生成导览，不修改其他 Markdown、Skill、adapter、官方或启动默认值，不提交/推送/部署。原始待迁移来源清单不改写成全量当前性声明，新增本次有意差异与目标 hash。证据在 ignored `artifacts/vit-capture-stream-20261203/`。缺设备数值、真实 hipBLASLt/ViT Graph capture、完整权重与 E→P 服务验证；需要同步 runner 后完整重启 E，在相同配方下确认出现 captured/warmed-up 日志再做图像请求。诊断可显式设置 `SGLANG_VIT_ENABLE_CUDA_GRAPH=0`，保留 packed/fused E 功能，但它不是原 Graph 配方验收。浏览器访问主机在本会话前次 inventory 已不可用，本次未重新操作 UI，实际导览截图、交互与窄屏未验收。
+
+- 本次最终检查：L0（679 Python、8 Skill）、导览 build/`--check`、差异空白检查和本条 3 处相对链接检查通过。未改工具，未重跑全仓工具 unittest；GPU opt-in 3 项仅收集并 skip。本次只修复已确认的流预热覆盖缺口，现场卡住是否解除仍需原设备复验。
+
+## 2026-12-03 EPD 图像隔离与视觉专家路由修复
+
+- 基线和范围。以 `9a1b08a`、plugin HEAD `5ded6ac` 及已有 ViT 优化工作树为对照，使用本机官方 SGLang 0.5.22 源码快照和 adapter HEAD `0d30a246e54002d0b2128794e3f8678cae816afc` 核对接口。改动涉及 E 端 ViT、P 端视觉 top-k 和共享的 expert ID 后处理，以及两组 CPU 回归。在已有 Hook 和启动配方上生效，未提交或部署。
+- E 端隔离。官方 SDPA 通过显式掩码或 `cu_seqlens` 确定图像边界，插件传入的 `forward_metadata` 未被它消费。[ViT](../hcu_sglang/multimodal/dsv41/vit.py) 识别构造后实际选中的 attention backend，只为消费该分段元数据的 Triton、AITER、FA3、FA4 启用多图 attention 和分桶 Graph。SDPA 等其余 backend 由现有 attention 实现逐图 eager 编码，按原顺序拼接供 Aligner 使用。
+- P 端路由。[LightOp 视觉 top-k](../hcu_sglang/multimodal/dsv41/vl_routing.py) 统一调用既有路由后处理。[MegaMoE 的 EPLB 映射](../hcu_sglang/layers/moe/topk_source.py) 将已附加的共享专家列暂时取出，让负载求解、映射和统计只接收路由专家 ID。映射完成后恢复共享列，由既有逻辑分配本 rank 的共享专家 slot，最后清空 padding 行。
+- CPU 验证。修复前，真实官方 SDPA 在小型双图模型中产生与逐图结果不一致的特征。真实 MegaMoE 调用链在缩减的 CPU 夹具中将逻辑 ID 直接传给 dispatcher，接回后处理后又暴露共享占位 ID 256 超出长度为 256 的映射表。两处修复后，E CPU 13/13、decode CPU 24/24、EPD CPU 19/19 通过。路由用例替换了 LightOp 内核和最终派发，保留真实分支与后处理，覆盖非恒等 EP8 映射、带或不带共享专家、路由统计和 padding。EPD 的 Pillow、FastAPI、HTTPX 和 orjson 依赖安装在临时测试目录。
+- 未验证项。本机为 CPU Torch，未执行 HCU 上的 ViT Graph、LightOp 数学、完整官方与 adapter 加载、EP8/RDMA、真实请求 logits 或 MMMU 重测。发布后按原配方重启 E、P，检查实际的 E attention backend、E→P span 和 P 首个命中 VL 分支的 MoE 层的物理专家 ID，再复测原样本。
+- 仓库检查。L0 通过，导览已重建并执行快照检查。Chrome 检查了桌面搜索和文档跳转、390px 窄屏导航及本节渲染。GPU 专项 3 项均跳过。
+
 ## 2026-12-05 DSV4.1 EPD 与 W4A8 提交重放
 
 - 基线使用 HYGON `upstream/proj/deepseek4.1` 的 `477f027`。将从共同祖先 `5f285d0` 派生的 `9a1b08a`、`5585cb2`、`1b49715`、`5ded6ac` 依次重放，先暂存工作区再解决冲突。

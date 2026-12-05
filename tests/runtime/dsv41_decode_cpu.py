@@ -603,6 +603,105 @@ class DecodeContracts(unittest.TestCase):
         actual = n._hcu_mega_gate_remap_ids(ids, info, valid)
         torch.testing.assert_close(actual, torch.tensor([[2, 1], [-1, -1], [0, 2]]))
 
+    def test_mega_vl_lightop_dispatch_uses_physical_ids_and_shared_slots(self):
+        backend = S(is_megamoe=lambda: True, is_deepep=lambda: False)
+        get_backend = lambda: backend
+        dispatch = S(
+            ep_dispatch_algorithm="static", num_physical_experts=256,
+            partial_logical_to_rank_dispatch_physical_map=None,
+            mapping=torch.arange(256, dtype=torch.int32).roll(64),
+        )
+        postprocess = selected(
+            "hcu_sglang/layers/moe/topk_source.py",
+            ["_post_process_topk_ids", "_mask_topk_ids_padded_region",
+             "_zero_topk_weights_padded_region", "remap_topk_for_per_rank_shared_slots"],
+            _is_cuda=False, _is_hip=True, _is_hcu=True, _is_npu=False,
+            _use_aiter=False, _skip_hip_pad_mask=False,
+            get_moe_a2a_backend=get_backend, has_per_rank_fused_shared_slots=bool,
+            get_parallel=lambda: S(moe_ep_size=8, moe_ep_rank=2),
+            envs=S(SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY=S(get=lambda: False)),
+            capture_routed_experts_if_allowed=Mock(),
+            _can_fuse_padded_region=lambda tensor: False,
+            is_expert_remapping_enabled=lambda: True,
+            topk_ids_logical_to_physical=lambda ids, info, prob: info.mapping[ids],
+        )
+        recorder = Mock()
+        router = selected(
+            "hcu_sglang/multimodal/dsv41/vl_routing.py",
+            ["vision_topk", "_finish_vision_topk", "_scale_fused_shared_weights",
+             "batch_uses_vl_routing"],
+            is_hcu=lambda: True, _use_lightop_sqrtsoftplus_v41_gate=True,
+            get_moe_a2a_backend=get_backend, has_per_rank_fused_shared_slots=bool,
+            get_global_expert_distribution_recorder=lambda: recorder,
+            StandardTopKOutput=namedtuple(
+                "TopKOutput", "topk_weights topk_ids router_logits"
+            ),
+            _post_process_topk_ids=postprocess._post_process_topk_ids,
+            _mask_topk_ids_padded_region=postprocess._mask_topk_ids_padded_region,
+            _zero_topk_weights_padded_region=postprocess._zero_topk_weights_padded_region,
+        )
+        observed_dispatch = Mock(return_value=torch.zeros(3, 16))
+        routing = selected(
+            "hcu_sglang/layers/moe/mega_moe.py", ["_run_mega_routed"],
+            ExpertLocationDispatchInfo=S(init_new=lambda layer_id: dispatch),
+            run_mega_routed_experts=observed_dispatch, _is_hcu=True,
+        )
+        router_module = ModuleType("hcu_sglang.multimodal.dsv41.vl_routing")
+        router_module.vision_topk = router.vision_topk
+        router_module.batch_uses_vl_routing = router.batch_uses_vl_routing
+        batch = S(
+            forward_mode=S(is_extend_without_speculative=lambda: True),
+            contains_image_inputs=lambda: True,
+            moe_num_token_non_padded=lambda: torch.tensor(2),
+        )
+        logits = torch.zeros(3, 256)
+        gate = Mock(return_value=logits)
+        gate.e_score_correction_bias = torch.zeros(256)
+        gate.e_score_correction_bias_vl = torch.ones(256)
+        for shared in (0, 1):
+            with self.subTest(shared=shared):
+                config = S(
+                    top_k=2 + shared, num_fused_shared_experts=shared, renormalize=True,
+                    routed_scaling_factor=2.0, apply_routed_scaling_factor_on_output=True,
+                    fused_shared_experts_scaling_factor=None,
+                )
+                moe = S(
+                    gate=gate, layer_id=4, topk=S(topk_config=config), is_hash=False,
+                    num_fused_shared_experts=shared,
+                    config=S(
+                        image_token_id=99, hidden_size=16, moe_intermediate_size=8,
+                        num_experts_per_tok=2,
+                    ),
+                    experts=S(moe_runner_config=S(swiglu_limit=10.0)),
+                )
+                logical = torch.tensor([[0, 127], [64, 192], [1, 2]], dtype=torch.int32)
+                if shared:
+                    logical = torch.cat([logical, torch.full((3, 1), 256, dtype=torch.int32)], dim=1)
+                weights = torch.full((3, config.top_k), 0.5)
+                with (
+                    modules(**{router_module.__name__: router_module}),
+                    patch.object(
+                        torch.ops.sglang, "moe_fused_gate_sqrtsoftplus_v41_hcu",
+                        return_value=(weights, logical), create=True,
+                    ) as fused_gate,
+                ):
+                    routing._run_mega_routed(moe, torch.ones(3, 16), batch, torch.tensor([99, 1, 0]), 3)
+                torch.testing.assert_close(
+                    fused_gate.call_args.args[1][0], gate.e_score_correction_bias_vl
+                )
+                _, _, ids, weights = observed_dispatch.call_args.args
+                expected_ids = [[192, 63], [0, 128], [-1, -1]]
+                expected_weights = [[0.5, 0.5], [0.5, 0.5], [0.0, 0.0]]
+                if shared:
+                    expected_ids = [[198, 64, 98], [0, 132, 98], [-1, -1, -1]]
+                    expected_weights = [[0.5, 0.5, 1.0], [0.5, 0.5, 1.0], [0.0, 0.0, 0.0]]
+                torch.testing.assert_close(ids, torch.tensor(expected_ids, dtype=torch.int32))
+                torch.testing.assert_close(weights, torch.tensor(expected_weights))
+                recorded_ids = recorder.on_select_experts.call_args.kwargs["topk_ids"]
+                torch.testing.assert_close(
+                    recorded_ids[:2], torch.tensor([[192, 63], [0, 128]], dtype=torch.int32)
+                )
+
     def test_column_and_row_callers_consume_the_operands(self):
         column = selected("hcu_sglang/layers/current_linear.py", ["column_forward"],
                           Int8PerTokenInput=F.Int8PerTokenInput, _is_hcu=True, _use_fused_rms_quant=False)
