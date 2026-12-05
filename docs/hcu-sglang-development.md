@@ -5400,3 +5400,24 @@ gfx936、布局和 HCU FA 的导出，镜像缺少选点导出时走原 selector
 加载插件，确认两种角色均采用 `1` 和 native-paged reader，并能找到 FA
 选点导出。8 项启动配方测试与 17 项 fused selector 测试通过。本次验证
 范围为插件启动阶段与分派测试，模型和性能数据沿用前述显式开启的结果。
+
+## 2026-12-05 Qwen4 paged sparse GQA head 分组
+
+基于 `release/sglang_v0.5.22@20d8fc6`。QSA decode 和 paged prefill
+按 FA paged 接口的要求检查正整数 Q/KV head 比例。FA 的 packed prefill
+接口继续使用其 1–16 分组限制。已有 KV 布局、dtype、设备和 Graph
+检查继续适用。
+
+在 bw46 DTK2610、gfx936、镜像 `6d002051af81` 上验证。先复现了
+4:1 和 8:1 在原分支没有进入 paged decode 的回归。随后用 BF16、
+E4M3FN 和 E5M2 KV 直调 FA，逐一验证 1:1 到 17:1，并抽测 24:1、
+32:1、64:1、128:1、257:1，66 个样本均通过 FP32 对拍。零 Q head
+和非整除 head 数均被 FA 拒绝。插件 GPU 单测 7 项通过，覆盖真实
+KV pool、4:1 和 8:1 的变输入 Graph replay，以及 17:1 的 eager 调用。
+TP4、TP4/EP4、TP2、TP2/EP2 的所有 rank 均使用 FP8 paged decode。
+TP4、TP4/EP4 和 TP2 的长输入性能请求也命中 FP8 paged prefill。
+EP1 使用 AITER MoE，EP2 和 EP4 使用 Triton MoE。
+
+验证范围为单机 Qwen4-35B-A3B、BF16 权重、E4M3FN KV 和 EAGLE
+的 smoke。全量精度、多机、其他 HCU 架构及原生 FA kernel 调优留待
+独立验证。

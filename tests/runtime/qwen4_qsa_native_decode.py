@@ -75,22 +75,23 @@ class NativePagedDecodeTests(unittest.TestCase):
             if k.dtype != torch.bfloat16:
                 key *= layer.k_scale_float
                 value *= layer.v_scale_float
-            scores = torch.einsum("hgd,nhd->hgn", q[row].float().reshape(2, 12, 256), key) * layer.scaling
-            outputs.append(torch.einsum("hgn,nhd->hgd", scores.softmax(-1), value).reshape(24, 256))
+            scores = torch.einsum("hgd,nhd->hgn", q[row].float().reshape(2, -1, 256), key) * layer.scaling
+            outputs.append(torch.einsum("hgn,nhd->hgd", scores.softmax(-1), value).reshape(q.shape[1], 256))
         return torch.stack(outputs).flatten(1)
 
-    def check_case(self, dtype, speculative, graph, hcu_layout=True):
+    def check_case(self, dtype, speculative, graph, hcu_layout=True, group_size=12):
         from hcu_sglang.models.qwen import qsa_kv as K
         from sglang.srt.layers.attention import qwen_sparse_attn_backend as N
 
         backend, layer = self.make_backend(dtype, hcu_layout)
+        layer.tp_q_head_num = 2 * group_size
         batch = self.batch(speculative)
         backend.init_forward_metadata(batch)
         rows = batch.positions.numel()
         indices = torch.arange(128, device="cuda", dtype=torch.int32).repeat(rows, 1)
         indices[:, 100:] = -1
         indices[:, 95:100] = 200
-        q = torch.randn(rows, 24, 256, device="cuda", dtype=torch.bfloat16) * .15
+        q = torch.randn(rows, layer.tp_q_head_num, 256, device="cuda", dtype=torch.bfloat16) * .15
         original = N.QwenSparseAttnBackend._forward_paged_attention
         def run():
             return K.around_paged_attention(original, backend, q, layer, batch, indices)
@@ -98,7 +99,7 @@ class NativePagedDecodeTests(unittest.TestCase):
             for _ in range(3):
                 output = run()
             torch.testing.assert_close(output.float(), self.reference(backend, layer, q, indices), atol=2e-3, rtol=.015)
-            self.assertTrue(backend._hcu_native_decode_logged)
+            self.assertTrue(getattr(backend, "_hcu_native_decode_logged", False))
             if not graph:
                 indices.fill_(-1)
                 self.assertTrue(torch.isnan(run()).all())
@@ -139,6 +140,14 @@ class NativePagedDecodeTests(unittest.TestCase):
                 with self.subTest(speculative=speculative, hcu_layout=hcu_layout):
                     self.check_case(torch.float8_e5m2, speculative, True, hcu_layout)
 
+    def test_fp8_graph_at_model_head_ratios(self):
+        for group_size in (4, 8):
+            with self.subTest(group_size=group_size):
+                self.check_case(torch.float8_e4m3fn, True, True, group_size=group_size)
+
+    def test_fp8_ratio_above_packed_attention_limit(self):
+        self.check_case(torch.float8_e4m3fn, False, False, group_size=17)
+
     def test_cpu_uses_current_original_without_loading_fa(self):
         from hcu_sglang.models.qwen import qsa_kv as K
         sentinel = object()
@@ -156,7 +165,7 @@ class NativePagedDecodeTests(unittest.TestCase):
         indices = torch.arange(128, device="cuda", dtype=torch.int32).repeat(2, 1)
         q = torch.randn(2, 24, 256, device="cuda", dtype=torch.bfloat16)
         original = N.QwenSparseAttnBackend._forward_paged_attention
-        for mode, query in (("triton", q), ("native-paged", q[:, :12])):
+        for mode, query in (("triton", q), ("native-paged", q[:, :11])):
             with patch.dict(os.environ, {"SGLANG_HCU_QSA_DECODE_IMPL": mode}), patch.object(
                 N, "sparse_gqa_packed_decode_triton", return_value=torch.zeros_like(query)
             ) as packed:

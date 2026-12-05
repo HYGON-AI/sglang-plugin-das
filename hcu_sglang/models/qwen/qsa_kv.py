@@ -101,6 +101,10 @@ def compact_indices(indices, sequence_lengths):
     return indices.masked_fill(~valid, -1).gather(-1, order)
 
 
+def supports_paged_gqa_heads(query_heads: int, kv_heads: int) -> bool:
+    return query_heads > 0 and kv_heads > 0 and query_heads % kv_heads == 0
+
+
 def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
     from hcu_sglang.utils.detection import get_gcn_arch, is_hcu
 
@@ -108,7 +112,7 @@ def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
         or q.ndim != 3 or q.shape[-1] != 256 or k.ndim not in (3, 4)
         or k.shape != v.shape or k.dtype != v.dtype
         or k.dtype not in (torch.bfloat16, torch.float8_e5m2, torch.float8_e4m3fn)
-        or q.shape[1] != k.shape[1] * 12
+        or not supports_paged_gqa_heads(q.shape[1], k.shape[1])
         or k.shape[-1] != q.shape[-1] or k.stride(-1) != 1 or v.stride(-1) != 1
         or layer.scaling != q.shape[-1] ** -.5):
         return None

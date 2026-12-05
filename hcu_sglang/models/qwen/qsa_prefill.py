@@ -11,6 +11,8 @@ from sglang.srt.layers.attention.qsa import sparse_attn as S
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.environ import envs
 
+from hcu_sglang.models.qwen.qsa_kv import supports_paged_gqa_heads
+
 logger = logging.getLogger(__name__)
 
 
@@ -86,7 +88,7 @@ def native_paged_prefill(backend, layer, q, indices, meta, plan):
         paged_k, paged_v = k.view(-1, page, *k.shape[1:]), v.view(-1, page, *v.shape[1:])
     else:
         return None
-    if q.shape[1] != paged_k.shape[2] * 12:
+    if not supports_paged_gqa_heads(q.shape[1], paged_k.shape[2]):
         return None
     from flash_attn.flash_attn_interface import sparse_gqa_paged_attn_fp8_func
     output = sparse_gqa_paged_attn_fp8_func(
@@ -143,14 +145,14 @@ def around_forward_extend(original, backend, q, k, v, layer, forward_batch,
     q = q[:valid_rows].contiguous()
     indices = topk_indices.to(torch.int32).contiguous()
     native = (plan.impl != 'triton' and q.dtype == torch.bfloat16
-              and layer.head_dim == 256 and k is not None and k.dtype == q.dtype
-              and 1 <= layer.tp_q_head_num // k.shape[1] <= 16)
-    if native and valid_rows == 0:
-        return backend._pad_extend_output(torch.empty_like(q), num_rows)
-    if native and plan.impl == 'native-paged':
+              and layer.head_dim == 256 and k is not None and k.dtype == q.dtype)
+    if native and plan.impl == 'native-paged' and valid_rows:
         output = native_paged_prefill(backend, layer, q, indices, meta, plan)
         if output is not None:
             return backend._pad_extend_output(output, num_rows)
+    native = native and 1 <= layer.tp_q_head_num // k.shape[1] <= 16
+    if native and valid_rows == 0:
+        return backend._pad_extend_output(torch.empty_like(q), num_rows)
     if getattr(meta.indexer_metadata, 'hcu_paged_selection', None) is not None:
         from hcu_sglang.models.qwen.qsa_kv import compact_indices
 
