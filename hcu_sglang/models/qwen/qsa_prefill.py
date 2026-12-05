@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 import msgspec
 import torch
 import torch.nn.functional as F
@@ -10,6 +11,7 @@ from sglang.srt.layers.attention import qwen_sparse_attn_backend as N
 from sglang.srt.layers.attention.qsa import sparse_attn as S
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.environ import envs
+from hcu_sglang.utils.detection import get_gcn_arch
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +43,7 @@ def prepare_metadata(result, backend, batch):
     if not lengths:
         return result
     impl = envs.SGLANG_QWEN4_PREFILL_QSA_IMPL.get()
-    if impl not in ('triton', 'native-packed', 'native-paged'):
+    if impl not in ('triton', 'native-packed', 'native-paged', 'native-packed-fp8'):
         raise ValueError(f'Unsupported Qwen4 prefill QSA implementation: {impl}')
     page_table = unit_scale = None
     pool = backend.token_to_kv_pool
@@ -123,6 +125,16 @@ def sparse_chunk_prefill(q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q):
     return out
 
 
+@lru_cache(maxsize=1)
+def packed_fp8_provider():
+    try:
+        from flash_attn.flash_attn_interface import sparse_gqa_attn_fp8_func
+    except ImportError:
+        logger.warning("Qwen4 QSA packed FP8 provider unavailable")
+        return None
+    return sparse_gqa_attn_fp8_func
+
+
 def around_forward_extend(original, backend, q, k, v, layer, forward_batch,
                           save_kv_cache=True, topk_indices=None, **kwargs):
     meta = backend.forward_metadata
@@ -153,17 +165,36 @@ def around_forward_extend(original, backend, q, k, v, layer, forward_batch,
             return backend._pad_extend_output(output, num_rows)
     if native:
         from flash_attn.flash_attn_interface import sparse_gqa_attn_func
+        provider = sparse_gqa_attn_func
+        packed_fp8 = False
         if all(length == extend for length, extend in zip(plan.lengths, plan.extend_lengths)):
             packed_k, packed_v = k[:valid_rows], v[:valid_rows]
         else:
             pool = backend.token_to_kv_pool
+            key = pool.get_key_buffer(layer.layer_id)
+            value = pool.get_value_buffer(layer.layer_id)
+            if (plan.impl == 'native-packed-fp8' and key.dtype == value.dtype == torch.float8_e5m2
+                and key.shape == value.shape and key.ndim in (3, 4)
+                and key.stride(-1) == value.stride(-1) == 1
+                and getattr(layer, "k_scale_float", None) in (None, 1.0)
+                and getattr(layer, "v_scale_float", None) in (None, 1.0)
+                and get_gcn_arch(q.device.index or 0).split(":")[0] == "gfx938"):
+                fp8 = packed_fp8_provider()
+                if fp8 is not None:
+                    provider = fp8
+                    packed_fp8 = True
             packed_k, packed_v = N.pack_qsa_prefill_kv(
-                k=pool.get_key_buffer(layer.layer_id), v=pool.get_value_buffer(layer.layer_id),
+                k=key.view(torch.uint8) if packed_fp8 else key,
+                v=value.view(torch.uint8) if packed_fp8 else value,
                 req_to_token=backend.req_to_token_pool.req_to_token,
                 req_indices=forward_batch.req_pool_indices, cu_k=plan.cu_k,
-                total_k=sum(plan.lengths), max_k=max(plan.lengths, default=1), output_dtype=q.dtype,
+                total_k=sum(plan.lengths), max_k=max(plan.lengths, default=1),
+                output_dtype=torch.uint8 if packed_fp8 else q.dtype,
             )
-        output = sparse_gqa_attn_func(
+            if packed_fp8:
+                packed_k = packed_k.view(torch.float8_e5m2)
+                packed_v = packed_v.view(torch.float8_e5m2)
+        output = provider(
             q, packed_k, packed_v, indices, plan.cu_q, plan.cu_k,
             meta.sequence_lengths, scale=layer.scaling,
             max_seqlen_q=max(plan.extend_lengths, default=1),
@@ -175,7 +206,11 @@ def around_forward_extend(original, backend, q, k, v, layer, forward_batch,
             output.masked_fill_(empty[:, :, None], float('nan'))
         else:
             output.masked_fill_(empty[:, None, None], float('nan'))
-        if not getattr(backend, '_hcu_native_packed_logged', False):
+        if packed_fp8 and not getattr(backend, '_hcu_native_packed_fp8_logged', False):
+            logger.info('Qwen4 QSA native packed FP8 prefill active: Q=%s, KV=%s',
+                        tuple(q.shape), tuple(packed_k.shape))
+            backend._hcu_native_packed_fp8_logged = True
+        elif not packed_fp8 and not getattr(backend, '_hcu_native_packed_logged', False):
             logger.info('Qwen4 QSA native packed BF16 prefill active: Q=%s, KV=%s',
                         tuple(q.shape), tuple(packed_k.shape))
             backend._hcu_native_packed_logged = True

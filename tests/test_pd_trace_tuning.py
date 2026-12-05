@@ -129,6 +129,7 @@ class TraceTuningTests(unittest.TestCase):
         span=0
         calls=[]
         env=SimpleNamespace(envs=SimpleNamespace(
+            SGLANG_HCU_QSA_PREFILL_MQA_IMPL=SimpleNamespace(get=lambda:'split-key'),
             SGLANG_HCU_QSA_PREFILL_KEY_SPAN=SimpleNamespace(get=lambda:span)))
         q=SimpleNamespace(is_cuda=True,device='gpu',dtype='bf16',ndim=3,shape=(32,4,128))
         k=SimpleNamespace(device='gpu',dtype='bf16',ndim=3,shape=(8192,1,128))

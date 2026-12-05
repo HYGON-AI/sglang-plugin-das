@@ -136,7 +136,19 @@
   [docs/extraction-map.md](docs/extraction-map.md) 与
   [docs/sglang-das-migration-plan.md](docs/sglang-das-migration-plan.md)。
 
-## 4. 登记规则速记
+## 4. SGLang Qwen4 Day-0 移植
+
+- 外部来源：[SGLang PR #55182](https://github.com/sgl-project/sglang/pull/55182)，
+  固定源码 [`b69214f35e86050e9e7663fefb0836c2b630b323`](https://github.com/sgl-project/sglang/tree/b69214f35e86050e9e7663fefb0836c2b630b323)。
+- 许可证：上游 [Apache-2.0 LICENSE](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/LICENSE)；
+  与本仓既有 [许可证副本](licenses/sglang-das.LICENSE) SHA-256 逐字一致。
+- [逐文件来源合同](tests/contracts/qwen4_day0_sources.json) 登记原始文件摘要和具体符号。涉及
+  Qwen4 工具 detector、reasoning detector 及其兼容类型，以及 QSA MTP pending ring /
+  graph metadata 的抽取。原 detector 只替换缺失类型和 helper 的导入，逆向替换可还原固定的源文件字节；
+  其他部分是绑定到 SGLang v0.5.22 seam 的节选和适配，不声明逐字相同。
+  所列来源没有单文件版权头，未加 HYGON 来源声明。
+
+## 5. 登记规则速记
 
 - 外部开源：保留原声明 + 本表登记，不加 HYGON 头。
 - HYGON 原创源码：文件头两行（Copyright + SPDX-Apache-2.0）；存量补齐

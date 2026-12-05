@@ -51,6 +51,8 @@ class _FakeEnvs:
     """模拟 sglang.srt.environ.envs 的 SGLANG_HCU_QSA_PREFILL_KEY_SPAN。"""
 
     def __init__(self, key_span):
+        self.SGLANG_HCU_QSA_PREFILL_MQA_IMPL = mock.Mock()
+        self.SGLANG_HCU_QSA_PREFILL_MQA_IMPL.get.return_value = "split-key"
         self.SGLANG_HCU_QSA_PREFILL_KEY_SPAN = mock.Mock()
         self.SGLANG_HCU_QSA_PREFILL_KEY_SPAN.get.return_value = key_span
         self.SGLANG_HCU_QSA_PREFILL_LOGITS_MIB = mock.Mock()
@@ -79,13 +81,10 @@ class _Harness:
         environ.envs = _FakeEnvs(self.key_span)
         put("sglang.srt.environ", environ)
 
-        # sglang.srt.utils.common.is_hip
+        # sglang.srt.utils.is_hip
         utils = types.ModuleType("sglang.srt.utils")
-        common = types.ModuleType("sglang.srt.utils.common")
-        common.is_hip = lambda: self.is_hip
-        utils.common = common
+        utils.is_hip = lambda: self.is_hip
         put("sglang.srt.utils", utils)
-        put("sglang.srt.utils.common", common)
 
         # sglang.srt.layers.attention.qsa.mqa.torch_qsa_mqa_prefill
         layers = types.ModuleType("sglang.srt.layers")

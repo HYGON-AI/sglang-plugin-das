@@ -55,6 +55,9 @@ def after_normalize_deepseek_v41_config(result, values):
 
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from hcu_sglang.models.qwen import config as qwen4_config
+
+    qwen4_config.register_hooks()
     HookRegistry.register(
         "sglang.srt.configs.deepseek_v41.normalize_deepseek_v41_config",
         after_normalize_deepseek_v41_config,

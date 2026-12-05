@@ -25,7 +25,10 @@ def around_pending_ring_slots(
             "QSA req_pool_indices is None for a non-empty batch "
             f"(tokens={logical_positions.numel()})"
         )
-    return original(
+    from hcu_sglang.models.qwen.qsa_mtp_ring import pending_slots_provider
+
+    return pending_slots_provider(
+        original,
         token_to_batch_idx=token_to_batch_idx,
         req_pool_indices=req_pool_indices,
         sequence_lengths=sequence_lengths,

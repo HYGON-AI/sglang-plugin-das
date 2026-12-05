@@ -15,6 +15,10 @@
 - [2026-10-29：继续迁移与四卡验证](hcu-sglang-development-202610.md#6-2026-10-29-分阶段继续迁移)
 - [2026-10-30：后端与模型路径同步](hcu-sglang-development-202610.md#20-2026-10-30-dsa-indexer-当前-hcu-producerconsumer-同步)
 
+- [2026-12-05：Qwen4 解析器与 QSA MTP 长窗口](#2026-12-05-qwen4-解析器与-qsa-mtp-长窗口)
+- [2026-12-05：Qwen4 HCU 整数据集验收](#2026-12-05-qwen4-hcu-整数据集验收)
+- [2026-12-05：Qwen4 上游评审准备](#2026-12-05-qwen4-上游评审准备)
+
 2026 年 11 月（当前卷）：
 
 - [2026-11-01：分支迁移与八卡验证](#35-2026-11-01-rmsnormgemma-hcu-分支继续迁移)
@@ -6309,3 +6313,47 @@ BF16 专家结果。固定归约布局后，使用实际权重与已采集输入
 处理完整批次。真机对照和服务复验显式使用了 `SGLANG_MINIMAX_BATCH_INVARIANT_ROUTER=1`。
 插件缺省为 `0`。启动注册回归覆盖缺省、显式 `1` 和显式 `0` 分别搭配原 GEMV 开关的六种
 组合，逐项检查注册目标和绑定参数。[配置说明](configuration.md#minimax-moe-路由精度回放)
+
+## 2026-12-05 Qwen4 解析器与 QSA MTP 长窗口
+
+来源：[sglang-project/sglang#55182](https://github.com/sgl-project/sglang/pull/55182)（评审提交 `b69214f`）；固定官方基线 `v0.5.22 / baa9befa3815`，插件起点 `e77c0865699d`，adapter 起点 `3c353961f826`。本次只修改插件。服务沿用现有 HCU 启动配方的 checkpoint 配置别名与 HIP PDL 修正；官方基线从 tag 提取，未携带工作树补丁。
+
+- [Qwen4 解析接线](../hcu_sglang/models/qwen/qwen4_parser.py)：注册 `qwen4` 工具和 reasoning 解析器，识别 Qwen4 tokenizer-compat Jinja 模板并解析 `auto`。非 Qwen4 模板与显式指定的其他 parser 保持原行为。Chat / Responses 复用官方请求与流式处理链。本版使用 OpenAI 请求字段 `reasoning_effort: "none"` 或模板参数 `enable_thinking: false` 关闭思考；未改官方请求 schema。
+- [QSA 挂钩](../hcu_sglang/models/qwen/qsa_mtp_ring.py)与[图内地址](../hcu_sglang/models/qwen/qsa_mtp_graph.py)：聚合 HCU 服务按最大 draft 行数分配 pending K/RoPE ring，容量为不小于 `compress_ratio + rows - 1` 的最小二次幂。eager、target verify、draft extend 和多步 draft 图使用同一索引规则；压缩分组与页布局仍按原 ratio。生效后只接受 top-k 1 的链式验证。PD 保留原兼容路径，未启用扩容；paged experts、FP4 KV 存储和模型权重均不在本次范围。
+- 后四张 gfx938，TP4，Qwen4-35B-A3B，FP8 E5M2 KV，NEXTN `--speculative-num-steps 4 --speculative-eagle-topk 1 --speculative-num-draft-tokens 5`。服务日志在四个 rank 都记录 `ratio=4 rows=5 ring=8`，target verify 和 draft extend 的全图捕获包含 batch size 1 与 2。实际 2,808 token 请求完整生成 1–20 并正常结束；70 个输出 token 中，服务统计 20 次验证、80 个候选、接受 50 个 draft token。另有两个超过 2,048 token 的请求在同一个 decode graph batch 里正确生成各自的答案。 对相同的 2,481 token 输入，开启和关闭 decode graph 的 79 个输出 token ID 完全一致。
+- HTTP 验证：模板自动选中两个 `qwen4` parser；Chat 思考开启和关闭、思考流式拆分、Chat 与 Responses 的流式和非流式 typed tool call 均通过，均从模型真实输出中得到 `probe_value({"value":42})`。移植自上游的解析用例和仓内[运行时回归](../tests/runtime/test_qwen4_day0.py)合计 296 项通过，另有 22 个子用例。组合环境全仓单测运行 541 项（27 跳过），L0、文档导览生成与快照检查通过。网页实测可搜索并打开开发记录；当前环境原生窗口截图返回空白，未完成窄屏视觉验收。未对 PD、CP、其他设备或 checkpoint 做整模型验收。
+
+## 2026-12-05 Qwen4 HCU 整数据集验收
+
+双仓代码建立在官方 SGLang v0.5.22（`baa9befa3815`）上。Plugin 新增发布 checkpoint alias、Qwen4 parser、QSA 长窗口和候选算子；Adapter 提供 HIP PDL 守卫。模型和官方源码保持不变。PD、FP4 KV、PLE offload 和需要超长前缀命中的性能候选不算本轮覆盖。
+
+配方见 [Qwen4 HCU 示例](../examples/qwen4/README.md)。单机 BW1102 / gfx938，BF16 权重、FP8 E5M2 KV、16 并发、max tokens 4,096；EvalScope 1.15.1、GSM8K main/test 全量 1,319 题，默认 4-shot CoT、temperature 0。两套 MTP 都使用 NEXTN、4 步、top-k 1、5 行，命中 8 槽 ring 和 decode graph。TP8 另确认 AITER gfx938 W16A16 的 rank-local 64 维 tile。HC、LightOp Top512 和可选 Triton decode MQA 保持关闭，避免把历史性能观察做成精度结论。
+
+| 配置 | 正确率 | 对照差值 | 生成到达上限 | 预测错误 |
+|---|---:|---:|---:|---:|
+| TP4 无 MTP | 96.89%（1278/1319） | — | 2 | 0 |
+| TP4 + MTP | 97.35%（1284/1319） | +0.45 pp | 0 | 0 |
+| TP8 + MTP | 97.04%（1280/1319） | +0.15 pp | 2 | 0 |
+
+同一题目、prompt 与 gold target 的顺序指纹为 `5bef149e7181414d40e4b43249047ff88f71f1ceb05389172df15c6f0c6cec99`。逐题对比：tp4_mtp 新答对 8 道、少答对 2 道; tp8_mtp 新答对 10 道、少答对 8 道。 对 TP4 差异题做单发和 16 并发复跑，题 220 的离题续写在 3 次复跑中出现 0 次。
+两条 MTP lane 需在完全相同题集上完成、不新增系统性解析/状态问题，并且相对对照不得下降超过 1 个百分点。该门槛描述这套 benchmark 和部署条件；不意味着两种拓扑逐 token 一致。
+
+
+## 2026-12-05 Qwen4 上游评审准备
+
+新增的原创启动配方、模型配置适配、实验内核与测试按仓库规则登记 Apache-2.0 文件头。
+从 SGLang PR #55182 移植的 detector、兼容类型和 QSA 状态逻辑按源仓、提交和文件摘要
+登记于 [第三方声明](../THIRD_PARTY_NOTICES.md#4-sglang-qwen4-day-0-移植) 和
+[Qwen4 来源合同](../tests/contracts/qwen4_day0_sources.json)。专用 detector 只调整导入；
+离线用例核对逆向还原的原始字节。状态池、graph metadata 和请求适配的分拆不能用
+许可证或代码摘要验证替代实际 TP8、MTP 和图重放验收。
+
+该功能继续使用 SGLang 官方 v0.5.22 作为宿主。Adapter 的 fused QK PDL 保护属于 HIP
+平台兼容，移植的解析协议和 QSA pending ring 属于 Plugin。对应 Adapter 评审以其
+`docs/frameworks/sglang-qwen4.md` 和算子目录为准。上游评审按
+[协作流程](contributing.md#41-合入方式2026-11-03-定两仓一致对齐协作规范-ppt-06)；
+记录本地检查和实际服务留证，组织托管 PR 门禁由评审阶段运行。
+
+在 gfx936 八卡真机上验证固定 v0.5.22 和 Adapter/Plugin 组合：TP8 + NEXTN 捕获三段图，
+通过 3,550 / 6,650 token 请求，并用相同指纹跑完 GSM8K 1,319 题（1,278 题正确，
+请求和评分错误为 0）。见 [gfx936 复现和算子边界](../examples/qwen4/README.md#gfx936-verified-tp8--mtp-recipe)。

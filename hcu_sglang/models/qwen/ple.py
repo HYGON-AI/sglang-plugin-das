@@ -205,7 +205,7 @@ def _try_host_register(tensor: torch.Tensor) -> bool:
     nbytes = tensor.numel() * tensor.element_size()
     ptr = int(tensor.data_ptr())
     device = torch.cuda.current_device() if torch.cuda.is_initialized() else -1
-    from hcu_adapter.mapped_host_dtk import _hip_runtime
+    from hcu_adapter.infra.mapped_host_dtk import _hip_runtime
 
     hip = _hip_runtime()
     register = getattr(torch.cuda.cudart(), "cudaHostRegister", None)
@@ -464,7 +464,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             )
         if (not released_source_weight) and cpu_weight is not source_weight:
             del embedding.weight
-        from hcu_adapter.mapped_host_dtk import _device_ptr_for_host_tensor
+        from hcu_adapter.infra.mapped_host_dtk import _device_ptr_for_host_tensor
 
         self._kernel_weight_ptr = None
         self._kernel_scale_ptr = None
@@ -499,7 +499,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             return
         # hostRegister is a host-side map; skipping it during CUDA graph
         # capture leaves the pageable D2H path inside the graph.
-        from hcu_adapter.mapped_host_dtk import _device_ptr_for_host_tensor
+        from hcu_adapter.infra.mapped_host_dtk import _device_ptr_for_host_tensor
 
         logger.info(
             "PLE hostRegister begin dtype=%s nbytes=%.2fGB device=%s",
@@ -548,7 +548,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             return
         if not torch.cuda.is_available():
             return
-        from hcu_adapter.mapped_host_dtk import (
+        from hcu_adapter.infra.mapped_host_dtk import (
             _device_ptr_for_host_tensor,
             _wrap_mapped_host_as_cuda_tensor,
         )
@@ -604,7 +604,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             return
         if self.weight_scale.device.type != "cpu" or not self.weight_scale.is_pinned():
             return
-        from hcu_adapter.mapped_host_dtk import (
+        from hcu_adapter.infra.mapped_host_dtk import (
             _device_ptr_for_host_tensor,
             _wrap_mapped_host_as_cuda_tensor,
         )
