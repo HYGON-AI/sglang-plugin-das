@@ -5421,3 +5421,21 @@ EP1 使用 AITER MoE，EP2 和 EP4 使用 Triton MoE。
 验证范围为单机 Qwen4-35B-A3B、BF16 权重、E4M3FN KV 和 EAGLE
 的 smoke。全量精度、多机、其他 HCU 架构及原生 FA kernel 调优留待
 独立验证。
+
+### QSA 默认选择 FA paged attention
+
+Prefill、decode 和 BF16 压缩 K 选点自动使用满足条件的 FA 接口。旧的
+三个 QSA 路径开关及 W4A8 配方注入已移除。Prefill 和 decode 的
+Triton 回退覆盖未支持的输入或缺失的 FA 导出。回退的 KV gather
+保留索引的顺序和重复。FA 内核错误继续由调用方处理。
+
+在 bw46 DTK2610 上运行专项 CPU 测试 24 项和 GPU 测试 23 项，
+其中 GPU 测试覆盖 NHD 和 BHSD、真实 KV pool、空行、Graph replay、
+缺失 FA 导出、非整除 head 比例、CP 和架构回退。
+
+未设置 QSA 路径变量时，Qwen4-35B-A3B 的 TP4、TP4/EP4、TP2
+和 TP2/EP2 四种布局均通过健康检查。所有 rank 命中 FA FP8 paged
+decode 和 FA selector。TP4 和 TP4/EP4 也记录到 FA FP8 paged prefill。
+每种布局文本 10/10、原生图像 1/1、性能请求 24/24。OpenAI Chat
+图像用例仍受镜像的模板丢图问题影响。L0 通过。全量 unittest 中的
+MiniMax H3 USP 导入错误与此前的 upstream 基线复现一致。
