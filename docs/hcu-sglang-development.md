@@ -7021,3 +7021,4 @@ AITER MoE 默认只用于 BF16。
 - `50d57be` 会话来源检查异常按未知来源继续读取，已确认全部内存命中时保持逐层读取。
 - `47de845` Report native Mooncake layout read timeouts once per batch and validate the returned byte counts.
 - `cd16355` Validate malformed native layout results and exercise compatibility with retired page-wise threshold values on the pinned host.
+- `6115f0e` Port DFS-only Mooncake replica placement, isolated startup warmup, and dedicated external linker configuration for Mooncake and UMBP.

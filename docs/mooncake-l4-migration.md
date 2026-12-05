@@ -23,6 +23,8 @@
 
 - 整页读由 `--mooncake-enable-page-wise-load` 开启。会话全部命中内存时仍逐层加载。旧的 `--mooncake-page-wise-load-threshold` 参数仅用于配置兼容。
 - 直连加载使用 Mooncake 会话。逐层加载优先用原生 ReadLayout，缺少相应接口或公开描述符时使用会话 range 读。原 ReadPlan 环境变量不再参与直连读取。
+- 直连 Mooncake 和 UMBP 优先读取 `--unified-cache-external-linker-config`。参数支持 JSON 对象字符串或 `@文件路径`（JSON、YAML、TOML）。省略时沿用 `--hicache-storage-backend-extra-config`，分层缓存继续读取后者。
+- Mooncake DFS-only 写入可在开启 Mooncake 直连时设置 `--unified-cache-external-linker-config '{"memory_replica_num":0,"dfs_replica_num":1}'`。客户端和 Master 均需支持 DFS 副本。部署时使用嵌入式客户端，关闭 standalone storage，将 global segment size 设为 0，并启用 SSD offload 与 `distributed_storage_backend`，配置共享 DFS 根目录和各进程的本地状态目录。传输和 DFS I/O 仍需缓冲区。启用健康 API 时，启动预热先验证本地 DFS 读写，预热后恢复 DFS 禁用，等待后台探测和跨 rank 策略同步。
 - `--mooncake-enable-waiting-queue-dfs-prefetch` 默认关闭。适用 FCFS、PP=1、普通服务或 PD Prefill，并需支持原生会话预取和 arena。默认每 rank 8 个任务、2 个 worker，分别由 `--mooncake-waiting-queue-dfs-prefetch-max-requests` 和 `--mooncake-waiting-queue-dfs-prefetch-workers` 控制。先接受原生 on-demand L4，再打开预取。
 - 已启用等待队列预取时，可设置 `SGLANG_MOONCAKE_ENABLE_PREFETCH_BATCHING=1`，让支持批接口的 Store 合并已排队的请求。默认以及旧包缺少批接口时继续逐请求预取。
 - 使用分布式 DFS 后端描述符 `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=distributed_storage_backend` 时接入健康探测。可用 `--mooncake-dfs-health-probe-timeout-s` 设置探测预算。嵌套显式配置优先，其次 CLI、环境变量和默认值。在生产回退探测预算时可显式使用 5 秒。

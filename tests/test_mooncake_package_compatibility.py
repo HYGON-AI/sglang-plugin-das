@@ -83,6 +83,58 @@ _ARGS = ("127.0.0.1:0", "P2PHANDSHAKE", 1024, 0, "tcp", "", "127.0.0.1:50051", N
 
 
 class TestPackageCompatibility(unittest.TestCase):
+    def test_explicit_dfs_replicas_use_native_batch_and_group_ids(self):
+        native = Mock()
+        native.batch_put_from_multi_buffers.return_value = [-1606]
+        store = SimpleNamespace(
+            store=native,
+            _replicate_config_cls=lambda: SimpleNamespace(replica_num=1, dfs_replica_num=0),
+            _can_use_group_semantics=lambda: True,
+            _uses_multi_buffer=lambda _: True,
+            _hcu_dfs_health=Mock(),
+        )
+        dfs.configure_write_replicas(store, {"memory_replica_num": 0, "dfs_replica_num": 1})
+        original = Mock()
+        self.assertEqual(dfs.around_write(original, store, ["key"], [[7]], [[4]], ["g"]), [-1606])
+        original.assert_not_called()
+        config = native.batch_put_from_multi_buffers.call_args.args[-1]
+        self.assertEqual((config.replica_num, config.dfs_replica_num, config.group_ids), (0, 1, ["g"]))
+        store._hcu_dfs_health.report_operation_timeout.assert_called_once_with("write", -1606)
+        for options in (
+            {"memory_replica_num": True}, {"dfs_replica_num": -1}, {"memory_replica_num": 0},
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                dfs.configure_write_replicas(store, options)
+
+    def test_configured_warmup_waits_for_replica_publication(self):
+        native = Mock()
+        native.put.return_value = 0
+        native.is_exist.side_effect = [0, 1]
+        native.get.return_value = bytes(4096)
+        store = SimpleNamespace(
+            store=native,
+            _replicate_config_cls=lambda: SimpleNamespace(replica_num=1, dfs_replica_num=0),
+        )
+        dfs.configure_write_replicas(store, {"memory_replica_num": 0, "dfs_replica_num": 1})
+        original = Mock()
+        with patch.object(dfs, "distributed_dfs_enabled", return_value=False), patch.object(dfs.time, "sleep"):
+            dfs.around_warmup(original, store)
+        original.assert_not_called()
+        key, value, config = native.put.call_args.args
+        self.assertEqual((config.replica_num, config.dfs_replica_num, value), (0, 1, bytes(4096)))
+        native.get.assert_called_once_with(key)
+
+    def test_dedicated_linker_config_is_scoped_to_direct_linker(self):
+        from hcu_sglang.mem_cache.external_linker_config import parse_linker_config, with_linker_config
+
+        def construct(linker, args):
+            return parse_linker_config(str, "legacy")
+
+        args = SimpleNamespace(unified_cache_external_linker_config="@linker.toml")
+        self.assertEqual(with_linker_config(construct, None, args), "@linker.toml")
+        self.assertEqual(with_linker_config(construct, None, SimpleNamespace()), "legacy")
+        self.assertEqual(parse_linker_config(str, "staged"), "staged")
+
     def test_setup_matrix_preserves_storage_options(self):
         for cls in (CommunityStore, L3Store, L4Store):
             for metrics in (False, True):

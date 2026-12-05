@@ -2,6 +2,7 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -164,6 +165,33 @@ class MooncakeDfsHealthManager:
 
         # UNKNOWN is fail-closed. This call happens before SGLang warmup.
         self._apply_policy(False, False)
+
+    @contextmanager
+    def dfs_only_warmup_policy(self, timeout_s):
+        if self._thread is not None or self._policy_thread is not None or self._stop.is_set():
+            raise RuntimeError("Mooncake DFS-only warmup must precede health workers.")
+        deadline = time.monotonic() + timeout_s
+        try:
+            while time.monotonic() < deadline:
+                self.probe_once()
+                if self.local_policy() == (True, True) and time.monotonic() < deadline:
+                    if self._effective_policy != (True, True):
+                        self._apply_policy(True, True)
+                    break
+                time.sleep(max(0, min(self._interval_s, deadline - time.monotonic())))
+            else:
+                snapshot = self.snapshot()
+                raise RuntimeError(
+                    "Mooncake DFS-only warmup requires healthy DFS reads and writes, "
+                    f"read={snapshot.read_state} ({snapshot.read_error}), "
+                    f"write={snapshot.write_state} ({snapshot.write_error})."
+                )
+            yield
+        finally:
+            self._apply_policy(False, False)
+            with self._policy_condition:
+                self._effective_policy = self._desired_policy = (False, False)
+                self._policy_dirty = False
 
     def start(self) -> None:
         with self._probe_lock:

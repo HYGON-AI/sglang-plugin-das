@@ -38,6 +38,18 @@ class _FakeStore:
 
 
 class MooncakeDfsHealthManagerTest(unittest.TestCase):
+    def test_dfs_only_warmup_restores_deny_when_io_fails(self):
+        native = _FakeStore([0], [0])
+        manager = MooncakeDfsHealthManager(
+            native, {"success_threshold": 1}, defer_policy_application=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "warmup failed"):
+            with manager.dfs_only_warmup_policy(1):
+                self.assertEqual(native.policies, [(False, False), (True, True)])
+                raise RuntimeError("warmup failed")
+        self.assertEqual(native.policies[-1], (False, False))
+        manager.close()
+
     def test_warmup_resolves_health_settings_for_both_store_entry_points(self):
         from unittest.mock import Mock
 

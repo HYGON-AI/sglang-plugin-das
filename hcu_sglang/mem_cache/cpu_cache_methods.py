@@ -1194,6 +1194,7 @@ class MooncakeStore:
         from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
             DEFAULT_LOCAL_BUFFER_SIZE,
         )
+        from hcu_sglang.mem_cache.mooncake_dfs_integration import configure_write_replicas
 
         MooncakeBaseStore.__init__(self)
         MooncakeDistributedStore = self._import_mooncake_store()
@@ -1209,6 +1210,7 @@ class MooncakeStore:
                 if storage_config
                 else None
             )
+            configure_write_replicas(self, extra_config or {})
             if enable_client_http_server is None:
                 enable_client_http_server = bool(
                     getattr(storage_config, "enable_storage_metrics", False)

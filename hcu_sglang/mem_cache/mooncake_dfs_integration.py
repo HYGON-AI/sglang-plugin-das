@@ -1,6 +1,7 @@
 import logging
 import os
 import time
+import uuid
 
 from hcu_sglang.mem_cache.mooncake_compat import supports_feature
 from hcu_sglang.mem_cache.mooncake_dfs_health import (
@@ -31,14 +32,82 @@ def resolve_ssd_offload_path(path, storage_config):
     return path
 
 
+def configure_write_replicas(store, extra_config):
+    store.write_replica_config = {
+        native: extra_config[option]
+        for option, native in (
+            ("memory_replica_num", "replica_num"),
+            ("dfs_replica_num", "dfs_replica_num"),
+        )
+        if option in extra_config
+    }
+    if any(type(value) is not int or value < 0 for value in store.write_replica_config.values()):
+        raise ValueError("Mooncake replica counts must be nonnegative integers.")
+    config = _write_config(store)
+    if config is not None and (
+        config.replica_num + getattr(config, "dfs_replica_num", 0)
+        + getattr(config, "nof_replica_num", 0) == 0
+    ):
+        raise ValueError("Mooncake writes require at least one replica.")
+
+
+def _write_config(store):
+    policy = getattr(store, "write_replica_config", None)
+    if not policy:
+        return None
+    if store._replicate_config_cls is None:
+        raise ValueError("Explicit replica counts require Mooncake ReplicateConfig.")
+    config = store._replicate_config_cls()
+    for name, value in policy.items():
+        if not hasattr(config, name):
+            raise ValueError(f"Installed Mooncake ReplicateConfig lacks {name}.")
+        setattr(config, name, value)
+    return config
+
+
+def _configured_warmup(store, config):
+    key = "sglang_mooncake_store_warmup_key" + uuid.uuid4().hex
+    value = bytes(4096)
+    for _ in range(10):
+        result = store.put(key, value, config)
+        if result == 0:
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError(f"Mooncake warmup put failed after 10 attempts, error={result}.")
+    for _ in range(10):
+        if store.is_exist(key) == 1:
+            if store.get(key) != value:
+                raise RuntimeError("Mooncake warmup read returned incorrect data.")
+            return
+        time.sleep(1)
+    raise RuntimeError("Mooncake warmup object did not become readable.")
+
+
+def _warmup(original, store, manager=None):
+    config = _write_config(store)
+    if config is None:
+        return original(store)
+    if (
+        manager is not None and config.replica_num == 0
+        and getattr(config, "nof_replica_num", 0) == 0
+        and getattr(config, "dfs_replica_num", 0) > 0
+    ):
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import SETUP_TIMEOUT
+
+        with manager.dfs_only_warmup_policy(SETUP_TIMEOUT):
+            return _configured_warmup(store.store, config)
+    return _configured_warmup(store.store, config)
+
+
 def around_warmup(original, store):
     if not distributed_dfs_enabled():
-        return original(store)
+        return _warmup(original, store)
     if not supports_feature(store.store, "dfs_health"):
         logger.warning(
             "Mooncake package lacks DFS health/policy APIs; using its existing DFS behavior"
         )
-        return original(store)
+        return _warmup(original, store)
 
     import torch
     from sglang.srt.runtime_context import get_server_args
@@ -61,7 +130,7 @@ def around_warmup(original, store):
     )
     store._hcu_dfs_health = manager
     try:
-        result = original(store)
+        result = _warmup(original, store, manager)
     except BaseException:
         manager.close()
         store._hcu_dfs_health = None
@@ -95,7 +164,20 @@ def after_read(result, store, *args, **kwargs):
     return result
 
 
-def after_write(result, store, *args, **kwargs):
+def around_write(original, store, key_strs, buffer_ptrs, buffer_sizes, group_ids=None):
+    config = _write_config(store)
+    if config is None:
+        result = original(store, key_strs, buffer_ptrs, buffer_sizes, group_ids)
+    else:
+        if group_ids is not None and store._can_use_group_semantics():
+            if len(group_ids) != len(key_strs):
+                raise ValueError("Mooncake group_ids length must match key_strs length.")
+            config.group_ids = group_ids
+        put = (
+            store.store.batch_put_from_multi_buffers
+            if store._uses_multi_buffer(buffer_ptrs) else store.store.batch_put_from
+        )
+        result = put(key_strs, buffer_ptrs, buffer_sizes, config)
     observe_timeout(store, result, "write")
     return result
 
@@ -201,7 +283,7 @@ def register_hooks():
         (store + ".warmup", around_warmup, HookType.AROUND),
         (store + ".close", around_close, HookType.AROUND),
         (store + "._get_batch_zero_copy_impl", after_read, HookType.AFTER),
-        (store + "._put_batch_zero_copy_impl", after_write, HookType.AFTER),
+        (store + "._put_batch_zero_copy_impl", around_write, HookType.AROUND),
         (
             "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache.check_hicache_events",
             before_cache_check,

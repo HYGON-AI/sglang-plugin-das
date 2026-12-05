@@ -4,6 +4,7 @@ import time
 from collections import ChainMap
 from copy import copy
 
+from hcu_sglang.mem_cache import external_linker_config
 from hcu_sglang.mem_cache.mooncake_compat import supports_feature
 from hcu_sglang.mem_cache.mooncake_dfs_integration import observe_timeout
 from hcu_sglang.mem_cache.dsa_layer_split_linker import apply_storage_layout
@@ -26,8 +27,10 @@ def around_init(original, linker, server_args, params, **kwargs):
                         getattr(server_args, "mooncake_enable_page_wise_load", False))
     if getattr(server_args, "mooncake_page_wise_load_threshold", 1) <= 0:
         server_args = copy(server_args)
-        server_args.mooncake_page_wise_load_threshold = 1
-    result = original(linker, server_args, params, **kwargs)
+        object.__setattr__(server_args, "mooncake_page_wise_load_threshold", 1)
+    result = external_linker_config.with_linker_config(
+        original, linker, server_args, params, **kwargs
+    )
     apply_storage_layout(linker)
     linker._hcu_mooncake_read_options = (
         page_wise, supports_feature(linker.storage.store, "read_layout")
@@ -335,6 +338,7 @@ def register_hooks():
     if getattr(native, "os", None) is os:
         native.os = _SessionReadOS()
 
+    external_linker_config.register_hooks(HookRegistry, HookType.AROUND)
     direct = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.MooncakeDirectLinker"
     HookRegistry.register(direct + ".__init__", around_init, HookType.AROUND)
     HookRegistry.register(direct + ".load", around_load, HookType.AROUND)
