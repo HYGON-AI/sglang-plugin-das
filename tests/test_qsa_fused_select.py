@@ -178,7 +178,7 @@ class HookTests(unittest.TestCase):
         }):
             return S.around_select_decode_tokens(self.original, *args, **kwargs)
 
-    def test_default_uses_fa_with_deferred_expansion(self):
+    def test_disabled_boltops_preference_uses_fa_with_deferred_expansion(self):
         selected = Tensor((2, 2051), INT32)
         with patch.dict(sys.modules, fake_flash_attn(lambda *args: selected)):
             result = self.run_hook(defer_expansion=True)

@@ -33,7 +33,7 @@ class Tensor:
 class BoltOpsDecodeTests(unittest.TestCase):
     def setUp(self):
         self.enabled = Mock(return_value=True)
-        self.gfx936_enabled = Mock(return_value=False)
+        self.gfx936_enabled = Mock(return_value=True)
         self.deterministic = Mock(return_value=False)
         self.batch_invariant = Mock(return_value=False)
         self.arch = Mock(return_value="gfx938:sramecc+:xnack-")
@@ -128,13 +128,18 @@ class BoltOpsDecodeTests(unittest.TestCase):
         self.assert_fallback(self.inputs(), min_scored_len=0)
 
     def test_other_architecture_preserves_original(self):
-        self.arch.return_value = "gfx936"
+        self.arch.return_value = "gfx942"
         self.assert_fallback(self.inputs())
         self.server_args.assert_not_called()
 
-    def test_gfx936_opt_in_routes_35b_decode_and_verify(self):
+    def test_gfx936_disabled_preserves_original(self):
         self.arch.return_value = "gfx936"
-        self.gfx936_enabled.return_value = True
+        self.gfx936_enabled.return_value = False
+        self.assert_fallback(self.inputs())
+        self.server_args.assert_not_called()
+
+    def test_gfx936_default_routes_35b_decode_and_verify(self):
+        self.arch.return_value = "gfx936"
         for rows in (1, 4, 32, 128):
             with self.subTest(rows=rows):
                 args = self.inputs(rows)
@@ -144,9 +149,8 @@ class BoltOpsDecodeTests(unittest.TestCase):
         self.assertEqual(self.provider.call_count, 4)
         self.original.assert_not_called()
 
-    def test_gfx936_opt_in_rejects_other_models(self):
+    def test_gfx936_default_rejects_other_models(self):
         self.arch.return_value = "gfx936"
-        self.gfx936_enabled.return_value = True
         for config, field, value in (
             (self.model.hf_config, "model_type", "qwen3_5_moe"),
             (self.model.hf_text_config, "num_hidden_layers", 48),
@@ -158,23 +162,20 @@ class BoltOpsDecodeTests(unittest.TestCase):
                 self.original.reset_mock()
                 self.assert_fallback(args)
 
-    def test_gfx936_opt_in_requires_model_config(self):
+    def test_gfx936_requires_model_config(self):
         self.arch.return_value = "gfx936"
-        self.gfx936_enabled.return_value = True
         self.server_args.side_effect = ValueError("Global server args is not set yet!")
         self.assert_fallback(self.inputs())
 
-    def test_gfx936_opt_in_defers_to_deterministic_mode(self):
+    def test_gfx936_defers_to_deterministic_mode(self):
         self.arch.return_value = "gfx936"
-        self.gfx936_enabled.return_value = True
         self.deterministic.return_value = True
         args = self.inputs()
         self.assertFalse(self.target.prefer_gfx936_decode(*args[:5]))
         self.assert_fallback(args)
 
-    def test_gfx936_opt_in_keeps_fa_eligible_without_provider(self):
+    def test_gfx936_keeps_fa_eligible_without_provider(self):
         self.arch.return_value = "gfx936"
-        self.gfx936_enabled.return_value = True
         args = self.inputs()
         with patch.dict(sys.modules, {MODULE: ModuleType(MODULE)}):
             self.assertFalse(self.target.prefer_gfx936_decode(*args[:5]))
