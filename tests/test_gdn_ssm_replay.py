@@ -157,36 +157,66 @@ class GdnSsmReplayTest(unittest.TestCase):
                     arches[0] = unsupported
                     replay.validate_resolution(cfg, previous)
 
-    def test_front_packs_aligned_addresses_outside_torch_compile(self):
+    def test_front_launch_uses_tensor_device_architecture_and_batch(self):
         bf16, fp32 = object(), object()
-        compiler = SimpleNamespace(is_compiling=Mock(return_value=True))
+        compiler = SimpleNamespace(is_compiling=Mock())
+        detection = SimpleNamespace(get_gcn_arch=("gfx936:sramecc+", "gfx938:sramecc-").__getitem__)
         launch, kernel = load_triton_launcher("front.py", **{
             "torch": SimpleNamespace(bfloat16=bf16, float32=fp32, compiler=compiler),
-            "hcu_sglang.utils.detection": SimpleNamespace(get_gcn_arch=lambda index: "gfx938"),
+            "hcu_sglang.utils.detection": detection,
         })
-        qkvz = Mock(shape=(36, 6144), dtype=bf16, device=SimpleNamespace(index=0),
-                    stride=lambda axis: 6144 if axis == 0 else 1)
-        ba = Mock(shape=(36, 32), dtype=bf16, stride=lambda axis: 32 if axis == 0 else 1)
-        state = Mock(shape=(9, 4096, 3), dtype=bf16, stride=lambda: (12288, 3, 1))
-        windows = Mock(shape=(9, 4, 4096, 3), dtype=bf16,
-                       stride=lambda axis=None: (24576, 1, 6, 1) if axis is None else (24576, 1, 6, 1)[axis])
-        weight = Mock(shape=(4096, 4), dtype=bf16)
-        for tensor in (windows, weight):
-            tensor.data_ptr.return_value = 4096
-        slots = Mock(numel=lambda: 9)
-        k = MagicMock(shape=(9, 4, 8, 128), dtype=fp32)
-        decay = Mock(shape=(9, 4, 16), dtype=fp32)
-        a_log = Mock(shape=(16,), dtype=fp32, numel=lambda: 16)
-        dt_bias = Mock(shape=(16,), dtype=bf16)
-        args = qkvz, ba, state, windows, weight, slots, k, decay, a_log, dt_bias
 
-        launch(*args)
-        self.assertIs(kernel.__getitem__.return_value.call_args.args[-1], False)
-        windows.data_ptr.assert_not_called()
-        weight.data_ptr.assert_not_called()
-        compiler.is_compiling.return_value = False
-        launch(*args)
-        self.assertIs(kernel.__getitem__.return_value.call_args.args[-1], True)
+        def check(device, heads, batch, group, packed, *, compiling=False,
+                  window_address=4096, weight_address=4096):
+            with self.subTest(device=device, heads=heads, batch=batch, compiling=compiling,
+                              window_address=window_address, weight_address=weight_address):
+                conv_width = (16 + heads) * 128
+                projection_width = conv_width + heads * 128
+                strides = (conv_width * 6, 1, 6, 1)
+                qkvz = Mock(shape=(4 * batch, projection_width), dtype=bf16,
+                            device=SimpleNamespace(index=device),
+                            stride=lambda axis: projection_width if axis == 0 else 1)
+                ba = Mock(shape=(4 * batch, 2 * heads), dtype=bf16,
+                          stride=lambda axis: 2 * heads if axis == 0 else 1)
+                state = Mock(shape=(batch, conv_width, 3), dtype=bf16,
+                             stride=lambda: (conv_width * 3, 3, 1))
+                windows = Mock(shape=(batch, 4, conv_width, 3), dtype=bf16,
+                               stride=lambda axis=None: strides if axis is None else strides[axis])
+                weight = Mock(shape=(conv_width, 4), dtype=bf16)
+                windows.data_ptr.return_value = window_address
+                weight.data_ptr.return_value = weight_address
+                slots = Mock(numel=lambda: batch)
+                k = MagicMock(shape=(batch, 4, 8, 128), dtype=fp32)
+                decay = Mock(shape=(batch, 4, heads), dtype=fp32)
+                a_log = Mock(shape=(heads,), dtype=fp32, numel=lambda: heads)
+                dt_bias = Mock(shape=(heads,), dtype=bf16)
+
+                compiler.is_compiling.return_value = compiling
+                kernel.reset_mock()
+                launch(qkvz, ba, state, windows, weight, slots, k, decay, a_log, dt_bias)
+                kernel.__getitem__.assert_called_once_with((batch, conv_width // 128, 4 // group))
+                args, kwargs = kernel.__getitem__.return_value.call_args
+                self.assertEqual(args[-2], group)
+                self.assertIs(args[-1], packed)
+                self.assertEqual(kwargs, {"num_warps": 2, "num_stages": 2})
+                if compiling:
+                    windows.data_ptr.assert_not_called()
+                    weight.data_ptr.assert_not_called()
+
+        for batch, group, packed in (
+            (1, 1, False), (8, 1, False), (9, 2, False), (16, 2, False),
+            (17, 4, True), (256, 4, True), (257, 4, False),
+        ):
+            check(0, 16, batch, group, packed)
+        for batch, group, packed in (
+            (1, 2, False), (8, 2, False), (9, 4, True), (257, 4, True),
+        ):
+            check(1, 16, batch, group, packed)
+        for device, batch in ((0, 17), (1, 9)):
+            check(device, 24, batch, 4, False)
+            check(device, 16, batch, 4, False, compiling=True)
+            check(device, 16, batch, 4, False, window_address=4098)
+            check(device, 16, batch, 4, False, weight_address=4100)
 
     def test_verify_launch_uses_tensor_device_architecture(self):
         output = object()
@@ -197,10 +227,11 @@ class GdnSsmReplayTest(unittest.TestCase):
         })
         state = SimpleNamespace(log4_decay=object(), temporal=SimpleNamespace(shape=(353,)), log4_delta=object())
         for v_heads in (16, 24):
-            for batch in (39, 40, 48):
+            for batch in (1, 8, 9, 39, 40, 48):
                 slots = SimpleNamespace(numel=lambda: batch)
                 gfx938_rows = 64 if v_heads == 16 and batch >= 40 else 32
-                for index, rows, warps in ((0, 8, 1), (1, gfx938_rows, 4)):
+                gfx936_tile = (16, 4) if v_heads == 16 and batch <= 8 else (8, 1)
+                for index, rows, warps in ((0, *gfx936_tile), (1, gfx938_rows, 4)):
                     with self.subTest(v_heads=v_heads, batch=batch, device=index):
                         v = SimpleNamespace(device=SimpleNamespace(index=index), shape=(1, 4 * batch, v_heads, 128))
                         inputs = (object(), object(), v, None, object())
@@ -218,14 +249,16 @@ class GdnSsmReplayTest(unittest.TestCase):
             "torch": SimpleNamespace(empty_like=Mock()),
             "triton": SimpleNamespace(jit=lambda function: kernels.get(function.__name__, function), language=language),
             "triton.language": language,
-            "hcu_sglang.utils.detection": SimpleNamespace(get_gcn_arch=("gfx936", "gfx938").__getitem__),
+            "hcu_sglang.utils.detection": SimpleNamespace(get_gcn_arch=("gfx936:sramecc+", "gfx938:sramecc-").__getitem__),
         }
         with patch.dict("sys.modules", modules):
             launch = runpy.run_path(str(source))["launch"]
         state = SimpleNamespace(log4_decay=object(), temporal=SimpleNamespace(shape=(353,)), log4_delta=object())
         for index, heads, batch, name in (
             (1, 16, 1, "_verify_deferred"), (1, 16, 16, "_verify_deferred"),
-            (1, 16, 17, "_verify"), (1, 24, 16, "_verify"), (0, 16, 16, "_verify"),
+            (1, 16, 17, "_verify"), (1, 24, 16, "_verify"),
+            (0, 16, 1, "_verify"), (0, 16, 8, "_verify"), (0, 16, 9, "_verify"),
+            (0, 16, 16, "_verify"), (0, 24, 1, "_verify"),
         ):
             with self.subTest(device=index, heads=heads, batch=batch):
                 for kernel in kernels.values():

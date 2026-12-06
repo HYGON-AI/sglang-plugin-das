@@ -5384,6 +5384,44 @@ L0 与离线导览快照通过。全量测试 275 项，和同环境 release 基
 Replay 在 C33–35 的相邻 GPU DRAFT 起点间隔缩短约 2.9%–3.4%（TP0 中位数）。
 这组数字来自本次调优的实验部署，当前 release 提交的整套服务复测待执行。
 
+#### gfx936 Qwen4 TP2 算子选路
+
+`gfx936` 上仅对每 rank 16 个 V head 的 Qwen4 布局选择下表参数。BS 为物理 Graph batch。
+
+| 算子 | BS | 参数 |
+| --- | --- | --- |
+| FRONT | 1–8 | 每个 CTA 处理 1 个位置 |
+| FRONT | 9–16 | 每个 CTA 处理 2 个位置 |
+| FRONT | 17–256 | 每个 CTA 处理 4 个位置。Conv 窗口按 4 字节对齐、权重按 8 字节对齐且位于 Torch Compile 外时使用打包访存 |
+| FRONT | 257 起 | 每个 CTA 处理 4 个位置，使用通用访存 |
+| VERIFY | 1–8 | 普通归约，每个 CTA 16 行、4 个 wave64 |
+| VERIFY | 9 起 | 普通归约，每个 CTA 8 行、1 个 wave64 |
+
+FRONT 各档为 2 个 wave64。打包条件不满足时沿用对应 batch 的位置分组与通用访存。
+
+BW47 GPU0 为 BW1000 `gfx936`，开放 80 个 CU，核心/HBM 锁频 1500/1800 MHz。
+独立算子实验使用 Qwen4 TP2 的单 rank 布局、BF16 输入和 FP32 SSM、固定接受长度 3，
+以 PR 原始提交 `9302de67` 的 `gfx936` 路径为对照，用 HIP Graph 和 GPU Events 计时。
+下表的 30 层结果按每层单次算子调用归一化。
+
+| 算子 | 测量范围 | 延迟下降（几何平均） | 代表点原版 → 调优 |
+| --- | --- | ---: | --- |
+| FRONT | 30 层，BS1–64 的 18 个代表点 | 25.1% | BS1 8.14 → 4.02 µs，BS32 13.60 → 11.74 µs |
+| FRONT | 单层，BS1–256 逐点扫描 | 10.6% | |
+| VERIFY | 30 层，BS1–8 逐点配对复测 | 21.3% | BS4 17.586 → 13.128 µs |
+
+选路实验累计通过 1024 组候选与原 PR 路径的逐位对拍及 26 组边界用例。
+最终采用的 VERIFY 小 batch 配置另在 BS1–17 逐点对拍，输出与 delta 均逐位一致。
+VERIFY 与独立 HIP 参考的 FP32 delta 最大绝对差为 `2.38e-7`。将相同的 HIP delta 传给两个 COMMIT
+实现时，14 组 FP32 SSM 和 BF16 Conv 写回逐位一致。
+
+复核使用实验目录 `qwen4-replay-pr196-gfx936-20261206.BTw0yd` 下的 `routes-bw47.json`、
+`model-summary/by_batch.csv`、`final-summary/by_batch.csv` 和 `retest-verify/sweep.csv`。
+上述计时来自独立实验中的路由复扫。集成后直接调用插件的 FRONT、VERIFY launcher，
+在同卡同频下对 BS1、8、9、16、17、32、64、128、255、256、257 做了逐位复验，
+输出、Log4 和状态写回均与原 PR 路径一致。记录见该实验目录内的
+`production-dispatch-jj043U/boundaries/checks.jsonl`。整套服务复测待执行。
+
 ## 2026-12-02 QSA paged 选点融合
 
 容器 FlashAttention 提供 `qsa_paged_select_tokens_func`。它在一次调用里完成

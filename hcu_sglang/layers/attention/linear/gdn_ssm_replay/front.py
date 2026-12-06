@@ -189,8 +189,8 @@ def _front(
 
 
 @lru_cache(maxsize=None)
-def _is_gfx938(device_index: int) -> bool:
-    return get_gcn_arch(device_index).split(":", 1)[0] == "gfx938"
+def _device_arch(device_index: int) -> str:
+    return get_gcn_arch(device_index).split(":", 1)[0]
 
 
 def launch(qkvz, ba, state, windows, weight, slots, log4_k, log4_decay,
@@ -225,11 +225,23 @@ def launch(qkvz, ba, state, windows, weight, slots, log4_k, log4_decay,
     beta = ba.new_empty((rows, v_heads), dtype=torch.float32)
 
     batch = rows // STEPS
-    qwen4_gfx938 = v_heads == 16 and _is_gfx938(qkvz.device.index)
-    group = 2 if qwen4_gfx938 and batch <= 8 else STEPS
+    arch = _device_arch(qkvz.device.index) if v_heads == 16 else ""
+    group = STEPS
+    pack_io = False
+    if arch == "gfx936" and batch:
+        if batch <= 8:
+            group = 1
+        elif batch <= 16:
+            group = 2
+        else:
+            pack_io = batch <= 256
+    elif arch == "gfx938":
+        if batch <= 8:
+            group = 2
+        else:
+            pack_io = True
     pack_io = (
-        qwen4_gfx938
-        and batch > 8
+        pack_io
         and not torch.compiler.is_compiling()
         and windows.data_ptr() % 4 == 0
         and weight.data_ptr() % 8 == 0

@@ -91,9 +91,12 @@ def _verify_deferred(Q, K, V, Beta, Gamma, Live, Slots, Deltas, Output,
 
 
 @lru_cache(maxsize=None)
-def _launch_tile(device_index: int, wide: bool) -> tuple[int, int]:
-    if get_gcn_arch(device_index).split(":", 1)[0] == "gfx938":
+def _launch_tile(device_index: int, wide: bool, small_qwen4: bool) -> tuple[int, int]:
+    arch = get_gcn_arch(device_index).split(":", 1)[0]
+    if arch == "gfx938":
         return (64 if wide else 32), 4
+    if arch == "gfx936" and small_qwen4:
+        return 16, 4
     return 8, 1
 
 
@@ -104,7 +107,10 @@ def launch(inputs, state, slots):
     batch = slots.numel()
     if batch:
         v_heads = v.shape[-2]
-        rows, warps = _launch_tile(v.device.index, v_heads == 16 and batch >= 40)
+        rows, warps = _launch_tile(
+            v.device.index, wide=v_heads == 16 and batch >= 40,
+            small_qwen4=v_heads == 16 and batch <= 8,
+        )
         grid = (128 // rows, v_heads, batch)
         kernel = _verify_deferred if v_heads == 16 and rows == 32 and batch <= 16 else _verify
         kernel[grid](
