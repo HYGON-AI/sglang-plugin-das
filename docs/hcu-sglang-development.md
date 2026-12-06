@@ -5360,6 +5360,30 @@ checkpoint 两种模式的 FP32 SSM 与 BF16 Conv 写回均逐位一致。每种
 提交前确认两份 kernel 源码分别与实测版本逐字节一致。Windows 上普通与 `python -O` 模式各通过
 10 项 replay 专项，覆盖设备准入、VERIFY 分派和不同 batch 的 COMMIT grid 与编译参数。
 
+
+### 2026-12-06 Qwen4-35B-A3B TP2 ReplaySSM
+
+Qwen4 TP2 的新增布局每 rank 为 8 个 Q/K head、16 个 V head、head dim 128，
+Conv 为 4096 通道，SSM 状态为 FP32。启用时沿用
+`--mamba-radix-cache-strategy extra_buffer_lazy --enable-gdn-ssm-replay`。
+按实际 head 数分配 Log4 并计算缓存预算，GDN 提交后沿用现有 PLE 状态写回。
+24 个 V head 的 Qwen3.5 布局继续使用原 launch 参数，Replay 仍需显式启用。
+
+| gfx938 Qwen4 TP2 算子 | 按物理 Graph batch 选择 |
+| --- | --- |
+| FRONT | BS1–8 每个 CTA 处理两个位置。BS9 起处理四个位置，满足对齐且在 Torch Compile 外启用打包访问 |
+| VERIFY | BS1–16 使用延迟归约的 32 行路径。BS17–39 使用普通 32 行，BS40 起使用 64 行，均为 4 个 wave64 |
+| COMMIT | 每个 CTA 32 行、2 个 wave64，按实际请求数写回 |
+
+算子来源为 `hcu_kernel` 的 [58356ff](https://github.com/Zhuwenbopro/hcu_kernel/commit/58356ff4fa37bd9cc97c66f778e5c959dbcaea0d)。
+本分支专项测试在 Windows Python 3.14 普通和 `-O` 模式各通过 13 项，覆盖准入、缓存预算、分派及状态写回顺序。
+L0 与离线导览快照通过。全量测试 275 项，和同环境 release 基线的 2 项失败、62 项错误、
+37 项跳过名单一致。
+先前 nmz26 gfx938 TP2 实验使用 BF16、FP8 E5M2 KV、EAGLE 3/1/4 和固定接受长度 3。
+同输入的双 rank trace 各匹配 18 轮。与原始 `extra_buffer` + 原生 Triton VERIFY 相比，
+Replay 在 C33–35 的相邻 GPU DRAFT 起点间隔缩短约 2.9%–3.4%（TP0 中位数）。
+这组数字来自本次调优的实验部署，当前 release 提交的整套服务复测待执行。
+
 ## 2026-12-02 QSA paged 选点融合
 
 容器 FlashAttention 提供 `qsa_paged_select_tokens_func`。它在一次调用里完成
