@@ -327,6 +327,7 @@ def register_hooks():
     if not is_hcu():
         return
     from hcu_sglang.models.qwen import ple, qsa, qsa_kv, qsa_prefill, qsa_select, qsa_tuning, qsa_tp_rows, qwen4_exp_mtp, fla_prefill, hc_mix, state_scatter
+    from hcu_sglang.models.qwen.qsa_boltops_decode import around_mqa_decode
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from hcu_sglang.models.qwen import ple_activation
     def register(target, fn, kind=HookType.AROUND):
@@ -362,6 +363,7 @@ def register_hooks():
     register("sglang.srt.layers.attention.qsa.metadata.build_pending_ring_slots", qsa.around_pending_ring_slots)
     register("sglang.srt.layers.attention.qsa.qsa_indexer._qsa_prefill_row_chunk_size", qsa_tuning.around_row_chunk_size)
     register("sglang.srt.layers.attention.qsa.qsa_indexer.qsa_mqa_prefill", qsa_tuning.around_mqa_prefill)
+    register("sglang.srt.layers.attention.qsa.qsa_indexer.qsa_mqa_decode", around_mqa_decode)
     register("sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_prefill_tokens", qsa_tp_rows.around_select_prefill_tokens)
     register("sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_decode_tokens", qsa_select.around_select_decode_tokens)
     from hcu_sglang.models.qwen.qsa_order import around_expand_blocks

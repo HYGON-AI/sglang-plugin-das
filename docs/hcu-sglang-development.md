@@ -6194,3 +6194,24 @@ decode 和 FA selector。TP4 和 TP4/EP4 也记录到 FA FP8 paged prefill。
 每种布局文本 10/10、原生图像 1/1、性能请求 24/24。OpenAI Chat
 图像用例仍受镜像的模板丢图问题影响。L0 通过。全量 unittest 中的
 MiniMax H3 USP 导入错误与此前的 upstream 基线复现一致。
+
+## 2026-12-06 gfx938 QSA decode 的 BoltOPs 索引打分
+
+基于 `release/sglang_v0.5.22@2859f07`。在 QSA indexer 实际调用的
+`qsa_mqa_decode` 外层接入 `boltops.mqa_logits.tilelang_qsa_mqa_decode`。
+默认覆盖 gfx938 上 BF16 四头 Q、单头压缩 K、head dim 128、压缩页
+16 和同设备连续 INT32 页表及长度。复用 BoltOPs 的查页、打分规约及
+后缀掩码，继续由原 indexer 执行 TopK 和索引展开。Prefill 与 gfx936
+的 FA paged 选点沿用各自的现有入口。
+
+`SGLANG_HCU_QSA_BOLTOPS_DECODE=0` 和 `HCU_DISABLE_OPS=qsa_mqa`
+均可关闭。批次不变模式、合同外输入和无 BoltOPs decode 导出时，
+把包含 `min_scored_len` 的原参数交给已装载的原打分函数。
+
+在 nmz26 DTK 26.10、gfx938、镜像内原 adapter `566b35` 和
+BoltOPs `b4f28b` 上通过真实 plugin 入口和 QSA indexer 测试。
+1、4、32、128 行各验证 eager 和两次更新 Q、K、页表及长度后的
+Graph replay。关开对拍中掩码和 TopK 集合一致，最大 FP32 分数绝对
+误差 1.91e-6。CPU 分派测试覆盖开关、架构、布局和依赖回退。
+整模型 TP2 A/B trace 和 HumanEval 来自此前只修改 adapter 门控的实验。
+本次 plugin 验证覆盖索引打分及其 Graph 消费路径。

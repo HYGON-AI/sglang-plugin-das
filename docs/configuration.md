@@ -66,6 +66,7 @@ set +a
 | `SGLANG_QWEN4_FLAT_STATE_SCATTER` | bool / false | gfx936、36 层 FP32 48×128×128、1–16 条 metadata 的连续状态回写；保留 scratch 源行映射 |
 | `SGLANG_QWEN4_PREFILL_DIAGNOSTICS` | bool / false | 首次 compact 布局输出 rank/counts，和 routing 日志一起诊断实际路径 |
 | `SGLANG_QWEN4_PLE_PREFILL_INPLACE_SILU` | bool / `False` | 实验性 PLE 普通 EXTEND 临时激活复用：仅 HCU CUDA 张量、CP1、关闭 autograd 且非 decode fast path 时，对原 `_short_conv` 的独占 advanced-index 临时张量执行原生 inplace SiLU。卷积、状态和追踪写回保持社区方法；使用私有 functional facade，不改全局 Torch、社区文件或 D/MTP。首次启用验证固定目标方法的 AST 指纹，漂移直接拒绝并要求重新审查别名所有权；关闭或不满足条件保留传入的有效基线。验证边界见开发记录。 |
+| `SGLANG_HCU_QSA_BOLTOPS_DECODE` | bool / `True` | gfx938 默认用 BoltOPs 计算 QSA decode 和 MTP 的索引分数。适用于 BF16 四头 Q、单头压缩 K、head dim 128 和大小为 16 的压缩页。设为 `0` 或在 `HCU_DISABLE_OPS` 中包含 `qsa_mqa` 可关闭。批次不变模式、其他布局或缺少 BoltOPs 导出时使用调用链中原有的打分函数。切换后需重新捕获 Graph。 |
 | `SGLANG_HCU_QSA_DETERMINISTIC` | bool / `False` | 设为 `1` 时，Prefill 和 Decode 的 FA paged 选点传入 `deterministic=True`。完全同分时优先选择较大的请求内逻辑块索引。旧版 FA 缺少该参数时，记录警告并使用原 SGLang 选点路径。 |
 | `SGLANG_PLE_ETP_REDUCE_SCATTER` | bool / true | 支持的 PLE 分片布局采用 reduce-scatter；其他布局保留 all-reduce + scatter |
 | `SGLANG_PLE_ETP_REDUCE_SCATTER_MIN_TOKENS` | int / 2048 | 小于阈值时使用 all-reduce + scatter |
