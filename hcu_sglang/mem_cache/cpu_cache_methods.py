@@ -1202,6 +1202,10 @@ class MooncakeStore:
         mem_pool: HostKVCache = None,
         enable_client_http_server: Optional[bool] = None,
     ):
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            DEFAULT_LOCAL_BUFFER_SIZE,
+        )
+
         MooncakeBaseStore.__init__(self)
         MooncakeDistributedStore = self._import_mooncake_store()
         self._replicate_config_cls, self._supports_group_ids = (

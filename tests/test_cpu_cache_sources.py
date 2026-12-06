@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 import textwrap
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -60,6 +60,49 @@ class CpuCacheSourcesTests(unittest.TestCase):
             (ROOT / "tests/contracts/hcu_source_alignment_targets.json").read_text(encoding="utf-8")
         )
         self.assertIn(store_init, declared["expected_hook_targets"])
+
+    def test_mooncake_constructor_uses_the_host_buffer_size_for_both_setup_paths(self):
+        buffer_size = 9 << 20
+        store_module = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store"
+        allocator_type = type("Allocator", (), {})
+        signature = cpu_cache_methods.MooncakeStore.__init__
+        setup = Mock(return_value=0)
+        constructor = FunctionType(signature.__code__, {
+            "MooncakeBaseStore": cpu_cache_methods.MooncakeBaseStore,
+            "MooncakeHostTensorAllocator": allocator_type,
+            "DEFAULT_TENANT_ID": "default",
+            "_get_mooncake_client_http_setup_kwargs": lambda *args: {},
+            "logger": Mock(),
+        })
+        storage = SimpleNamespace(
+            extra_config=None, model_name="", tp_rank=0, tp_size=1, pp_rank=0,
+            pp_size=1, attn_cp_rank=0, attn_cp_size=1, is_mla_model=False,
+            enable_storage_metrics=False, should_split_heads=False,
+        )
+        native = SimpleNamespace(setup_dummy=Mock(return_value=0))
+        config = SimpleNamespace(
+            global_segment_size=32 << 20, check_server=False, device_name="",
+            local_hostname="localhost", metadata_server="P2PHANDSHAKE",
+            protocol="tcp", master_server_address="localhost:1234",
+            client_server_address="localhost:5678", enable_ssd_offload=False,
+            ssd_offload_path=None, tenant_id="default",
+        )
+        receiver = SimpleNamespace(
+            _import_mooncake_store=lambda: lambda: native,
+            _import_mooncake_group_semantics=lambda: (None, False),
+            _load_config=lambda _: config, _standalone_required_bytes=lambda _: 128,
+            warmup=Mock(),
+        )
+        with patch.dict(sys.modules, {
+            store_module: SimpleNamespace(DEFAULT_LOCAL_BUFFER_SIZE=buffer_size),
+            "sglang.srt.runtime_context": SimpleNamespace(get_server_args=lambda: None),
+        }), patch("hcu_sglang.mem_cache.mooncake_compat.setup_store", setup):
+            config.standalone_storage = False
+            constructor(receiver, storage, None, False)
+            self.assertEqual(setup.call_args.args[1][3], buffer_size)
+            config.standalone_storage = True
+            constructor(receiver, storage, SimpleNamespace(allocator=allocator_type()), False)
+            native.setup_dummy.assert_called_once_with(128, buffer_size, "localhost:5678")
 
     def test_dfs_registration_is_reachable_from_the_plugin_entry(self):
         path = ROOT / "hcu_sglang/__init__.py"

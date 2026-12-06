@@ -45,6 +45,7 @@
 - [2026-12-05 DeepSeek V4.1 HCU P/D SBO 启动兼容](#2026-12-05-deepseek-v41-hcu-pd-sbo-启动兼容)
 - [2026-12-05 Mooncake L4 合入 dev4.1](#2026-12-05-mooncake-l4-合入-dev41)
 - [2026-12-05 QSA 分页确定性选点](#2026-12-05-qsa-分页确定性选点)
+- [2026-12-06 Mooncake Store 本地缓冲区接线](#2026-12-06-mooncake-store-本地缓冲区接线)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -6309,3 +6310,10 @@ decode 和 FA selector。TP4 和 TP4/EP4 也记录到 FA FP8 paged prefill。
 每种布局文本 10/10、原生图像 1/1、性能请求 24/24。OpenAI Chat
 图像用例仍受镜像的模板丢图问题影响。L0 通过。全量 unittest 中的
 MiniMax H3 USP 导入错误与此前的 upstream 基线复现一致。
+
+## 2026-12-06 Mooncake Store 本地缓冲区接线
+
+PR #198 的代码质量检查发现构造器对 `DEFAULT_LOCAL_BUFFER_SIZE` 的隐式引用。
+构造时从宿主 SGLang 的 Mooncake Store 模块显式读取该值，并传给常规和
+standalone 两种初始化入口。两条路径继续使用宿主解析的缓冲区大小。
+CPU 回归先复现缺少隐式全局变量时的错误，再确认两个入口均收到宿主设置的值。

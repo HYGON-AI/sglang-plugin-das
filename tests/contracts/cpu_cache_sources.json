@@ -218,7 +218,7 @@
       "source_sha256": "3227e82a92248e7e23ec4ded7ef55f31e8555077861aaf3bf7934021816bb770",
       "source_definition_sha256": "07cb8ff0f7a0174abdd35fa0733b80788339de5f430cff84c996d12379f7aa5c",
       "owned_symbol": "MooncakeStore.__init__",
-      "adapted_definition_sha256": "4b3d286a594ba7ec2f8807ea084915d635da387f56759355369283291d0dcdd2",
+      "adapted_definition_sha256": "39a86f2638ba501e441702726f015dd43101d9495e4c42c3ad1843cf94a1653c",
       "helper": false
     },
     {
