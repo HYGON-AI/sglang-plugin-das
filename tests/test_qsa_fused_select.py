@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,9 +51,10 @@ def fake_torch():
     )
 
 
-def fake_envs(deterministic=False):
+def fake_envs(deterministic=False, prefer_boltops=False):
     return SimpleNamespace(envs=SimpleNamespace(
         SGLANG_HCU_QSA_DETERMINISTIC=SimpleNamespace(get=lambda: deterministic),
+        SGLANG_HCU_QSA_GFX936_PREFER_BOLTOPS=SimpleNamespace(get=lambda: prefer_boltops),
         SGLANG_HCU_QSA_PREFILL_LOGITS_MIB=SimpleNamespace(get=lambda: 0),
     ))
 
@@ -166,14 +167,14 @@ class HookTests(unittest.TestCase):
         self.calls.append((args, kwargs))
         return self.sentinel
 
-    def run_hook(self, *, deterministic=False, **kwargs):
+    def run_hook(self, *, deterministic=False, prefer_boltops=False, **kwargs):
         idx = indexer()
         q, cache, table, lengths, positions, seqlens = decode_inputs()
         args = (idx, q, cache, table, lengths, 262144, positions, seqlens)
         with patch.dict(sys.modules, {
             "torch": fake_torch(),
             "hcu_sglang.utils.detection": fake_detection(),
-            "sglang.srt.environ": fake_envs(deterministic),
+            "sglang.srt.environ": fake_envs(deterministic, prefer_boltops),
         }):
             return S.around_select_decode_tokens(self.original, *args, **kwargs)
 
@@ -183,6 +184,22 @@ class HookTests(unittest.TestCase):
             result = self.run_hook(defer_expansion=True)
         self.assertIs(result, selected)
         self.assertEqual(self.calls, [])
+
+    def test_gfx936_preference_delegates_only_when_scorer_is_available(self):
+        selected = Tensor((2, 2051), INT32)
+        scorer = Mock(side_effect=[True, False])
+        modules = {
+            **fake_flash_attn(lambda *args: selected),
+            "hcu_sglang.models.qwen.qsa_boltops_decode": SimpleNamespace(
+                prefer_gfx936_decode=scorer,
+            ),
+        }
+        with patch.dict(sys.modules, modules):
+            self.assertIs(self.run_hook(prefer_boltops=True, defer_expansion=True), self.sentinel)
+            self.assertIs(self.run_hook(prefer_boltops=True), selected)
+        self.assertEqual(self.calls[0][1], {"defer_expansion": True})
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(scorer.call_count, 2)
 
     def test_missing_package_delegates(self):
         with patch.dict(sys.modules, {"flash_attn": None}):

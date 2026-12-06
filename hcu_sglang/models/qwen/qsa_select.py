@@ -143,6 +143,15 @@ def around_select_decode_tokens(
         compressed_lengths, query_positions, sequence_lengths, max_model_len,
     ):
         return delegate()
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_HCU_QSA_GFX936_PREFER_BOLTOPS.get():
+        from hcu_sglang.models.qwen.qsa_boltops_decode import prefer_gfx936_decode
+
+        if prefer_gfx936_decode(
+            q, compressed_cache, compressed_page_table, compressed_lengths, max_model_len,
+        ):
+            return delegate()
     selector = resolve_selector()
     if selector is None:
         return delegate()

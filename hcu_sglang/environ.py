@@ -67,6 +67,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_QSA_PREFILL_KEY_SPAN": (EnvInt, 0),
     "SGLANG_HCU_QSA_PREFILL_TP_ROWS": (EnvInt, 0),
     "SGLANG_HCU_QSA_BOLTOPS_DECODE": (EnvBool, True),
+    "SGLANG_HCU_QSA_GFX936_PREFER_BOLTOPS": (EnvBool, False),
     "SGLANG_HCU_QSA_DETERMINISTIC": (EnvBool, False),
     "SGLANG_HCU_PD_PREFILL_DRAIN_MODE": (EnvStr, "off"),
     "SGLANG_HCU_PD_BALANCE": (EnvBool, False),

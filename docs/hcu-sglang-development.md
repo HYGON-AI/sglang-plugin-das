@@ -6230,3 +6230,25 @@ Breakable Prefill Graph 和 Full Decode Graph 捕获完成，两 rank
 结束，1024 输入和 64 输出的流式请求完成 16 次 MTP VERIFY，
 服务日志确认 Decode Graph replay。配方测试覆盖 TP2、TP8 和
 TP4 拒绝。ring hook 测试覆盖带与不带 `ring_size` 的调用。
+
+### gfx936 Qwen4-35B-A3B 的 BoltOPs 选点开关
+
+在 gfx936 上设置 `SGLANG_HCU_QSA_GFX936_PREFER_BOLTOPS=1`，
+Qwen4-35B-A3B 的 BF16 压缩 K 选点优先使用 BoltOPs 索引打分。
+按已加载的 Qwen4 模型配置识别 35B-A3B 的层数、隐藏维度及专家布局，
+支持重命名的模型目录。Decode 和 MTP VERIFY 继续由宿主执行 TopK
+与索引展开，沿用延迟展开参数。Prefill 继续使用现有选点策略。
+
+开关默认关闭。FA paged selector 继续处理其他模型、确定性模式、
+不匹配的输入及缺少 BoltOPs 导出的情况。已启用的批次不变模式、
+`SGLANG_HCU_QSA_BOLTOPS_DECODE=0` 和 `HCU_DISABLE_OPS=qsa_mqa`
+均阻止切换。gfx938 沿用既有默认打分入口。改动包括模型门控、
+两个分派入口、环境变量、定向回归测试和本开发记录及导览。
+
+本次 34 项定向 CPU 测试通过，覆盖 Qwen4-35B-A3B 及相同 QSA
+张量布局的其他模型、开关、确定性和无导出回退。BW47 镜像读入
+实际 checkpoint 的 SGLang 模型配置，通过同一门控。Windows 全量
+测试的失败、错误和跳过数量与变更前基线一致，失败和错误用例逐项一致。
+此前 BW47 的实验覆盖 TP2 Decode Graph 和 MTP VERIFY，正常 MTP 验证时
+HumanEval 通过 141/164。该结果来自使用相同 BoltOPs 打分内核的
+实验入口。本次提交的整模型服务和 HumanEval 留待部署后复验。

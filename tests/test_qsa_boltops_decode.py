@@ -33,10 +33,20 @@ class Tensor:
 class BoltOpsDecodeTests(unittest.TestCase):
     def setUp(self):
         self.enabled = Mock(return_value=True)
+        self.gfx936_enabled = Mock(return_value=False)
+        self.deterministic = Mock(return_value=False)
         self.batch_invariant = Mock(return_value=False)
         self.arch = Mock(return_value="gfx938:sramecc+:xnack-")
         self.provider = Mock()
         self.original = Mock()
+        self.model = SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="qwen4_exp"),
+            hf_text_config=SimpleNamespace(
+                hidden_size=2048, num_hidden_layers=40, num_experts=256,
+                num_experts_per_tok=8, moe_intermediate_size=512,
+            ),
+        )
+        self.server_args = Mock(return_value=SimpleNamespace(model_path="/srv/models/local-alias"))
         package = ModuleType("boltops")
         package.__path__ = []
         module = ModuleType(MODULE)
@@ -55,7 +65,13 @@ class BoltOpsDecodeTests(unittest.TestCase):
             ),
             "sglang.srt.environ": SimpleNamespace(envs=SimpleNamespace(
                 SGLANG_HCU_QSA_BOLTOPS_DECODE=SimpleNamespace(get=self.enabled),
+                SGLANG_HCU_QSA_GFX936_PREFER_BOLTOPS=SimpleNamespace(get=self.gfx936_enabled),
+                SGLANG_HCU_QSA_DETERMINISTIC=SimpleNamespace(get=self.deterministic),
             )),
+            "sglang.srt.runtime_context": SimpleNamespace(get_server_args=self.server_args),
+            "sglang.srt.arg_groups.model_override_base": SimpleNamespace(
+                model_config_of=Mock(return_value=self.model),
+            ),
             "boltops": package,
             MODULE: module,
         })
@@ -114,6 +130,55 @@ class BoltOpsDecodeTests(unittest.TestCase):
     def test_other_architecture_preserves_original(self):
         self.arch.return_value = "gfx936"
         self.assert_fallback(self.inputs())
+        self.server_args.assert_not_called()
+
+    def test_gfx936_opt_in_routes_35b_decode_and_verify(self):
+        self.arch.return_value = "gfx936"
+        self.gfx936_enabled.return_value = True
+        for rows in (1, 4, 32, 128):
+            with self.subTest(rows=rows):
+                args = self.inputs(rows)
+                self.assertTrue(self.target.prefer_gfx936_decode(*args[:5]))
+                self.assertIs(self.run_hook(args), self.provider.return_value)
+                self.provider.assert_called_with(*args)
+        self.assertEqual(self.provider.call_count, 4)
+        self.original.assert_not_called()
+
+    def test_gfx936_opt_in_rejects_other_models(self):
+        self.arch.return_value = "gfx936"
+        self.gfx936_enabled.return_value = True
+        for config, field, value in (
+            (self.model.hf_config, "model_type", "qwen3_5_moe"),
+            (self.model.hf_text_config, "num_hidden_layers", 48),
+            (self.model.hf_text_config, "num_experts", 128),
+        ):
+            with self.subTest(field=field), patch.object(config, field, value):
+                args = self.inputs()
+                self.assertFalse(self.target.prefer_gfx936_decode(*args[:5]))
+                self.original.reset_mock()
+                self.assert_fallback(args)
+
+    def test_gfx936_opt_in_requires_model_config(self):
+        self.arch.return_value = "gfx936"
+        self.gfx936_enabled.return_value = True
+        self.server_args.side_effect = ValueError("Global server args is not set yet!")
+        self.assert_fallback(self.inputs())
+
+    def test_gfx936_opt_in_defers_to_deterministic_mode(self):
+        self.arch.return_value = "gfx936"
+        self.gfx936_enabled.return_value = True
+        self.deterministic.return_value = True
+        args = self.inputs()
+        self.assertFalse(self.target.prefer_gfx936_decode(*args[:5]))
+        self.assert_fallback(args)
+
+    def test_gfx936_opt_in_keeps_fa_eligible_without_provider(self):
+        self.arch.return_value = "gfx936"
+        self.gfx936_enabled.return_value = True
+        args = self.inputs()
+        with patch.dict(sys.modules, {MODULE: ModuleType(MODULE)}):
+            self.assertFalse(self.target.prefer_gfx936_decode(*args[:5]))
+            self.assert_fallback(args)
 
     def test_mismatched_input_contract_preserves_original(self):
         overrides = (
