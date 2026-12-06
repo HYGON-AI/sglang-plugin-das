@@ -17,6 +17,7 @@ def around_pending_ring_slots(
     logical_positions,
     compress_ratio,
     is_extend,
+    ring_size: int | None = None,
 ):
     if req_pool_indices is None and is_hcu():
         if logical_positions.numel() == 0:
@@ -25,6 +26,7 @@ def around_pending_ring_slots(
             "QSA req_pool_indices is None for a non-empty batch "
             f"(tokens={logical_positions.numel()})"
         )
+    ring_kwargs = {} if ring_size is None else {"ring_size": ring_size}
     return original(
         token_to_batch_idx=token_to_batch_idx,
         req_pool_indices=req_pool_indices,
@@ -32,6 +34,7 @@ def around_pending_ring_slots(
         logical_positions=logical_positions,
         compress_ratio=compress_ratio,
         is_extend=is_extend,
+        **ring_kwargs,
     )
 
 

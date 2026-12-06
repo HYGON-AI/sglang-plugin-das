@@ -6215,3 +6215,18 @@ Graph replay。关开对拍中掩码和 TopK 集合一致，最大 FP32 分数�
 误差 1.91e-6。CPU 分派测试覆盖开关、架构、布局和依赖回退。
 整模型 TP2 A/B trace 和 HumanEval 来自此前只修改 adapter 门控的实验。
 本次 plugin 验证覆盖索引打分及其 Graph 消费路径。
+
+### BF16 TP2 与 pending ring 启动兼容
+
+BF16 启动配方为 Qwen4-35B-A3B 接受显式 TP2，并继续接受 TP8。
+QSA pending-ring hook 按框架调用传递关键字。带独立 ring 宽度的
+版本保留传入的 `ring_size`，其余版本由原函数按 `compress_ratio`
+计算。空批次保护继续沿用原有处理。
+
+在 nmz26 的 DTK 26.10 镜像使用完整分支和内置配方启动。gfx938
+双卡运行 Qwen4-35B-A3B、BF16 权重、FP8 E5M2 KV、MTP 3/1/4。
+Breakable Prefill Graph 和 Full Decode Graph 捕获完成，两 rank
+均命中默认 BoltOPs。健康和模型接口通过，两项文本问答以 `stop`
+结束，1024 输入和 64 输出的流式请求完成 16 次 MTP VERIFY，
+服务日志确认 Decode Graph replay。配方测试覆盖 TP2、TP8 和
+TP4 拒绝。ring hook 测试覆盖带与不带 `ring_size` 的调用。

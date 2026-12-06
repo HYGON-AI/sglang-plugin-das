@@ -268,6 +268,29 @@ def test_mtp_group_norm_and_projection_keep_all_logical_rows():
     assert rows == [3, 6]
 
 
+@pytest.mark.parametrize("ring_kwargs", [{}, {"ring_size": 8}])
+def test_pending_ring_hook_preserves_upstream_arguments(ring_kwargs):
+    from hcu_sglang.models.qwen import qsa
+
+    args = dict(
+        token_to_batch_idx=torch.tensor([0]),
+        req_pool_indices=torch.tensor([3]),
+        sequence_lengths=torch.tensor([8]),
+        logical_positions=torch.tensor([5]),
+        compress_ratio=4,
+        is_extend=False,
+    )
+    result = object()
+    calls = []
+
+    def original(**kwargs):
+        calls.append(kwargs)
+        return result
+
+    assert qsa.around_pending_ring_slots(original, **args, **ring_kwargs) is result
+    assert calls == [{**args, **ring_kwargs}]
+
+
 def test_prefill_address_plan_reads_current_layer_data():
     from hcu_sglang.models.qwen import qsa as S
     from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnMetadata

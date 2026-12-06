@@ -152,7 +152,7 @@ def test_require_env_rejects_wrong_value():
         recipes.check_require(recipe, {}, {"HCU_W4A8_MOE": "triton"}, {})
 
 
-def test_bf16_recipe_requires_tp8():
+def test_bf16_recipe_rejects_unvalidated_tp():
     recipe = recipes.load_recipe("qwen38-flash-next-bf16.yaml")
     with pytest.raises(recipes.RecipeError):
         recipes.check_require(recipe, {"tp_size": "4"}, {}, {})
@@ -219,14 +219,17 @@ def test_w4a8_is_not_captured_by_the_bf16_recipe(tmp_path):
     assert got[0] == "qwen38-flash-next-mixed-w4a8.yaml"
 
 
-def test_bf16_still_matches_without_the_w4a8_flag(tmp_path):
+@pytest.mark.parametrize("tp", ["2", "8"])
+def test_bf16_launch_resolves_recipe_for_supported_tp(tmp_path, tp):
     d = tmp_path / "bf16"
     d.mkdir()
     (d / "config.json").write_text(json.dumps(_bf16_config()))
-    args = recipes.parse_launch_args(["serve", str(d), "--tp-size", "8"])
+    args = recipes.parse_launch_args(["serve", str(d), "--tp-size", tp])
     got = recipes.select_recipe(str(d), args)
     assert got is not None
     assert got[0] == "qwen38-flash-next-bf16.yaml"
+    env, sources = recipes.resolve(got[1], args, inherited={}, configured={})
+    recipes.check_require(got[1], args, env, sources)
 
 
 def test_env_not_ignores_unset_key():

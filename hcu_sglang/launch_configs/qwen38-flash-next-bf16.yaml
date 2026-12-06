@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Qwen3.8-Flash-Next BF16, 8x (TP8) on one node.
+# Qwen3.8-Flash-Next BF16 on TP8 and Qwen4-35B-A3B BF16 on TP2.
 #
 # No W8A8_SUPPORT_METHODS here: that flag has no BF16 consumer, so carrying it
 # would only mislead readers into thinking weight quantization is configured.
@@ -32,6 +32,4 @@ env:
   SGLANG_ROCM_USE_AITER_MOE: "1"
 
 require:
-  # TP8 is what the recipe is validated for; a narrower TP changes the
-  # per-rank MoE sharding and was never checked.
-  - args: {tp_size: ["8"]}
+  - args: {tp_size: ["2", "8"]}
