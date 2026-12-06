@@ -9,7 +9,7 @@ paged compressed keys, takes the top-k compressed groups, expands them to
 request-relative token positions and appends the visible unfinished group inside
 one API. The FA score stage uses FP32 logits workspace. The result has int32
 ``[rows, token_topk + compress_ratio - 1]``, request-relative positions, ``-1``
-in unused slots, ascending order inside a block.
+in unused slots. The default mode emits ascending positions inside a block.
 
 Two consequences shape this hook:
 
@@ -18,8 +18,8 @@ Two consequences shape this hook:
    packs each row into ``[cu_k[b], cu_k[b+1])`` from a valid count, so it needs
    prefix-packed rows and would mis-gather a holed result. The HCU FA paged
    sparse attention masks negative entries wherever they sit and keeps
-   duplicates, so it consumes the fused result unchanged. The hook therefore
-   only engages when decode is configured for ``native-paged``.
+   duplicates, so it consumes the fused result unchanged. The Triton fallback
+   compacts the indices before gathering KV.
 2. Deferred block expansion exists purely to postpone the third launch until
    the attention backend. The fused selector already returns expanded token
    positions, so it supersedes ``defer_expansion`` instead of honoring it.
@@ -29,6 +29,8 @@ Two consequences shape this hook:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache, partial
+from inspect import Parameter, signature
 import logging
 
 logger = logging.getLogger(__name__)
@@ -55,10 +57,6 @@ def eligible(indexer, q, compressed_cache, compressed_page_table,
     pool, dtype or shape costs the fast path only, never correctness.
     """
     import torch
-    from sglang.srt.environ import envs
-
-    if envs.SGLANG_HCU_QSA_DECODE_IMPL.get() != "native-paged":
-        return False
     if not getattr(q, "is_cuda", False) or q.dim() != 3 or q.shape[0] == 0:
         return False
     if q.dtype != torch.bfloat16 or compressed_cache.dtype != torch.bfloat16:
@@ -133,8 +131,6 @@ def around_select_decode_tokens(
     sequence_lengths,
     defer_expansion: bool = False,
 ):
-    from sglang.srt.environ import envs
-
     def delegate():
         return original(
             indexer, q, compressed_cache, compressed_page_table,
@@ -142,8 +138,6 @@ def around_select_decode_tokens(
             sequence_lengths, defer_expansion=defer_expansion,
         )
 
-    if not envs.SGLANG_HCU_QSA_FUSED_SELECT.get():
-        return delegate()
     if not eligible(
         indexer, q, compressed_cache, compressed_page_table,
         compressed_lengths, query_positions, sequence_lengths, max_model_len,
@@ -157,9 +151,33 @@ def around_select_decode_tokens(
 
 
 def resolve_selector():
-    from flash_attn import flash_attn_interface
+    try:
+        from flash_attn import flash_attn_interface
+    except ImportError:
+        return None
+    from sglang.srt.environ import envs
 
-    return getattr(flash_attn_interface, 'qsa_paged_select_tokens_func', None)
+    selector = getattr(flash_attn_interface, 'qsa_paged_select_tokens_func', None)
+    if selector is None or not envs.SGLANG_HCU_QSA_DETERMINISTIC.get():
+        return selector
+    return _deterministic_selector(selector)
+
+
+@lru_cache(maxsize=4)
+def _deterministic_selector(selector):
+    try:
+        parameter = signature(selector).parameters.get('deterministic')
+    except (TypeError, ValueError):
+        parameter = None
+    if parameter is None or parameter.kind not in (
+        Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        logger.warning(
+            "HCU FA QSA selector lacks deterministic support, using the original QSA selector"
+        )
+        return None
+    logger.info("HCU FA QSA deterministic paged selection enabled")
+    return partial(selector, deterministic=True)
 
 
 @dataclass(frozen=True)
@@ -185,10 +203,8 @@ def prefill_plan(meta, attention_meta, positions, lengths):
     from sglang.srt.environ import envs
     from sglang.srt.runtime_context import get_parallel
 
-    if not envs.SGLANG_HCU_QSA_FUSED_SELECT.get():
-        return None
     sparse = getattr(attention_meta, 'hcu_sparse_prefill', None)
-    if sparse is None or sparse.page_table is None or sparse.impl != 'native-paged':
+    if sparse is None or sparse.page_table is None:
         return None
     pool = meta.token_to_kv_pool
     if (not lengths or meta.is_cuda_graph or get_parallel().attn_tp_size != 1

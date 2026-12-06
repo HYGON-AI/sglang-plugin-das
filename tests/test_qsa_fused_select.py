@@ -51,10 +51,10 @@ def fake_torch():
     )
 
 
-def fake_envs(fused=True, decode_impl="native-paged"):
+def fake_envs(deterministic=False):
     return SimpleNamespace(envs=SimpleNamespace(
-        SGLANG_HCU_QSA_FUSED_SELECT=SimpleNamespace(get=lambda: fused),
-        SGLANG_HCU_QSA_DECODE_IMPL=SimpleNamespace(get=lambda: decode_impl),
+        SGLANG_HCU_QSA_DETERMINISTIC=SimpleNamespace(get=lambda: deterministic),
+        SGLANG_HCU_QSA_PREFILL_LOGITS_MIB=SimpleNamespace(get=lambda: 0),
     ))
 
 
@@ -92,7 +92,7 @@ def decode_inputs(rows=2, extra_heads=4, page_dim=128, ratio=4):
 
 
 class EligibleTests(unittest.TestCase):
-    def check(self, fused=True, impl="native-paged", arch="gfx936", **overrides):
+    def check(self, arch="gfx936", **overrides):
         idx = indexer(**{k: v for k, v in overrides.items()
                          if k in ("heads", "head_dim", "budget", "ratio", "kv_heads")})
         rows = overrides.get("rows", 2)
@@ -101,7 +101,6 @@ class EligibleTests(unittest.TestCase):
             page_dim=overrides.get("page_dim", 128))
         modules = {
             "torch": fake_torch(),
-            "sglang.srt.environ": fake_envs(fused, impl),
             "hcu_sglang.utils.detection": fake_detection(arch),
         }
         with patch.dict(sys.modules, modules):
@@ -117,14 +116,11 @@ class EligibleTests(unittest.TestCase):
     def test_non_gfx936_keeps_upstream(self):
         self.assertFalse(self.check(arch="gfx938"))
 
-    def test_triton_decode_impl_keeps_upstream(self):
-        self.assertFalse(self.check(impl="triton"))
-
     def test_fp8_compressed_cache_keeps_upstream(self):
         idx = indexer()
         q, cache, table, lengths, positions, seqlens = decode_inputs()
         cache.dtype = object()
-        modules = {"torch": fake_torch(), "sglang.srt.environ": fake_envs(),
+        modules = {"torch": fake_torch(),
                    "hcu_sglang.utils.detection": fake_detection()}
         with patch.dict(sys.modules, modules):
             self.assertFalse(S.eligible(idx, q, cache, table, lengths,
@@ -134,7 +130,7 @@ class EligibleTests(unittest.TestCase):
         idx = indexer()
         q, cache, table, lengths, positions, seqlens = decode_inputs()
         q.is_cuda = False
-        modules = {"torch": fake_torch(), "sglang.srt.environ": fake_envs(),
+        modules = {"torch": fake_torch(),
                    "hcu_sglang.utils.detection": fake_detection()}
         with patch.dict(sys.modules, modules):
             self.assertFalse(S.eligible(idx, q, cache, table, lengths,
@@ -154,7 +150,7 @@ class EligibleTests(unittest.TestCase):
         idx = indexer()
         q, cache, table, lengths, positions, seqlens = decode_inputs()
         seqlens.shape = (3,)
-        modules = {"torch": fake_torch(), "sglang.srt.environ": fake_envs(),
+        modules = {"torch": fake_torch(),
                    "hcu_sglang.utils.detection": fake_detection()}
         with patch.dict(sys.modules, modules):
             self.assertFalse(S.eligible(idx, q, cache, table, lengths,
@@ -170,33 +166,91 @@ class HookTests(unittest.TestCase):
         self.calls.append((args, kwargs))
         return self.sentinel
 
-    def run_hook(self, env, **kwargs):
+    def run_hook(self, *, deterministic=False, **kwargs):
         idx = indexer()
         q, cache, table, lengths, positions, seqlens = decode_inputs()
         args = (idx, q, cache, table, lengths, 262144, positions, seqlens)
         with patch.dict(sys.modules, {
             "torch": fake_torch(),
-            "sglang.srt.environ": env,
             "hcu_sglang.utils.detection": fake_detection(),
+            "sglang.srt.environ": fake_envs(deterministic),
         }):
             return S.around_select_decode_tokens(self.original, *args, **kwargs)
 
-    def test_disabled_flag_delegates_with_defer_kwarg(self):
-        result = self.run_hook(fake_envs(fused=False), defer_expansion=True)
+    def test_default_uses_fa_with_deferred_expansion(self):
+        selected = Tensor((2, 2051), INT32)
+        with patch.dict(sys.modules, fake_flash_attn(lambda *args: selected)):
+            result = self.run_hook(defer_expansion=True)
+        self.assertIs(result, selected)
+        self.assertEqual(self.calls, [])
+
+    def test_missing_package_delegates(self):
+        with patch.dict(sys.modules, {"flash_attn": None}):
+            result = self.run_hook(defer_expansion=True)
         self.assertIs(result, self.sentinel)
         self.assertEqual(self.calls[-1][1], {"defer_expansion": True})
-
-    def test_triton_decode_delegates(self):
-        result = self.run_hook(fake_envs(decode_impl="triton"), defer_expansion=False)
-        self.assertIs(result, self.sentinel)
-        self.assertEqual(self.calls[-1][1], {"defer_expansion": False})
 
     def test_missing_optional_export_delegates(self):
         modules = {"flash_attn": SimpleNamespace(flash_attn_interface=SimpleNamespace())}
         with patch.dict(sys.modules, modules):
-            result = self.run_hook(fake_envs(), defer_expansion=True)
+            result = self.run_hook(defer_expansion=True)
         self.assertIs(result, self.sentinel)
         self.assertEqual(self.calls[-1][1], {"defer_expansion": True})
+
+    def test_deterministic_flag_reaches_fa(self):
+        values = []
+
+        def selector(*args, deterministic=False):
+            values.append(deterministic)
+            return Tensor((2, 2051), INT32)
+
+        with patch.dict(sys.modules, fake_flash_attn(selector)):
+            self.run_hook()
+            self.run_hook(deterministic=True)
+        self.assertEqual(values, [False, True])
+        self.assertEqual(self.calls, [])
+
+    def test_old_fa_falls_back_only_with_opt_in(self):
+        with patch.dict(sys.modules, fake_flash_attn(lambda *args: Tensor((2, 2051), INT32))):
+            self.assertIsNot(self.run_hook(), self.sentinel)
+            with self.assertLogs(S.__name__, level="WARNING"):
+                result = self.run_hook(deterministic=True)
+            self.assertIs(result, self.sentinel)
+
+    def test_prefill_passes_deterministic_and_workspace(self):
+        values = []
+
+        def selector(*args, deterministic=False, max_seq_len=None, workspace_mib=None):
+            values.append((deterministic, max_seq_len, workspace_mib))
+            return Tensor((2, 2051), INT32)
+
+        q, cache, table, _, positions, lengths = decode_inputs()
+        q.ndim = 3
+        positions.to = lambda _: positions
+        cache.reshape = lambda *args: cache
+        pool = SimpleNamespace(
+            qsa_compressed_dtype=BF16, qsa_compressed_page_size=16,
+            qsa_index_kv_heads=1, qsa_index_head_dim=128,
+            get_qsa_compressed_k_buffer=lambda _: cache,
+        )
+        meta = SimpleNamespace(
+            token_to_kv_pool=pool, is_cuda_graph=False, compress_ratio=4, block_topk=512,
+            token_to_batch_idx=positions, get_seqlens_int32=lambda: lengths,
+        )
+        attention = SimpleNamespace(hcu_sparse_prefill=SimpleNamespace(page_table=table))
+        with patch.dict(sys.modules, {
+            **fake_flash_attn(selector), "torch": fake_torch(),
+            "sglang.srt.environ": fake_envs(deterministic=True),
+            "hcu_sglang.utils.detection": fake_detection(),
+            "sglang.srt.runtime_context": SimpleNamespace(
+                get_parallel=lambda: SimpleNamespace(attn_tp_size=1)),
+        }):
+            plan = S.prefill_plan(meta, attention, positions, [4096, 2048])
+            self.assertIsNotNone(plan)
+            inputs = S.PagedPrefillInputs(plan, meta, 0, positions, self.original)
+            S.select_prefill(self.original, indexer(), q, inputs, positions, lengths)
+        self.assertEqual(values, [(True, 4096, 128)])
+        self.assertEqual(self.calls, [])
 
     def test_unexpected_contract_is_rejected(self):
         idx = indexer()
@@ -226,7 +280,3 @@ class SourceTests(unittest.TestCase):
         self.assertIn("defer_expansion", text)
         self.assertNotIn("if defer_expansion:\n        return False",
                          text.replace("\r\n", "\n"))
-
-    def test_paged_sparse_attention_is_the_only_downstream_contract(self):
-        text = (ROOT / "hcu_sglang/models/qwen/qsa_select.py").read_text()
-        self.assertIn('envs.SGLANG_HCU_QSA_DECODE_IMPL.get() != "native-paged"', text)

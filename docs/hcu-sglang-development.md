@@ -44,9 +44,24 @@
 - [2026-12-04 DeepSeek V4.1 W4A8 合入后起服与精度复验](#2026-12-04-deepseek-v41-w4a8-合入后起服与精度复验)
 - [2026-12-05 DeepSeek V4.1 HCU P/D SBO 启动兼容](#2026-12-05-deepseek-v41-hcu-pd-sbo-启动兼容)
 - [2026-12-05 Mooncake L4 合入 dev4.1](#2026-12-05-mooncake-l4-合入-dev41)
+- [2026-12-05 QSA 分页确定性选点](#2026-12-05-qsa-分页确定性选点)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-05 QSA 分页确定性选点
+
+基于 `release/sglang_v0.5.22@e56dbe4`。保留 FA 路径的自动分派和
+Triton reader 回退。Prefill 和 Decode 的共用 selector 在显式设置
+`SGLANG_HCU_QSA_DETERMINISTIC=1` 时传入 `deterministic=True`。默认关闭。
+旧 FA 缺少该参数时沿用原 SGLang 选点。
+
+当前基线通过 18 项 QSA 单测、9 项启动配方单测、L0 和导览一致性检查。
+实机结果来自同一参数适配的早期基线 `20d8fc6`。DTK 26.10 和 FA `126c629`
+上，513 个同分块取 512 个，关闭参数的 32 次调用出现两种选中集合，
+开启后的 64 次调用均选中逻辑索引 1 至 512。6P1D 图片 A/B 每轮 575 条，
+原验收通过数从 571 增至 575，严格格式通过数从 478 增至 561。
+本次同步的 GPU 回放、图片精度和性能待实机复验。
 
 ## 2026-12-03 CT W4A8 masked HiPC 返回值兼容
 
@@ -6255,3 +6270,42 @@ release 已压缩合入旧分支的 DeepSeek V4.1 历史，同时带有 HCU SBO 
 重放时合并两份开发记录和时间索引，按 release 的文档和测试重新生成离线导览。
 本地 L0 和 68 项 L4、PD 与导览定向用例通过。相同 Windows 环境中，
 全量测试的失败、错误和跳过项与 release 基线逐项一致。SBO 专项运行测试需要 PyTorch，本次环境缺少该依赖。
+
+## 2026-12-05 Qwen4 paged sparse GQA head 分组
+
+基于 `release/sglang_v0.5.22@20d8fc6`。QSA decode 和 paged prefill
+按 FA paged 接口的要求检查正整数 Q/KV head 比例。FA 的 packed prefill
+接口继续使用其 1–16 分组限制。已有 KV 布局、dtype、设备和 Graph
+检查继续适用。
+
+在 bw46 DTK2610、gfx936、镜像 `6d002051af81` 上验证。先复现了
+4:1 和 8:1 在原分支没有进入 paged decode 的回归。随后用 BF16、
+E4M3FN 和 E5M2 KV 直调 FA，逐一验证 1:1 到 17:1，并抽测 24:1、
+32:1、64:1、128:1、257:1，66 个样本均通过 FP32 对拍。零 Q head
+和非整除 head 数均被 FA 拒绝。插件 GPU 单测 7 项通过，覆盖真实
+KV pool、4:1 和 8:1 的变输入 Graph replay，以及 17:1 的 eager 调用。
+TP4、TP4/EP4、TP2、TP2/EP2 的所有 rank 均使用 FP8 paged decode。
+TP4、TP4/EP4 和 TP2 的长输入性能请求也命中 FP8 paged prefill。
+EP1 使用 AITER MoE，EP2 和 EP4 使用 Triton MoE。
+
+验证范围为单机 Qwen4-35B-A3B、BF16 权重、E4M3FN KV 和 EAGLE
+的 smoke。全量精度、多机、其他 HCU 架构及原生 FA kernel 调优留待
+独立验证。
+
+### QSA 默认选择 FA paged attention
+
+Prefill、decode 和 BF16 压缩 K 选点自动使用满足条件的 FA 接口。旧的
+三个 QSA 路径开关及 W4A8 配方注入已移除。Prefill 和 decode 的
+Triton 回退覆盖未支持的输入或缺失的 FA 导出。回退的 KV gather
+保留索引的顺序和重复。FA 内核错误继续由调用方处理。
+
+在 bw46 DTK2610 上运行专项 CPU 测试 24 项和 GPU 测试 23 项，
+其中 GPU 测试覆盖 NHD 和 BHSD、真实 KV pool、空行、Graph replay、
+缺失 FA 导出、非整除 head 比例、CP 和架构回退。
+
+未设置 QSA 路径变量时，Qwen4-35B-A3B 的 TP4、TP4/EP4、TP2
+和 TP2/EP2 四种布局均通过健康检查。所有 rank 命中 FA FP8 paged
+decode 和 FA selector。TP4 和 TP4/EP4 也记录到 FA FP8 paged prefill。
+每种布局文本 10/10、原生图像 1/1、性能请求 24/24。OpenAI Chat
+图像用例仍受镜像的模板丢图问题影响。L0 通过。全量 unittest 中的
+MiniMax H3 USP 导入错误与此前的 upstream 基线复现一致。
