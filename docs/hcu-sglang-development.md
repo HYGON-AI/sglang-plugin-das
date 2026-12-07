@@ -6386,3 +6386,37 @@ Qwen 模型插件注册时为 LoRA 加载接入分组 `in_proj_qkv` 与 `in_proj
 在 BW47 的 SGLang 0.5.22 环境使用独立 Python 进程运行 `tests/runtime/qwen_gdn_lora_cpu.py`。原始权重回移的三项用例在插件和飞书附件上均通过，覆盖 A/B 张量、模块识别和 attention TP 缓冲区。后续补充磁盘和字典配置、12 项展开、目标子集与热加载容量检查、错误输入和参数解析用例。
 
 合入候选基于 `release/sglang_v0.5.22` 的 `823310c13986`。该基线上的 L0、导览快照及 6 项 LoRA 定向测试通过。BW47 容器上的 269 项单测在候选和基线均有 3 个失败、5 个错误、17 项跳过，失败项一致。以 SGLang 0.5.22、HCU Adapter `99df3d`、gfx936 TP2 和 Triton LoRA 复验 Qwen3.6-27B Channel INT8 的 eager 首 token 前向。两个适配器共用同一份合成权重，两张卡均将 `in_proj_qkvz` 与 `in_proj_ba` 加载到 LoRA 缓冲区。三条提示词共完成 27 个请求，每条在 16–17 个相同 token ID 上比较 logprobs，列表版与正则版最大绝对差均为 0，相对基座的最大绝对差为 0.328–0.638。本次使用合成 GDN 权重，真实 `checkpoint-295`、Graph 和 MTP 尚未验收。
+
+## 2026-12-04 Diffusion 在线 FP8 权重粒度与计算分发
+
+在 SGLang v0.5.22 `baa9befa38` 和 adapter `a3c8ead` 上，按配置在普通在线
+FP8 Linear 加载时量化 E4M3FN 权重。`auto` 和 `per_channel` 保存 FP32
+`[N,1]` 权重 scale，`per_tensor` 保存 FP32 标量 scale。`stock` 交给框架选择。
+加载使用 PyTorch 的归约和 dtype 转换。
+
+前向使用 `_supports_fp8(device)` 的缓存结果选择计算路径。FP8 路线按 token
+量化激活，按权重粒度和输入契约选 LightOp 或 PyTorch rowwise scaled MM。
+W8A16 路线以原 BF16/FP16 激活和反量化后的权重执行 `F.linear`。
+已选算子的错误直接传播。完整配置见 [FP8 配置](configuration.md#diffusion-在线-fp8-权重粒度)。
+
+此前的 Qwen-Image-2.1 单卡 BW1100 验证使用 eager、默认 Attention、1024×1024、
+40 steps、CFG=1、batch 1，五组相同 prompt/seed。排除预热后的平均客户端时间
+依次为 BF16 12.890 s、逐张量 FP8 9.691 s、逐通道 FP8 9.616 s、逐通道 W8A16
+13.694 s。三条量化路线相对 BF16 的平均 RGB PSNR 分别为 24.63、25.50、27.64 dB。
+模型基准中使用了独立构建的 channelwise 扩展，W8A16 由测试程序在 gfx938 上
+模拟设备能力触发。此前单层 W8A16 的 BF16/FP16 输出与显式反量化后调用
+`F.linear` 的参考逐位相同。
+
+本次候选在 BW1100 上验证了两条原生 FP8 路线共用同一份设备探针缓存，
+并用能力覆盖验证了 W8A16。使用单独重编译的 LightOp 扩展通过原生算子专项
+22 项（含 Graph replay）。插件 CPU 定向测试 32 项通过、1 项跳过、
+7 个子用例通过。整模型、其他架构和完整 LightOp wheel 尚未复验。
+
+调整默认值后，在 BW1100 上以未设置权重粒度变量的配置通过单层加载和原生
+channelwise GEMM 数值检查。CPU 定向测试 33 项通过、1 项跳过、
+12 个子用例通过。
+
+将量化方案和计算分发独立后，在 BW1100 上分别用逐通道和逐张量权重验证
+LightOp 与 PyTorch 的 FP8 数值对照。通过覆盖能力结果验证两种粒度的 W8A16，
+输出与显式反量化后调用 `F.linear` 逐位相同。CPU 定向测试 34 项通过、
+1 项跳过、11 个子用例通过。整模型尚未复验。
