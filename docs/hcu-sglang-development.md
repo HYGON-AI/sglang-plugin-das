@@ -6828,3 +6828,16 @@ FA prefill 选点。Triton MoE 的 DP2EP2 对照也记录到 FA prefill 选点�
 两种 AITER 布局文本 smoke 均为 10/10。AITER 算子对拍 4 项，
 插件专项测试 4 项，L0 通过。全量 unittest 的 MiniMax H3 USP
 用例仍遇到镜像中的 `current_platform` 导入错误。
+
+## 2026-12-07 Qwen4-35B-A3B BF16 TP2 通信与 HC 归一化融合
+
+- 从 [hcu_kernel 源码快照](https://github.com/Zhuwenbopro/hcu_kernel/tree/9850cbfa65260c86e5dc9b93afa101fa3e6da0b8) 迁入 gfx936、gfx938 在每 rank 1–192 行所选实现及路由。保留内核计算与行选路，使用插件已有的 `tp2_gemma_quant` HIP IPC、占用率查询与 peer 同步原语。
+- 在 Target ModelRunner 捕获 Graph 前准备两个 rank 的 IPC。Attention 路径在 ATTN_TP 求和前合并 gated HC 写回，直接把归一化输出交给 FFN mix。FFN 出口在仍欠 TP 求和且无需搬移行布局时合并写回和下一段归一化。下一段先做 PLE、使用 gate partial、已完成规约或缺少归一化消费者时沿用现有路径。
+- 缺省只为来自 released `qwen4_moe` 的 40 层、256 专家 Qwen4-35B-A3B BF16 模型选择该路径，要求同机 TP2、DP1、PP1、CP1、EP1，且未启用权重量化、LoRA 或通信量化。只在 Target Decode 和 Verify 的 Graph 录制期间接线，随 Graph 回放；eager 预热、prefill、MTP draft 与 draft extend 沿用现有路径。设置 `SGLANG_HCU_QWEN4_BF16_TP2_AR_HC=0` 保留启用 adapter 后的现有路径。
+- 基线为 `release/sglang_v0.5.22` 的 `60a48ea`。新增回归覆盖 BF16 模型准入、默认开关、实际 gated readout 的归一化传递、FFN 出口的状态清理、完成规约和 prefill 回退、两套行选路表。
+
+- 代码与打包验收通过 L0、8 项有实际 SGLang 层边界参与的定向回归及 Linux wheel 内容检查。WSL 全量 335 项与基线失败集合一致，保留环境缺依赖的 16 项错误、换行导致的 3 项失败及 49 项跳过。
+- gfx936 两卡在 1500/1800 MHz 下使用实际入包的 kernel，对 M=32、128、192 做 eager 与换输入后 Graph replay 对拍。AITER IPC 加原 HC 写回和 grouped Gemma RMSNorm 为基线，四路 BF16 残差逐位一致，norm 最大差 1 ULP。
+- gfx938 两卡在 1350/875 MHz 下完成默认开启的 BS32 与 BS48 生成检查，两个 rank 的 Verify Graph 捕获分别命中 M=128 与 M=192 的 Attention、FFN 路径。首版在 eager 预热复用融合时 BS48 启动发生 VMFault；Graph-only 复测未复现，未将 fault 根因归结为单一因素。
+
+- gfx936 两卡用最终的 Graph-only 实现通过 BS32 生成和 Verify M=128 双边界命中。相同 32 路随机输入和模拟接受长度下，关闭开关正常回退并两次生成逐 token 一致。开启与关闭的比较有 15/32 路逐 token 一致，最早从第 4 个输出 token 开始分叉；这组请求尚未达到整模逐 token 等价。未做整模准确率评估或吞吐回归验收。
