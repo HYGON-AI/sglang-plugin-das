@@ -4,6 +4,7 @@
 
 ## 时间索引
 
+- [2026-12-06 DSV4.1 Prefill SWA checkpoint](#2026-12-06-dsv41-prefill-swa-checkpoint)
 - [2026-12-02：核实并复用 LightOp 基线，DeepEP copy5 源码追溯](#2026-12-02-核实并复用-lightop-基线deepep-copy5-源码追溯)
 - [2026-11-30：DSPARK 临时诊断代码清理](#2026-11-30-dspark-临时诊断代码清理)
 - [2026-11-27：DSPARK CT 专家加载绕过 target 重排](#2026-11-27-dspark-ct-专家加载绕过-target-重排)
@@ -30,6 +31,15 @@
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-06 DSV4.1 Prefill SWA checkpoint
+
+- 故障来自 EPD P 端的 `UnifiedRadixCache.checkpoint_into_tree`。日志显示 `cache_protected_len=256, len(new_indices)=0, page_aligned_len=256`，scheduler 退出后出现 SIGQUIT 和 NCCL 清理。原始日志 SHA256 `11a9a29757895e4924a3d8eee1bade66b93e4357d57cfc3f90c9c721b2d7a2c8`。插件起点 `e7abab4035564222b528e0e2f9e8ef7155a11706`，本地 SGLang 0.5.22 的断言位置与堆栈一致，远端安装文件哈希待核对。
+- Decoder SWA bounded replay 在准入时允许 Full KV 命中并预留需重算的 SWA 尾部。CPU 反例中，checkpoint 页对齐后只覆盖已锁定的 Full KV，SWA 校验将同一段匹配退回根节点。修复通过两个 HCU AROUND Hook 将 Full KV 匹配限制在同一个 cache 和请求的 checkpoint 内，且对齐长度必须等于已保护前缀。新页的发布、Mamba、可借用 SWA 的流式请求和原生锁、页写入及断言继续走各自的原有流程。
+- 修改范围为 `mem_cache/prefix_protocol.py`、当前 Hook 目标合同、专项回归和本记录及导览。对照保留 SGLang 0.5.22 的 checkpoint 和断言，修复前两项同边界复现 256→0。修复后专项 CPU 5/5、EPD CPU 19/19。专项使用原生 checkpoint 代码和插件 SWA 校验器，以夹具提供缓存树匹配、分配器和锁，覆盖重复 checkpoint、完成 checkpoint、新页校验以及请求作用域复位。直接导入完整缓存模块在本机受 Windows 缺少 `resource` 等依赖阻碍。全仓 unittest 运行 136 项，5 failures、7 errors、13 skipped，涉及审计、等价性、重建、ledger、Windows symlink 权限和 SGLang 依赖。日志保存在 `artifacts/prefill-swa-checkpoint-20261206/`。
+- 本轮未验证现场 HCU 的 P/D 协作、实际页面分配器、设备生成及 adapter 与插件组合。部署后按原 P 启动配置复跑同一请求，确认冷请求和再次命中缓存的请求均生成正常结果，并核对 KV 传输及请求释放。
+- 2026-12-07 合并工作区的 EPD D 配方。它移除脚本中的模拟接受长度设置，启用 Verify compact gather、masked HIPC 调参和 INT8 Indexer。INT8 Indexer 启动要求 P、D 使用相同的 Index-K 布局，并加载兼容的 LightOp INT8 ABI。本次提交未重跑现场服务。
+- L0 通过，离线导览已重建并通过 `--check`。Chrome 1440px 和 390px 实际截图已检查，搜索、记录锚点和窄屏菜单通过。
 
 ## 2026-12-02 核实并复用 LightOp 基线，DeepEP copy5 源码追溯
 
