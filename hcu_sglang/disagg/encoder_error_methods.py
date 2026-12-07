@@ -113,7 +113,7 @@ async def execute_encode_pipeline(
         _record_pipeline_result(modality, "error")
         raise
     except Exception as e:
-        error_msg = str(e)
+        error_msg = _public_error_message(e)
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
         error_published = await _publish_pipeline_error(req_id, error_msg, _http_status_for(e))
         await _release_failed_request(
@@ -170,7 +170,7 @@ async def execute_encode_pipeline(
             await _push_embedding_to_prefill(enc, request)
             content = None
     except Exception as e:
-        time_stats.trace_ctx.abort(abort_info={"reason": str(e)})
+        time_stats.trace_ctx.abort(abort_info={"reason": _public_error_message(e)})
         await enc.release_request(req_id)
         _record_pipeline_result(modality, "error")
         raise
@@ -259,7 +259,7 @@ async def _dp_worker_handle_request(
             "req_id": request.get("req_id", ""),
             "_dp_type": dp_type,
             "content": None,
-            "_error": str(e),
+            "_error": _public_error_message(e),
             "_error_type": type(e).__name__,
             "_error_code": err_code,
         }
@@ -371,14 +371,13 @@ async def handle_encode_request(request: dict):
             status_code=HTTPStatus.BAD_REQUEST,
             content={"status": "error", "message": str(e), "req_id": req_id},
         )
-    except Exception as e:
-        error_msg = str(e)
-        logger.error(f"Unexpected error in encoder logic for {req_id}: {error_msg}")
+    except Exception:
+        logger.exception("Unexpected error in encoder logic for req_id=%s", req_id)
         return ORJSONResponse(
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
             content={
                 "status": "error",
-                "message": error_msg,
+                "message": ENCODER_INTERNAL_ERROR,
                 "req_id": req_id,
             },
         )
