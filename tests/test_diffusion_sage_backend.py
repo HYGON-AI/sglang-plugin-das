@@ -172,11 +172,29 @@ class SageVarlenForwardTests(unittest.TestCase):
                 cu_seqlens=torch.tensor([0, 32, 128], dtype=torch.int32), max_seqlen=32,
                 cu_seqlens_host=(0, 32, 128))
         self.assertEqual(env.padding, [{"total_tokens": 128, "max_seqlen": 32, "bounds": (0, 32, 128)}])
-        self.assertEqual(env.kernel[0].cu.tolist(), [0, 32, 128])
-        # the longer of the live prefix and the padded tail sizes the kernel call
-        self.assertEqual((env.kernel[0].max_q, env.kernel[0].max_k), (96, 96))
+        # only the live prefix reaches the kernel: the aligned tail padding never
+        # takes part in the native quantization (release #186)
+        call = env.kernel[0]
+        self.assertEqual(call.cu.dtype, torch.int32)
+        self.assertEqual(call.cu.tolist(), [0, 32])
+        for name, original in (("query", query), ("key", key), ("value", value)):
+            argument = getattr(call, name)
+            self.assertEqual(tuple(argument.shape), (32, 2, 128))
+            self.assertTrue(torch.equal(argument, original[:32]))
+        self.assertEqual((call.max_q, call.max_k), (32, 32))
         self.assertTrue(torch.equal(out[:32], torch.ones(32, 2, 128)))
         self.assertTrue(torch.equal(out[32:], torch.zeros(96, 2, 128)))
+
+    def test_packed_trailing_padding_without_live_tokens_returns_zeros(self):
+        with environment(used=0) as env:
+            query, key, value = (torch.randn(64, 2, 128) for _ in range(3))
+            out = attention._sage_forward_varlen(
+                self.impl(padded=True), query, key, value,
+                cu_seqlens=torch.tensor([0, 0, 64], dtype=torch.int32), max_seqlen=0,
+                cu_seqlens_host=(0, 0, 64))
+        self.assertEqual(env.padding, [{"total_tokens": 64, "max_seqlen": 0, "bounds": (0, 0, 64)}])
+        self.assertTrue(torch.equal(out, torch.zeros(64, 2, 128)))
+        self.assertEqual(env.kernel, [])
 
     def test_padding_flag_without_padded_bounds_leaves_the_output_untouched(self):
         with environment(used=None) as env:
