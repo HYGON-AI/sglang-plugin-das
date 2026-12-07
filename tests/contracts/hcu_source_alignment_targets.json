@@ -664,6 +664,8 @@
     "sglang.srt.mem_cache.unified_cache.unified_tree_core.UnifiedTreeCore.attach_swa_window",
     "sglang.srt.mem_cache.unified_cache.unified_tree_core.UnifiedTreeCore.swa_tombstone_ranges",
     "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache.__init__",
+    "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache._match_tree",
+    "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache.checkpoint_into_tree",
     "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache.init_hicache",
     "sglang.srt.model_executor.encoder_swa_replay.run_encoder_swa_replay",
     "sglang.srt.model_executor.forward_batch_info.ForwardBatch",
