@@ -4,6 +4,7 @@
 
 ## 时间索引
 
+- [2026-12-07 EPD Encoder 异常响应](#2026-12-07-epd-encoder-异常响应)
 - [2026-12-06 DSV4.1 Prefill SWA checkpoint](#2026-12-06-dsv41-prefill-swa-checkpoint)
 - [2026-12-02：核实并复用 LightOp 基线，DeepEP copy5 源码追溯](#2026-12-02-核实并复用-lightop-基线deepep-copy5-源码追溯)
 - [2026-11-30：DSPARK 临时诊断代码清理](#2026-11-30-dspark-临时诊断代码清理)
@@ -31,6 +32,12 @@
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-07 EPD Encoder 异常响应
+
+- PR 审查指出 `/encode` 会把未知异常原文放进 HTTP 500 响应。沿同一请求核对后，DP worker 的错误回传、Mooncake metadata 和暂存的 embedding 错误也可能携带异常原文。
+- `encoder_error_methods.py` 为未知异常统一返回 `Internal encoder error`。`encoder_errors.py` 在暂存错误前保留服务端异常堆栈，再调用有效的原生 `_stage_errors` 生成通用错误。专用 `MMError`、媒体异常和超时沿用现有状态码与消息。同步更新 Hook 合同及回归。
+- SGLang 0.5.22 的 CPU 夹具在修复前复现直接 HTTP 和暂存错误两条路径。修复后 EPD CPU 20/20 通过，包含 FastAPI 路由、DP worker 错误回传、metadata、原生暂存入口、服务端堆栈及专用错误。设备编码、实际多 rank 和跨节点传输未在本机运行。
 
 ## 2026-12-06 DSV4.1 Prefill SWA checkpoint
 

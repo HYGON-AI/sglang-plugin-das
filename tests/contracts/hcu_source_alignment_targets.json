@@ -170,6 +170,7 @@
     "sglang.srt.disaggregation.encoder.runtime._dp_worker_handle_request",
     "sglang.srt.disaggregation.encoder.runtime.execute_encode_pipeline",
     "sglang.srt.disaggregation.encoder.server.EncoderMetaRegistry.publish",
+    "sglang.srt.disaggregation.encoder.server.MMEncoder._stage_errors",
     "sglang.srt.disaggregation.mooncake.conn.KVArgsRegisterInfo",
     "sglang.srt.disaggregation.mooncake.conn.MooncakeKVManager.__init__",
     "sglang.srt.disaggregation.mooncake.conn.MooncakeKVManager._await_transfer_futures",

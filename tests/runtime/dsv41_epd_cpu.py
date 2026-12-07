@@ -135,7 +135,15 @@ waiting_code = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.a
 ast.fix_missing_locations(waiting_code)
 receiver.WaitingMMRequestStatus = S(FAIL="fail")
 exec(compile(waiting_code, "official-waiting", "exec"), receiver.__dict__)
-server = native("disaggregation/encoder/server.py", ["MMError", "BadRequestError", "EncoderMetaRegistry"])
+server = native("disaggregation/encoder/server.py", ["MMError", "BadRequestError", "InternalError", "EncoderMetaRegistry"])
+server_tree = ast.parse((OFFICIAL / "disaggregation/encoder/server.py").read_text(encoding="utf-8"))
+encoder_node = next(node for node in server_tree.body if isinstance(node, ast.ClassDef) and node.name == "MMEncoder")
+encoder_node.bases = []
+encoder_node.body = [node for node in encoder_node.body if getattr(node, "name", None) == "_stage_errors"]
+encoder_code = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), encoder_node], type_ignores=[])
+ast.fix_missing_locations(encoder_code)
+server.EmbeddingData = lambda *args, **kwargs: S(**kwargs)
+exec(compile(encoder_code, "official-stage-errors", "exec"), server.__dict__)
 runtime = native("disaggregation/encoder/runtime.py")
 http = native("disaggregation/encoder/http_server.py")
 server.rid_lock = asyncio.Lock()
@@ -687,7 +695,15 @@ class ErrorProtocolTests(unittest.TestCase):
         http.dp_dispatcher = None
 
     def test_http_encode_metadata_and_dp_errors_keep_status(self):
-        for error, expected in ((ValueError("bad media"), 400), (NotImplementedError("video"), 400), (TypeError("bug"), 500), (TimeoutError("slow"), 504), (server.MMError("busy", 503), 503)):
+        cases = (
+            (ValueError("bad media"), 400, "bad media", "bad media"),
+            (NotImplementedError("video"), 400, "video", "video"),
+            (TypeError("private encoder path"), 500, "Internal encoder error", "Internal encoder error"),
+            (TimeoutError("slow"), 504, "encoder batch timed out", "slow"),
+            (server.MMError("busy", 503), 503, "busy", "busy"),
+            (server.MMError("public status 500", 500), 500, "public status 500", "public status 500"),
+        )
+        for error, expected, message, worker_message in cases:
             with self.subTest(error=error):
                 async def encode(**kwargs):
                     raise error
@@ -698,8 +714,10 @@ class ErrorProtocolTests(unittest.TestCase):
                     request = {"req_id": str(expected), "modality": "image", "mm_items": ["image"], "num_parts": 1, "part_idx": 0}
                     response = client.post("/encode", json=request)
                     self.assertEqual(response.status_code, expected, response.text)
+                    self.assertEqual(response.json(), {"status": "error", "message": message, "req_id": str(expected)})
                     response = client.post("/scheduler_receive_meta_data", json=request)
                     self.assertEqual(response.status_code, expected, response.text)
+                    self.assertEqual(response.json()["message"], message)
                 self.assertEqual(server.meta_registry._rid_to_meta[str(expected)]["error_code"], expected)
                 sent = []
 
@@ -711,7 +729,43 @@ class ErrorProtocolTests(unittest.TestCase):
                 encoder_errors.resolve_method.cache_clear()
                 asyncio.run(runtime._dp_worker_handle_request(self.enc, None, None, asyncio.Lock(), 0, dict(request), "encode"))
                 self.assertEqual(sent[0]["_error_code"], expected)
-        self.assertEqual(len(self.released), 10)
+                self.assertEqual(sent[0]["_error"], worker_message)
+
+                async def dispatch(request):
+                    return sent[0]
+
+                with patch.object(http, "dp_dispatcher", S(dispatch=dispatch)):
+                    encoder_errors.resolve_method.cache_clear()
+                    with TestClient(http.app) as client:
+                        response = client.post("/encode", json=request)
+                        self.assertEqual(response.status_code, expected, response.text)
+                        self.assertEqual(response.json()["message"], worker_message)
+        self.assertEqual(len(self.released), 12)
+
+    def test_staged_unexpected_error_is_generic_in_payload_and_http(self):
+        enc = server.MMEncoder()
+        enc.rank = 0
+        staged = []
+        enc._stage_embedding = staged.append
+        internal_details = "private staged encoder path"
+
+        async def encode(**kwargs):
+            try:
+                raise RuntimeError(internal_details)
+            except RuntimeError as exc:
+                return enc._stage_errors([kwargs], Modality.IMAGE, exc)[0]
+
+        self.enc.encode = encode
+        request = {"req_id": "staged", "modality": "image", "mm_items": ["image"], "num_parts": 1, "part_idx": 0}
+        with self.assertLogs(server.logger, logging.ERROR) as logs, TestClient(http.app) as client:
+            response = client.post("/encode", json=request)
+            self.assertEqual(response.status_code, 500, response.text)
+            self.assertEqual(response.json()["message"], "Internal encoder error")
+            response = client.post("/scheduler_receive_meta_data", json=request)
+            self.assertEqual(response.status_code, 500, response.text)
+            self.assertEqual(response.json()["message"], "Internal encoder error")
+        self.assertEqual(staged[0].error_msg, "Internal encoder error")
+        self.assertIn(internal_details, "\n".join(logs.output))
 
     def test_batched_error_code_and_success_metadata(self):
         async def encode(**kwargs):
