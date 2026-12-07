@@ -64,6 +64,7 @@
 - [2026-12-01：MiniMax H3 HTTP Spectrum 采样参数](#2026-12-01-minimax-h3-http-spectrum-采样参数)
 - [2026-12-01：SGLang v0.5.23 的 DSA 缓存导入兼容](#2026-12-01-sglang-v0523-的-dsa-缓存导入兼容)
 - [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
+- [2026-12-05 Qwen4 BF16 DP/EP 的 MoE-C 接入](#2026-12-05-qwen4-bf16-dpep-的-moe-c-接入)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -6438,3 +6439,18 @@ rank 0 发送」，aux 没有同等处理。插件新增 AROUND hook，在 `send
 开关 `SGLANG_HCU_PD_AUX_SINGLE_SENDER` 缺省为 `0`，需显式开启。5 项单测与 L0 门禁
 通过；真实服务的写者计数、精度与性能复验未执行，见
 [验证记录](pd-aux-single-sender-validation-20261208.md)。
+
+## 2026-12-05 Qwen4 BF16 DP/EP 的 MoE-C 接入
+
+标准 MoE dispatcher 向 AITER 保留全局 top-k 专家 ID。W16A16
+MoE-C 使用本地专家数选型，加载时按 MoE-C 布局打包本地权重，执行时
+传入全局专家数及 dispatcher 的专家映射。运行依赖 AITER 分支
+`fix/qwen4-w16a16-dpep@0118697` 的 gfx936 EP2 和 EP4 配置。
+
+基于 `86248fa`，在 bw46、DTK 26.10、镜像 `6d002051af81` 上使用
+SGLang 0.5.22 和 adapter `566b35` 验证。DP2EP2 和 DP4EP4 通过
+服务健康检查和 EAGLE CUDA Graph 捕获。所有 rank 记录到 MoE-C 和
+FA prefill 选点。Triton MoE 的 DP2EP2 对照也记录到 FA prefill 选点。
+两种 AITER 布局文本 smoke 均为 10/10。AITER 算子对拍 4 项，
+插件专项测试 4 项，L0 通过。全量 unittest 的 MiniMax H3 USP
+用例仍遇到镜像中的 `current_platform` 导入错误。
