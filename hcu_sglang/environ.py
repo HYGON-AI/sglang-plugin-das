@@ -14,19 +14,24 @@ from hcu_sglang.utils.detection import is_hcu
 
 logger = logging.getLogger(__name__)
 
-_QWEN36_BF16 = "qwen3.6-35b-a3b"
-_QWEN36_CHANNEL_FP8 = "qwen3.6-35b-a3b-channel-fp8"
-_QWEN36_SERVE_DEFAULTS = (
+_QWEN_SERVE_DEFAULTS = (
     "SGLANG_ENABLE_SPEC_V2",
     "SGLANG_USE_FUSED_TOPK_SOFTMAX",
     "SGLANG_USE_LIGHTOP",
     "SGLANG_USE_CAUSAL_CONV1D",
     "SGLANG_USE_AITER_LINEAR_ATTN",
-    "SGLANG_ROCM_USE_AITER_MOE",
 )
+_QWEN_MODEL_SERVE_DEFAULTS = {
+    "qwen3.6-35b-a3b": ("SGLANG_ROCM_USE_AITER_MOE",),
+    "qwen3.6-35b-a3b-channel-fp8": ("SGLANG_ROCM_USE_AITER_MOE", "SGLANG_USE_MODELSCOPE"),
+    "qwen3.5-122b-a10b": ("SGLANG_ROCM_USE_AITER_MOE", "SGLANG_USE_MODELSCOPE"),
+    "qwen3.5-122b-a10b-channel-fp8": ("SGLANG_USE_MODELSCOPE",),
+    "qwen3.5-122b-a10b-channel-fp8-w8a8": ("SGLANG_USE_MODELSCOPE",),
+    "qwen3.5-122b-a10b-w8a8": ("SGLANG_USE_MODELSCOPE",),
+}
 
 
-def apply_qwen36_serve_defaults() -> None:
+def apply_qwen_serve_defaults() -> None:
     entrypoint, *args = sys.argv or [""]
     if args[:1] == ["serve"]:
         args = args[1:]
@@ -40,18 +45,16 @@ def apply_qwen36_serve_defaults() -> None:
 
     model_path = positional_model or try_get_model_path(args)
     model_name = PurePosixPath(model_path or "").name.lower()
-    if model_name not in (_QWEN36_BF16, _QWEN36_CHANNEL_FP8) or not is_hcu():
+    model_defaults = _QWEN_MODEL_SERVE_DEFAULTS.get(model_name)
+    if model_defaults is None or not is_hcu():
         return
 
-    flags = _QWEN36_SERVE_DEFAULTS
-    if model_name == _QWEN36_CHANNEL_FP8:
-        flags += ("SGLANG_USE_MODELSCOPE",)
-
+    flags = _QWEN_SERVE_DEFAULTS + model_defaults
     defaults = [flag for flag in flags if flag not in os.environ]
     for flag in defaults:
         os.environ.setdefault(flag, "1")
     if defaults:
-        logger.info("Applied HCU Qwen3.6 serve defaults: %s", ", ".join(defaults))
+        logger.info("Applied HCU serve defaults for %s: %s", model_name, ", ".join(defaults))
 
 
 _ENV_SPECS: dict[str, tuple[type, Any]] = {

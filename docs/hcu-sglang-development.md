@@ -6798,3 +6798,14 @@ tokenizer-compat/chat_template.jinja。源码哈希、启动参数、服务日�
 Windows unittest 全量与固定基线的 2 项失败、62 项错误及 37 项跳过一致。
 本次验证覆盖单节点聚合部署及文本生成。跨节点 P/D、多模态、全量准确率
 及性能留待独立验证。
+## 2026-12-07 Qwen3.5-122B-A10B 启动默认值
+
+HCU 插件按权重目录末段匹配 BF16、Channel FP8 和 W8A8 INT8，同时支持
+ModelScope ID 和本地权重路径。复用 Qwen3.6 的推测解码、融合 TopK、LightOp、
+causal conv1d 与 AITER 线性注意力开关。三种权重都默认开启 ModelScope，
+仅 BF16 自动启用 AITER MoE。进程中的显式环境变量优先，启动后的 TP 子进程
+继承实际配置。插件发现和 adapter 宿主识别沿用现有 SGLang 启动链。
+
+CPU 回归覆盖五个权重目录末段及 ModelScope 路径、显式覆盖、非 HCU 和
+其他模型。发布验收采用各精度的 TP4 启动、中文短对话和全量 HumanEval。
+
