@@ -19,6 +19,24 @@ from sglang.srt.utils import is_cuda
 from hcu_sglang.utils.detection import is_hcu
 
 
+def batch_uses_vl_routing(gate, forward_batch) -> bool:
+    """Whether this batch's router must take the per-token VL bias.
+
+    Only an extend batch that carries image inputs holds image tokens; for every
+    other batch ``vision_topk`` would select the routed bias on every row, so the
+    ordinary (on HCU, fused) top-k is both equivalent and the validated path.
+    Mirrors the condition the HIP router already applies.
+    """
+    if getattr(gate, "e_score_correction_bias_vl", None) is None:
+        return False
+    if forward_batch is None:
+        return True
+    return (
+        forward_batch.forward_mode.is_extend_without_speculative()
+        and forward_batch.contains_image_inputs()
+    )
+
+
 def _scale_fused_shared_weights(weights, num_fused_shared_experts, scaling_factor):
     # Standard EP replicates the fused shared expert on every rank and all-reduces,
     # so the shared columns carry a 1/ep_size factor.
@@ -84,14 +102,14 @@ def vision_topk(
             config.routed_scaling_factor,
             config.apply_routed_scaling_factor_on_output,
         )
-        weights = _scale_fused_shared_weights(
+        weights, indices = _finish_vision_topk(
+            moe,
+            logits,
             weights,
-            num_fused_shared_experts,
-            config.fused_shared_experts_scaling_factor,
+            indices,
+            num_token_non_padded,
+            expert_location_dispatch_info,
         )
-        if num_token_non_padded is not None:
-            _mask_topk_ids_padded_region(indices, num_token_non_padded)
-            _zero_topk_weights_padded_region(weights, num_token_non_padded)
         return StandardTopKOutput(weights, indices, logits)
 
     if is_cuda():
