@@ -9112,3 +9112,13 @@ python3 tools/bench_v33_topk.py --rows 6 --widths 131072 \
 ### 验证范围
 
 在 gfx938 上使用 SGLang 1.0.1、adapter 92afc308、DeepGEMM 0bf1ba 和 DeepSelect g3c4506。七个运行时测试文件共 37 项通过。比较普通采样和 DSpark 时应显式对齐 repetition_penalty。非单位值会缩放曾生成过的 token 的 logits，在需要多次输出同一个数字的代码题上可能改变答案。此改动保留请求指定的惩罚参数。多机、PD 分离和 gfx946 真机未验证。
+
+## 2026-12-03 HCU gfx946 架构代号准入对齐
+
+对照 `sglang-das` `#681`（`0a1a19a74b`），在 `hcu_sglang/utils/detection.py` 将 `_SUPPORTED_ARCHS` 扩展为包含 `gfx946`、`_FP8_ARCHS` 扩展为包含 `gfx946`，并保留上游 `adapter_module("hcu_adapter.infra.hcu_env", "hcu_adapter.hcu_env")` 未初始化上下文探测；在 `hcu_sglang/kernel_compat.py` 的 `after_get_default_target_flags` 中将 `gfx946` 纳入 `-DHIP_FP8_TYPE_FNUZ=1` 映射；同步更新 `hcu_linear_bf16_fp32.py` 的架构提示文本。硬编码 CU 数量或 `gfx938` 实测调优的专项路径保持原门控不变。
+
+CPU 契约单测 `tests/test_fix_core.py` 覆盖 `gfx92a` / `gfx946` 检测矩阵及 JIT FP8 宏选择，仓库 L0 与网页导览快照检查通过。`shaobo`（`gfx946`，48 CUs）真机算子编译、数值及 Graph 行为待按单测矩阵独立验证。
+
+### 2026-12-29 在单机主线上同步 SHB #458
+
+从 8f4f87a 对照 910838a 提取增量，保留主线已合入的其他改动。相较 #205 补齐 GLM-5.3 的 MEGAMOE_HCU_PEER_MEMORY 和 1214 FP4 GPU 测试脚本。9 个代码及测试文件逐一与 SHB 对齐。上节的测试结果属于原提交，当前版本的 gfx946 真机、JIT 数值与 Graph 尚待验证。
