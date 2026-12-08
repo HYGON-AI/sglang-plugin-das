@@ -7,7 +7,7 @@ from triton.experimental.gluon import language as gl
 
 from ...tp2_gemma_quant.hip import HipRuntime
 from ...tp2_gemma_quant.runtime import AllReduceGemmaRMSNormPerTokenQuant
-from ...tp2_gemma_quant.shared import _add_ftz, _peer_timeout, _publish_wait
+from ...tp2_gemma_quant.shared import _add_ftz, _peer_timeout
 
 
 HIDDEN = 2048
@@ -56,20 +56,85 @@ def _parallel_gate_halves(products, WAVES: gl.constexpr):
 
 
 @gluon.jit
-def _combine_row(
-    row,
-    local,
-    remote,
-    residual_ptr,
-    normed_residual_ptr,
-    inject_weight_ptr,
-    norm_weight_ptr,
-    out_ptr,
-    norm_out_ptr,
-    epsilon,
-    columns,
-    WAVES: gl.constexpr,
-):
+def _ready_and_ack(dst, src, ack, generation, thread, POLL_LIMIT: gl.constexpr):
+    status, saved_exec, counter = gl.inline_asm_elementwise(
+        f"""
+        v_mov_b32 $0, 0
+        v_cmp_eq_u32_e32 vcc, 0, $6
+        s_and_saveexec_b64 $1, vcc
+        s_cbranch_execz 4f
+        s_waitcnt vmcnt(0) lgkmcnt(0)
+        global_store_dword $3, $5, off
+        s_mov_b32 $2, {POLL_LIMIT}
+    1:
+        global_load_dword $0, $4, off glc
+        s_waitcnt vmcnt(0)
+        buffer_wbinvl1_vol
+        v_cmp_eq_u32_e32 vcc, $5, $0
+        s_cbranch_vccnz 2f
+        s_sub_u32 $2, $2, 1
+        s_cmp_lg_u32 $2, 0
+        s_cbranch_scc1 1b
+        v_mov_b32 $0, 1
+        s_branch 4f
+    2:
+        global_store_dword $7, $5, off
+        v_mov_b32 $0, 0
+    4:
+        s_mov_b64 exec, $1
+        """,
+        "=&v,=&s,=&s,v,v,v,v,v,~{vcc},~{scc},~{memory}",
+        [dst, src, generation, thread, ack],
+        (gl.uint32, gl.uint64, gl.uint32),
+        is_pure=False,
+        pack=1,
+    )
+    return status
+
+
+@gluon.jit
+def _wait_ack(src, generation, thread, ready_status, WAVES: gl.constexpr, POLL_LIMIT: gl.constexpr):
+    status, saved_exec, counter = gl.inline_asm_elementwise(
+        f"""
+        v_mov_b32 $0, $6
+        v_cmp_eq_u32_e32 vcc, 0, $5
+        s_and_saveexec_b64 $1, vcc
+        s_cbranch_execz 4f
+        v_cmp_ne_u32_e32 vcc, 0, $6
+        s_cbranch_vccnz 4f
+        s_waitcnt vmcnt(0) lgkmcnt(0)
+        s_mov_b32 $2, {POLL_LIMIT}
+    1:
+        global_load_dword $0, $3, off glc
+        s_waitcnt vmcnt(0)
+        buffer_wbinvl1_vol
+        v_cmp_eq_u32_e32 vcc, $4, $0
+        s_cbranch_vccnz 2f
+        s_sub_u32 $2, $2, 1
+        s_cmp_lg_u32 $2, 0
+        s_cbranch_scc1 1b
+        v_mov_b32 $0, 2
+        s_branch 4f
+    2:
+        v_mov_b32 $0, 0
+    4:
+        s_mov_b64 exec, $1
+        """,
+        "=&v,=&s,=&s,v,v,v,v,~{vcc},~{scc},~{memory}",
+        [src, generation, thread, ready_status],
+        (gl.uint32, gl.uint64, gl.uint32),
+        is_pure=False,
+        pack=1,
+    )
+    matrix = gl.reshape(status, (WAVES, 64))
+    lane_zero = gl.full((WAVES, 1), 0, gl.int32, matrix.type.layout)
+    first = gl.reshape(gl.gather(matrix, lane_zero, axis=1), (WAVES,))
+    only = gl.gather(first, gl.full((1,), 0, gl.int32, first.type.layout), axis=0)
+    return gl.sum(only, axis=0)
+
+
+@gluon.jit
+def _local_gate(row, normed_residual_ptr, inject_weight_ptr, WAVES: gl.constexpr):
     HIDDEN: gl.constexpr = 2048
     RESIDUAL_WIDTH: gl.constexpr = 8192
     group_data: gl.constexpr = gl.BlockedLayout([1, 8], [1, 64], [WAVES, 1], [1, 0])
@@ -98,6 +163,26 @@ def _combine_row(
     gate = gl.div_rn(2.0, 1.0 + gl.extra.libdevice.exp(-0.25 * gate_dot))
     gate = gl.convert_layout(gate, gl.SliceLayout(1, branch_data))
 
+    return gate
+
+
+@gluon.jit
+def _combine_row(
+    row,
+    local,
+    remote,
+    residual_ptr,
+    gate,
+    norm_weight_ptr,
+    out_ptr,
+    norm_out_ptr,
+    epsilon,
+    columns,
+    WAVES: gl.constexpr,
+):
+    HIDDEN: gl.constexpr = 2048
+    branch_data: gl.constexpr = gl.BlockedLayout([1, 8], [1, 64], [4, WAVES // 4], [1, 0])
+    base = row * 8192
     peer = gl.load(remote + row * HIDDEN + columns)
     reduced = _add_ftz(local.to(gl.float32), peer.to(gl.float32)).to(gl.bfloat16)
     ar = gl.convert_layout(reduced, gl.SliceLayout(0, branch_data)).to(gl.float32)
@@ -169,7 +254,9 @@ def _allreduce_hc_parallel_gates_gfx936(
         inactive = grid + pid + gl.arange(0, EPOCH_WIDTH, layout=pack_layout) * grid
         mask = inactive < EPOCH_WIDTH
         gl.store(start_self + 2 * EPOCH_WIDTH + inactive, generation, mask)
-        gl.store(start_self + 2 * inactive + slot, generation, mask)
+        inactive_idx = 2 * inactive + slot
+        gl.store(start_self + inactive_idx, generation, mask)
+        gl.store(start_self + 3 * EPOCH_WIDTH + inactive_idx, generation, mask)
     threads = gl.arange(0, 64 * WAVES, layout=pack_layout)
     gl.inline_asm_elementwise(
         "s_waitcnt vmcnt(0) lgkmcnt(0)\n\tbuffer_wbinvl1_vol\n\tv_mov_b32 $0, $1",
@@ -180,24 +267,33 @@ def _allreduce_hc_parallel_gates_gfx936(
         pack=1,
     )
     gl.barrier()
-    failed = _publish_wait(
-        start_peer + 2 * pid + slot, start_self + 2 * pid + slot, generation, threads, WAVES
+    POLL_LIMIT: gl.constexpr = 1 << 20
+    signal_idx = 2 * pid + slot
+    ack_idx = 3 * EPOCH_WIDTH + signal_idx
+    ready_status = _ready_and_ack(
+        start_peer + signal_idx, start_self + signal_idx, start_peer + ack_idx,
+        generation, threads, POLL_LIMIT,
+    )
+    gate = _local_gate(pid, normed_residual_ptr, inject_weight_ptr, WAVES)
+    failed = _wait_ack(
+        start_self + ack_idx, generation, threads, ready_status, WAVES, POLL_LIMIT,
     )
     if failed == 0:
         gl.barrier()
         gl.store(own_epoch, generation)
         _combine_row(
-            pid, local, remote, residual_ptr, normed_residual_ptr, inject_weight_ptr,
+            pid, local, remote, residual_ptr, gate,
             norm_weight_ptr, out_ptr, norm_out_ptr, epsilon, columns, WAVES,
         )
         if not SINGLE:
             for row in range(pid + grid, rows, grid):
                 value = gl.load(input_ptr + row * HIDDEN + columns)
+                row_gate = _local_gate(row, normed_residual_ptr, inject_weight_ptr, WAVES)
                 _combine_row(
-                    row, value, remote, residual_ptr, normed_residual_ptr, inject_weight_ptr,
+                    row, value, remote, residual_ptr, row_gate,
                     norm_weight_ptr, out_ptr, norm_out_ptr, epsilon, columns, WAVES,
                 )
-    else:
+    if failed != 0:
         _peer_timeout(failed_ptr, pid)
 
 
@@ -215,7 +311,6 @@ class Qwen4ArHc(AllReduceGemmaRMSNormPerTokenQuant):
         if exact_norm:
             raise ValueError('wave-parallel prototype uses the fast grouped RMSNorm')
         super().__init__(group, device, max_rows, quant_dtype=torch.int8)
-        print(f'QWEN4_PARALLEL_GATES_COMMON_LIMIT device={self.device.index} limits={self._limits}', flush=True)
 
     def _export(self, device, weight_dtype, norm_input_dtype):
         self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
@@ -231,14 +326,14 @@ class Qwen4ArHc(AllReduceGemmaRMSNormPerTokenQuant):
                 raise ValueError("initialize HIP IPC before Graph capture")
             self._slot_elements = self.max_rows * HIDDEN
             self._hip = HipRuntime()
-            signal_size = 3 * self._epoch_width * 4
+            signal_size = 5 * self._epoch_width * 4
             signal = self._hip.allocate(signal_size)
             self._local.append(signal)
             self._hip.check(self._hip.lib.hipMemset(signal, 0, signal_size), "hipMemset")
             self._local.append(self._hip.allocate(2 * self._slot_elements * 2))
             torch.cuda.synchronize(self.device)
             handles = tuple(self._hip.export(pointer) for pointer in self._local)
-            config = (socket.gethostname(), "gfx936", "parallel_gates", self.max_rows, self.waves, self.max_ctas)
+            config = (socket.gethostname(), "gfx936", "parallel_gates_ack_v1", self.max_rows, self.waves, self.max_ctas)
             return config, self._hip.pci_bus(self.device), handles
 
     def _open_and_warmup(self, peer_bus, handles):
@@ -291,7 +386,6 @@ class Qwen4ArHc(AllReduceGemmaRMSNormPerTokenQuant):
                 'lds_bytes': binary.metadata.shared,
             }
             self.occupancy[single] = stats
-            print(f'QWEN4_PARALLEL_GATES_OCCUPANCY {stats}', flush=True)
         return limits
 
     def forward(
