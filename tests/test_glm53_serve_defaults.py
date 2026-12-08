@@ -450,7 +450,7 @@ class Glm53ServeDefaultsTests(unittest.TestCase):
                 self.assertEqual(s["HCU_W4A8_MOE"], "native")
                 if role == "prefill":
                     self.assertEqual(s["SGLANG_ENABLE_PP_SPEC"], "0")
-                    self.assertEqual(s["MEGAMOE_DCU_PEER_MEMORY"], "ipc")
+                    self.assertEqual(s["MEGAMOE_HCU_PEER_MEMORY"], "ipc")
                     self.assertNotIn("SGLANG_USE_W4A8_MASKED_HIPC", s)
                 else:
                     self.assertEqual(s["SGLANG_USE_W4A8_MASKED_HIPC"], "1")

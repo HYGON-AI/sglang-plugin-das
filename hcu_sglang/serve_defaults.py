@@ -327,7 +327,7 @@ def _glm53_defaults(family, args):
         defaults.update(
             SGLANG_OPT_USE_DEEPGEMM_MEGA_MOE="1",
             SGLANG_HCU_MEGA_MOE_RUNTIME="megamoe",
-            MEGAMOE_DCU_PEER_MEMORY="ipc",
+            MEGAMOE_HCU_PEER_MEMORY="ipc",
             SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="32768",
             SGLANG_USE_DEEPGEMM_MOE="1",
         )

@@ -26,7 +26,7 @@ def after_get_default_target_flags(
         device = torch.cuda.current_device()
         gcn_arch = torch.cuda.get_device_properties(device).gcnArchName
         if any(gfx in gcn_arch for gfx in (
-            "gfx90a", "gfx936", "gfx938", "gfx940", "gfx941", "gfx942"
+            "gfx90a", "gfx936", "gfx938", "gfx940", "gfx941", "gfx942", "gfx946"
         )):
             fp8_flag = "-DHIP_FP8_TYPE_FNUZ=1"
     except Exception:

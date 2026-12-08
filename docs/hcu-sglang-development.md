@@ -9723,3 +9723,13 @@ export SGLANG_MINIMAX_H3_VAE_HUMMING=1
 在 `minimax_h3.py` 和 `qknorm_rope.py` 的架构判断中加入 `gfx92a`，沿用 `gfx936` 的分发逻辑。短序列的 BF16 Q/K 归一化仍检查上游内核能力。Q/K 归一化与 RoPE 联合探测仅在 MiniMax-H3 Attention 构造期间有效。上游探测失败时保留原有回退路径，四头内核的适用范围不变。
 
 在 SGLang 0.5.22 上，修改前新增的两个 `gfx92a` 子用例均失败。修改后 `test_minimax_h3_qknorm_dispatch.py` 与 `test_diffusion_plugin_registration.py` 共 12 项通过，覆盖设备后缀、`gfx936` 原路径、`gfx938` 回退和构造异常后的状态恢复。搭配支持 `gfx92a` 的 HCU Adapter，在单卡上单独对照 BF16 融合内核与 PyTorch 参考计算，短序列长度为 37，RoPE 序列长度为 17 和 37760，Q、K 的相对 L2 误差均低于 0.01，V 保持不变。本次未复测整模性能和多卡生成。
+
+## 2026-12-03 HCU gfx946 架构代号准入对齐
+
+对照 `sglang-das` `#681`（`0a1a19a74b`），在 `hcu_sglang/utils/detection.py` 将 `_SUPPORTED_ARCHS` 扩展为包含 `gfx946`、`_FP8_ARCHS` 扩展为包含 `gfx946`，并保留上游 `adapter_module("hcu_adapter.infra.hcu_env", "hcu_adapter.hcu_env")` 未初始化上下文探测；在 `hcu_sglang/kernel_compat.py` 的 `after_get_default_target_flags` 中将 `gfx946` 纳入 `-DHIP_FP8_TYPE_FNUZ=1` 映射；同步更新 `hcu_linear_bf16_fp32.py` 的架构提示文本。硬编码 CU 数量或 `gfx938` 实测调优的专项路径保持原门控不变。
+
+CPU 契约单测 `tests/test_fix_core.py` 覆盖 `gfx92a` / `gfx946` 检测矩阵及 JIT FP8 宏选择，仓库 L0 与网页导览快照检查通过。`shaobo`（`gfx946`，48 CUs）真机算子编译、数值及 Graph 行为待按单测矩阵独立验证。
+
+### 2026-12-29 在单机主线上同步 SHB #458
+
+从 8f4f87a 对照 910838a 提取增量，保留主线已合入的其他改动。相较 #205 补齐 GLM-5.3 的 MEGAMOE_HCU_PEER_MEMORY 和 1214 FP4 GPU 测试脚本。9 个代码及测试文件逐一与 SHB 对齐。上节的测试结果属于原提交，当前版本的 gfx946 真机、JIT 数值与 Graph 尚待验证。
