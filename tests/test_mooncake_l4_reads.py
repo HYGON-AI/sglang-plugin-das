@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 from hcu_sglang.mem_cache.mooncake_prefetch import WaitingQueuePrefetch
 from hcu_sglang.mem_cache.mooncake_reads import (
     _execute_layouts,
+    around_init,
     around_cancel_queued_load,
     around_init,
     around_load,
@@ -116,6 +117,27 @@ class MooncakeNativeReadsTest(unittest.TestCase):
                     health.report_operation_timeout.assert_called_once_with("read", -1607)
                 else:
                     health.report_operation_timeout.assert_not_called()
+
+    def test_invalid_layout_results_fail_cleanly(self):
+        linker = SimpleNamespace(storage=SimpleNamespace(store=Mock()))
+        for status in (None, [4], [[4], [4]], [[3]]):
+            with self.subTest(status=status):
+                linker.storage.store.batch_get_into_layouts.return_value = status
+                with self.assertRaisesRegex(RuntimeError, "layout get returned"):
+                    _execute_layouts(linker, [object()], [[4]])
+
+    def test_retired_page_threshold_does_not_reject_zero(self):
+        args = SimpleNamespace(mooncake_page_wise_load_threshold=0)
+        linker = SimpleNamespace(storage=SimpleNamespace(store=Mock()))
+        original = Mock()
+        with (
+            patch("hcu_sglang.mem_cache.mooncake_reads.apply_storage_layout"),
+            patch("hcu_sglang.mem_cache.mooncake_reads.supports_feature", return_value=False),
+            patch("hcu_sglang.mem_cache.mooncake_prefetch.initialize"),
+        ):
+            around_init(original, linker, args, object())
+        self.assertEqual(original.call_args.args[1].mooncake_page_wise_load_threshold, 1)
+        self.assertEqual(args.mooncake_page_wise_load_threshold, 0)
 
     def test_partial_start_is_ended_and_publishes_no_layer(self):
         self.linker._hcu_mooncake_read_options = (False, False)

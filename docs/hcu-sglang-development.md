@@ -7020,3 +7020,4 @@ AITER MoE 默认只用于 BF16。
 - `a8188fb` 在成功读取后立即发布层就绪，再清理会话。读取失败的层不会提前发布。
 - `50d57be` 会话来源检查异常按未知来源继续读取，已确认全部内存命中时保持逐层读取。
 - `47de845` Report native Mooncake layout read timeouts once per batch and validate the returned byte counts.
+- `cd16355` Validate malformed native layout results and exercise compatibility with retired page-wise threshold values on the pinned host.
