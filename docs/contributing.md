@@ -71,8 +71,16 @@ main 上那一颗。history 中 squash 政策生效前的 merge commit 不追改
 **Agent 提交的 MR 一律 draft 起步**（2026-11-11 定，两仓一致）：凡由
 Agent（AI 协作者）发起的 MR，默认以 Draft 状态创建；人工审核确认
 没问题后，由 Agent 或人工将其改为 Open（Ready for review）才进入合入
-流程——draft 期间视为"未经人工背书的提案"。生效首个应用：adapter-das
-#80。
+  流程——draft 期间视为"未经人工背书的提案"。生效首个应用：adapter-das
+  #80。
+
+### 4.2 目标分支决定评审尺度（2026-12-08 定）
+
+优化点、新模型和新上游版本的适配一律以 MR 进 `main`。`release/sglang_v<tag>`
+拉出之后只收 bug 修复和不改产品行为的改动，规则尽量放宽，由 reviewer 按「合入后
+这条线承诺的行为会不会变」判断；`release/sglang_v0.5.22` 是过渡线，照旧与 main
+一起维护；`proj/<项目>` 由项目评审。分支用途、拉线步骤和线卡见
+[治理](governance.md#7-分支与发版线2026-12-08-定)。
 
 ## 5. 共享节点与产物管理
 

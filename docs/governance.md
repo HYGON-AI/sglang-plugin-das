@@ -102,3 +102,54 @@ quantization 注册面……），fork 树与官方树并存是常态。上游�
 - **release 联动**：①②类修复向下兼容、直接进 main，按需 backport（判据 =
   该锚点在旧 release 树存在）；③类 PR 合并前必须核对 release 线当期组合
   验证记录（§3 版本记录）不被破坏，必要时 release 分支同笔补兼容臂。
+
+## 7. 分支与发版线（2026-12-08 定）
+
+目标：上游每出一个正式 tag，就有一条对本仓做出名义支持的 release 线；优化点只进
+main；发版分两档——线拉出即具备的名义支持，和质量组全量验证后出的正式镜像。
+adapter-das `docs/governance.md` 的同名一节是姊妹仓视角，两处同笔维护。
+
+| 分支 | 收什么 | 合入门 | 出包 |
+|---|---|---|---|
+| `main` | 唯一开发入口：优化点、新模型、对新上游 tag 的适配 | 每笔 MR：L0、组织门禁、1 个批准；合入后由夜间回归兜底 | 不出包 |
+| `release/sglang_v<tag>` | 对上游 `<tag>` 的名义支持；拉出后只收 bug 修复和不改产品行为的改动 | 现阶段同 main；CoverageModel 引擎接入后加 coverage 门，L1 改为线上的夜间回归 | nightly wheel，构建戳带 sglang 版本 |
+| `proj/<项目>` | 项目分支，一部分在同事的私有仓 | 项目自定 | 按需 |
+
+**拉线**（上游出新 tag 时，两仓同一时点各拉同名线）：
+
+1. 在「质量组最新基线镜像 + 该 tag 的上游代码」的环境里对 main 跑 L0、L1、L1.5；
+   适配修复以普通 MR 进 main，修到全绿。
+2. 拉线前对账：列出上一条线上还没进 main 的修复提交，由 owner 决定挑哪些——新线
+   只继承拉线前已进 main 的修复。
+3. 从 main 拉出 `release/sglang_v<tag>`，同笔写入线卡 `ci/line_card.json`。
+
+步骤细节见 [发版线](../skills/upgrading-sglang-hcu-upstream-first/references/release-lines.md)。
+
+**main 只追最新的 sglang 正式 tag**。对更老版本的向前兼容不作强制要求：已有的
+兼容缝可以保留，不为它安排回归。
+
+**线拉出之后**：修复直接落在线上，按需挑回 main。规则尽量放宽，由 reviewer 把控，
+判断标准是合入后这条线承诺的行为会不会变：恢复既定行为的修复，以及文档、测试、
+CI、杂项放行；新能力、性能优化、重构、默认值或依赖的变化改投 main；线上客户被
+阻断、修复绕不开时由 reviewer 裁定例外，范围压到最小并在 MR 里留痕。
+
+**过渡例外**：`release/sglang_v0.5.22` 是 adapter + plugin 架构的首版，继续与 main
+一起维护——功能和优化照收，每日汇回 main，不补线卡，直到 owner 决定冻结。
+
+**线卡**（`ci/line_card.json`，main 与每条新线各一份）：
+
+| 字段 | 含义 |
+|---|---|
+| `line`、`kind` | 分支名；`development`（main）或 `release` |
+| `sglang`、`upstream_ref`、`upstream_sha` | 本线针对的 sglang 版本、上游 tag 与提交 |
+| `base_image`、`environment` | 验证所用镜像（含 digest）；镜像与代码版本不一致时写明换法 |
+| `cut_from_main`、`cut_at` | 从 main 的哪个提交拉出、何时 |
+| `adapter_line` | 配套的 adapter-das 线与提交 |
+| `validation`、`validated_at` | 各层结果（`pass` / `fail` / `not-run`）与日期 |
+
+验证环境与正式镜像不同（例如用 0.5.22 的镜像换 1.0.0 的代码）时，正式镜像出来后
+重跑一轮并更新线卡。名义支持能承诺到哪一层，以线卡为准。
+
+**依赖与出包**：`pyproject.toml` 的 sglang 依赖钉随线走，main 在拉线后切到最新版本。
+`packaging/build.sh` 的构建戳形如 `<时间>.g<提交6>.sglang<版本>`，版本取自依赖钉；
+仓库里有线卡时两者必须一致，否则构建失败。

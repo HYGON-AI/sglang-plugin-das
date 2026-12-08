@@ -32,7 +32,7 @@ GitHub Actions 已配置以下 workflow（配置文件存在不等于真实触�
 | [.github/workflows/quality-gate.yml](../.github/workflows/quality-gate.yml) | PR | 复用 `HYGON-AI/quality-gate` 的 PR 门禁 | 组织复用 workflow |
 | [.github/workflows/nightly-wheel.yml](../.github/workflows/nightly-wheel.yml) | push `release/**` / 手动 dispatch（无 `ref` 输入） | [packaging/build.sh](../packaging/build.sh) 构建 wheel；push 时经 CIUpload 上传 `das_nightly/dtk2610`，dispatch 只保留 artifact | 自托管 runner `hygon-build`、`vars.HARBOR_SITE`、`vars.PYPI_URL`、`secrets.PYPI_PASSWORD` |
 
-nightly 在构建期把版本打成 `<pyproject 版本>+hcu.<YYMMDDHHMM>.g<commit6>`，产物即最终包，不做上传后改写。push `release/**` 时构建并上传 `das_nightly/dtk2610`；`main` 是开发线，不再触发打包（push 事件执行被推分支上的 workflow 文件，release 分支需先同步本文件）。手动 dispatch 没有 `ref` 输入，只按默认 checkout 构建发起运行所在分支的 HEAD，不能指定分支、tag 或 commit，版本戳里的 `g<commit6>` 与实际产物同源。[.workflow/l0-gate.yml](../.workflow/l0-gate.yml) 仍只是 runner-neutral 命令配方，nightly 不执行 L0 与单测；workflow 生效前需完成一次真实 push 触发核对并记录结果。
+nightly 在构建期把版本打成 `<pyproject 版本>+hcu.<YYMMDDHHMM>.g<commit6>.sglang<版本>`，产物即最终包，不做上传后改写。戳末尾的 sglang 版本取自 `pyproject.toml` 的依赖钉，同一个 nightly 目录里由此分辨 wheel 属于哪条线；仓库里有线卡 `ci/line_card.json` 时两者必须一致（[治理](governance.md#7-分支与发版线2026-12-08-定)）。push `release/**` 时构建并上传 `das_nightly/dtk2610`；`main` 是开发线，不再触发打包（push 事件执行被推分支上的 workflow 文件，release 分支需先同步本文件）。手动 dispatch 没有 `ref` 输入，只按默认 checkout 构建发起运行所在分支的 HEAD，不能指定分支、tag 或 commit，版本戳里的 `g<commit6>` 与实际产物同源。[.workflow/l0-gate.yml](../.workflow/l0-gate.yml) 仍只是 runner-neutral 命令配方，nightly 不执行 L0 与单测；workflow 生效前需完成一次真实 push 触发核对并记录结果。
 
 ## 3. 验证分层与运行时门禁规划
 
@@ -42,13 +42,15 @@ nightly 在构建期把版本打成 `<pyproject 版本>+hcu.<YYMMDDHHMM>.g<commi
 | L1 | vendor 算子库准入单测：直调 lightop/aiter 等内部算子库**原生 API** 的数值与支持面准入 | GPU（或 mock），无 sglang 树 | 算子库/准入清单 | 规划；散见 adapter 仓 tests/kernels 的对拍资产待按边界收编 |
 | L1.5 | 对应 sglang 版本的 layer 层单测：tiny Engine model smoke（5 家族 × eager/graph）+ 官方 `test/registered` 选测；adapter 格与 adapter+plugin 格复用同一清单，nodeid 级 diff | GPU + sglang 树（+adapter） | sglang 集成；叠加差异归 plugin | 工具已备（adapter 仓 `tools/l15_model_smoke`，三树 adapter 格全绿）；adapter+plugin 格接入中 |
 | L1.6 | plugin 补充的 layer 层单测：特有模型 tiny 家族（bailing/dspark/hunyuan/glm4_moe/minimax_m2/qwen3_5）、layer hook 直调断言 | GPU + sglang 树 + adapter + plugin | plugin | 规划；雏形为 `tests/runtime/` 单点，待正名收编（vendor 原生 API 直调的归 L1） |
+| coverage 门 | 基准模型在引擎上的规则评估：CoverageModel 用一个小模型逐层覆盖主流结构，答案是程序生成的算术题；指标为通过率、乱码率、与参考输出的一致率 | GPU + sglang 树 + adapter + plugin + CoverageModel checkpoint | plugin（引擎接入） | 规划；引擎接入未做。接入后作为拉线和 release 线合入门的一层，L1 改为线上的夜间回归（[治理](governance.md#7-分支与发版线2026-12-08-定)） |
 | L2 | 端到端模型单测：真实权重、请求/服务、gsm8k 数值、serving 冒烟 | GPU + 权重 + 组合部署 | 部署组合整体 | 按需执行（gsm8k 工具已有） |
 
 边界口径与放行顺序：
 
 - **L1/L1.5 按「被测对象归属」划**：测 vendor 库原生 API → L1；测 sglang 封装后的算子路径（会被 adapter seam 替换）→ L1.5。
 - **L1.6 与 L1.5 平行**（同层深度的 plugin 专属补充），不是更深；编号不表示深度递进。
-- **放行顺序**：adapter 格 L1.5 绿 → adapter+plugin 格 L1.5 diff 干净 → L1.6 绿 → L2；每级失败定位到唯一责任仓，不得假定任何两个最新 HEAD 兼容。
+- **coverage 门复用真实实现**：每个特征的层走对应模型在引擎里的同一个类，不为基准模型另写一套，否则测不到真实路径。
+- **放行顺序**：adapter 格 L1.5 绿 → adapter+plugin 格 L1.5 diff 干净 → L1.6 绿 → coverage 门（接入后）→ L2；每级失败定位到唯一责任仓，不得假定任何两个最新 HEAD 兼容。
 - 「官方 + plugin（无 adapter）」不是验收组合，仅诊断（见 [governance](governance.md#3-组合验证矩阵)）；L2 天然只有组合格。
 
 首次引入 `pyproject.toml` 或运行时目录时，要先更新 [架构阶段](architecture.md#4-未来运行时目录规划)、L0 的当前排除约束与相应测试。不能只删除禁止规则而不增加运行时质量约束。
@@ -77,7 +79,7 @@ nightly 在构建期把版本打成 `<pyproject 版本>+hcu.<YYMMDDHHMM>.g<commi
 
 ## 版本升级与发版门槛
 
-按 [契约与影响](../skills/upgrading-sglang-hcu-upstream-first/references/contracts-and-impact.md) 记录选测与失效条件；选测/CI 本身变化用独立清单核对，必测 skip/xfail 不作通过。实际 wheel/image/embedded 验收及候选/last-good 分离见 [升级发版 Skill](../skills/upgrading-sglang-hcu-upstream-first/SKILL.md)。新增这些方法不代表本仓已经接入硬件 runner 或发布流水线。
+按 [契约与影响](../skills/upgrading-sglang-hcu-upstream-first/references/contracts-and-impact.md) 记录选测与失效条件；选测/CI 本身变化用独立清单核对，必测 skip/xfail 不作通过。实际 wheel/image/embedded 验收及候选/last-good 分离见 [升级发版 Skill](../skills/upgrading-sglang-hcu-upstream-first/SKILL.md)。上游出新 tag 后的回归、对账与拉线步骤见 [发版线](../skills/upgrading-sglang-hcu-upstream-first/references/release-lines.md)。新增这些方法不代表本仓已经接入硬件 runner 或发布流水线。
 
 ## 网页快照维护
 
