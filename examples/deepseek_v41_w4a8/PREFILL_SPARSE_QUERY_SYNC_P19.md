@@ -8,7 +8,7 @@
 
 P19 在原生 producer 之前，利用已有 CPU `extend_seq_lens_cpu`、当前 CP rank/size 和既有 `interleave_rows_per_request` 计算所需真实 query 行数，检查 `num_qo_tokens` 容量。原生 producer 仍按 `query_positions.shape[0]` 处理物理 padding，metadata/cache 数学、FlashMLA/LightOp、跨流完成边界均不改。非 HCU 分支保留原断言。容量不足在 native 调用前拒绝。
 
-唯一运行时变更位于 `hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py` 的该方法，两处具名编辑逆变换后与 P18 原字节一致，CRLF 保持。新增持久化回归 `tests/runtime/sparse_prefill_query_capacity.py`。未修改 adapter、D、router、平台检测或服务默认参数。
+唯一运行时变更位于 `hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py` 的该方法，两处具名编辑逆变换后与 P18 原字节一致，CRLF 保持。新增持久化回归 `tests/runtime/sparse_prefill_query_capacity.py`。（2026-12-08 更正：该脚本的两个输入 `before.py` / `candidate.py` 从未入库，它无法运行，已删除；持久的回归见 `tests/runtime/sparse_prefill_chunk_cache_cpu.py`。）未修改 adapter、D、router、平台检测或服务默认参数。
 
 - P18 backend：`f4fdc66d0a51dc81dde9634e297f670ac8c335b37e50cb97e86a68eeee7928b6`。
 - P19 backend：`041c17b257e70d90ae7acac3c58be1b4a529614f68fbdcf110b98e259cc57f8a`。
