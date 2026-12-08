@@ -15,8 +15,10 @@ def cargo_prerequisite():
     return have>=need,'the owned crate is Rust edition %d and needs cargo >= %d.%d; cargo here is %d.%d'%(edition,*need,*have)
 
 
-def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--config',type=Path,default=None);parser.add_argument('--output',type=Path,default=Path(tempfile.mkdtemp(prefix='window_tree_rust_'))/'result.json');args=parser.parse_args();env=json.loads(args.config.read_text())['env'] if args.config is not None else {};os.environ.update(env)
+def main(argv=None):  # argv None: the command line, as before
+    parser=argparse.ArgumentParser();parser.add_argument('--config',type=Path,default=None);parser.add_argument('--output',type=Path,default=None);args=parser.parse_args(argv)
+    if args.output is None:args.output=Path(tempfile.mkdtemp(prefix='window_tree_rust_'))/'result.json'  # made only when no output is named: it is the evidence of the run
+    env=json.loads(args.config.read_text())['env'] if args.config is not None else {};os.environ.update(env)
     from hcu_sglang.compat.aiter import bootstrap_aiter_compat
     bootstrap_aiter_compat()
     from hcu_sglang import register
@@ -55,5 +57,5 @@ if __name__=='__main__':
             def test_native_rust_tree_core(self):
                 met,why=cargo_prerequisite()
                 if not met:self.skipTest(why)
-                main()
+                with tempfile.TemporaryDirectory() as tmp:main(['--output',tmp+'/result.json'])  # removed with the test
         unittest.main()

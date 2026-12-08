@@ -42,12 +42,14 @@ def oracle(tokens, page, bigram=False, prior=None):
     return result
 
 
-def main():
+def main(argv=None):  # None: the command line, as before
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=Path, default=None)
-    parser.add_argument('--output', type=Path, default=Path(tempfile.mkdtemp(prefix='rust_events_native_')) / 'result.json')
+    parser.add_argument('--output', type=Path, default=None)
     parser.add_argument('--mode', choices=['auto', 'never'], default='auto')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.output is None:  # made only when no output is named: it is the evidence of the run
+        args.output = Path(tempfile.mkdtemp(prefix='rust_events_native_')) / 'result.json'
     os.environ.update(json.loads(args.config.read_text())['env'] if args.config is not None else {})
     os.environ['SGLANG_RUST_BUILD_MODE'] = args.mode
     from hcu_sglang.compat.aiter import bootstrap_aiter_compat
@@ -174,5 +176,6 @@ if __name__ == '__main__':
                 met, why = cargo_prerequisite()
                 if not met:
                     self.skipTest(why)
-                main()
+                with tempfile.TemporaryDirectory() as tmp:
+                    main(['--output', str(Path(tmp) / 'result.json')])  # removed with the test
         unittest.main()

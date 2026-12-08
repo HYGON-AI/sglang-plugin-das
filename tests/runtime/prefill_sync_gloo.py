@@ -15,8 +15,9 @@ from sglang.srt.plugins.hook_registry import HookRegistry
 from sglang.srt.managers.scheduler_components import dp_attn as N
 
 
-def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path,default=Path(tempfile.mkdtemp(prefix='prefill_sync_gloo_')));args=parser.parse_args()
+def main(argv=None):  # argv None: the command line, as before
+    parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path,default=None);args=parser.parse_args(argv)
+    if args.output_dir is None:args.output_dir=Path(tempfile.mkdtemp(prefix='prefill_sync_gloo_'))  # made only when no directory is named: it is the evidence of the run
     torch.set_num_threads(1);HookRegistry.reset();O.register_hooks();HookRegistry.apply_hooks();dist.init_process_group('gloo',timeout=timedelta(seconds=60));rank=dist.get_rank();assert dist.get_world_size()==4
     subgroup=dist.new_group(ranks=[1,2,3],backend='gloo',timeout=timedelta(seconds=30));results=[]
     try:
@@ -41,7 +42,7 @@ def main():
 class PrefillSyncGlooTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('RANK') is not None and os.environ.get('WORLD_SIZE')=='4' and os.environ.get('MASTER_ADDR'),'needs a 4-rank gloo launch providing RANK, WORLD_SIZE and MASTER_ADDR; bare python3 cannot form the process group')
     def test_mlp_sync_and_subgroup_row_exchange(self):
-        main()
+        with tempfile.TemporaryDirectory() as tmp:main(['--output-dir',tmp])  # removed with the test
 
 
 if __name__=='__main__':
