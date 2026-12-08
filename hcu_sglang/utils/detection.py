@@ -10,8 +10,8 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-_SUPPORTED_ARCHS = ("gfx936", "gfx938", "gfx928", "gfx92a")
-_FP8_ARCHS = ("gfx938",)
+_SUPPORTED_ARCHS = ("gfx936", "gfx938", "gfx928", "gfx92a", "gfx946")
+_FP8_ARCHS = ("gfx938", "gfx946")
 
 
 # The adapter package, either of its two layouts of hcu_env, or the module itself: an adapter without the

@@ -8902,3 +8902,9 @@ python3 tools/bench_v33_topk.py --rows 6 --widths 131072 \
 ```
 
 本次执行 CPU TopK 契约测试、构建产物检查与 L0。当前移植的 HIP 编译、Graph replay 和整模型回归待在目标环境复验。交接版的 gfx938 profiler 记录覆盖分段 TopK 实际发射，证据对应交接锁定五仓。
+
+## 2026-12-03 HCU gfx946 架构代号准入对齐
+
+对照 `sglang-das` `#681`（`0a1a19a74b`），在 `hcu_sglang/utils/detection.py` 将 `_SUPPORTED_ARCHS` 扩展为包含 `gfx946`、`_FP8_ARCHS` 扩展为包含 `gfx946`，并保留上游 `adapter_module("hcu_adapter.infra.hcu_env", "hcu_adapter.hcu_env")` 未初始化上下文探测；在 `hcu_sglang/kernel_compat.py` 的 `after_get_default_target_flags` 中将 `gfx946` 纳入 `-DHIP_FP8_TYPE_FNUZ=1` 映射；同步更新 `hcu_linear_bf16_fp32.py` 的架构提示文本。硬编码 CU 数量或 `gfx938` 实测调优的专项路径保持原门控不变。
+
+CPU 契约单测 `tests/test_fix_core.py` 覆盖 `gfx92a` / `gfx946` 检测矩阵及 JIT FP8 宏选择，仓库 L0 与网页导览快照检查通过。`shaobo`（`gfx946`，48 CUs）真机算子编译、数值及 Graph 行为待按单测矩阵独立验证。
