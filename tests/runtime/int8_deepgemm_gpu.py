@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 import traceback
 import types
@@ -87,8 +88,8 @@ def main():
     parser = argparse.ArgumentParser(
         description="Real gedf118 packing/GEMM/Graph contract probe; no pack or GEMM mocks."
     )
-    parser.add_argument("--plugin-dir", required=True, type=Path)
-    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--plugin-dir", default=Path(__file__).resolve().parents[2], type=Path)
+    parser.add_argument("--out", default=Path(tempfile.mkdtemp(prefix="int8_deepgemm_gpu_")), type=Path)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--experts", type=int, default=3)
     args = parser.parse_args()
@@ -329,4 +330,18 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1:
+        main()  # explicit plugin-dir/out evidence run, unchanged
+    else:
+        import unittest
+        class Int8DeepgemmGpuContract(unittest.TestCase):
+            def test_gfx936_vendor_contract(self):
+                import torch
+                if not torch.cuda.is_available():
+                    self.skipTest("no HIP device visible; the pinned gedf118 probe runs on gfx936")
+                properties = torch.cuda.get_device_properties(0)
+                arch = getattr(properties, "gcnArchName", properties.name).split(":")[0]
+                if arch != "gfx936":
+                    self.skipTest("the pinned gedf118 comparison is defined for gfx936; this card is " + arch)
+                main()
+        unittest.main()

@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse,json,os
+import argparse,json,os,sys,tempfile,unittest
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace as S
@@ -16,7 +16,7 @@ from sglang.srt.managers.scheduler_components import dp_attn as N
 
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path,required=True);args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path,default=Path(tempfile.mkdtemp(prefix='prefill_sync_gloo_')));args=parser.parse_args()
     torch.set_num_threads(1);HookRegistry.reset();O.register_hooks();HookRegistry.apply_hooks();dist.init_process_group('gloo',timeout=timedelta(seconds=60));rank=dist.get_rank();assert dist.get_world_size()==4
     subgroup=dist.new_group(ranks=[1,2,3],backend='gloo',timeout=timedelta(seconds=30));results=[]
     try:
@@ -38,4 +38,12 @@ def main():
     finally:dist.destroy_process_group()
 
 
-if __name__=='__main__':main()
+class PrefillSyncGlooTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('RANK') is not None and os.environ.get('WORLD_SIZE')=='4' and os.environ.get('MASTER_ADDR'),'needs a 4-rank gloo launch providing RANK, WORLD_SIZE and MASTER_ADDR; bare python3 cannot form the process group')
+    def test_mlp_sync_and_subgroup_row_exchange(self):
+        main()
+
+
+if __name__=='__main__':
+    if len(sys.argv)>1:main()   # explicit arguments: the original driver, as before
+    else:unittest.main()

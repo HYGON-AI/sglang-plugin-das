@@ -84,8 +84,23 @@ def run(backend):
     return dict(passed=True,cases=cases,scope='Actual dispatch function and constructor admission AST under explicit native/runtime/source peers; native arithmetic independently qualified, no model/HCU claim from this CPU test.')
 
 
-if __name__ == '__main__':
+def main():
     import json
-    result = run(sys.argv[1])
-    pathlib.Path(sys.argv[2]).write_text(json.dumps(result,indent=2))
+    backend = sys.argv[1] if len(sys.argv) > 1 else str(
+        pathlib.Path(__file__).resolve().parents[2] /
+        'hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py')
+    result = run(backend)
+    if len(sys.argv) > 2:
+        pathlib.Path(sys.argv[2]).write_text(json.dumps(result,indent=2))
     print(json.dumps(result))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) > 1:
+        main()  # explicit-source/output evidence run, unchanged
+    else:
+        import unittest
+        class DenseMqaOutputDispatch(unittest.TestCase):
+            def test_dispatch_admission_and_callsites(self):
+                main()
+        unittest.main()

@@ -104,9 +104,9 @@ def child(rank,port,out,repo):
         dist.destroy_process_group()
 
 
-if __name__ == '__main__':
+def main(root_path=None):
     import torch.multiprocessing as mp
-    root = pathlib.Path(sys.argv[1]).resolve()
+    root = pathlib.Path(root_path if root_path is not None else sys.argv[1]).resolve()
     root.mkdir()
     repo = pathlib.Path(__file__).resolve().parents[2]
     with socket.socket() as server:
@@ -117,3 +117,16 @@ if __name__ == '__main__':
     result = dict(passed=True,cases_per_rank=32,ranks=ranks,scope='Actual before/after bootstrap resource method AST with real four-process CPU Gloo; framework queue/probe/KVPoll and HCU selection are explicit CPU peers. MIN/MAX order and prefix backfill preserved; multi-rank reductions never skipped. No device API/model qualification.')
     (root/'result.json').write_text(json.dumps(result,indent=2))
     print(json.dumps(dict(passed=True,cases_per_rank=32,ranks=4)))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) > 1:
+        main()  # explicit-output-dir evidence run, unchanged
+    else:
+        import tempfile
+        import unittest
+        class BootstrapVoteConsensus(unittest.TestCase):
+            def test_four_rank_gloo_bootstrap_vote(self):
+                with tempfile.TemporaryDirectory() as tmp:
+                    main(str(pathlib.Path(tmp,'run')))
+        unittest.main()

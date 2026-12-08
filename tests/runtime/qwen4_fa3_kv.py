@@ -4,7 +4,15 @@ import torch
 from hcu_sglang.layers.attention.flashattention_interface import flash_attn_with_kvcache
 
 
+def _pa_e5m2_supported():
+    from hcu_sglang.utils.detection import get_gcn_arch
+
+    return get_gcn_arch().split(":", 1)[0] in ("gfx928", "gfx936")
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
+@pytest.mark.skipif(not _pa_e5m2_supported(),
+                    reason="wheel PA E5M2 kernel requires gfx928/gfx936; card is a different gfx arch")
 @pytest.mark.parametrize("query_len", [1, 4, 12])
 def test_qwen4_e5m2_hcu_fa_matches_math_with_live_graph_inputs(query_len):
     torch.manual_seed(135 + query_len)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import socket
+import unittest
 from types import SimpleNamespace as S
 from unittest.mock import Mock, patch
 
@@ -36,7 +37,11 @@ def worker(rank,port):
     dist.destroy_process_group()
 
 
+class DpTpGlooTests(unittest.TestCase):
+    def test_four_real_gloo_ranks_dp_tp_groups_exclude_cp_peers(self):
+        with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+        mp.spawn(worker,args=(port,),nprocs=4,join=True)
+
+
 if __name__=='__main__':
-    with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
-    mp.spawn(worker,args=(port,),nprocs=4,join=True)
-    print('PASS: four real Gloo ranks, DP+TP groups exclude CP peers')
+    unittest.main()

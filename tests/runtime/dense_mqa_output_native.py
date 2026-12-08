@@ -81,8 +81,26 @@ def run(repo):
     torch.cuda.synchronize()
     return dict(passed=True,cases=cases,scope='Actual packaged plugin-native output source and installed baseline, independent vendor CPU reference tolerance unchanged; operator qualification only.')
 
-if __name__ == '__main__':
+def main():
     import json,pathlib,sys
-    result = run(pathlib.Path(sys.argv[1]))
-    pathlib.Path(sys.argv[2]).write_text(json.dumps(result,indent=2))
+    repo = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[2]
+    result = run(repo)
+    if len(sys.argv) > 2:
+        pathlib.Path(sys.argv[2]).write_text(json.dumps(result,indent=2))
     print(json.dumps(result))
+
+
+if __name__ == '__main__':
+    import os,sys,unittest
+    if len(sys.argv) > 1:
+        main()  # explicit-repo/output evidence run, unchanged
+    else:
+        @unittest.skipUnless(os.environ.get('HCU_PLUGIN_RUN_GPU_TESTS') == '1',
+                             'HCU_PLUGIN_RUN_GPU_TESTS is not set; the workspace qualification runs CUDA kernels')
+        class DenseMqaOutputNative(unittest.TestCase):
+            def test_native_numbers_graph_and_streams(self):
+                arch = torch.cuda.get_device_properties(0).gcnArchName.split(':')[0]
+                if arch != 'gfx936':
+                    self.skipTest('dense MQA output workspace is gfx936-only; this card is ' + arch)
+                main()
+        unittest.main()

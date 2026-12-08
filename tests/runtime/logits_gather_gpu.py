@@ -80,6 +80,12 @@ def run_gather_regression():
 
 class TestLogitsGatherGPU(CustomTestCase):
     def test_gather_and_graph_updates(self):
+        need=('LOCAL_RANK','RANK','WORLD_SIZE','MASTER_ADDR','MASTER_PORT','HCU_PLUGIN_TEST_OUTPUT_DIR')
+        missing=[name for name in need if name not in os.environ]
+        if missing:
+            self.skipTest('requires an 8-rank torchrun launch on 8 HCU devices; missing env: '+','.join(missing))
+        if int(os.environ['WORLD_SIZE'])!=8:
+            self.skipTest('gathers tp_size=8 (vocab 8x16160); run under torchrun --nproc_per_node=8')
         run_gather_regression()
 
 

@@ -62,6 +62,7 @@ class Fp8MoeLayoutGpuTests(unittest.TestCase):
             decoded=w.float()*s.reshape(-1,1,1)
             torch.testing.assert_close(decoded,original.float(),rtol=.075,atol=.005)
 
+    @unittest.skipIf(not os.environ.get('HCU_TEST_MODEL_PATH'),'HCU_TEST_MODEL_PATH is not set; the routed forward needs a local FP8 MoE model checkpoint to build ServerArgs')
     def test_native_routed_fp8_forward_after_public_weight_loading(self):
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
         from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput

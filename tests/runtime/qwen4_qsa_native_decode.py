@@ -127,6 +127,9 @@ class NativePagedDecodeTests(unittest.TestCase):
             torch.testing.assert_close(output.float(), self.reference(backend, layer, q, indices), atol=2e-3, rtol=.015)
 
     def test_eager_dtypes_scales_and_empty_rows(self):
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        if arch != "gfx936":
+            self.skipTest("HCU QSA native paged decode is gfx936-only; this card is " + arch)
         for dtype in (torch.bfloat16, torch.float8_e5m2, torch.float8_e4m3fn):
             for speculative in (False, True):
                 for hcu_layout in (False, True):
@@ -134,6 +137,9 @@ class NativePagedDecodeTests(unittest.TestCase):
                         self.check_case(dtype, speculative, False, hcu_layout)
 
     def test_graph_request_page_query_and_index_changes(self):
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        if arch != "gfx936":
+            self.skipTest("HCU QSA native paged decode is gfx936-only; this card is " + arch)
         for speculative in (False, True):
             for hcu_layout in (False, True):
                 with self.subTest(speculative=speculative, hcu_layout=hcu_layout):
@@ -150,6 +156,9 @@ class NativePagedDecodeTests(unittest.TestCase):
         from hcu_sglang.models.qwen import qsa_kv as K
         from sglang.srt.layers.attention import qwen_sparse_attn_backend as N
 
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        if arch != "gfx936":
+            self.skipTest("HCU QSA native paged decode is gfx936-only; this card is " + arch)
         backend, layer = self.make_backend(torch.float8_e5m2)
         batch = self.batch()
         backend.init_forward_metadata(batch)
@@ -184,6 +193,9 @@ class NativePagedDecodeTests(unittest.TestCase):
     def test_empty_decode_batch(self):
         from hcu_sglang.models.qwen import qsa_kv as K
 
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        if arch != "gfx936":
+            self.skipTest("HCU QSA native paged decode is gfx936-only; this card is " + arch)
         backend, layer = self.make_backend(torch.bfloat16)
         batch = self.batch()
         backend.init_forward_metadata(batch)

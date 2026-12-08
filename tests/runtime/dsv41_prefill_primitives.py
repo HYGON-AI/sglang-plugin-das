@@ -20,6 +20,9 @@ def load(name, relative):
 @unittest.skipUnless(os.environ.get("HCU_PLUGIN_RUN_GPU_TESTS") == "1", "explicit GPU opt-in")
 class TestPrefillPrimitives(CustomTestCase):
     def test_fp4_math_graph_and_streams(self):
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        if arch != "gfx936":
+            self.skipTest("the native RoPE/FP4 Triton kernel is gfx936-only; this card is " + arch)
         native = load("fp4_native_test", "hcu_sglang/models/deepseek/current_v4/hcu_backend/fp4_rope_native.py")
         quant = load("fp4_reference_test", "hcu_sglang/models/deepseek/current_v4/hcu_backend/torch_quant.py")
         torch.manual_seed(20261116)

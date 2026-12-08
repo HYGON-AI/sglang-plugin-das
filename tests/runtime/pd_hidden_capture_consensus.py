@@ -96,10 +96,16 @@ def worker(rank, directory, helper, init_url):
         dist.destroy_process_group()
 
 
-if __name__ == "__main__":
+def main():
     import torch.multiprocessing as mp
-    root = pathlib.Path(sys.argv[1])
-    helper = str(pathlib.Path(sys.argv[2]).resolve())
+    if len(sys.argv) > 2:
+        root = pathlib.Path(sys.argv[1])
+        helper = str(pathlib.Path(sys.argv[2]).resolve())
+    else:
+        import tempfile
+        root = pathlib.Path(tempfile.mkdtemp(prefix="pd_hidden_capture_consensus_"))
+        helper = str((pathlib.Path(__file__).resolve().parents[2] /
+                      "hcu_sglang/disagg/hidden_capture_consensus.py").resolve())
     import socket
     with socket.socket() as handle:
         handle.bind(("127.0.0.1", 0))
@@ -110,3 +116,14 @@ if __name__ == "__main__":
     result = dict(passed=True, ranks=rows, cases_per_rank=len(rows[0]["cases"]), scope="Actual CPU Gloo collectives, no HCU/native device initialization or model.")
     (root / "result.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        main()  # explicit-dir/helper evidence run, unchanged
+    else:
+        import unittest
+        class PdHiddenCaptureConsensus(unittest.TestCase):
+            def test_two_rank_gloo_hidden_capture_consensus(self):
+                main()
+        unittest.main()

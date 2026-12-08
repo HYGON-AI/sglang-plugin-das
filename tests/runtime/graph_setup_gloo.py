@@ -4,9 +4,12 @@ from contextlib import ExitStack
 from datetime import timedelta
 import json
 import os
+import sys
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace as S
 from unittest.mock import patch
+import unittest
 import torch
 import torch.distributed as dist
 from hcu_sglang.compat.aiter import bootstrap_aiter_compat
@@ -19,7 +22,7 @@ from sglang.srt.plugins.hook_registry import HookRegistry
 
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path,required=True);args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path,default=Path(tempfile.mkdtemp(prefix='graph_setup_gloo_')));args=parser.parse_args()
     torch.set_num_threads(1);HookRegistry.reset();O.register_hooks();HookRegistry.apply_hooks()
     dist.init_process_group('gloo',timeout=timedelta(seconds=60));rank=dist.get_rank();assert dist.get_world_size()==4
     groups=[dist.new_group(ranks=ranks,backend='gloo',timeout=timedelta(seconds=30)) for ranks in [[0,1],[2,3]]]
@@ -55,4 +58,12 @@ def main():
         dist.destroy_process_group()
 
 
-if __name__=='__main__':main()
+class GraphSetupGlooTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('RANK') is not None and os.environ.get('WORLD_SIZE')=='4' and os.environ.get('MASTER_ADDR'),'needs a 4-rank gloo launch providing RANK, WORLD_SIZE and MASTER_ADDR; bare python3 cannot form the process group')
+    def test_four_rank_deepgemm_budget_consensus(self):
+        main()
+
+
+if __name__=='__main__':
+    if len(sys.argv)>1:main()  # explicit arguments: the original driver, as before
+    else:unittest.main()
