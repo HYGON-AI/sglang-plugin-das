@@ -2,14 +2,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from hcu_sglang.environ import register_envs
 from hcu_sglang.models.qwen import qsa_kv as K
+
+register_envs()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e5m2])
 def test_hcu_prefix_pack_matches_logical_token_order(dtype):
     k = torch.randn(4,2,64,128,device="cuda").to(dtype)
-    v = torch.randn(4,2,128,64,device="cuda").to(dtype)
+    v = torch.randn(4,2,64,128,device="cuda").to(dtype)
     table = torch.randperm(256,device="cuda")[:30].reshape(3,10).to(torch.int32)
     requests = torch.tensor([2,0,1],device="cuda")
     cu = torch.tensor([0,3,3,8],device="cuda",dtype=torch.int32)
@@ -17,7 +20,7 @@ def test_hcu_prefix_pack_matches_logical_token_order(dtype):
         req_indices=requests,cu_k=cu,total_k=8,max_k=5,output_dtype=torch.bfloat16)
     slots = torch.cat((table[2,:3],table[1,:5])).long()
     expected_k = k.float()[slots//64,:,slots%64,:].to(torch.bfloat16)
-    expected_v = v.float()[slots//64,:,:,slots%64].to(torch.bfloat16)
+    expected_v = v.float()[slots//64,:,slots%64,:].to(torch.bfloat16)
     torch.testing.assert_close(pk,expected_k)
     torch.testing.assert_close(pv,expected_v)
 
@@ -27,7 +30,7 @@ def test_hcu_prefix_pack_matches_logical_token_order(dtype):
 def test_hcu_layout_sparse_attention_matches_math_and_replays(dtype):
     torch.manual_seed(123)
     k = torch.randn(4, 2, 64, 128, device="cuda").to(dtype)
-    v = torch.randn(4, 2, 128, 64, device="cuda").to(dtype)
+    v = torch.randn(4, 2, 64, 128, device="cuda").to(dtype)
     q = torch.randn(2, 8, 128, device="cuda", dtype=torch.bfloat16)
     table = torch.randperm(256, device="cuda")[:40].reshape(2, 20).to(torch.int32)
     requests = torch.tensor([0, 1], device="cuda")
@@ -46,7 +49,7 @@ def test_hcu_layout_sparse_attention_matches_math_and_replays(dtype):
         for b in range(2):
             slots = table[b, indices[b][indices[b] >= 0].long()].long()
             key = k[slots // 64, :, slots % 64, :].float()
-            value = v[slots // 64, :, :, slots % 64].float()
+            value = v[slots // 64, :, slots % 64, :].float()
             if dtype == torch.float8_e5m2:
                 key *= 0.5
                 value *= 0.25

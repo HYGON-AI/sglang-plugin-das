@@ -24,7 +24,8 @@ class HcuMhaSingleStreamTests(unittest.TestCase):
                 pool = self.pool(enable_alt_stream=requested)
                 self.assertIsNone(pool.alt_stream)
                 self.assertEqual(tuple(pool.k_buffer[0].shape), (3, 2, 64, 16))
-                self.assertEqual(tuple(pool.v_buffer[0].shape), (3, 2, 8, 64))
+                # K and V are both BHSD since 19d084d: [pages, heads, page, dim].
+                self.assertEqual(tuple(pool.v_buffer[0].shape), (3, 2, 64, 8))
 
     def test_positional_constructor_and_duplicate_argument_contract(self):
         args = (128, 64, torch.bfloat16, 2, 16, 2, "cuda", False,
@@ -56,7 +57,7 @@ class HcuMhaSingleStreamTests(unittest.TestCase):
             for i, position in enumerate(positions):
                 page, offset = divmod(position, pool.page_size)
                 expected_k[0][page, :, offset, :] = keys[i]
-                expected_v[0][page, :, :, offset] = values[i]
+                expected_v[0][page, :, offset, :] = values[i]
         expected_write(loc.cpu().tolist(), key.cpu(), value.cpu())
         self.check_state(pool, expected_k, expected_v)
         empty = loc[:0]

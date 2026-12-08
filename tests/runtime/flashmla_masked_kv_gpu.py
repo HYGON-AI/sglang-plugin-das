@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 if os.environ.get('HCU_PLUGIN_RUN_GPU_TESTS') != '1':
     raise SystemExit('Set HCU_PLUGIN_RUN_GPU_TESTS=1 for the GPU regression')
@@ -37,16 +38,19 @@ def packed_cache(value, poison):
 
 
 def run_attention(mode, query, cache, indices, lengths, sink):
-    if mode == 'paged':
-        return flash_mla_with_kvcache_entrypoint(
-            backend='torch', q=query, k_cache=cache, head_dim_v=512,
-            softmax_scale=0.01, indices=indices, topk_length=lengths,
-            attn_sink=sink,
+    # The HCU entrypoint hook re-dispatches from this setting and ignores the
+    # explicit backend argument; pin the torch backend these kwargs target.
+    with patch.dict(os.environ, {'SGLANG_HACK_FLASHMLA_BACKEND': 'torch'}):
+        if mode == 'paged':
+            return flash_mla_with_kvcache_entrypoint(
+                backend='torch', q=query, k_cache=cache, head_dim_v=512,
+                softmax_scale=0.01, indices=indices, topk_length=lengths,
+                attn_sink=sink,
+            )[0]
+        return flash_mla_sparse_fwd_entrypoint(
+            q=query, kv=cache, indices=indices.unsqueeze(1), sm_scale=0.01,
+            d_v=512, attn_sink=sink, topk_length=lengths,
         )[0]
-    return flash_mla_sparse_fwd_entrypoint(
-        q=query, kv=cache, indices=indices.unsqueeze(1), sm_scale=0.01,
-        d_v=512, attn_sink=sink, topk_length=lengths,
-    )[0]
 
 
 class TestFlashMLAMaskedKV(CustomTestCase):

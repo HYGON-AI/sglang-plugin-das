@@ -15,7 +15,7 @@ import torch
 from hcu_sglang.mem_cache import swa
 from sglang.srt.plugins.hook_registry import HookRegistry
 
-ROOT = Path(__file__).resolve().parents[2]
+import sglang  # resolves via PYTHONPATH in the harness and locally
 MODULE = "sglang.srt.mem_cache.base_swa_memory_pool"
 
 
@@ -23,7 +23,7 @@ class SWADefaultsTests(unittest.TestCase):
     def setUp(self):
         fixture = ModuleType("sglang.srt.mem_cache.memory_pool")
         fixture.KVCache = abc.ABC
-        source = ROOT.parent / "input-code/sglang/python/sglang/srt/mem_cache/base_swa_memory_pool.py"
+        source = Path(sglang.__file__).resolve().parent / "srt/mem_cache/base_swa_memory_pool.py"
         spec = importlib.util.spec_from_file_location(MODULE, source)
         self.native = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {fixture.__name__: fixture}):

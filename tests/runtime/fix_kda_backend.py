@@ -87,7 +87,7 @@ class KdaConsumerTests(unittest.TestCase):
     def test_generic_commit_preimport_consumer_is_rebound_and_non_mamba_fallback_stays_noop(self):
         self.assertIs(_ALIAS.commit,SU.commit_mamba_states_after_verify)
         with patch.object(SU,'mambaish_config',return_value=None):
-            self.assertIsNone(_ALIAS.commit(NS(model_runner=NS(model_config=NS())),NS(),torch.tensor([1]),torch.tensor([[0]]),1))
+            self.assertIsNone(_ALIAS.commit(NS(model_runner=NS(model_config=NS(),attn_backend=NS())),NS(),torch.tensor([1]),torch.tensor([[0]]),1))
 
     def test_hcu_tracked_prefill_metadata_runs_without_a_kernel_dispatcher(self):
         runner,backend,layer=fixture(track=True)

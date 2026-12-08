@@ -68,9 +68,12 @@ class PrefillCPU(CustomTestCase):
 
     def test_native_selector_preserves_exception(self):
         from flash_mla import flash_mla_interface as vendor
-        error=RuntimeError('native-original');q=object()
+        error=RuntimeError('native-original')
+        q=torch.zeros(1,8,512,dtype=torch.bfloat16)
+        kv=torch.zeros(1,1,512,dtype=torch.bfloat16)
+        ids=torch.zeros(1,1,1,dtype=torch.int32)
         with patch.dict(os.environ,{'SGLANG_HACK_FLASHMLA_BACKEND':'kernel'}),patch.object(vendor,'flash_mla_sparse_fwd',side_effect=error) as f:
-            try:A.flash_mla_sparse_fwd_entrypoint(q)
+            try:A.flash_mla_sparse_fwd_entrypoint(q,kv,ids,512**-.5)
             except RuntimeError as caught:self.assertIs(caught,error)
             else:self.fail('exception lost')
             self.assertIs(f.call_args.args[0],q)

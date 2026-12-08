@@ -116,7 +116,9 @@ class PublicCpAndForwardMetadataTests(unittest.TestCase):
             output[:] = [[2, 4], [2, 5]]
         with patch.object(F.N, 'get_parallel', return_value=S(
                 attn_cp_size=2, attn_cp_group=S(cpu_group=group))), \
-             patch.object(torch.distributed, 'all_gather_object', side_effect=gather) as call:
+             patch.object(torch.distributed, 'all_gather_object', side_effect=gather) as call, \
+             patch.object(torch.distributed, 'get_backend', return_value='gloo'), \
+             patch.object(torch.distributed, 'all_reduce', lambda t, **k: None):
             with self.assertRaisesRegex(RuntimeError, 'capture layers disagree'):
                 ForwardBatch.init_new(batch, S(server_args=S(disaggregation_mode='prefill')),
                     return_hidden_states_before_norm=False)

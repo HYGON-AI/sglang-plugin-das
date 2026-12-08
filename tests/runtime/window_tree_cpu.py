@@ -24,6 +24,7 @@ class WindowTreeCpuTests(unittest.TestCase):
         from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
         class Auxiliary(SWAComponent):component_type=N.ComponentType.AUXILIARY_SWA
         allocator=object.__new__(SWATokenToKVPoolAllocator);allocator.device=torch.device(device);allocator._swa_req_ring=False
+        allocator._kvcache=S(size=128)  # around_full_index_split reads get_kvcache() on the CUDA path
         params=CacheInitParams(disable=False,req_to_token_pool=None,token_to_kv_pool_allocator=allocator,page_size=2,sliding_window_size=8)
         cache=S(token_to_kv_pool_allocator=allocator,page_size=2,enable_session_radix_cache=False)
         comps={N.ComponentType.FULL:FullComponent(cache,params),N.ComponentType.SWA:SWAComponent(cache,params),N.ComponentType.AUXILIARY_SWA:Auxiliary(cache,params)}

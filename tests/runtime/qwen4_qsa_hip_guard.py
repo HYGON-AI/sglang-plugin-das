@@ -83,6 +83,7 @@ class _Harness:
         utils = types.ModuleType("sglang.srt.utils")
         common = types.ModuleType("sglang.srt.utils.common")
         common.is_hip = lambda: self.is_hip
+        utils.is_hip = common.is_hip  # sglang.srt.utils re-exports is_hip
         utils.common = common
         put("sglang.srt.utils", utils)
         put("sglang.srt.utils.common", common)

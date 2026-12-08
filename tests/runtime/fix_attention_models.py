@@ -238,19 +238,34 @@ class AttentionModelParityTests(unittest.TestCase):
 class GdnParityTests(unittest.TestCase):
     def test_prefill_only_uses_hcu_conv_without_block_table(self):
         from hcu_sglang.layers.attention.linear import gdn_source as G
-        calls=[]
+        calls=[];upstream=[]
         def conv(*args,**kwargs):
             calls.append(kwargs)
             return args[0]
+        def original(*args):  # the upstream implementation, as the AROUND hook hands it over (gdn_backend.py:82)
+            upstream.append(args)
+            return args[3]
         backend=NS(forward_metadata=NS(conv_block_table=None,query_start_loc=torch.tensor([0,2])))
         layer=NS(conv_weights=torch.ones(4,2),bias=None,activation='silu')
         batch=NS(extend_prefix_lens=torch.tensor([0]),extend_seq_lens_cpu=[2])
+        mixed_qkv,conv_states,cache_indices=torch.ones(2,4),torch.ones(1,4,2),torch.tensor([0])
         with patch.object(G,'_use_hcu_causal_conv1d',True),patch.object(G,'causal_conv1d_fn_hcu',conv,create=True),patch.object(G,'causal_conv1d_fn',conv):
-            G._convolve_prefill(backend,layer,batch,torch.ones(2,4),torch.ones(1,4,2),torch.tensor([0]))
-            self.assertIn('initial_states',calls[-1]);self.assertNotIn('conv_states',calls[-1])
+            out=G._convolve_prefill(original,backend,layer,batch,mixed_qkv,conv_states,cache_indices)
+            self.assertEqual(upstream,[])      # no block table: the owned conv runs and the upstream implementation is not called
+            self.assertIn('initial_states',calls[-1]);self.assertNotIn('conv_states',calls[-1]);self.assertNotIn('block_table',calls[-1])
+            self.assertIs(calls[-1]['initial_states'],conv_states);self.assertIs(calls[-1]['cache_indices'],cache_indices)
+            self.assertTrue(torch.equal(out,mixed_qkv))
             backend.forward_metadata.conv_block_table=torch.tensor([[0]])
-            G._convolve_prefill(backend,layer,batch,torch.ones(2,4),torch.ones(1,4,2),torch.tensor([0]))
-            self.assertIn('conv_states',calls[-1]);self.assertIn('block_table',calls[-1]);self.assertNotIn('initial_states',calls[-1])
+            out=G._convolve_prefill(original,backend,layer,batch,mixed_qkv,conv_states,cache_indices)
+            self.assertEqual(len(calls),1)     # a block table: the owned conv is left alone and upstream gets the same arguments
+            self.assertEqual(len(upstream),1)
+            self.assertEqual([a is b for a,b in zip(upstream[0],(backend,layer,batch,mixed_qkv,conv_states,cache_indices))],[True]*6)
+            self.assertIs(out,mixed_qkv)
+            backend.forward_metadata.conv_block_table=None
+            with patch.object(G,'_use_hcu_causal_conv1d',False):
+                out=G._convolve_prefill(original,backend,layer,batch,mixed_qkv,conv_states,cache_indices)
+            self.assertEqual((len(calls),len(upstream)),(1,2))   # the owned conv switched off: upstream again
+            self.assertIs(out,mixed_qkv)
 
 
 class TritonAndMultimodalParityTests(unittest.TestCase):

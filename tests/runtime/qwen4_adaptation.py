@@ -248,6 +248,10 @@ def test_mtp_group_norm_and_projection_keep_all_logical_rows():
     module.hc_count, module.hidden_size = 2, 4
     config = SimpleNamespace(hidden_size=4, rms_norm_eps=1e-6)
     M._init_pre_fc_norms(module, config)
+    # GemmaRMSNorm dispatches by platform, not tensor device: on an HCU host
+    # CPU tensors would reach forward_hip / vllm _C::rms_norm. Pin the pure
+    # torch path; the norm math stays checked against the manual formula below.
+    module.pre_fc_norm_embedding._forward_method = module.pre_fc_norm_embedding.forward_native
     module.pre_fc_norm_embedding.weight.data.zero_()
     module.pre_fc_norm_hidden.weight.data.zero_()
     rows = []

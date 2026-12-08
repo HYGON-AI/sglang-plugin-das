@@ -30,6 +30,9 @@ class DsaPlanTests(unittest.TestCase):
         scope.__enter__();self.addCleanup(scope.__exit__,None,None,None)
         self.parallel=patch.object(P,'get_parallel',return_value=S(attn_cp_group=S(world_size=2,pynccl_comm=None,ranks=[0,1],device_group=object())))
         self.parallel.start();self.addCleanup(self.parallel.stop)
+        # Non-GLM model config, so the GLM gate resolves compact_index_k=False without server args.
+        self.model_config=patch.object(U.U,'process_model_config',return_value=S(hf_config=S(architectures=['DeepseekV3ForCausalLM'])))
+        self.model_config.start();self.addCleanup(self.model_config.stop)
         self.pool=LayerSplitDSATokenToKVPool(size=128,page_size=64,kv_lora_rank=2,dtype=torch.bfloat16,qk_rope_head_dim=2,layer_num=2,device='cpu',index_head_dim=128,enable_memory_saver=False,kv_cache_dim=4,layer_shard_rank=0,layer_shard_size=2)
 
     def test_public_builder_to_real_pool_compact_consumer_and_current_writes(self):

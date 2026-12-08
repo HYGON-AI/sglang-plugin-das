@@ -52,7 +52,7 @@ class FlashAttentionInterfaceTests(unittest.TestCase):
                 with (
                     patch.object(F, "_layout_enabled", return_value=True),
                     patch(
-                        "flash_attn.vllm_flash_attn_varlen_func",
+                        "flash_attn.flash_attn_varlen_func",
                         return_value=result,
                     ) as varlen,
                     patch("flash_attn.vllm_flash_attn_with_kvcache") as fixed,
@@ -82,7 +82,7 @@ class FlashAttentionInterfaceTests(unittest.TestCase):
         with (
             patch.object(F, "_layout_enabled", return_value=False),
             patch(
-                "flash_attn.vllm_flash_attn_varlen_func",
+                "flash_attn.flash_attn_varlen_func",
                 return_value=result,
             ) as varlen,
             patch("flash_attn.vllm_flash_attn_with_kvcache") as fixed,
@@ -114,7 +114,7 @@ class FlashAttentionInterfaceTests(unittest.TestCase):
         with (
             patch.object(F, "_layout_enabled", return_value=True),
             patch(
-                "flash_attn.vllm_flash_attn_varlen_func",
+                "flash_attn.flash_attn_varlen_func",
                 return_value=result,
             ) as varlen,
             patch("flash_attn.vllm_flash_attn_with_kvcache") as fixed,

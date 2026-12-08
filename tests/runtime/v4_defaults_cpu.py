@@ -22,13 +22,14 @@ class V4DefaultsCpuTests(unittest.TestCase):
     @contextmanager
     def context(self,cfg,hip=True,hcu=True,sm100=False,model='deepseek_v41'):
         from hcu_sglang import v4_defaults as O
+        import sglang.srt.utils as utils_pkg
         from sglang.srt.utils import common
         declarations=[]
         def declare(seed,owner,**kw):
             declarations.append(kw)
             for key,value in kw.items():setattr(cfg,key,value)
         with ExitStack() as stack:
-            for obj,key,value in [(O,'_is_hcu',hcu),(N,'resolving_view',lambda x:cfg),(N,'resolved_view',lambda x:cfg),(N,'model_config_of',lambda x:S(hf_config=S(model_type=model))),(N,'get_platform',lambda:S(is_hip=hip)),(N,'run_post_process_pass',lambda *a:None),(N,'declare_resolution',declare),(N,'context_parallel_attn_dp_size',lambda *a:1),(N,'is_npu',lambda:False),(N,'attention_backends_of',lambda x:('hcu_mla','hcu_mla')),(common,'is_sm100_supported',lambda:sm100)]:stack.enter_context(patch.object(obj,key,value))
+            for obj,key,value in [(O,'_is_hcu',hcu),(N,'resolving_view',lambda x:cfg),(N,'resolved_view',lambda x:cfg),(N,'model_config_of',lambda x:S(hf_config=S(model_type=model))),(N,'get_platform',lambda:S(is_hip=hip)),(N,'run_post_process_pass',lambda *a:None),(N,'declare_resolution',declare),(N,'context_parallel_attn_dp_size',lambda *a:1),(N,'is_npu',lambda:False),(N,'attention_backends_of',lambda x:('hcu_mla','hcu_mla')),(common,'is_sm100_supported',lambda:sm100),(utils_pkg,'is_sm100_supported',lambda:sm100)]:stack.enter_context(patch.object(obj,key,value))
             yield declarations
 
     def test_old_defaults_clear_explicit_hcu_sparse_new_public_handler_preserves(self):

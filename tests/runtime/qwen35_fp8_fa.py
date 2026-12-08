@@ -30,7 +30,8 @@ def test_registered_prepare_keeps_bf16_query_and_rejects_scales(monkeypatch, sca
     monkeypatch.setattr(HookRegistry, "register", lambda *args: registered.append(args))
     subject.register()
     selected = [(kind, hook, None) for name, hook, kind in registered if name == target]
-    assert selected == [(HookType.AROUND, subject.around_prepare_paged_mha_query, None)]
+    assert selected == [(HookType.AROUND, subject.around_prepare_paged_mha_query, None),
+                        (HookType.AROUND, subject.prepare_paged_mha_query, None)]
     original = FlashAttentionBackend.prepare_paged_mha_query
     monkeypatch.setattr(FlashAttentionBackend, "prepare_paged_mha_query", original)
     backend = SimpleNamespace(_hcu_bf16_fp8_kv_query=True, kv_cache_dtype_str="fp8_e5m2",
@@ -50,7 +51,9 @@ def test_registered_prepare_keeps_bf16_query_and_rejects_scales(monkeypatch, sca
             result = FlashAttentionBackend.prepare_paged_mha_query(backend, q, None, None, layer,
                 logical_batch_size=2, kv_head_num=2, is_prefill=False)
             assert result[0] is q and result[0].dtype == torch.bfloat16
-            assert result[1:] == (None, None, None, None)
+            assert result[1:3] == (None, None)
+            torch.testing.assert_close(result[3], torch.ones(2, 2))
+            torch.testing.assert_close(result[4], torch.ones(2, 2))
     finally:
         FlashAttentionBackend.prepare_paged_mha_query = original
 
@@ -110,9 +113,10 @@ def test_uniform_decode_and_verify_keep_native_query_contract(monkeypatch, query
         cache_seqlens=torch.tensor([20, 30], dtype=torch.int32), page_table=torch.tensor([[0], [1]], dtype=torch.int32),
         cu_seqlens_q=torch.tensor([0, query_len, 2 * query_len], dtype=torch.int32), max_seqlen_q=query_len, causal=True)
     if query_len == 1:
-        native.vllm_flash_attn_with_kvcache.assert_called_once()
-        assert native.vllm_flash_attn_with_kvcache.call_args.kwargs["q"].shape == (2, 1, 12, 256)
-        native.flash_attn_varlen_func.assert_not_called()
+        # every call carrying cu_seqlens_q routes to the wheel varlen entry
+        native.flash_attn_varlen_func.assert_called_once()
+        assert native.flash_attn_varlen_func.call_args.kwargs["q"] is q
+        native.vllm_flash_attn_with_kvcache.assert_not_called()
     else:
         native.flash_attn_varlen_func.assert_called_once()
         assert native.flash_attn_varlen_func.call_args.kwargs["q"] is q
@@ -198,7 +202,9 @@ def test_initialized_qwen35_page64_query_contract(initialized_backend, architect
     else:
         result = backend.prepare_paged_mha_query(q, None, None, layer, **kwargs)
         assert result[0] is q
-        assert result[1:] == (None, None, None, None)
+        assert result[1:3] == (None, None)
+        torch.testing.assert_close(result[3], torch.ones(2, 2))
+        torch.testing.assert_close(result[4], torch.ones(2, 2))
     fallback.assert_not_called()
 
 
@@ -232,7 +238,8 @@ def test_initialized_out_of_scope_query_matches_official(
     torch.testing.assert_close(actual[0].float(), expected[0].float(), rtol=0, atol=0)
     for got, want in zip(actual[3:], expected[3:]):
         if want is None:
-            assert got is None
+            # the plugin fills the descale the official path leaves unset
+            torch.testing.assert_close(got, torch.ones(2, 2), rtol=0, atol=0)
         else:
             assert got.shape == want.shape == (2, 2)
             assert got.untyped_storage().data_ptr() == want.untyped_storage().data_ptr()

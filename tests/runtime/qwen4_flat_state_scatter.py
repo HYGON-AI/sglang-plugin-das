@@ -49,9 +49,13 @@ def test_cpu_keeps_effective_original(registered, monkeypatch):
 
 
 GPU = os.environ.get("HCU_PLUGIN_RUN_GPU_TESTS") == "1" and torch.cuda.is_available()
+# the fast path is gfx936-gated in the product (S.around_state_scatter)
+GPU_FAST_PATH = GPU and S.get_gcn_arch().split(":", 1)[0] == "gfx936"
 
 
-@pytest.mark.skipif(not GPU, reason="HCU GPU lane required")
+@pytest.mark.skipif(not GPU_FAST_PATH,
+                    reason="flat state scatter fast path is gfx936-only; "
+                           "needs the HCU GPU lane on a gfx936 card")
 @pytest.mark.parametrize("requests", [1, 4, 16])
 def test_public_backend_remapped_rows_changing_graph(registered, monkeypatch, requests):
     monkeypatch.setenv("SGLANG_QWEN4_FLAT_STATE_SCATTER", "1")

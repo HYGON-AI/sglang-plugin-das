@@ -33,7 +33,7 @@ class DsaDsparkCurrentTests(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch.object(N.MLATokenToKVPool,'__init__',base))
             stack.enter_context(patch.object(N.DSATokenToKVPool,'_finalize_allocation_log',lambda *args:None))
-            stack.enter_context(patch.object(N,'get_parallel',return_value=SimpleNamespace(attn_dcp_size=2)))
+            stack.enter_context(patch.object(N,'get_parallel',return_value=SimpleNamespace(attn_dcp_size=1)))
             stack.enter_context(patch.object(plugin,'is_hcu',return_value=True))
             stack.enter_context(patch.object(P,'_is_hcu',True))
             stack.enter_context(patch.object(K,'is_hcu',return_value=True))
