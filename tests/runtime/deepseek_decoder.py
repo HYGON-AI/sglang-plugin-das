@@ -12,8 +12,11 @@ from hcu_sglang.compat.aiter import bootstrap_aiter_compat
 bootstrap_aiter_compat()
 
 from sglang.srt.models import deepseek_v2 as S
-from sglang.srt.plugins.hook_registry import HookRegistry
+from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+from hcu_sglang.environ import register_envs
 from hcu_sglang.models.deepseek.deepseek_v2 import hooks
+
+register_envs()
 
 
 class Attention(torch.nn.Module):
@@ -140,9 +143,14 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(events,['attn.prepare','attn.finish','ffn.prepare','ffn.finish'])
 
     def test_upstream_owned_methods_are_not_replaced(self):
-        self.assertIs(S.DeepseekV2DecoderLayer.__init__,self.original_init)
+        # Contract since d8fe17f: the plugin wraps DecoderLayer.__init__ with its
+        # single registered AROUND hook; forward stays hook-free.
         self.assertIs(S.DeepseekV2DecoderLayer.forward,self.original_forward)
-        self.assertFalse(any(name.startswith('sglang.srt.models.deepseek_v2.DeepseekV2DecoderLayer.') for name in HookRegistry._hooks))
+        self.assertFalse(any(name.startswith('sglang.srt.models.deepseek_v2.DeepseekV2DecoderLayer.forward') for name in HookRegistry._hooks))
+        inits=HookRegistry._hooks.get('sglang.srt.models.deepseek_v2.DeepseekV2DecoderLayer.__init__',[])
+        self.assertEqual(len(inits),1)
+        self.assertIs(inits[0][0],HookType.AROUND)
+        self.assertIs(inits[0][1],hooks.model.around_decoder_init)
 
 
 if __name__=='__main__':

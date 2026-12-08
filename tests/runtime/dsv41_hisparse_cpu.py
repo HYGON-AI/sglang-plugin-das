@@ -22,6 +22,11 @@ from hcu_sglang.mem_cache.hcu_v4_pool import (
 )
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
+from hcu_sglang.environ import register_envs
+
+# Install the plugin-only env fields (e.g. SGLANG_HIP_DSV41_INDEX_K_PAGE8)
+# that the pool construction reads.
+register_envs()
 
 
 

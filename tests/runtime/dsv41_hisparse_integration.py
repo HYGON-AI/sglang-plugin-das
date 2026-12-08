@@ -6,6 +6,11 @@ import torch
 
 from hcu_sglang.hisparse import config as C, integration as I
 from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.plugins import load_plugins
+
+# Production bootstrap: installs the plugin-only env fields and registers
+# + applies the hooks (hisparse validate AROUND) the tests assert on.
+load_plugins()
 
 
 def args(**changes):

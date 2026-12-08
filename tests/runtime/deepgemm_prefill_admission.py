@@ -11,7 +11,8 @@ class DeepGemmPrefillAdmission(unittest.TestCase):
     def test_admission(self):
         source = pathlib.Path(__file__).resolve().parents[2] / "hcu_sglang/server_args_hooks.py"
         tree = ast.parse(source.read_bytes())
-        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "around_check_mega_moe_compat")
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "around_check_mega_moe_compat"]
+        node = nodes[-1]  # the module binds the last top-level def; earlier defs are shadowed
         active = {"hcu": True, "runtime": "deep_gemm", "provider": True}
         environment = types.ModuleType("sglang.srt.environ")
         environment.envs = types.SimpleNamespace(SGLANG_HCU_MEGA_MOE_RUNTIME=types.SimpleNamespace(get=lambda: active["runtime"]))

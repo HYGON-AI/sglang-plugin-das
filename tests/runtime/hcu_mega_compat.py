@@ -38,7 +38,7 @@ class MegaMoECompatibilityTests(unittest.TestCase):
 
     def test_other_runtime_keeps_original_exception(self):
         error=ValueError("native runtime refusal");original=Mock(side_effect=error)
-        with patch.object(H,"is_hcu",return_value=True), patch.object(H,"_resolving_view",side_effect=lambda x:x), patch.dict(os.environ,{"SGLANG_HCU_MEGA_MOE_RUNTIME":"deep_gemm"}):
+        with patch.object(H,"is_hcu",return_value=True), patch.object(H,"_resolving_view",side_effect=lambda x:x), patch.dict(os.environ,{"SGLANG_HCU_MEGA_MOE_RUNTIME":"auto"}):
             with self.assertRaises(ValueError) as result:
                 H.around_check_mega_moe_compat(original,self.view())
         self.assertIs(result.exception,error)
