@@ -30,7 +30,7 @@ class CurrentV2DataflowTests(unittest.TestCase):
             self.assertIs(x,self.x)
             return self.method.apply(self.layer,x,input_quant_args=input_quant_args),None
         carrier=(self.q,self.scale)
-        attn=SimpleNamespace(q_lora_rank=16,fused_qkv_a_proj_with_mqa=projection)
+        attn=SimpleNamespace(q_lora_rank=16,_lightop_glm_fusions=False,fused_qkv_a_proj_with_mqa=projection)
         with patch.object(Q,'_use_fused_rms_quant',False,create=True),patch.object(Q,'per_token_quant_int8',side_effect=AssertionError('explicit input was discarded')),patch.object(Q.quant_ops,'blaslt_scaled_mm',side_effect=gemm):
             out=A.prepare_qkv_latent(attn,self.x,None,input_quant_args=carrier)
         self.assertTrue(Q.SlimQuantW4A8Int8LinearMethod.supports_prequantized_input)

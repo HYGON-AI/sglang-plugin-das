@@ -1,4 +1,7 @@
 from __future__ import annotations
+import os
+os.environ.setdefault('SGLANG_USE_LIGHTOP','1')  # the opt-in path under test
+os.environ.setdefault('SGLANG_USE_FUSED_TOPK_SOFTMAX','1')  # the opt-in path under test
 from contextlib import ExitStack
 from types import SimpleNamespace as S
 import unittest
@@ -8,6 +11,25 @@ from hcu_sglang.compat.aiter import bootstrap_aiter_compat
 bootstrap_aiter_compat()
 from hcu_sglang import register
 from sglang.srt.plugins.hook_registry import HookRegistry
+
+try:
+    from lightop import moe as _lightop_moe
+except ImportError:
+    _lightop_moe=None
+try:
+    from lightop import op as _lightop_op
+except ImportError:
+    _lightop_op=None
+
+def _lightop_missing(owner,*names):
+    if owner is None:
+        return 'lightop is not installed; needs '+', '.join(names)
+    _missing=[name for name in names if not hasattr(owner,name)]
+    return (('lightop lacks '+', '.join(_missing)+'; needs it') if _missing else '')
+
+_TOPK_SOFTMAX_MISSING=_lightop_missing(_lightop_op,'topk_softmax')
+_SQRTSOFTPLUS_GATE_MISSING=_lightop_missing(_lightop_moe,'moe_fused_gate_sqrtsoftplus')
+_V41_FUSED_GATE_MISSING=_lightop_missing(_lightop_moe,'moe_fused_gate_sqrtsoftplus_v41_hcu_fused')
 
 
 class RoutingGpuTests(unittest.TestCase):
@@ -44,6 +66,7 @@ class RoutingGpuTests(unittest.TestCase):
         expected=scores.gather(1,ids.cpu());expected/=expected.sum(1,keepdim=True)+1e-20
         torch.testing.assert_close(weights.cpu().double(),expected,rtol=5e-6,atol=2e-7)
 
+    @unittest.skipUnless(_TOPK_SOFTMAX_MISSING=='',_TOPK_SOFTMAX_MISSING)
     def test_public_softmax_uses_real_lightop_and_preserves_scores(self):
         from sglang.srt.layers.moe import topk as N
         from hcu_sglang.layers.moe import topk_source as T
@@ -57,6 +80,7 @@ class RoutingGpuTests(unittest.TestCase):
         expected=values.gather(1,ids.cpu().long());expected/=expected.sum(1,keepdim=True)
         torch.testing.assert_close(weights.cpu().double(),expected,rtol=5e-6,atol=2e-7)
 
+    @unittest.skipUnless(_SQRTSOFTPLUS_GATE_MISSING=='',_SQRTSOFTPLUS_GATE_MISSING)
     def test_native_topk_selects_real_sqrtsoftplus_lightop_with_native_output_type(self):
         from sglang.srt.layers.moe import topk as N
         from hcu_sglang.layers.moe import topk_source as T
@@ -66,6 +90,7 @@ class RoutingGpuTests(unittest.TestCase):
             result=obj(hidden,logits);torch.cuda.synchronize();actual.assert_called_once()
         self.assertIs(type(result),N.StandardTopKOutput);self.verify_softplus(logits,bias,result,8)
 
+    @unittest.skipUnless(_V41_FUSED_GATE_MISSING=='',_V41_FUSED_GATE_MISSING)
     def test_fused_v41_gate_masks_padding_and_emits_int64_for_deepep(self):
         from sglang.srt.layers.moe import topk as N
         from hcu_sglang.layers.moe import topk_source as T

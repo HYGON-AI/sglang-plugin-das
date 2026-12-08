@@ -8,6 +8,8 @@ from hcu_sglang.compat.aiter import bootstrap_aiter_compat
 bootstrap_aiter_compat()
 from hcu_sglang.environ import register_envs
 register_envs()
+import os
+os.environ.setdefault('SGLANG_USE_LIGHTOP_CHANNEL_FP8','1')  # the opt-in path under test
 from hcu_sglang.layers.quantization import compressed_fp8 as C, fp8_linear as L, w8a8_fp8 as H, fp8_block as B
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8 import CompressedTensorsW8A8Fp8
 from sglang.srt.plugins.hook_registry import HookRegistry
@@ -104,7 +106,9 @@ class CompressedFp8Tests(unittest.TestCase):
         def deepgemm(a,b,out):
             q,s=a;w,ws=b;self.assertEqual(w.shape,(4,3));self.assertIs(s,self.scale)
             out.copy_((q.float()*s)@(w.float()*ws.T))
-        with patch.object(C,'_use_lightop_channel_fp8',False),patch.object(C.Q,'is_fp8_fnuz',return_value=False),patch.object(C.Q,'_use_aiter',False),patch.object(L.deepgemm,'fp8_gemm',side_effect=deepgemm),patch.object(L.N,'scaled_fp8_quant',side_effect=AssertionError('requant')):
+        # The GEMM op bound at fp8_linear import time is a native kernel and the input here is on the host: null it so
+        # the call reaches the mocked call-time import.
+        with patch.object(C,'_use_lightop_channel_fp8',False),patch.object(C.Q,'is_fp8_fnuz',return_value=False),patch.object(C.Q,'_use_aiter',False),patch.object(L,'_DG_OP_FP8_GEMM',None),patch.object(L.deepgemm,'fp8_gemm',side_effect=deepgemm),patch.object(L.N,'scaled_fp8_quant',side_effect=AssertionError('requant')):
             m.process_weights_after_loading(l);out=m.apply_weights(l,(self.q,self.scale,torch.float16),self.bias)
         self.assertEqual(l.weight.shape,(4,3));self.assertEqual(out.dtype,torch.float16)
 
@@ -151,7 +155,7 @@ class CompressedFp8Tests(unittest.TestCase):
         with patch.object(C,'_use_lightop_channel_fp8',False):
             with self.assertRaisesRegex(RuntimeError,'SGLANG_USE_LIGHTOP_CHANNEL_FP8'):C.apply_fp8_lightop_channelwise_linear(None,None,None)
         original=Mock(return_value='baseline');m=self.scheme();l=self.layer(m)
-        with patch.object(C,'is_hcu',return_value=False):
+        with patch.object(C,'_is_hcu',False):
             self.assertEqual(C.around_process_weights(original,m,l),'baseline')
             self.assertEqual(C.around_apply_weights(original,m,l,self.q,self.bias),'baseline')
         self.assertEqual(l.weight.shape,(3,4))

@@ -1,10 +1,14 @@
-import ast,importlib.util,json,os,pathlib,types,unittest
+import ast,importlib.util,json,os,pathlib,sys,types,unittest
 import torch
 from sglang.test.test_utils import CustomTestCase
 
 ROOT=pathlib.Path(os.environ.get('IFB_STAGE',str(pathlib.Path(__file__).resolve().parents[2])))
-spec=importlib.util.spec_from_file_location('special_int8_under_test',ROOT/'hcu_sglang/layers/quantization/channelwise_int8.py')
-Q=importlib.util.module_from_spec(spec);spec.loader.exec_module(Q)
+# Load under the real dotted name (parent package imported first) so the
+# module's own relative imports, e.g. `from . import channelwise_fp8`, resolve.
+importlib.import_module('hcu_sglang.layers.quantization')
+_name='hcu_sglang.layers.quantization.channelwise_int8'
+spec=importlib.util.spec_from_file_location(_name,ROOT/'hcu_sglang/layers/quantization/channelwise_int8.py')
+Q=importlib.util.module_from_spec(spec);sys.modules[_name]=Q;spec.loader.exec_module(Q)
 
 def reference(x,w,s,g,n,out=None):
     z=x.float();amax=z.abs().amax(-1,keepdim=True).clamp_min(1e-10)

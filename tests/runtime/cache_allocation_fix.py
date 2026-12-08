@@ -34,7 +34,7 @@ class CacheAllocationTests(unittest.TestCase):
     def test_extend_rejects_capacity_before_native_launch(self):
         owner = self.allocator([1])
         native = Mock(side_effect=AssertionError('launched with insufficient capacity'))
-        with patch.object(A, 'is_hcu', return_value=True), patch.object(A, '_load_kvcacheio', return_value=SimpleNamespace(hcu_alloc_extend_kernel=native)):
+        with patch.object(A, 'is_hcu', return_value=True), patch.object(A, '_has_native_kvcacheio_op', return_value=True), patch.object(A, '_load_kvcacheio', return_value=SimpleNamespace(hcu_alloc_extend_kernel=native)):
             self.assertIsNone(self.call_extend(owner, [0], [8]))
         native.assert_not_called()
         self.assertEqual(owner.free_pages.tolist(), [1])
@@ -43,7 +43,7 @@ class CacheAllocationTests(unittest.TestCase):
         owner = self.allocator([1])
         seq = torch.tensor([1, 1], dtype=torch.int32)
         native = Mock(side_effect=AssertionError('launched with insufficient capacity'))
-        with patch.object(A, 'is_hcu', return_value=True), patch.object(A, '_load_kvcacheio', return_value=SimpleNamespace(hcu_alloc_decode_kernel=native)):
+        with patch.object(A, 'is_hcu', return_value=True), patch.object(A, '_has_native_kvcacheio_op', return_value=True), patch.object(A, '_load_kvcacheio', return_value=SimpleNamespace(hcu_alloc_decode_kernel=native)):
             self.assertIsNone(A.around_alloc_decode(Mock(), owner, seq, seq, seq-1))
         native.assert_not_called()
 
@@ -52,7 +52,7 @@ class CacheAllocationTests(unittest.TestCase):
         def kernel(**kwargs):
             self.assertEqual(kwargs['free_page_ptr'].tolist(), [1,2])
             kwargs['out_indices'].copy_(torch.arange(4,12))
-        with patch.object(A, 'is_hcu', return_value=True), patch.object(A, '_load_kvcacheio', return_value=SimpleNamespace(hcu_alloc_extend_kernel=kernel)):
+        with patch.object(A, 'is_hcu', return_value=True), patch.object(A, '_has_native_kvcacheio_op', return_value=True), patch.object(A, '_load_kvcacheio', return_value=SimpleNamespace(hcu_alloc_extend_kernel=kernel)):
             self.assertEqual(self.call_extend(owner, [0], [8]).tolist(), list(range(4,12)))
         owner.merge_and_sort_free.assert_called_once()
         self.assertEqual(owner.free_pages.numel(), 0)
@@ -63,7 +63,7 @@ class CacheAllocationTests(unittest.TestCase):
             owner.lightop_kvalloc_kernel=True
             selected=Mock(side_effect=lambda **kw: kw['out_indices'].fill_(4))
             fallback=Mock(side_effect=lambda **kw: kw['out_indices'].fill_(8))
-            with patch.object(A, 'is_hcu', return_value=True), patch.object(A, '_load_kvcacheio', return_value=SimpleNamespace(hcu_alloc_extend_kernel=fallback)), patch.object(A, '_get_lightop_alloc_extend_kernel', return_value=selected if available else None):
+            with patch.object(A, 'is_hcu', return_value=True), patch.object(A, '_has_native_kvcacheio_op', return_value=True), patch.object(A, '_load_kvcacheio', return_value=SimpleNamespace(hcu_alloc_extend_kernel=fallback)), patch.object(A, '_get_lightop_alloc_extend_kernel', return_value=selected if available else None):
                 self.assertEqual(self.call_extend(owner, [0], [4]).tolist(), [4 if available else 8]*4)
             self.assertEqual(selected.call_count, int(available))
             self.assertEqual(fallback.call_count, int(not available))

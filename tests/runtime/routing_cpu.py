@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+os.environ.setdefault('SGLANG_USE_LIGHTOP','1')  # the opt-in path under test
 from types import SimpleNamespace as S
 import unittest
 from unittest.mock import patch
@@ -7,6 +8,17 @@ from hcu_sglang.compat.aiter import bootstrap_aiter_compat
 bootstrap_aiter_compat()
 from hcu_sglang import register
 from sglang.srt.plugins.hook_registry import HookRegistry
+
+try:
+    from lightop import moe as _lightop_moe
+except ImportError:
+    _lightop_moe=None
+_V41_GATE_OPS=('moe_fused_gate_sqrtsoftplus','moe_fused_gate_sqrtsoftplus_v41_hcu','moe_fused_gate_sqrtsoftplus_v41_hcu_fused')
+if _lightop_moe is None:
+    _V41_GATE_MISSING='lightop.moe is not installed'
+else:
+    _missing=[name for name in _V41_GATE_OPS if not hasattr(_lightop_moe,name)]
+    _V41_GATE_MISSING=('lightop.moe lacks '+', '.join(_missing)) if _missing else ''
 
 
 class RoutingContractTests(unittest.TestCase):
@@ -50,6 +62,7 @@ class RoutingContractTests(unittest.TestCase):
                 N.select_experts(torch.empty(3,8),torch.empty(3,16),cfg,expert_location_dispatch_info=object())
 
 
+    @unittest.skipUnless(_V41_GATE_MISSING=='',_V41_GATE_MISSING+'; the fused V4.1 gate under test needs it')
     def test_fused_gate_uses_actual_remapping_predicate_and_rejects_eplb(self):
         import torch
         from hcu_sglang.layers.moe import topk_source as T

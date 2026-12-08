@@ -164,7 +164,7 @@ class QwenAttentionFp8Tests(TestCase):
                     (compressed_fp8.Q, "apply_fp8_linear", fp8_linear.apply_fp8_linear),
                     (compressed_fp8.Q.CompressedTensorsW8A8Fp8, "apply_weights", compressed_fp8.apply_weights),
                     (fp8_linear, "_is_hcu", True),
-                    (fp8_linear, "fp8_gemm", gemm),
+                    (fp8_linear, "fast_fp8_gemm", gemm),
                     (fp8_linear.N, "scaled_fp8_quant", Mock(side_effect=AssertionError("requantization"))),
                 )
                 for obj, name, value in replacements:

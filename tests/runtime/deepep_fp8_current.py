@@ -83,7 +83,7 @@ class DeepEPFp8Tests(unittest.TestCase):
         def scatter(*args,**kwargs):self.assertIs(args[0],x);self.assertIs(args[1],scale);self.assertTrue(kwargs['counts_are_aligned']);return midx,index
         def gemm(a,b,out,mi):self.assertIs(mi,midx);calls.append((a,b));out.fill_(len(calls))
         def quant(t,*,fp8type,limit):self.assertEqual(t.shape,(512,16));self.assertEqual(limit,3.);return torch.ones(512,8),torch.ones(512,1)
-        def gather(down,topids,topweights,idx,out):self.assertIs(topids,ids);self.assertIs(topweights,weights);self.assertIs(idx,index);out.copy_(down[:2])
+        def gather(down,topids,topweights,idx,out,glm53_fp8_layer=None):self.assertIs(glm53_fp8_layer,layer);self.assertIs(topids,ids);self.assertIs(topweights,weights);self.assertIs(idx,index);out.copy_(down[:2])
         with patch.object(H,'get_offloader',return_value=SimpleNamespace(forbid_copy_engine_usage=True)),patch.object(H,'copy_list_to_gpu_no_ce',return_value=torch.tensor(counts,dtype=torch.int32)) as copier,patch.object(H,'_ep_scatter_with_optional_lightop',side_effect=scatter),patch.object(H,'m_grouped_fp8_gemm_nt_contiguous',side_effect=gemm),patch.object(H,'fuse_silu_mul_fp8_quant',side_effect=quant),patch.object(H,'_ep_gather_with_optional_lightop',side_effect=gather):result=H.forward_groupgemm_w8a8_fp8_contiguous(layer,packet)
         copier.assert_called_once_with(counts);self.assertEqual(len(calls),2);self.assertEqual(result.shape,(2,128));self.assertEqual(result.max().item(),2.)
 

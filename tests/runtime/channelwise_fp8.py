@@ -92,14 +92,47 @@ class TestChannelwiseRuntime(unittest.TestCase):
             weight=torch.randn(6, 8), weight_scale_inv=torch.arange(6).reshape(6, 1)
         )
 
-        def project(a, w, s):
+        def project(a, w, s, **kwargs):
             self.assertEqual(a.shape, (2, 5, 8))
             torch.testing.assert_close(s[:, :, 0], torch.arange(6).reshape(2, 3))
+            if "quantized" in kwargs:  # the pre-quantized input carries one scale per (group, token)
+                self.assertIs(kwargs["output_dtype"], torch.float32)
+                self.assertEqual(
+                    (tuple(kwargs["quantized"][0].shape), tuple(kwargs["quantized"][1].shape)),
+                    ((2, 5, 8), (2, 5, 1)),
+                )
             return torch.matmul(a, w.transpose(-1, -2))
 
-        with patch.object(runtime, "linear", side_effect=project):
-            actual = runtime.grouped(x, layer, 2, 3)
+        quantized = []
+
+        def quant(value, *args, **kwargs):
+            # CPU stand-in for the device quantizer, which channelwise_fp8_device.py covers on the device.
+            quantized.append(tuple(value.shape))
+            return value, torch.ones(*value.shape[:-1], 1)
+
         expected = torch.einsum("tgd,grd->tgr", x, layer.weight.reshape(2, 3, 8))
+
+        # Default path: the flat (tokens x groups, width) view is quantized before the transpose.
+        with (
+            patch.dict(
+                sys.modules,
+                {"lightop.quant": SimpleNamespace(per_token_quant_fp8=quant)},
+            ),
+            patch.object(runtime, "linear", side_effect=project),
+        ):
+            actual = runtime.grouped(x, layer, 2, 3)
+        self.assertEqual(quantized, [(10, 8)])
+        torch.testing.assert_close(actual, expected)
+
+        # Switched off: the transposed (groups, tokens, width) view reaches the projection unquantized.
+        with (
+            patch.dict(
+                os.environ, {"SGLANG_DSV41_WO_A_QUANT_BEFORE_TRANSPOSE": "0"}
+            ),
+            patch.object(runtime, "linear", side_effect=project),
+        ):
+            actual = runtime.grouped(x, layer, 2, 3)
+        self.assertEqual(quantized, [(10, 8)])
         torch.testing.assert_close(actual, expected)
 
     def test_fp32_batches_dispatch_separately(self):
@@ -118,12 +151,16 @@ class TestChannelwiseRuntime(unittest.TestCase):
             calls.append(b[0].shape)
             out.copy_((a[0].float() * a[1]) @ (b[0].float() * b[1]).T)
 
+        # Null the DeepGEMM op bound at fp8_linear import time so the GEMM
+        # dispatches through the mocked call-time import instead of the real kernel.
         with patch.dict(
             sys.modules,
             {
                 "deepgemm": SimpleNamespace(fp8_gemm=gemm),
                 "lightop.quant": SimpleNamespace(per_token_quant_fp8=quant),
             },
+        ), patch(
+            "hcu_sglang.layers.quantization.fp8_linear._DG_OP_FP8_GEMM", None
         ):
             y = runtime.linear(x, w, scale)
         self.assertEqual(len(calls), 2)

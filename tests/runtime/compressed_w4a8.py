@@ -37,7 +37,7 @@ class CompressedW4A8Tests(unittest.TestCase):
             obj.target_scheme_map = target_scheme_map
             target_scheme_map["re:.*w[123]$"]["input_activations"] = None
             return 17
-        with patch.object(C, "is_hcu", return_value=True):
+        with patch("hcu_sglang.utils.detection.is_hcu", return_value=True):
             self.assertEqual(C.around_init(original, config, rows, ["re:.*engram.*"]), 17)
         self.assertIs(config.target_scheme_map["re:.*w[123]$"]["input_activations"], activation)
         self.assertIs(config.target_scheme_map["dense"], plain)
@@ -47,7 +47,7 @@ class CompressedW4A8Tests(unittest.TestCase):
         def original(obj, target_scheme_map, ignore):
             obj.target_scheme_map = target_scheme_map
             target_scheme_map["re:.*w[123]$"]["input_activations"] = None
-        with patch.object(C, "is_hcu", return_value=False):
+        with patch("hcu_sglang.utils.detection.is_hcu", return_value=False):
             C.around_init(original, S(), rows, ["engram"])
         self.assertIsNone(rows["re:.*w[123]$"]["input_activations"])
 
@@ -75,13 +75,19 @@ class CompressedW4A8Tests(unittest.TestCase):
         self.assertIs(got.exception, error)
 
     def test_unsupported_quantization_is_not_selected(self):
-        self.assertTrue(C._is_channel_w4a8(scheme()))
+        def config():
+            # Mirror of upstream CompressedTensorsConfig._is_dynamic_token_w4a8,
+            # which the check delegates the bits/strategy/dynamic decision to.
+            return S(_is_dynamic_token_w4a8=lambda w, a: (
+                w.num_bits == 4 and a.num_bits == 8
+                and a.strategy == "token" and not w.dynamic and a.dynamic))
+        self.assertTrue(C._is_channel_w4a8(config(), scheme()))
         for key, field, value in [("weights", "num_bits", 8), ("weights", "symmetric", False), ("weights", "dynamic", True), ("weights", "strategy", "group"), ("input_activations", "num_bits", 4), ("input_activations", "strategy", "tensor"), ("input_activations", "dynamic", False), ("input_activations", "symmetric", False)]:
             with self.subTest(key=key, field=field, value=value):
                 row = scheme()
                 setattr(row[key], field, value)
-                self.assertFalse(C._is_channel_w4a8(row))
-        self.assertFalse(C._is_channel_w4a8(None))
+                self.assertFalse(C._is_channel_w4a8(config(), row))
+        self.assertFalse(C._is_channel_w4a8(config(), None))
 
     def test_actual_config_public_consumer_and_hook_registration(self):
         import json
@@ -94,7 +100,7 @@ class CompressedW4A8Tests(unittest.TestCase):
         layer = FusedMoE.__new__(FusedMoE)
         torch.nn.Module.__init__(layer)
         for mega in [False, True]:
-            with patch.object(C, "is_hcu", return_value=True), patch.object(U, "get_moe_a2a_backend", return_value=S(is_megamoe=lambda: mega, is_deepep=lambda: not mega)), patch.object(U, "get_moe_runner_backend", return_value=S(is_deep_gemm=lambda: True)), patch("sglang.srt.runtime_context.get_disagg", return_value=S(disaggregation_mode="prefill")):
+            with patch("hcu_sglang.utils.detection.is_hcu", return_value=True), patch.object(U, "get_moe_a2a_backend", return_value=S(is_megamoe=lambda: mega, is_deepep=lambda: not mega)), patch.object(U, "get_moe_runner_backend", return_value=S(is_deep_gemm=lambda: True)), patch("sglang.srt.runtime_context.get_disagg", return_value=S(disaggregation_mode="prefill")):
                 method = config.get_quant_method(layer, "model.layers.0.mlp.experts")
                 self.assertIsInstance(method, W.HCUW4A8Int8DeepEPMoEMethod)
                 self.assertIs(method.quant_config, config)
