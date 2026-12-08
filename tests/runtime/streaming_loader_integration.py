@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from functools import wraps
 from inspect import signature
+import os
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
@@ -10,6 +11,8 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
+# CPU loader tests: name the built-in CPU platform, so the import does not depend on platform plugin discovery.
+os.environ.setdefault('SGLANG_DIFFUSION_PLATFORM_OVERRIDE', 'cpu')
 from hcu_sglang.multimodal_gen.loader import fsdp_load as owned
 from hcu_sglang.multimodal_gen.loader import integration
 from sglang.multimodal_gen.runtime.loader import fsdp_load

@@ -6,6 +6,9 @@ from unittest.mock import patch
 
 import torch
 
+# Tests of the diffusion plugin hooks: name the built-in CPU platform, so the import does not depend on platform
+# plugin discovery.
+os.environ.setdefault('SGLANG_DIFFUSION_PLATFORM_OVERRIDE', 'cpu')
 import sgl_kernel
 from hcu_sglang.multimodal_gen import register_legacy, wan_sla
 from sglang.multimodal_gen.runtime.layers.attention.backends import sparse_linear_attn as sla

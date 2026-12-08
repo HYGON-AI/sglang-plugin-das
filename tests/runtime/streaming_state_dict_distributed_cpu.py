@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
+import os
 import tempfile
 import unittest
 
@@ -12,6 +13,8 @@ from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
+# CPU loader tests: name the built-in CPU platform, so the import does not depend on platform plugin discovery.
+os.environ.setdefault('SGLANG_DIFFUSION_PLATFORM_OVERRIDE', 'cpu')
 from hcu_sglang.multimodal_gen.loader.fsdp_load import (
     load_model_from_streaming_state_dict,
 )
