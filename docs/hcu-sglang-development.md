@@ -65,6 +65,7 @@
 - [2026-12-01：SGLang v0.5.23 的 DSA 缓存导入兼容](#2026-12-01-sglang-v0523-的-dsa-缓存导入兼容)
 - [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
 - [2026-12-05 Qwen4 BF16 DP/EP 的 MoE-C 接入](#2026-12-05-qwen4-bf16-dpep-的-moe-c-接入)
+- [2026-12-09 PD prefill 传输轮询与 bootstrap 微合批](#2026-12-09-pd-prefill-传输轮询与-bootstrap-微合批)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -6454,3 +6455,9 @@ FA prefill 选点。Triton MoE 的 DP2EP2 对照也记录到 FA prefill 选点�
 两种 AITER 布局文本 smoke 均为 10/10。AITER 算子对拍 4 项，
 插件专项测试 4 项，L0 通过。全量 unittest 的 MiniMax H3 USP
 用例仍遇到镜像中的 `current_platform` 导入错误。
+
+## 2026-12-09 PD prefill 传输轮询与 bootstrap 微合批
+
+自 `release/sglang_v0.5.22` 的 `d859b4b` 挑入。原线上这一段与另一段说明一起追加在「DeepSeek V4.1 CP request window 的 sparse prefill」一节末尾；另一段描述的是 `2b0d736`（request window 异步历史准备），该提交未挑入 main，没有带过来。
+
+真实 PD 的 HCU Mooncake overlap prefill 在 PP1、attention DP1、全 TP 组做 CP 时，利用等待上一个 batch 结果复制的时间推进已有传输的完成检查。scheduler 保留原 CP/TP 共识、错误处理、KV 释放与响应次序；结果已就绪、采样未提交和队列为空时回到原处理流程。
