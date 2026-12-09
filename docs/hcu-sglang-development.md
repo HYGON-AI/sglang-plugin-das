@@ -3518,6 +3518,14 @@ ROCm/AITER 后端选择 Hook 仅向实际 ROCm 平台注册，HCU OOT 不加载�
 结构/导览及当前组合模型的实际结果随本 PR 验证说明提供；历史 INT8
 设备结果仍只属于其原版本，不将同步主分支视为重新验收所有配方。
 
+### MiniMax-H3-Image DiT BF16 投影
+
+单张 gfx936、2048×2048、6 步、单输出、`quality=exact` 的 eager 请求可分别设置
+`SGLANG_HCU_MINIMAX_H3_IMAGE_CONTIGUOUS_FFN=1` 使用 SGLang 原生连续 SwiGLU 输出，
+以及 `SGLANG_HCU_MINIMAX_H3_IMAGE_BF16_GEMM=1` 通过 adapter-das 的 DTK provider
+执行已调过的 FFN gate/up 和 QKV BF16 形状。两项均默认关闭。缺少 provider、形状
+不匹配或关闭相应变量时使用原路径。
+
 ## 2026-11-12 扩散加载 utils 接口分阶段迁移
 
 本轮按用户要求从 `utils.py` 开始逐接口迁移，不改动其他加载策略。
