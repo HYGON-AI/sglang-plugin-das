@@ -6,6 +6,7 @@ import dataclasses
 import gc
 import hashlib
 import importlib.util
+from inspect import unwrap
 import logging
 import os
 from pathlib import Path
@@ -577,12 +578,12 @@ class EpdCpuTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("epd_staging", ROOT / "hcu_sglang/mem_cache/cp_cache_layer_split/staging.py")
         staging = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(staging)
-        active = staging.build_active_pages_mask.__wrapped__(torch.tensor([-1, 0, 7, 8, 99]), 2, 4)
+        active = unwrap(staging.build_active_pages_mask)(torch.tensor([-1, 0, 7, 8, 99]), 2, 4)
         self.assertEqual(active.tolist(), [1, 0, 0, 1])
         indices = torch.tensor([-3, 0, 2, 7, 8, 99])
-        remapped = staging.remap_indices_to_staging.__wrapped__(indices, torch.tensor([3, 0]), 2, 4)
+        remapped = unwrap(staging.remap_indices_to_staging)(indices, torch.tensor([3, 0]), 2, 4)
         self.assertEqual(remapped.tolist(), [-3, 2, -1, 1, -1, -1])
-        pages = staging.remap_page_table_to_staging.__wrapped__(torch.tensor([-2, 0, 1, 3, 4]), torch.tensor([3, 0]), 4)
+        pages = unwrap(staging.remap_page_table_to_staging)(torch.tensor([-2, 0, 1, 3, 4]), torch.tensor([3, 0]), 4)
         self.assertEqual(pages.tolist(), [-2, 1, -1, 0, -1])
 
     def test_graph_policy_rejects_mm_before_replay_admission(self):

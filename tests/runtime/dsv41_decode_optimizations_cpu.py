@@ -129,7 +129,7 @@ class DecodeOptimizations(unittest.TestCase):
                                     dspark_proposer=load("hcu_sglang/speculative_vp/dspark_proposer.py"))}
         cases = (
             ("hcu_sglang/speculative_vp/dspark.py", ("enable_draft_lm_head_vp", "around_compute_base_logits", "around_compute_base_logits_post_hc", "around_alloc", "around_compute_lm_head", "before_weight_update")),
-            ("hcu_sglang/layers/quantization/compressed_w4a8.py", ("around_init", "around_get_quant_method", "around_invoke_fused_moe")),
+            ("hcu_sglang/layers/quantization/compressed_w4a8.py", ("around_init", "around_get_quant_method", "around_invoke_fused_moe", "shared_experts_fusion_disable_reason")),
             ("hcu_sglang/layers/quantization/bf16_nn.py", ("after_process",)),
             ("hcu_sglang/layers/quantization/channelwise_int8.py", ("around_project_bias", "around_step_bias", "around_draft_lm_logits")),
         )
@@ -302,13 +302,15 @@ class DecodeOptimizations(unittest.TestCase):
                    symmetric=True, actorder=None)
         activation = S(type="int", num_bits=8, strategy="token", dynamic=True, symmetric=True)
         scheme = dict(weights=weight, input_activations=activation)
-        config = S(quant_format="pack-quantized", _add_fused_moe_to_target_scheme_map=lambda: None,
+        config = S(quant_format="pack-quantized", target_scheme_map={}, ignore=(),
+                   _add_fused_moe_to_target_scheme_map=lambda: None,
                    get_scheme_dict=lambda *a: scheme)
         cls = type("FusedMoE", (), {})
         constructor = Mock(side_effect=lambda *a: S(args=a))
         native_method = Mock(side_effect=lambda cfg: S(quantization_config=cfg))
         ns = selected("hcu_sglang/layers/quantization/compressed_w4a8.py",
-            ["_is_channel_w4a8", "_projection_scheme", "around_get_quant_method"], is_hcu=lambda: True)
+            ["_is_channel_w4a8", "_is_dsv41_config", "_projection_scheme", "around_get_quant_method"],
+            is_hcu=lambda: True)
         deps = {"sglang.srt.layers.moe.fused_moe_triton": S(FusedMoE=cls),
                 "sglang.srt.layers.moe.utils": S(get_moe_a2a_backend=lambda: S(is_none=lambda: True),
                     get_moe_runner_backend=lambda: S(is_triton=lambda: True)),

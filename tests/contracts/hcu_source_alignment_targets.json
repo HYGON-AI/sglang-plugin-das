@@ -740,6 +740,7 @@
     "sglang.srt.models.deepseek_v2.DeepseekV2AttentionMLA.prepare_qkv_latent",
     "sglang.srt.models.deepseek_v2.DeepseekV2DecoderLayer.__init__",
     "sglang.srt.models.deepseek_v2.DeepseekV2DecoderLayer.forward",
+    "sglang.srt.models.deepseek_v2.DeepseekV2ForCausalLM.shared_experts_fusion_disable_reason",
     "sglang.srt.models.deepseek_v2.DeepseekV2MLP.__init__",
     "sglang.srt.models.deepseek_v2.DeepseekV2MLP.forward",
     "sglang.srt.models.deepseek_v2.DeepseekV2MoE.__init__",

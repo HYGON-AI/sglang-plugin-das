@@ -136,6 +136,8 @@ class DecodeContracts(unittest.TestCase):
                 gemm = Mock(return_value=torch.ones(2, 3, dtype=torch.bfloat16))
                 consumer = selected("hcu_sglang/layers/quantization/compressed_int8.py", ["apply_weights"],
                                     Int8QuantizedInput=F.Int8QuantizedInput,
+                                    GdnGatedInt8Input=type("GdnGatedInt8Input", (), {}),
+                                    PrequantizedInt8Input=type("PrequantizedInt8Input", (), {}),
                                     _use_fused_rms_quant=False, _use_fused_silu_mul_quant=False,
                                     per_token_quant_int8=Mock(side_effect=AssertionError("fused operand discarded")),
                                     ops=S(blaslt_scaled_mm=gemm))
@@ -214,9 +216,11 @@ class DecodeContracts(unittest.TestCase):
             AFTER_COMBINE_A = auto()
         extend = [False]
         mode = S(NORMAL="normal", LOW_LATENCY="ll")
+        ll_type = type("LowLatencyImpl", (), {})
         cls = methods("hcu_sglang/layers/moe/deepep_current.py", "DeepEPDispatcher",
                       ["dispatch_a", "dispatch_b", "combine_a", "combine_b", "_get_impl", "_update_stage"],
-                      _Stage=Stage, DeepEPMode=mode, get_is_extend_in_batch=lambda: extend[0])
+                      _Stage=Stage, DeepEPMode=mode, get_is_extend_in_batch=lambda: extend[0],
+                      _DeepEPDispatcherImplLowLatency=ll_type)
         obj = cls()
         obj._stage = Stage.INITIAL
         obj._active_dispatcher = None
@@ -616,8 +620,10 @@ class DecodeContracts(unittest.TestCase):
             ["_post_process_topk_ids", "_mask_topk_ids_padded_region",
              "_zero_topk_weights_padded_region", "remap_topk_for_per_rank_shared_slots"],
             _is_cuda=False, _is_hip=True, _is_hcu=True, _is_npu=False,
-            _use_aiter=False, _skip_hip_pad_mask=False,
+            _use_aiter=False, _skip_hip_pad_mask=False, _use_deepgemm_moe=False,
+            _is_mori_das_backend=lambda backend: False,
             get_moe_a2a_backend=get_backend, has_per_rank_fused_shared_slots=bool,
+            get_moe_runner_backend=lambda: S(is_deep_gemm=lambda: False),
             get_parallel=lambda: S(moe_ep_size=8, moe_ep_rank=2),
             envs=S(SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY=S(get=lambda: False)),
             capture_routed_experts_if_allowed=Mock(),
