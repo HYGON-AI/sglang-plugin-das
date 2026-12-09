@@ -66,6 +66,9 @@ def register_hooks(registry=None) -> None:
 
     minimax_h3_quant_loader.register_hooks(registry)
     minimax_h3_modulation.register_hooks(registry)
+    from hcu_sglang.multimodal_gen import minimax_h3_image_dit
+
+    minimax_h3_image_dit.register_hooks(registry)
 
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     if registry is not None:
