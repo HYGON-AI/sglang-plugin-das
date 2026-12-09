@@ -3506,6 +3506,13 @@ None，保留旧调用；新增 `hcu_diffusion` 入口向实际 worker 的独立
 模型配方、性能与支持范围以 adapter-das 的 `docs/image-dtk2610.md` §8 为准；
 详细步骤、原图哈希、逐轮日志留在部署目录的 `artifacts/minimax-h3-image-20261114`。
 
+### MiniMax-H3-Image 单卡 VAE 解码分批
+
+SGLang v1.0.0 的 `MiniMaxH3ImageVAE._run_tile_tasks` 已支持 `tile_batch`。原生
+fast path 打开时按自己的批大小调度。设置 `SGLANG_HCU_MINIMAX_H3_IMAGE_VAE_TILE_BATCH_8=1`
+后，在单张 gfx936 上将单输出 2048×2048 的 BF16 输出解码设为每批 8 tile，继续用上游
+切块、拼接及逐 tile 回退。参考图编码走原路径。移除变量可回退。
+
 ## 2026-11-16 H3 主分支同步与入口兼容
 
 同步主仓 H3 INT8/完整与压缩 AdaLN 支持，保留原生图片的 keyword-only
