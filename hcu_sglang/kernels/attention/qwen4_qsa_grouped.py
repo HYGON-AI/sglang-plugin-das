@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .qwen4_qsa_parallel import _buffer, _top512_expand_mask
+from .qwen4_qsa_parallel import _buffer, _main_page_kernel_args, _top512_expand_mask
 from .qwen4_qsa_selector import _score_key_tile
 
 
@@ -87,7 +87,7 @@ def _grouped_score(query, keys, page_table, requests, positions, lengths, scores
 def select_qwen4_qsa_parallel(
     query, key_cache, page_table, token_to_req, query_positions, sequence_lengths,
     *, max_visible_groups=2048, deterministic=True, row_sequence_lengths=None, tile=32,
-    workspace=None, output=None,
+    workspace=None, output=None, main_page_metadata=None,
 ):
     """Use four-query tiles on gfx936 and preserve deterministic descending indices."""
     if not deterministic or tile not in (16, 32, 64):
@@ -96,6 +96,7 @@ def select_qwen4_qsa_parallel(
         raise ValueError("max_visible_groups must be a positive integer")
     rows = query.shape[0]
     capacity = page_table.shape[1] * 16
+    main_page_args = _main_page_kernel_args(main_page_metadata, query)
     output = _buffer(output, query, (rows, 2051), "output")
     if rows == 0:
         return output
@@ -114,6 +115,6 @@ def select_qwen4_qsa_parallel(
         _top512_expand_mask[(rows,)](
             workspace, token_to_req, query_positions, sequence_lengths, bounds, output,
             page_table.shape[0], page_table.shape[1], capacity, bounds.stride(0),
-            row_sequence_lengths is not None, num_warps=4,
+            row_sequence_lengths is not None, *main_page_args, num_warps=4,
         )
     return output

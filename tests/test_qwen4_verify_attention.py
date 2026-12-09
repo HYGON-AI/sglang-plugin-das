@@ -42,6 +42,45 @@ class Qwen4VerifyAttentionHookTests(unittest.TestCase):
         self.batch = NS()
         self.args = self.layer, self.positions, self.hidden_states, self.batch
 
+    def test_main_page_writer_runs_once_per_forward_and_per_source(self):
+        table = NS(shape=(49, 73799), new_empty=Mock(side_effect=[object(), object(), object()]))
+        requests = object()
+        other_requests = object()
+        plan = NS(row_ids=NS(shape=(128,)), main_page_inputs=(table, requests))
+        other_plan = NS(row_ids=plan.row_ids, main_page_inputs=(table, other_requests))
+        self.assertEqual(verify._main_pages(plan), (None, None))
+        with verify.verify_page_scope():
+            block_table, writer = verify._main_pages(plan)
+            self.assertEqual(writer, (table, requests, block_table))
+            self.assertEqual(verify._main_pages(plan), (block_table, None))
+            other_table, other_writer = verify._main_pages(other_plan)
+            self.assertIsNot(other_table, block_table)
+            self.assertEqual(other_writer, (table, other_requests, other_table))
+            self.assertEqual(verify._main_pages(other_plan), (other_table, None))
+        self.assertEqual(verify._main_pages(plan), (None, None))
+        with verify.verify_page_scope():
+            next_table, next_writer = verify._main_pages(plan)
+            self.assertIsNot(next_table, block_table)
+            self.assertEqual(next_writer, (table, requests, next_table))
+        self.assertEqual(table.new_empty.call_args_list, [call((128, 1154))] * 3)
+
+    def test_main_page_inputs_require_the_same_graph_row_mapping(self):
+        requests = NS(shape=(8,), dtype=object(), device=object(),
+                      is_contiguous=lambda: True, data_ptr=lambda: 17)
+        token_ids = NS(shape=requests.shape, dtype=requests.dtype, device=requests.device,
+                       is_contiguous=requests.is_contiguous, data_ptr=lambda: 23)
+        table = NS(ndim=2, shape=(3, 400), dtype=requests.dtype, device=requests.device)
+        indexer = object()
+        meta = NS(indexer_metadata=indexer, is_cuda_graph=True, token_to_batch_idx=token_ids,
+                  row_req_pool_indices=requests)
+        sparse = NS(_resolve_metadata=lambda batch: meta, req_to_token_pool=NS(req_to_token=table))
+        with patch.dict(sys.modules, {"torch": NS(int32=requests.dtype)}):
+            self.assertEqual(verify._main_page_inputs(sparse, indexer, token_ids, self.batch), (table, requests))
+            self.assertIsNone(verify._main_page_inputs(sparse, object(), token_ids, self.batch))
+            self.assertIsNone(verify._main_page_inputs(sparse, indexer, requests, self.batch))
+            meta.is_cuda_graph = False
+            self.assertIsNone(verify._main_page_inputs(sparse, indexer, token_ids, self.batch))
+
     def test_fallback_calls_current_wrapped_attention_once_with_same_arguments(self):
         baseline = Mock(return_value=object())
         with patch.object(verify, "_plan", return_value=None) as plan:

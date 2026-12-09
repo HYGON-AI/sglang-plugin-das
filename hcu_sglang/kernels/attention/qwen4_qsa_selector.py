@@ -2,6 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .qwen4_qsa_parallel import _main_page_kernel_args, _store_main_page_table
+
 
 @triton.jit
 def _fa_mmac_dims():
@@ -48,7 +50,9 @@ def _qsa_select_score_expand(query, keys, page_table, requests, positions,
                              q_row_stride, q_head_stride, cache_page_stride, cache_token_stride,
                              table_stride, row_len_stride, TILE: tl.constexpr, CHUNK: tl.constexpr,
                              DETERMINISTIC: tl.constexpr, MASK_ROW: tl.constexpr,
-                             NATURAL_LOAD: tl.constexpr = False, PACKED_MMAC: tl.constexpr = False):
+                             NATURAL_LOAD: tl.constexpr = False, PACKED_MMAC: tl.constexpr = False,
+                             main_req_to_token=None, main_row_requests=None, main_pages=None,
+                             MAIN_LAYOUT: tl.constexpr = None):
     row = tl.program_id(0)
     req = tl.load(requests + row)
     valid_req = (req >= 0) & (req < num_requests)
@@ -121,11 +125,14 @@ def _qsa_select_score_expand(query, keys, page_table, requests, positions,
             extra_value = tl.where(extra_value >= limit, -1, extra_value)
         tl.store(out + col, token)
         tl.store(out + 2048 + lane, extra_value, lane < 3)
+    if MAIN_LAYOUT is not None:
+        _store_main_page_table(main_req_to_token, main_row_requests, main_pages, row, MAIN_LAYOUT)
 
 
 def select_qwen4_qsa_tokens(
     query, key_cache, page_table, token_to_req, query_positions, sequence_lengths,
     *, max_visible_groups=2048, deterministic=False, row_sequence_lengths=None, backend="triton",
+    main_page_metadata=None,
 ):
     """Select Qwen4 sparse attention tokens with a shape-selected Triton schedule.
 
@@ -166,6 +173,8 @@ def select_qwen4_qsa_tokens(
         raise ValueError("expected one int32 or int64 bound per query row on the query device")
     if backend not in ("triton", "fa", "auto_4k"):
         raise ValueError("backend must be 'triton', 'fa' or 'auto_4k'")
+    if backend == "fa" and main_page_metadata is not None:
+        raise ValueError("main KV page-table output requires the Triton selector")
     if rows == 0:
         return torch.empty((0, 2051), dtype=torch.int32, device=query.device)
     if backend == "fa":
@@ -187,7 +196,9 @@ def select_qwen4_qsa_tokens(
         return select_qwen4_qsa_parallel(
             query, key_cache, page_table, token_to_req, query_positions, sequence_lengths,
             max_visible_groups=max_visible_groups, row_sequence_lengths=row_sequence_lengths, tile=64,
+            main_page_metadata=main_page_metadata,
         )
+    main_page_args = _main_page_kernel_args(main_page_metadata, query)
     bounds = sequence_lengths if row_sequence_lengths is None else row_sequence_lengths
     chunk = min(2048, max(512, triton.next_power_of_2(max_visible_groups)))
     output = torch.empty((rows, 2051), dtype=torch.int32, device=query.device)
@@ -199,7 +210,7 @@ def select_qwen4_qsa_tokens(
             output, page_table.shape[0], page_table.shape[1], key_cache.shape[0],
             query.stride(0), query.stride(1), key_cache.stride(0), key_cache.stride(1),
             page_table.stride(0), bounds.stride(0), 64, chunk, deterministic,
-            row_sequence_lengths is not None, natural_load, packed_mmac,
+            row_sequence_lengths is not None, natural_load, packed_mmac, *main_page_args,
             num_warps=4, matrix_instr_nonkdim=16,
             kpack=2 if packed_mmac else 1, enable_fp_fusion=False,
         )

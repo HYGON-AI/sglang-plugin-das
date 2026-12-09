@@ -229,7 +229,14 @@ def around_model_forward(original, model, input_ids, positions, forward_batch, *
     state = {"mixer": model.hyper_connection_mixer, "snapshot": None}
     token = _hc_snapshot.set(state)
     try:
-        result = original(model, input_ids, positions, forward_batch, *args, **kwargs)
+        if (getattr(model, "_hcu_qwen4_verify_share_pages", False)
+                and forward_batch.forward_mode.is_target_verify()):
+            from hcu_sglang.models.qwen.qwen4_verify_attention import verify_page_scope
+
+            with verify_page_scope():
+                result = original(model, input_ids, positions, forward_batch, *args, **kwargs)
+        else:
+            result = original(model, input_ids, positions, forward_batch, *args, **kwargs)
         if state["snapshot"] is None:
             return result
         return result[0], state["snapshot"]

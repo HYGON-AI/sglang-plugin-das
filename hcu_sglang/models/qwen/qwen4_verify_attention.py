@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import logging
@@ -6,7 +7,8 @@ from hcu_sglang.models.qwen.qwen4_single_stream import _matches
 
 
 logger = logging.getLogger(__name__)
-_masked_indices = ContextVar("qwen4_verify_masked_indices", default=None)
+_verify_attention_inputs = ContextVar("qwen4_verify_attention_inputs", default=None)
+_verify_page_buffers = ContextVar("qwen4_verify_page_buffers", default=None)
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,16 @@ class VerifyPlan:
     bounds: object
     key_cache: object
     value_cache: object
+    main_page_inputs: tuple | None = None
+
+
+@contextmanager
+def verify_page_scope():
+    token = _verify_page_buffers.set({})
+    try:
+        yield
+    finally:
+        _verify_page_buffers.reset(token)
 
 
 def _weights(layer):
@@ -93,11 +105,12 @@ def after_alloc_memory_pool(result, runner, *args, **kwargs):
             or get_disagg().disaggregation_mode != "null"
             or not _matches_pool(runner.token_to_kv_pool)):
         return result
-    for layer in runner.model.model.layers:
+    model = runner.model.model
+    for layer in model.layers:
         weight = getattr(getattr(layer, "qkv_proj", None), "weight", None)
         if (getattr(layer, "is_qsa", False) and weight is not None and weight.is_cuda
-                and _is_hcu_gfx936(weight)):
-            _install_weight(layer)
+                and _is_hcu_gfx936(weight) and _install_weight(layer)):
+            model._hcu_qwen4_verify_share_pages = True
     return result
 
 
@@ -192,6 +205,9 @@ def _plan(layer, positions, hidden_states, forward_batch):
     if (page_table is None or page_table.ndim != 2 or not page_table.shape[1]
             or not _vector(page_table, (rows, page_table.shape[1]), device, (torch.int32,))):
         return None
+    main_page_inputs = None
+    if _verify_page_buffers.get() is not None:
+        main_page_inputs = _main_page_inputs(sparse, metadata, row_ids, forward_batch)
     key_ring = pool.get_qsa_key_state_buffer(layer.layer_id)
     rope_ring = pool.qsa_rope_position_buffer
     compressed_k = pool.get_qsa_compressed_k_buffer(layer.layer_id)
@@ -207,7 +223,42 @@ def _plan(layer, positions, hidden_states, forward_batch):
         return None
     return VerifyPlan(weight, width, pool, cos_sin, *(norm.weight for norm in norms),
                       *slots[:3], key_ring, rope_ring, compressed_k, page_table,
-                      row_ids, logical, bounds, key_cache, value_cache)
+                      row_ids, logical, bounds, key_cache, value_cache, main_page_inputs)
+
+
+def _main_page_inputs(sparse, metadata, row_ids, forward_batch):
+    import torch
+
+    attention_meta = sparse._resolve_metadata(forward_batch)
+    attention_row_ids = attention_meta.token_to_batch_idx
+    if (attention_meta.indexer_metadata is not metadata or not attention_meta.is_cuda_graph
+            or not _vector(attention_row_ids, row_ids.shape, row_ids.device, (torch.int32,))
+            or attention_row_ids.data_ptr() != row_ids.data_ptr()):
+        return None
+    row_requests = attention_meta.row_req_pool_indices
+    if row_requests is None:
+        row_requests = forward_batch.req_pool_indices
+    table = sparse.req_to_token_pool.req_to_token
+    if (not _vector(row_requests, row_ids.shape, row_ids.device, (torch.int32,))
+            or table.ndim != 2 or not all(table.shape) or table.dtype != torch.int32
+            or table.device != row_ids.device):
+        return None
+    return table, row_requests
+
+
+def _main_pages(plan):
+    scope = _verify_page_buffers.get()
+    if scope is None or plan.main_page_inputs is None:
+        return None, None
+    table, requests = plan.main_page_inputs
+    key = (id(table), id(requests))
+    entry = scope.get(key)
+    if entry is not None:
+        return entry[2], None
+    pages = (table.shape[1] + 63) // 64
+    block_table = table.new_empty((plan.row_ids.shape[0], pages))
+    scope[key] = (table, requests, block_table)
+    return block_table, (table, requests, block_table)
 
 
 def _run(layer, positions, hidden_states, forward_batch, plan):
@@ -224,16 +275,20 @@ def _run(layer, positions, hidden_states, forward_batch, plan):
         key_cache=plan.key_cache, value_cache=plan.value_cache, tokens_per_request=plan.width,
         ring_stride=plan.pool.qsa_ring_size,
     )
+    block_table, page_writer = _main_pages(plan)
+    selector_options = dict(deterministic=True, row_sequence_lengths=plan.bounds)
+    if page_writer is not None:
+        selector_options["main_page_metadata"] = page_writer
     indices = select_qwen4_qsa_tokens(
         prepared.index_query, plan.compressed_k.view(-1, 16, 1, 128), plan.page_table,
-        plan.row_ids, plan.positions, plan.bounds, deterministic=True, row_sequence_lengths=plan.bounds,
+        plan.row_ids, plan.positions, plan.bounds, **selector_options,
     )
-    token = _masked_indices.set(indices)
+    token = _verify_attention_inputs.set((indices, block_table, plan.row_ids))
     try:
         output = layer.attn(prepared.query, None, None, forward_batch,
                             save_kv_cache=False, topk_indices=indices)
     finally:
-        _masked_indices.reset(token)
+        _verify_attention_inputs.reset(token)
     output = fused_sigmoid_mul(output, prepared.gate, inplace=True)
     output, _ = layer.o_proj(output)
     if not getattr(layer, "_hcu_qwen4_verify_logged", False):
@@ -249,8 +304,13 @@ def around_self_attention(original, layer, positions, hidden_states, forward_bat
     return _run(layer, positions, hidden_states, forward_batch, plan)
 
 
+def verify_attention_inputs(indices):
+    inputs = _verify_attention_inputs.get()
+    return inputs if inputs is not None and indices is not None and indices is inputs[0] else None
+
+
 def already_masked(indices):
-    return indices is not None and indices is _masked_indices.get()
+    return verify_attention_inputs(indices) is not None
 
 
 def register_hooks():

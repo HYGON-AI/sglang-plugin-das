@@ -7423,3 +7423,11 @@ PD 实机验证确认 8 个 CP rank 均使用插件视觉 Top-K 和静态映射�
 本次 Windows L0 通过。CPU 专项覆盖模型范围、回退和缓存写入顺序。全量 unittest 与同机基线有相同的 2 项失败和 64 项错误。HCU 入口对照使用独立进程。
 
 BW47 gfx936 在核心 1500 MHz、HBM 1800 MHz 的独立进程中验证了 B1×4 和 B32×4。入口对照检查了真实合并 GEMM、前处理及 selector 在 eager 与 Graph replay 下的输出，以及原地修改 hidden states 后再次 replay。原生算子链对照使用同一份投影，在两个形状下核对 Q、Gate、主 KV、QSA ring、压缩 K 和最终索引。待验证项为完整 TP2 服务的生成和端到端吞吐。
+
+## Qwen4-35B VERIFY 主 KV 页表跨层复用
+
+基于 `68b755b`。同一次目标 VERIFY forward 中，第一个命中融合的全注意力层把主 KV 页表生成并入现有 Triton QSA selector，后续全注意力层复用同一页表及 Graph 行号。候选沿用 `req_to_token[requests.long(), ::64] // 64` 的完整输出宽度和有符号向下整除。73,728 上下文的验收配方分别有 1,154 列主 KV 页表和 1,152 列 QSA 页表。候选继续传递原来的 1,152 列页表给 QSA 打分。首层在 Graph replay 中重写主 KV 页表，随后同流的稀疏 attention 读取。目标范围沿用已有的 Qwen4-35B-A3B BF16、gfx936、TP2、单流、NHD E5M2 与线性 VERIFY 限制。
+
+[GPU 对拍与计时](../tests/runtime/qwen4_verify_pages_gpu.py)比较候选和原路径的全部页表元素、QSA 索引及原生 FP8 sparse attention 的 BF16 输出位型。用例覆盖重复请求、Graph 原地更新输入、长上下文和尾页、负槽位、全 padding 与全掩码。计时包含 10 层 selector 和页表读写，B32 对应的 128 行另测含稀疏 attention 的整段。
+
+bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预热再配对测量 13 组 Graph replay。4、32、96、128、192 行各通过四类 eager 与 Graph 对拍。128 行验证了包含原生 FP8 稀疏 attention 的十层 BF16 输出位型。128 行的 selector 加页表处理十层合计从 855.88 µs 降至 694.72 µs，13 组配对均缩短 160.40–162.46 µs。含真实 FP8 attention 的合成链也完成配对计时。完整模型服务的 VERIFY trace 和吞吐未在本轮重测。原始样本保留在 bw46 实验目录的 `outputs/formal.json`。测试结束后恢复测试卡自动调频并释放。

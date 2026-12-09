@@ -6,6 +6,46 @@ import triton.language as tl
 
 
 @triton.jit
+def _store_main_page_table(req_to_token, row_requests, page_table, row, LAYOUT: tl.constexpr):
+    req_count: tl.constexpr = LAYOUT[0]
+    page_count: tl.constexpr = LAYOUT[1]
+    row_stride: tl.constexpr = LAYOUT[2]
+    token_stride: tl.constexpr = LAYOUT[3]
+    block: tl.constexpr = LAYOUT[4]
+    request = tl.load(row_requests + row).to(tl.int64)
+    request = tl.where(request < 0, request + req_count, request)
+    valid = (request >= 0) & (request < req_count)
+    tl.device_assert(valid, "main KV request index is out of bounds")
+    column = tl.arange(0, block)
+    token_slot = tl.load(
+        req_to_token + request * row_stride + column.to(tl.int64) * (64 * token_stride),
+        valid & (column < page_count), other=0,
+    )
+    tl.store(page_table + row.to(tl.int64) * page_count + column,
+             token_slot.to(tl.int32) >> 6, column < page_count)
+
+
+def _main_page_kernel_args(main_page_metadata, query):
+    if main_page_metadata is None:
+        return ()
+    req_to_token, row_requests, output = main_page_metadata
+    rows = query.shape[0]
+    if (req_to_token.ndim != 2 or not all(req_to_token.shape)
+            or req_to_token.dtype != torch.int32 or req_to_token.device != query.device):
+        raise ValueError("expected a nonempty int32 req_to_token matrix on the query device")
+    if (row_requests.shape != (rows,) or row_requests.dtype != torch.int32
+            or row_requests.device != query.device or not row_requests.is_contiguous()):
+        raise ValueError("expected contiguous int32 main KV request indices [M] on the query device")
+    page_count = triton.cdiv(req_to_token.shape[1], 64)
+    if (output.shape != (rows, page_count) or output.device != query.device
+            or output.dtype != torch.int32 or not output.is_contiguous()):
+        raise ValueError("expected a contiguous int32 main KV page table [M, ceil(width / 64)]")
+    layout = (req_to_token.shape[0], page_count, *req_to_token.stride(),
+              triton.next_power_of_2(page_count))
+    return req_to_token, row_requests, output, layout
+
+
+@triton.jit
 def _row_info(requests, positions, lengths, row, num_requests, table_width):
     req = tl.load(requests + row)
     valid = (req >= 0) & (req < num_requests)
@@ -67,7 +107,8 @@ def _large_top512(scores, count, BLOCK: tl.constexpr):
 @triton.jit
 def _top512_expand_mask(scores, requests, positions, lengths, row_lengths, output,
                         num_requests, table_width, score_stride, row_len_stride,
-                        MASK_ROW: tl.constexpr):
+                        MASK_ROW: tl.constexpr, main_req_to_token=None, main_row_requests=None,
+                        main_pages=None, MAIN_LAYOUT: tl.constexpr = None):
     row = tl.program_id(0)
     _, causal, count = _row_info(requests, positions, lengths, row, num_requests, table_width)
     score_row = scores + row.to(tl.int64) * score_stride
@@ -91,6 +132,8 @@ def _top512_expand_mask(scores, requests, positions, lengths, row_lengths, outpu
         tail_token = tl.where(tail_token >= limit, -1, tail_token)
     tl.store(out + lane, tail_token, lane < tail)
     tl.store(out + 2048 + lane, -1, (lane >= tail) & (lane < 3))
+    if MAIN_LAYOUT is not None:
+        _store_main_page_table(main_req_to_token, main_row_requests, main_pages, row, MAIN_LAYOUT)
 
 
 def _buffer(tensor, reference, shape, name):
