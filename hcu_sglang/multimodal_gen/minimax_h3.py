@@ -71,6 +71,9 @@ def register_hooks(registry=None) -> None:
     if registry is not None:
         HookRegistry = registry
     from hcu_sglang.multimodal_gen import minimax_h3_vae
+    from hcu_sglang.multimodal_gen import minimax_h3_image_padding
+
+    minimax_h3_image_padding.register_hooks(registry)
 
     HookRegistry.register(
         "sglang.multimodal_gen.configs.sample.minimax_h3."

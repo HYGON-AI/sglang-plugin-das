@@ -6438,3 +6438,10 @@ rank 0 发送」，aux 没有同等处理。插件新增 AROUND hook，在 `send
 开关 `SGLANG_HCU_PD_AUX_SINGLE_SENDER` 缺省为 `0`，需显式开启。5 项单测与 L0 门禁
 通过；真实服务的写者计数、精度与性能复验未执行，见
 [验证记录](pd-aux-single-sender-validation-20261208.md)。
+
+## MiniMax-H3-Image FP32 参考图 padding 融合
+
+`SGLANG_HCU_MINIMAX_H3_IMAGE_REFERENCE_PADDING=1` 在单张 gfx936 的 2048×2048、
+6 步、单输出 `quality=exact` 编辑请求中，将两种 FP32 特征图的空间反射和时间补零
+合在一次写入。参考图 FP32 编码继续调用原有卷积。其余形状沿用原 padding，移除
+变量可回退。
