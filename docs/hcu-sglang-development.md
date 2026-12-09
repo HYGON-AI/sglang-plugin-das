@@ -7326,3 +7326,11 @@ adapter 负责已有 V41→V4 模型别名、host pointer 和平台/算子兼容
 - EPD 合并到上游 P/D、CP 和权重 IPC 生命周期。Encoder-only 保留预编译短路，语言模型沿用上游权重准备。W4A8 保留 INT8 投影、低延迟专家权重布局及 compact KV gather，同时沿用上游 FP8 路径。DSPARK VP 与专家位置映射接入上游路由，Engram、mHC 和 BF16 转置权重复用上游入口。DeepEP 在一次 dispatch/combine 内保持同一 dispatcher。
 - Windows CPU 回归使用本机固定 SGLang 0.5.22 源码。EPD 19 项、Decode 23 项、Decode 优化 13 项、DSPARK 上下文与加载 9 项、mHC 生命周期 5 项通过。仓库单测 136 项中 5 项失败、7 项报错、13 项跳过，HYGON 基线在同一主机复现相同结果，涉及 Windows 路径、文件权限与 SGLang 运行时依赖。
 - HCU 实机、CUDA Graph 数值对齐、Mooncake 跨节点 EPD 和压测数据待验证。
+
+## 2026-12-09 DeepSeek V4.1 Prefill 默认加载视觉塔
+
+带视觉权重的 V4.1 checkpoint 在 HCU、PP1、DeepEP 的 Prefill 服务中默认加载本地视觉塔。支持 CP1 和交错 CP，图像 embedding 沿既有入口在 CP 切分前生成。
+
+显式设置 `--language-model-only` 可保持纯文本部署。EPD 模式的 Encoder 负责视觉编码，`--language-only` Prefill 接收图像 embedding。Decode 保持纯文本权重配置。
+
+容器内 SGLang 0.5.22 的 EPD CPU 专项通过 20 项及 13 个子用例，覆盖默认 Prefill 构造、CP 限制、Decode、纯文本覆盖和 EPD 角色。L0 与差异空白检查通过。完整 P/D 图像推理的验证单独记录。

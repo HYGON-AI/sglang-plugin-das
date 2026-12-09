@@ -435,10 +435,13 @@ class EpdCpuTests(unittest.TestCase):
         body = ast.parse((ROOT / "hcu_sglang/models/deepseek/current_v4/execution/core.py").read_text(encoding="utf-8"))
         cls = next(node for node in body.body if isinstance(node, ast.ClassDef) and node.name == "DeepseekV4ForCausalLM")
         constructor = next(node for node in cls.body if getattr(node, "name", None) == "__init__")
-        code = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), constructor], type_ignores=[])
+        topology = next(node for node in body.body if getattr(node, "name", None) == "_supports_v41_vision_topology")
+        code = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), topology, constructor], type_ignores=[])
         ast.fix_missing_locations(code)
         Host = type("DeepseekV4ForCausalLM", (torch.nn.Module,), {})
         pp = S(world_size=1, is_last_rank=True)
+        parallel = S(tp_size=1, attn_cp_size=1, pp_group=pp, enable_dp_lm_head=False)
+        disagg = S(disaggregation_mode="null")
         calls = []
         model_cls = next(node for node in body.body if isinstance(node, ast.ClassDef) and node.name == "DeepseekV4Model")
         model_init = next(node for node in model_cls.body if getattr(node, "name", None) == "__init__")
@@ -457,17 +460,20 @@ class EpdCpuTests(unittest.TestCase):
                 exec(hasher_code, dict(EngramHasher=S(from_config=lambda cfg, layout, **kw: S(**kw)),
                                        supports_mm=encoder.supports_mm), dict(self=self, config=config))
 
-        namespace = dict(nn=torch.nn, torch=torch, NativeDeepseekV4ForCausalLM=Host, _is_hcu=False,
+        namespace = dict(nn=torch.nn, torch=torch, NativeDeepseekV4ForCausalLM=Host, _is_hcu=True,
                          _is_hip=False, _is_cuda=False, validate_roles=encoder.validate_roles, supports_mm=encoder.supports_mm,
-                         _should_disable_v41_vision_for_hcu=lambda cfg: True, logger=logging.getLogger(__name__),
-                         get_parallel=lambda: S(tp_size=1, attn_cp_size=1, pp_group=pp, enable_dp_lm_head=False),
-                         wo_a_fp8_gemm_enabled=lambda cfg: False, get_moe_a2a_backend=lambda: S(is_none=lambda: True),
+                         logger=logging.getLogger(__name__),
+                         get_disagg=lambda: disagg, get_parallel=lambda: parallel,
+                         is_dsa_prefill_cp_round_robin_split=lambda: True,
+                         wo_a_fp8_gemm_enabled=lambda cfg: False,
+                         get_moe_a2a_backend=lambda: S(is_none=lambda: False, is_deepep=lambda: True),
                          SimpleNamespace=S, ViT=lambda cfg: torch.nn.Identity(), Aligner=lambda cfg: torch.nn.Identity(),
                          LazyValue=lambda fn: fn, DeepseekV4Model=Body, add_prefix=lambda name, prefix: name,
                          ParallelLMHead=lambda *args, **kw: torch.nn.Identity(), channelwise_int8=S(enabled=lambda *args: False),
                          channelwise_fp8=S(configure_checkpoint=lambda *args: None, enabled=lambda *args: False),
                          LogitsProcessor=lambda cfg: object(), get_attn_tp_context=lambda: S(init_context=lambda *args, **kwargs: None),
                          is_dsa_enable_prefill_cp=lambda: False)
+        module("sglang.kernels.ops.attention.deepseek_v4_rope").set_batched_rope = lambda enabled: None
         exec(compile(code, "actual-causal-constructor", "exec"), namespace)
         Host.__init__ = namespace["__init__"]
         Host.determine_num_fused_shared_experts = lambda self: None
@@ -482,17 +488,36 @@ class EpdCpuTests(unittest.TestCase):
 
         encoder_vit.ViT = FixtureVision
         encoder_vit.Aligner = lambda args: torch.nn.Identity()
-        for role in ("encoder", "language", "decode"):
+        for role in ("encoder", "language", "decode", "prefill", "text_only"):
+            disagg.disaggregation_mode = (
+                "decode" if role == "decode" else
+                "prefill" if role in ("prefill", "text_only") else "null"
+            )
+            parallel.attn_cp_size = 8 if disagg.disaggregation_mode == "prefill" else 1
             config = S(model_type="deepseek_v41", encoder_only=role == "encoder", language_only=role == "language",
+                       language_model_only=role == "text_only",
                        vision_n_layers=1, image_token_id=9, hidden_size=4, vocab_size=16, tie_word_embeddings=False, q_lora_rank=2)
             owner = Host(config)
             self.assertEqual(owner.model is None, role == "encoder")
-            self.assertEqual(owner.vision is None, role != "encoder")
-            self.assertEqual(owner.supports_mm_embed, role != "decode")
-            if role != "encoder":
+            self.assertEqual(owner.vision is not None, role in ("encoder", "prefill"))
+            self.assertEqual(owner.supports_mm_embed, role != "decode" and role != "text_only")
+            if role in ("language", "decode"):
                 self.assertEqual(config.vision_n_layers, 0)
                 self.assertEqual(owner.model.engram_hasher.image_token_id, 9, role)
-        self.assertEqual(calls, ["lm", "lm"])
+            if role == "prefill":
+                self.assertEqual(config.vision_n_layers, 1)
+                self.assertEqual(owner.model.engram_hasher.image_token_id, 9)
+        self.assertEqual(calls, ["lm"] * 4)
+        supports_topology = namespace["_supports_v41_vision_topology"]
+        self.assertTrue(supports_topology())
+        with patch.dict(namespace, is_dsa_prefill_cp_round_robin_split=lambda: False):
+            self.assertFalse(supports_topology())
+        with patch.dict(namespace, get_moe_a2a_backend=lambda: S(is_deepep=lambda: False)):
+            self.assertFalse(supports_topology())
+        pp.world_size = 2
+        self.assertFalse(supports_topology())
+        pp.world_size = parallel.attn_cp_size = 1
+        disagg.disaggregation_mode = "null"
         for config in (S(model_type="deepseek_v4", vision_n_layers=0),
                        S(model_type="deepseek_v41", vision_n_layers=0, language_model_only=True)):
             self.assertIsNone(Body(config).engram_hasher.image_token_id)

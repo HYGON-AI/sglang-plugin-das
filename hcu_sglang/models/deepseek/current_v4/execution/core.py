@@ -1826,22 +1826,25 @@ class DeepseekV4Model(NativeDeepseekV4Model):
 
         return hidden_states, pre_hc_head
 
-def _should_disable_v41_vision_for_hcu(config: DeepSeekV4Config) -> bool:
-    if not (
-        _is_hcu
-        and config.model_type == "deepseek_v41"
-        and config.vision_n_layers > 0
-    ):
-        return False
-
+def _supports_v41_vision_topology() -> bool:
     parallel = get_parallel()
+    if parallel.pp_group.world_size != 1:
+        return False
+    backend = get_moe_a2a_backend()
+    if _is_hcu:
+        mode = get_disagg().disaggregation_mode
+        if mode == "decode":
+            return False
+        if mode == "prefill":
+            return backend.is_deepep() and (
+                parallel.attn_cp_size == 1 or is_dsa_prefill_cp_round_robin_split()
+            )
     return (
-        get_disagg().disaggregation_mode in ("prefill", "decode")
-        or parallel.attn_cp_size != 1
-        or parallel.pp_group.world_size != 1
-        or not (
-            get_moe_a2a_backend().is_none()
-            or get_moe_a2a_backend().is_deepep()
+        parallel.attn_cp_size == 1
+        and (
+            backend.is_none()
+            or backend.is_deepep()
+            or (_is_cuda and backend.is_megamoe())
         )
     )
 
@@ -1895,13 +1898,21 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
                 set_dense_mxscale(True)
         if self.language_only:
             config.vision_n_layers = 0
-        if not (self.encoder_only or self.language_only) and _should_disable_v41_vision_for_hcu(config):
+        load_vision = (
+            config.model_type == "deepseek_v41"
+            and config.vision_n_layers > 0
+            and not getattr(config, "language_model_only", False)
+        )
+        if load_vision and not _supports_v41_vision_topology():
+            if self.encoder_only or not _is_hcu:
+                raise ValueError(
+                    "V4.1 vision requires a supported PP1 topology and MoE backend"
+                )
             logger.info(
-                "Disabling the DeepSeek-V4.1 vision tower for this HCU text "
-                "serving topology; the V4.1 vision path does not support PD, "
-                "CP, PP or MoE A2A."
+                "Disabling the DeepSeek-V4.1 vision tower for this HCU topology."
             )
             config.vision_n_layers = 0
+            load_vision = False
 
         self.config = config
         self.tp_size = get_parallel().tp_size
@@ -1913,26 +1924,7 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         self.wo_a_fp8 = not self.channelwise_fp8 and wo_a_fp8_gemm_enabled(quant_config)
         self.num_fused_shared_experts = 0
         self.vision = None
-        if (
-            config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not self.language_only
-            and not getattr(config, "language_model_only", False)
-        ):
-            if (
-                get_parallel().attn_cp_size != 1
-                or get_parallel().pp_group.world_size != 1
-                or not (
-                    get_moe_a2a_backend().is_none()
-                    or get_moe_a2a_backend().is_deepep()
-                    or (_is_cuda and get_moe_a2a_backend().is_megamoe())
-                )
-            ):
-                raise ValueError(
-                    "V4.1 vision supports TP/EP/DP without CP or PP; "
-                    "MoE A2A requires DeepEP or CUDA MegaMoE"
-                )
-
+        if load_vision:
             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
             if self.encoder_only:
                 from hcu_sglang.multimodal.dsv41.vit import (
