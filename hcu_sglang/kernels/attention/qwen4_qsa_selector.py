@@ -213,5 +213,6 @@ def select_qwen4_qsa_tokens(
             row_sequence_lengths is not None, natural_load, packed_mmac, *main_page_args,
             num_warps=4, matrix_instr_nonkdim=16,
             kpack=2 if packed_mmac else 1, enable_fp_fusion=False,
+            **({"debug": True} if main_page_args else {}),
         )
     return output

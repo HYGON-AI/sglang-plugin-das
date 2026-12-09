@@ -7431,3 +7431,5 @@ BW47 gfx936 在核心 1500 MHz、HBM 1800 MHz 的独立进程中验证了 B1×4 
 [GPU 对拍与计时](../tests/runtime/qwen4_verify_pages_gpu.py)比较候选和原路径的全部页表元素、QSA 索引及原生 FP8 sparse attention 的 BF16 输出位型。用例覆盖重复请求、Graph 原地更新输入、长上下文和尾页、负槽位、全 padding 与全掩码。计时包含 10 层 selector 和页表读写，B32 对应的 128 行另测含稀疏 attention 的整段。
 
 bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预热再配对测量 13 组 Graph replay。4、32、96、128、192 行各通过四类 eager 与 Graph 对拍。128 行验证了包含原生 FP8 稀疏 attention 的十层 BF16 输出位型。128 行的 selector 加页表处理十层合计从 855.88 µs 降至 694.72 µs，13 组配对均缩短 160.40–162.46 µs。含真实 FP8 attention 的合成链也完成配对计时。完整模型服务的 VERIFY trace 和吞吐未在本轮重测。原始样本保留在 bw46 实验目录的 `outputs/formal.json`。测试结束后恢复测试卡自动调频并释放。
+
+基于 `eda8448` 修复页表写入的越界处理。写主 KV 页表的单 kernel 和 grouped selector launch 均显式启用现有设备端断言。越界请求行跳过写入，合法负索引仍按原规则从表尾索引。主机侧验证了两条 selector 仅在生成主 KV 页表时显式启用断言。CPU 专项 15 项通过，1 项因本机缺少 PyTorch 跳过。[gfx936 回放回归](../tests/runtime/qwen4_qsa_selector.py)加入正负越界用例，先比对合法页表，再原地改写请求编号并回放同一张 Graph。该设备端回归待在 gfx936 执行。

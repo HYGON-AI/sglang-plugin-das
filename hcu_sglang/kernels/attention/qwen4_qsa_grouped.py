@@ -116,5 +116,6 @@ def select_qwen4_qsa_parallel(
             workspace, token_to_req, query_positions, sequence_lengths, bounds, output,
             page_table.shape[0], page_table.shape[1], capacity, bounds.stride(0),
             row_sequence_lengths is not None, *main_page_args, num_warps=4,
+            **({"debug": True} if main_page_args else {}),
         )
     return output

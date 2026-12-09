@@ -22,7 +22,7 @@ def _store_main_page_table(req_to_token, row_requests, page_table, row, LAYOUT: 
         valid & (column < page_count), other=0,
     )
     tl.store(page_table + row.to(tl.int64) * page_count + column,
-             token_slot.to(tl.int32) >> 6, column < page_count)
+             token_slot.to(tl.int32) >> 6, valid & (column < page_count))
 
 
 def _main_page_kernel_args(main_page_metadata, query):

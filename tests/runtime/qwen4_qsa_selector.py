@@ -1,6 +1,9 @@
 import argparse
 import json
+import os
 import statistics
+import subprocess
+import sys
 from functools import partial
 from pathlib import Path
 
@@ -127,6 +130,63 @@ def test_selector_flash_attention_reference():
     limits = inputs[-1] // 2
     got = select_qwen4_qsa_tokens(*inputs, deterministic=True, row_sequence_lengths=limits, backend="fa")
     assert torch.equal(got, reference(inputs, deterministic=True, row_limits=limits))
+
+
+@pytest.mark.parametrize("rows,invalid_request", [(4, -3), (128, 2)])
+def test_main_page_table_rejects_out_of_bounds_request_on_replay(rows, invalid_request):
+    if (torch.version.hip is None or not torch.cuda.is_available()
+            or torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0] != "gfx936"):
+        pytest.skip("requires a gfx936 HCU")
+
+    program = """
+import resource
+import sys
+
+import torch
+
+from hcu_sglang.kernels.attention.qwen4_qsa_selector import select_qwen4_qsa_tokens
+
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+rows, invalid_request = map(int, sys.argv[1:])
+q = torch.zeros((rows, 4, 128), device="cuda", dtype=torch.bfloat16)
+keys = torch.zeros((1, 16, 1, 128), device="cuda", dtype=torch.bfloat16)
+pages = torch.zeros((rows, 1152), device="cuda", dtype=torch.int32)
+row_ids = torch.arange(rows, device="cuda", dtype=torch.int32)
+positions = torch.zeros_like(row_ids)
+lengths = torch.ones_like(row_ids)
+requests = row_ids.remainder(4) - 2
+slots = torch.arange(-65, 65, device="cuda", dtype=torch.int32).view(2, 65)
+main_pages = slots.new_empty((rows, 2))
+
+def run():
+    select_qwen4_qsa_tokens(
+        q, keys, pages, row_ids, positions, lengths,
+        deterministic=True, row_sequence_lengths=lengths,
+        main_page_metadata=(slots, requests, main_pages),
+    )
+
+run()
+torch.cuda.synchronize()
+graph = torch.cuda.CUDAGraph()
+with torch.cuda.graph(graph):
+    run()
+graph.replay()
+assert torch.equal(main_pages, slots[requests.long(), ::64] // 64)
+requests[0] = invalid_request
+print("replaying invalid main KV request", flush=True)
+graph.replay()
+torch.cuda.synchronize()
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", program, str(rows), str(invalid_request)],
+        env={**os.environ, "TRITON_DEBUG": "0"}, capture_output=True, text=True,
+        errors="replace", timeout=180,
+    )
+    output = result.stdout + result.stderr
+    assert "replaying invalid main KV request" in result.stdout, output
+    assert result.returncode != 0, output
+    assert ("main KV request index is out of bounds" in output
+            or "device-side assert triggered" in output.lower()), output
 
 
 @pytest.mark.skipif(torch.version.hip is None, reason="requires the HCU FlashAttention extension")
