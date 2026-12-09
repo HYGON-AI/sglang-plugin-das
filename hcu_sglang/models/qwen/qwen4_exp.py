@@ -330,10 +330,12 @@ def register_hooks():
     from hcu_sglang.models.qwen import ple, qsa, qsa_kv, qsa_prefill, qsa_select, qsa_tuning, qsa_tp_rows, qwen4_exp_mtp, fla_prefill, hc_mix, state_scatter
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from hcu_sglang.models.qwen import ple_activation, qsa_mtp_ring, qwen4_kv_fp4
+    from hcu_sglang.models.qwen import qwen4_verify_attention
     from hcu_sglang.models.qwen import qwen4_single_stream
     qwen4_single_stream.register_hooks()
     qsa_mtp_ring.register_hooks()
     qwen4_kv_fp4.register_hooks()
+    qwen4_verify_attention.register_hooks()
     def register(target, fn, kind=HookType.AROUND):
         HookRegistry.register(target, fn, kind)
     register("sglang.srt.layers.hyperconnection.fused_hc_mix", hc_mix.around_fused_hc_mix)

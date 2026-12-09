@@ -7409,3 +7409,17 @@ Prefill 从静态负载文件计算专家布局。按日志里的 EP8 和 `auto`
 PD 实机验证确认 8 个 CP rank 均使用插件视觉 Top-K 和静态映射信息。相同红蓝图请求均返回正确颜色并正常结束。沿用原模型、MMMU 900 题、并发 8、seed 42 和 2,048 token 输出上限，正确数从 1 题提高到 421 题，准确率由 0.11% 提高到 46.78%。触及上限的题数由 875 降到 461，未提取到最终答案的题数由 897 降到 460。评测无请求错误，Prefill 日志无 VMFault。
 
 从修复后触及 2,048 token 上限的题目中选取 12 道进行同题抽测。将上限升至 8,192 后，4 题给出正确答案，8 题仍触及上限。本次 8,192 token 结果覆盖该抽测子集。
+
+## 2026-12-09 Qwen4-35B 线性 VERIFY attention 融合
+
+以 `release/sglang_v0.5.22` 的 `4fecdc9` 为基线，在 [Qwen4 attention Hook](../hcu_sglang/models/qwen/qwen4_verify_attention.py) 接入此前 BW47 实测的三个阶段。目标仅为 Qwen4-35B-A3B BF16，在 gfx936 单流、TP2、非分离式部署、NHD FP8 E5M2 主 KV 与 BF16 QSA 缓存下运行 EAGLE topk=1 的线性 VERIFY Graph。当前接线支持每请求等长 4–16 行。配置或张量布局不匹配时，调用已注册的原 attention 实现。
+
+1. 在 ModelRunner 分配 KV 池后，把每个符合条件的 attention 层已按 TP 加载的 QKVG 和复制的 QSA 索引 QK 权重打包成 BF16 `[5248, 2048]`。原 Parameter 保留各自的加载器，并通过切片与打包矩阵共享存储。VERIFY 用一次 GEMM 生成 `[M,5248]`。
+2. [前处理融合](../hcu_sglang/kernels/attention/qwen4_attention_prep.py)从投影读入 split、RMSNorm 和 MRoPE 的输入，完成主 KV FP4 模拟量化、E5M2 直写，以及索引 Q、pending ring 和压缩索引 K 更新。
+3. [QSA selector](../hcu_sglang/kernels/attention/qwen4_qsa_selector.py)对更新后的索引 K 做打分、确定性 TopK、展开与越界掩码。小 `M` 走按 K 页分块的 Triton 打分和后处理两个 kernel，同页的四个查询共享 K。大 `M` 走 Triton 单 kernel。稀疏 attention 沿用原后端消费已写好的 KV。
+
+历史 BW47 算子测试固定投影输入。201 个约 4K 前缀小 `M` 形状共 27,054,741 个索引与确定性 FA 加掩码逐位一致。合并投影在已有 checkpoint 抽样中主 QKVG 逐位一致，索引 QK 有 580 / 2,232,320 个 BF16 元素变化。发布版 FA 默认的组顺序随运行可变。整模生成、接受率和服务性能需要与发布版及确定性 FA 分别对照。
+
+本次 Windows L0 通过。CPU 专项覆盖模型范围、回退和缓存写入顺序。全量 unittest 与同机基线有相同的 2 项失败和 64 项错误。HCU 入口对照使用独立进程。
+
+BW47 gfx936 在核心 1500 MHz、HBM 1800 MHz 的独立进程中验证了 B1×4 和 B32×4。入口对照检查了真实合并 GEMM、前处理及 selector 在 eager 与 Graph replay 下的输出，以及原地修改 hidden states 后再次 replay。原生算子链对照使用同一份投影，在两个形状下核对 Q、Gate、主 KV、QSA ring、压缩 K 和最终索引。待验证项为完整 TP2 服务的生成和端到端吞吐。

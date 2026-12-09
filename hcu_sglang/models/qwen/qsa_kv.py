@@ -8,6 +8,7 @@ import triton
 import triton.language as tl
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as N
 from hcu_sglang.models.qwen.qsa_select import _is_hcu_gfx936
+from hcu_sglang.models.qwen.qwen4_verify_attention import already_masked
 
 logger = logging.getLogger("sglang.srt.layers.attention.qwen_sparse_attn_backend")
 
@@ -151,7 +152,8 @@ def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
     table = backend.req_to_token_pool.req_to_token
     block_table = (table[requests.long(), ::page] // page).to(torch.int32).contiguous()
     token_to_req = torch.arange(q.shape[0], dtype=torch.int32, device=q.device)
-    indices = indices.masked_fill(indices >= meta.sequence_lengths[:, None], -1)
+    if not already_masked(indices):
+        indices = indices.masked_fill(indices >= meta.sequence_lengths[:, None], -1)
     if k.dtype == torch.bfloat16:
         output = attention(q.contiguous(), paged_k, paged_v, indices, block_table, token_to_req)
     else:
