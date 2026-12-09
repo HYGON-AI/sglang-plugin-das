@@ -7334,3 +7334,17 @@ adapter 负责已有 V41→V4 模型别名、host pointer 和平台/算子兼容
 显式设置 `--language-model-only` 可保持纯文本部署。EPD 模式的 Encoder 负责视觉编码，`--language-only` Prefill 接收图像 embedding。Decode 保持纯文本权重配置。
 
 容器内 SGLang 0.5.22 的 EPD CPU 专项通过 20 项及 13 个子用例，覆盖默认 Prefill 构造、CP 限制、Decode、纯文本覆盖和 EPD 角色。L0 与差异空白检查通过。完整 P/D 图像推理的验证单独记录。
+
+## 2026-12-09 DeepSeek V4.1 视觉路由的静态专家映射
+
+`e72e722` 在 DeepGEMM + DeepEP normal、EP8 和交错 CP8 的 PD 服务上完成 900 题 MMMU 验证集评测，答对 1 题。875 题触及 2,048 token 上限，897 题没有提取到最终答案，900 个请求均成功返回。
+
+Prefill 从静态负载文件计算专家布局。按日志里的 EP8 和 `auto` EPLB 参数复算，40 层均重排，15,360 个物理槽位中有 15,315 个发生变化。含图 batch 的视觉 Top-K 原先仅在 MegaMoE 路径应用物理映射。DeepEP 调用遗漏了已有的 `ExpertLocationDispatchInfo`，并引用已安装 SGLang 的视觉函数，因此会拿逻辑 ID 去派发。
+
+[MoE 调用点](../hcu_sglang/models/deepseek/deepseek_v2/methods/moe.py)将已有的 dispatch info 传给[视觉 Top-K](../hcu_sglang/multimodal/dsv41/vl_routing.py)。[共用后处理](../hcu_sglang/layers/moe/topk_source.py)完成专家映射和统计，已附加的共享专家列绕过路由专家映射表，padding 仍按后端要求标记。
+
+[Decode CPU 回归](../tests/runtime/dsv41_decode_cpu.py)从 DeepEP `forward_deepep` 入口验证文字行、图像行和 padding 行。旧版本调用旧视觉函数，单独检查路由时两个有效行返回了错误专家 ID。修复后 25 项测试和 40 个子用例通过。
+
+PD 实机验证确认 8 个 CP rank 均使用插件视觉 Top-K 和静态映射信息。相同红蓝图请求均返回正确颜色并正常结束。沿用原模型、MMMU 900 题、并发 8、seed 42 和 2,048 token 输出上限，正确数从 1 题提高到 421 题，准确率由 0.11% 提高到 46.78%。触及上限的题数由 875 降到 461，未提取到最终答案的题数由 897 降到 460。评测无请求错误，Prefill 日志无 VMFault。
+
+从修复后触及 2,048 token 上限的题目中选取 12 道进行同题抽测。将上限升至 8,192 后，4 题给出正确答案，8 题仍触及上限。本次 8,192 token 结果覆盖该抽测子集。

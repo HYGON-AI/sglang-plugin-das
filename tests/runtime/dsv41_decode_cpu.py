@@ -708,6 +708,87 @@ class DecodeContracts(unittest.TestCase):
                     recorded_ids[:2], torch.tensor([[192, 63], [0, 128]], dtype=torch.int32)
                 )
 
+    def test_deepep_vl_dispatch_uses_physical_expert_ids(self):
+        backend = S(is_megamoe=lambda: False, is_deepep=lambda: True)
+
+        def remap_and_mask(ids, dispatch, count, *, output_int64):
+            physical_ids = dispatch.mapping[ids]
+            physical_ids[count:] = -1
+            return physical_ids.long() if output_int64 else physical_ids
+
+        postprocess = selected(
+            "hcu_sglang/layers/moe/topk_source.py",
+            ["_post_process_topk_ids", "_mask_topk_ids_padded_region",
+             "_zero_topk_weights_padded_region"],
+            _is_cuda=False, _is_hip=False, _is_hcu=True, _is_npu=False,
+            _use_aiter=False, _use_deepgemm_moe=False,
+            _is_mori_das_backend=lambda backend: False,
+            get_moe_a2a_backend=lambda: backend,
+            get_moe_runner_backend=lambda: S(is_deep_gemm=lambda: True),
+            has_per_rank_fused_shared_slots=lambda count: False,
+            is_expert_remapping_enabled=lambda: True,
+            envs=S(SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY=S(get=lambda: False)),
+            capture_routed_experts_if_allowed=Mock(),
+            _can_fuse_padded_region=lambda tensor: False,
+            _biased_grouped_topk_postprocess=remap_and_mask,
+        )
+        recorder = Mock()
+        router = selected(
+            "hcu_sglang/multimodal/dsv41/vl_routing.py",
+            ["vision_topk", "_finish_vision_topk", "_scale_fused_shared_weights",
+             "batch_uses_vl_routing"],
+            F=torch.nn.functional, is_cuda=lambda: False, is_hcu=lambda: True,
+            _use_lightop_sqrtsoftplus_v41_gate=False,
+            get_moe_a2a_backend=lambda: backend,
+            get_global_expert_distribution_recorder=lambda: recorder,
+            StandardTopKOutput=namedtuple("TopKOutput", "topk_weights topk_ids router_logits"),
+            _post_process_topk_ids=postprocess._post_process_topk_ids,
+            _mask_topk_ids_padded_region=postprocess._mask_topk_ids_padded_region,
+            _zero_topk_weights_padded_region=postprocess._zero_topk_weights_padded_region,
+        )
+        config = S(top_k=1, num_fused_shared_experts=0, renormalize=False,
+                   routed_scaling_factor=1.0, apply_routed_scaling_factor_on_output=False,
+                   fused_shared_experts_scaling_factor=None)
+        hidden = torch.zeros(3, 4)
+        gate = Mock(return_value=torch.zeros(3, 3))
+        gate.e_score_correction_bias = torch.tensor([0., 4., 0.])
+        gate.e_score_correction_bias_vl = torch.tensor([0., 0., 4.])
+        experts = Mock(return_value=hidden, quant_method=None,
+                       _hcu_slimquant_w4a8_contiguous_hipc=False,
+                       should_fuse_routed_scaling_factor_in_topk=True)
+        moe = S(layer_id=4, topk=S(topk_config=config), config=S(image_token_id=99),
+                gate=gate, experts=experts, is_deepseek_v4=True, is_nextn=False,
+                is_hash=False, alt_stream=None, num_fused_shared_experts=0,
+                _fuse_shared_experts_inside_sbo=False,
+                _forward_shared_experts=Mock(return_value=torch.zeros_like(hidden)))
+        dispatch = S(ep_dispatch_algorithm="static", mapping=torch.tensor([2, 0, 1]))
+        off = S(get=lambda: False)
+        native = S(
+            ExpertLocationDispatchInfo=S(init_new=lambda layer_id: dispatch),
+            envs=S(SGLANG_GLM_PREFILL_SHARED_OVERLAP=off,
+                   SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO=off),
+            vision_topk=Mock(side_effect=AssertionError("Used the native visual router")),
+        )
+        methods = selected(
+            "hcu_sglang/models/deepseek/deepseek_v2/methods/moe.py",
+            ["forward_deepep"], N0=native, C=S(_is_hcu=True),
+            U=S(get_bool_env_var=lambda name: False),
+            _batch_uses_vl_routing=router.batch_uses_vl_routing,
+            vision_topk=router.vision_topk,
+        )
+        batch = S(
+            forward_mode=S(is_extend_without_speculative=lambda: True),
+            contains_image_inputs=lambda: True,
+            moe_num_token_non_padded=lambda: torch.tensor(2),
+        )
+        methods.forward_deepep(moe, hidden, batch, torch.tensor([1, 99, 0]))
+        output = experts.call_args.kwargs["topk_output"]
+        torch.testing.assert_close(
+            output.topk_ids, torch.tensor([[0], [1], [-1]]), check_dtype=False
+        )
+        self.assertEqual(output.topk_ids.dtype, torch.int64)
+        torch.testing.assert_close(output.topk_weights[-1], torch.zeros(1))
+
     def test_column_and_row_callers_consume_the_operands(self):
         column = selected("hcu_sglang/layers/current_linear.py", ["column_forward"],
                           Int8PerTokenInput=F.Int8PerTokenInput, _is_hcu=True, _use_fused_rms_quant=False)

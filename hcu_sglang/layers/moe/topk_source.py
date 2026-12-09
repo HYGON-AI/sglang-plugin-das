@@ -3067,6 +3067,8 @@ def _post_process_topk_ids(
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
     padded_rows_masked: bool = False,
+    *,
+    shared_experts_already_appended: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     num_fused_shared_experts = topk_config.num_fused_shared_experts
     use_per_rank_shared_slots = has_per_rank_fused_shared_slots(
@@ -3082,14 +3084,14 @@ def _post_process_topk_ids(
         and not use_per_rank_shared_slots
         and topk_ids.shape[-1] == topk_config.top_k
     )
-    mega_has_shared_columns = (
+    has_preappended_shared_columns = (
         num_fused_shared_experts > 0
         and topk_ids.shape[-1] == topk_config.top_k
-        and get_moe_a2a_backend().is_megamoe()
+        and (shared_experts_already_appended or get_moe_a2a_backend().is_megamoe())
     )
     routed_topk_ids = (
         topk_ids[:, :-num_fused_shared_experts]
-        if _gate_appended or mega_has_shared_columns
+        if _gate_appended or has_preappended_shared_columns
         else topk_ids
     )
     capture_routed_experts_if_allowed(topk_config, layer_id, routed_topk_ids)
@@ -3100,7 +3102,7 @@ def _post_process_topk_ids(
         and topk_ids.shape[-1] < topk_config.top_k
     )
     shared_topk_ids = None
-    if mega_has_shared_columns:
+    if has_preappended_shared_columns:
         shared_topk_ids = topk_ids[:, -num_fused_shared_experts:]
         topk_ids = routed_topk_ids
     _fold_pad_into_append = False
@@ -3135,8 +3137,8 @@ def _post_process_topk_ids(
         if expert_location_dispatch_info is not None
         else None
     )
-    lp_has_shared_cols = _gate_appended or (
-        use_per_rank_shared_slots and not _use_aiter
+    lp_has_shared_cols = shared_topk_ids is None and (
+        _gate_appended or (use_per_rank_shared_slots and not _use_aiter)
     )
     lp_routed_ids = (
         topk_ids[:, :-num_fused_shared_experts] if lp_has_shared_cols else topk_ids
@@ -3324,7 +3326,9 @@ def _post_process_topk_ids(
 
     if recorder_topk_ids is None and not recorder_was_fused:
         recorder_topk_ids = (
-            topk_ids[:, :-num_fused_shared_experts] if _gate_appended else topk_ids
+            topk_ids[:, :-num_fused_shared_experts]
+            if _gate_appended and shared_topk_ids is None
+            else topk_ids
         )
 
     if shared_topk_ids is not None:

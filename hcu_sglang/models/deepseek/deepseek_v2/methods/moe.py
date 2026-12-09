@@ -29,15 +29,13 @@ from sglang.srt import utils as U
 from hcu_sglang.models.deepseek.deepseek_v2.methods import moe_graph as G
 import sglang.srt.models.deepseek_v2 as N0
 from hcu_sglang.layers.fused_rms_quant import Int8PerTokenInput
+from hcu_sglang.multimodal.dsv41.vl_routing import (
+    batch_uses_vl_routing as _batch_uses_vl_routing,
+    vision_topk,
+)
 
 
 _logger = logging.getLogger(__name__)
-
-
-def _batch_uses_vl_routing(gate, forward_batch) -> bool:
-    from hcu_sglang.multimodal.dsv41.vl_routing import batch_uses_vl_routing
-
-    return batch_uses_vl_routing(gate, forward_batch)
 
 
 def __init__(
@@ -623,11 +621,12 @@ def forward_normal(
         if router_logits_partials is not None:
             topk_kwargs["router_logits_partials"] = router_logits_partials
         if use_vision_topk:
-            topk_output = N0.vision_topk(
+            topk_output = vision_topk(
                 self,
                 router_logits,
                 input_ids_global,
                 num_token_non_padded=num_token_non_padded,
+                expert_location_dispatch_info=dispatch_info,
             )
         else:
             topk_output = self.topk(
@@ -873,11 +872,12 @@ def forward_deepep(
             topk_output = fused_topk_output
             self.topk.record_mega_gate_output(topk_output)
         elif use_vision_topk:
-            topk_output = N0.vision_topk(
+            topk_output = vision_topk(
                 self,
                 router_logits,
                 input_ids_global,
                 num_token_non_padded=forward_batch.moe_num_token_non_padded(),
+                expert_location_dispatch_info=expert_location_dispatch_info,
             )
         else:
             topk_output = self.topk(
@@ -1161,11 +1161,12 @@ def forward_normal_dual_stream(
         if router_logits_partials is not None:
             topk_kwargs["router_logits_partials"] = router_logits_partials
         if use_vision_topk:
-            topk_output = N0.vision_topk(
+            topk_output = vision_topk(
                 self,
                 router_logits,
                 input_ids_global,
                 num_token_non_padded=num_token_non_padded,
+                expert_location_dispatch_info=dispatch_info,
             )
         else:
             topk_output = self.topk(

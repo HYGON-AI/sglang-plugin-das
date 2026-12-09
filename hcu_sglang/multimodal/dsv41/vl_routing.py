@@ -208,9 +208,8 @@ def _finish_vision_topk(
 ):
     config = moe.topk.topk_config
     use_mega_moe = get_moe_a2a_backend().is_megamoe()
-    if use_mega_moe:
-        # Use the same EPLB mapping, recording and home-rank shared slots as
-        # ordinary top-k before handing physical expert IDs to MegaMoE.
+    if use_mega_moe or expert_location_dispatch_info is not None:
+        # Use the ordinary top-k mapping before dispatch to physical experts.
         indices, weights, recorder_ids = _post_process_topk_ids(
             indices,
             weights,
@@ -220,9 +219,11 @@ def _finish_vision_topk(
             num_token_non_padded=num_token_non_padded,
             expert_location_dispatch_info=expert_location_dispatch_info,
             padded_rows_masked=padded_rows_masked,
+            shared_experts_already_appended=True,
         )
         if (
-            config.num_fused_shared_experts
+            use_mega_moe
+            and config.num_fused_shared_experts
             and config.apply_routed_scaling_factor_on_output
         ):
             # MegaMoE applies no post-expert scale when it is already in top-k.
