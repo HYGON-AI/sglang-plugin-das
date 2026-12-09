@@ -60,6 +60,7 @@
 - [2026-12-05 Qwen4 BF16 DP/EP 的 MoE-C 接入](#2026-12-05-qwen4-bf16-dpep-的-moe-c-接入)
 - [2026-12-06 Mooncake Store 本地缓冲区接线](#2026-12-06-mooncake-store-本地缓冲区接线)
 - [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
+- [2026-12-10 Qwen4-35B VERIFY MoE 路由五合一](#2026-12-10-qwen4-35b-verify-moe-路由五合一)
 - [2026-12-08 Qwen4-35B 前向单流开关](#2026-12-08-qwen4-35b-前向单流开关)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -7409,3 +7410,14 @@ Prefill 从静态负载文件计算专家布局。按日志里的 EP8 和 `auto`
 PD 实机验证确认 8 个 CP rank 均使用插件视觉 Top-K 和静态映射信息。相同红蓝图请求均返回正确颜色并正常结束。沿用原模型、MMMU 900 题、并发 8、seed 42 和 2,048 token 输出上限，正确数从 1 题提高到 421 题，准确率由 0.11% 提高到 46.78%。触及上限的题数由 875 降到 461，未提取到最终答案的题数由 897 降到 460。评测无请求错误，Prefill 日志无 VMFault。
 
 从修复后触及 2,048 token 上限的题目中选取 12 道进行同题抽测。将上限升至 8,192 后，4 题给出正确答案，8 题仍触及上限。本次 8,192 token 结果覆盖该抽测子集。
+
+## 2026-12-10 Qwen4-35B VERIFY MoE 路由五合一
+
+本次能力开发使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md)，基线为 `release/sglang_v0.5.22` 的 `4fecdc99`。运行时实现位于 `hcu_sglang/kernels/moe/qwen4_verify_routing.py` 和 `hcu_sglang/layers/moe/qwen4_verify.py`。Qwen4 FFN Hook 识别 TARGET_VERIFY，原 Qwen2 routed-expert 入口在计算 gate 后生成标准 TopK 输出。标准 dispatch、combine、shared expert 和 TP 归约仍由 SGLang 调用。W16A16 消费端复用 AITER 原有的两次 ASM GEMM、激活和专家聚合函数。
+
+- 通过 [配置开关](configuration.md) `SGLANG_HCU_QWEN4_VERIFY_MOE_FUSION=1` 启用。范围为 gfx936、TP2、EP1、DP1、CP1、BF16、256 专家、TopK 8、每请求 4 token、BS1–64，排序 tile 为 16。要求已启用 Lightop Softmax TopK 和 AITER W16A16，使用经验证的 Lightop `g4ba1b6` 和 AITER `g1de16f` 构建。
+- 按五段选择 kernel。BS1 的排序 CTA 独立计算元数据。BS2–19 使用形状桶位图。BS20–32 按 32 条路由分组计算位置。BS33–64 使用按实际形状编译的位图。归一化沿用 Lightop 的 FP32 树形求和和舍入，适用有限 BF16 logits。
+- Full Graph 的 warmup 初始化独占计数器和位图，每张 Graph 实例持有其工作区，同一张图的不同流分别持有工作区。停用时调用既有 Hook 链。未匹配的形状、非 VERIFY、重映射、LoRA、非 ASM 或非支持的 Graph 路径进入原流程。
+- BW47 gfx936，核心/HBM 1500/1800 MHz。以本次提交中的生产 Triton 入口运行 64 档 × 10 类输入 × eager/Graph，完成 1,280 项逐位对拍。代表 BS1/16/32/64 的 Graph 路由中位延迟分别为 5.79/8.21/10.22/13.29 µs。设备计数器和输出布局按实际加载的代码对象检查。仓库测试与集成结果见本次 PR 的验证记录。
+- 集成校验使用第 26 层 TP rank 1 检查点权重与合成 hidden states。9 个代表 BS 通过标准 dispatcher、既有 unquantized Hook 和实际 ASM 专家消费，1,540,096 个 BF16 元素逐位一致。BS12 的两张独立 Full Graph 共回放 16 次，1,572,864 个 BF16 元素逐位一致。完整 Graph trace 显示 gate GEMM、单次路由、GEMM1、激活、GEMM2、专家聚合。该测试使用单层集成环境，整模型生成与吞吐待测。
+- 本次增加的 5 项 CPU 回归和 L0 结构门禁通过。BW47 容器全量 unittest 对照基线，两侧有相同的 6 项错误。离线导览在临时输出上完成重建和检查，仓库快照由维护流程统一刷新。
