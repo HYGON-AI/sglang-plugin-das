@@ -7933,3 +7933,15 @@ NMZ2 启动期间有其他任务占用 GPU 0、1，模型构建因设备显存�
 在 NMZ4 同一容器的独立目录中，两条针对性回归在修复前分别复现了尾层错误准入和提前分配 down。修复后 16 项 Prefill Graph 专项测试全部通过。前述整模 trace 和 8 条请求对拍来自评审修复前的运行。
 
 重放到 release `1124190` 时，Kimi K3 的 SiTU 量化与 DSV4.1 的 Graph 改动在连续 HIPC MoE 路径上重叠。合并后共用量化入口，保留 SiTU 的 alpha 和 clamp 参数、SiLU 的 Graph 回放条件以及 eager 的中间张量释放顺序。NMZ4 容器内 DSV4.1 的 16 项专项测试和 Kimi K3 的 SiLU/SiTU 分发测试通过。扩展测试中的 4 项 SlimQuant 权重加载错误在同环境的原 release 基线上也能复现。
+
+同步 `sglang_v0.5.22_bug` 并沿用 DSPARK、Mooncake 和 CP LayerSplit 启动时，部分 CP rank 报 `DeepSeek-V4.1 DSpark PD requires target and draft SWA state`。release 的 LayerSplit 改动将 draft cache 注册限定到最后一个 CP rank，V4.1 DSPARK 的握手则要求各 CP rank 提供 target 和 draft SWA state。修复让该模型在受支持的 PP 阶段恢复各 CP rank 的 draft state 注册，保留其他模型的 LayerSplit 注册规则。
+
+非末位 CP rank 的 DSV4.1 DSPARK 回归用例在修复前失败，修复后 3 项 CP transfer 测试通过。NMZ2 用原 DSPARK + Mooncake P 端脚本启动并返回 HTTP 200。无缓存 32K → 1 单端采集覆盖八个 rank 和五个稳态 step，均包含 CPU 调用栈。每 rank 每 step 有 40 次 Graph 回放，关联 40 个 DeepEP dispatch、40 个 combine 和 80 个 W4A8 GEMM。TP4 的 GPU 包络中位数为 548.174 ms，全流空闲时间中位数为 9.367 ms。
+
+本版本的 8 条请求重复执行时，首 token ID 和 logprob 全部逐项一致。对比旧 release 的记录，6 条首 token ID 一致，8 条 logprob 存在差异。此次测试覆盖 P 端的启动、首 token 和设备回放，跨版本差异的原因及真实 P/D KV 传输仍待复验。
+
+### 2026-12-10 Mooncake 状态传输与 GSM8K 验证
+
+P/D 服务通过健康检查后，首条跨节点请求在 P 端的 `around_send_extra` 报 `unexpected keyword argument 'dsa_chunk'`。Mooncake worker 调用状态传输时会传入该参数，GLM CP 注册的 Hook 也会收到其他模型的调用。修复在透传路径转发关键字参数，同时保留 GLM CP 对非首 rank 的 DSA 转发限制。针对性用例在修改前复现报错。修复后四项 CP transfer 测试通过，包含非 GLM 透传、GLM 首 rank 和非首 rank 的 LayerSplit 分支测试。源文件已同步到评测 checkout。
+
+NMZ2 Prefill、NMZ8 Decode 使用同一份 W4A8 模型和原服务参数，按 `/home/Deepseek_V4.1/test/jsm8k.sh` 完成 1000 题评测。全部请求返回 HTTP 200，EvalScope 退出码为 0。GSM8K 准确率为 96.8%（968/1000），同评测配置的历史成绩为 96.9%（969/1000）。该轮耗时 6 分 11 秒，Decode 日志包含 1049 条启用 CUDA Graph 的 batch 记录，接受率中位数为 0.65。报告位于测试脚本输出目录的 `20261210-1820/eval_1210182032/20261210_182058/reports/`。
