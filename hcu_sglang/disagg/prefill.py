@@ -2683,7 +2683,7 @@ class SchedulerDisaggregationPrefillMixin:
                 if now - held.setdefault(r.rid, now) > 60:
                     held[r.rid] = now  # re-arm: at most one warning a minute per request
                     logger.warning(
-                        f"inflight request {r.rid[:8]} not cleaned up on rank {self.ps.tp_rank} for over 60s"
+                        f"inflight request {r.rid[:8]} not cleaned up on rank {get_parallel().tp_rank} for over 60s"
                     )
         for rid in held.keys() - {r.rid for r in undone_reqs}:
             del held[rid]

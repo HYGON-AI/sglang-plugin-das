@@ -7720,3 +7720,9 @@ bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预�
 在 BW47 的 SGLang 0.5.22 容器复验插件入口。341 次 eager 和 Graph 比较覆盖 46,352,384 个 BF16 输出，逐位差异为 0。扫过全部 2,051 列与四种行地址对齐，并检查全部 BF16 gate 编码。[原生 paged 路径回归](../tests/runtime/qwen4_qsa_native_decode.py)通过 8 项，覆盖真实 E5M2 FA、8/32/128 行、尾三列单独有效、空行与更新输入后的 Graph replay。L0 通过。同一容器全库 427 项测试与基线有相同的 3 项失败、1 项错误和 14 项跳过。
 
 插件入口的 BW47 gfx936 算子微基准使用 1500/1800 MHz。128 行混合输入的 Graph P50 为原四步操作 14.09 µs、初版 Triton 4.18 µs、插件 3.79 µs。每行首列均有效时，插件为 3.19 µs。4、32、128、256 行的 profiler 均确认后处理合为一次 kernel。整模型生成、端到端吞吐及推测接受率待验证。
+
+## 2026-12-10 GLM-5.3 Flash FP8 线性变基同步与 Prefill 超时日志修复
+
+将 GLM-5.3-Flash Channel FP8 分支线性变基至最新 `release/sglang_v0.5.22`（`a76be7a`），保留上游 `#230`、`#231`、`#233`、`#234`、`#235` 的全部改动与当前仓库 `architecture.html` 基线快照约定。同步修复 [prefill.py](../hcu_sglang/disagg/prefill.py) 在途请求超 60 秒未清理告警日志中的 `self.ps.tp_rank` 属性误用，统一改用 `get_parallel().tp_rank`，与同文件其余告警日志读取方式一致。
+
+实际验证覆盖 HCU 节点上 GLM-5.3-Flash Channel FP8 的 IFB 8 卡调用对齐、Decode Full CUDA Graph 捕获与重放、性能对比、GSM8K 全集与 GPQA 精度验收，以及 EPD 分离（含真图多模态）功能与性能对照；本次变基与日志修复在本地完成 `ci/l0_gate.py`、`tools/build_migration_plan.py --check`、`git diff --check` 及质量/合规/安全门禁复核，未在变基后重复启动远端 GPU 服务。
