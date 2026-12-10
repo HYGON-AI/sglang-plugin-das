@@ -67,6 +67,7 @@
 - [2026-12-05 Qwen4 BF16 DP/EP 的 MoE-C 接入](#2026-12-05-qwen4-bf16-dpep-的-moe-c-接入)
 - [2026-12-09 PD prefill 传输轮询与 bootstrap 微合批](#2026-12-09-pd-prefill-传输轮询与-bootstrap-微合批)
 - [2026-12-10 Qwen4-35B VERIFY MoE 路由五合一](#2026-12-10-qwen4-35b-verify-moe-路由五合一)
+- [2026-12-10 PD prefill deferred-replay 官方宿主兼容](#2026-12-10-pd-prefill-deferred-replay-官方宿主兼容)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -6548,3 +6549,49 @@ nmz26 既有容器、Python 3.12 / Torch 2.13.0 / HIP 7.2.26365 下，显式绑�
 - BW47 gfx936，核心/HBM 1500/1800 MHz。以本次提交中的生产 Triton 入口运行 64 档 × 10 类输入 × eager/Graph，完成 1,280 项逐位对拍。代表 BS1/16/32/64 的 Graph 路由中位延迟分别为 5.79/8.21/10.22/13.29 µs。设备计数器和输出布局按实际加载的代码对象检查。仓库测试与集成结果见本次 PR 的验证记录。
 - 集成校验使用第 26 层 TP rank 1 检查点权重与合成 hidden states。9 个代表 BS 通过标准 dispatcher、既有 unquantized Hook 和实际 ASM 专家消费，1,540,096 个 BF16 元素逐位一致。BS12 的两张独立 Full Graph 共回放 16 次，1,572,864 个 BF16 元素逐位一致。完整 Graph trace 显示 gate GEMM、单次路由、GEMM1、激活、GEMM2、专家聚合。该测试使用单层集成环境，整模型生成与吞吐待测。
 - 本次增加的 5 项 CPU 回归和 L0 结构门禁通过。BW47 容器全量 unittest 对照基线，两侧有相同的 6 项错误。离线导览在临时输出上完成重建和检查，仓库快照由维护流程统一刷新。
+
+## 2026-12-10 PD prefill deferred-replay 官方宿主兼容
+
+基于 `release/sglang_v0.5.22`（镜像 `sglang:0.5.22-ubuntu22.04-dtk2610-py3.12-20261208-1416`，
+宿主 SGLang `0.5.22`、Plugin `0.3.2.dev77+hcu.2612071703.g60a48ea`）。现象：
+Qwen3-0.6B 以 `--disaggregation-mode prefill --disable-overlap-schedule` 起服，
+权重加载与 KV 分配全部完成后，第一个 scheduler 迭代即退出，堆栈为
+`hcu_sglang/disagg/prefill.py:1519 → AttributeError: 'Scheduler' object has no attribute '_process_deferred_reqs'`。
+同一脚本在 0.5.18 上正常。
+
+原因：插件用 `HookType.REPLACE` 整体替换了 `event_loop_normal_disagg_prefill` 与
+`event_loop_overlap_disagg_prefill`，两份实现都按内部 fork 的 forward-ingress 模型编写。
+内部 fork 在 forward 运行期间由 `_forward_with_waiting_queue_ingress` 把无法即时处理的
+控制请求塞进 `Scheduler._forward_deferred_reqs`，再由 `_process_deferred_reqs` 在下一轮循环
+开头回放。官方 0.5.22 没有 ingress 线程，`_forward_deferred_reqs`、`_process_deferred_reqs`
+以及 `_init_waiting_queue_prefetch_runtime`、`_begin_scheduler_iteration` 全都不存在。
+后两者此前已在 `hcu_sglang/disagg/scheduler.py` 装了 no-op 兜底，deferred-replay 这一处漏了，
+所以只有「非 overlap + PD prefill」这条最早进入 `_process_deferred_reqs` 的路径被打中；
+overlap 路径走 `ingest_requests`，不碰这个方法，因此只有该组合报错。
+
+修改范围：`hcu_sglang/disagg/scheduler.py` 的 `register_hooks` 增加
+`_process_deferred_reqs` 的兜底，语义与既有两个兜底一致——只在宿主缺失时安装，
+宿主自带实现永远优先；无 ingress 线程时队列必然为空，兜底为 no-op，队列非空才回放一次并清空。
+`tests/runtime/fix_pd_official_host.py` 增补三项用例：缺失时安装 no-op、队列只回放一次、
+宿主已有实现不被覆盖。
+
+本次实际验证：nmz26 容器 `yht-qwen38-0522`，gfx936 上 Qwen3-0.6B。
+补丁前用 BUG.txt 原始脚本复现 AttributeError；补丁后同脚本 P 端起服到
+`The server is fired up and ready to roll!`，`/health` 返回 200，不再出现该异常。
+对照实验去掉 `--disable-overlap-schedule` 后未打补丁也能起服，确认只有
+非 overlap 路径触发。随后起 decode（同容器另一张卡）、
+`sglang_router --pd-disaggregation --mini-lb`，经 router 发出 3 条
+`/generate` 请求全部 200 且返回正常文本，PD 传输链路通。
+
+GSM8K smoke（200 题、5-shot、`--api completion`、temperature 0、
+`--max-tokens 512`、16 并发）：PD 分离 0.400（80/200），单实例非 PD 对照
+0.405（81/200），差 1 题，属同规模抽样波动，PD 链路未引入精度退化。绝对
+分数受 Qwen3-0.6B 规模与 thinking 模板限制，不是本次改动引入。首轮曾跑出
+0.0，经查是上一轮遗留 router 仍占用 8400、新 router 绑定失败
+（`address already in use`），请求打到失去后端的旧进程返回 500，属无效数据，
+清理后重跑得到上述结果。
+
+`tests/runtime/fix_pd_official_host.py` 11 项全部通过。
+未验证：未跑全量 GSM8K 或其它精度基准，未验证 overlap 路径与 PP、DP attention、
+HiCache、大规模 EP 组合，也未在 0.5.18 宿主上回归（该镜像是内部 fork，该方法
+原生存在，属既有用法）。
