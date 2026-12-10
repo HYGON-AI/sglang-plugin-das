@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import sglang.srt.layers.attention.dsa.dsa_indexer as native
 from typing import List
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
@@ -139,6 +140,28 @@ def _hcu_mqa_logits(
     *,
     clean_logit: bool = True,
 ) -> torch.Tensor:
+    if kv.dtype == torch.bfloat16 and kv.ndim == 3:
+        kv = kv.squeeze(1)
+    m, n = q.shape[0], kv.shape[0]
+    if (
+        m > 0
+        and n >= 4096
+        and n % 4 != 0
+        and envs.SGLANG_OPT_USE_TOPK_V2.get()
+        and os.environ.get("LIGHTOP_MQA_LOGITS_BETA") == "1"
+    ):
+        d_out = torch.empty((m, ceil_align(n, 4)), dtype=torch.float32, device=q.device)
+        out = lightop_attention.mqa_logits(
+            q,
+            kv,
+            weights,
+            ks,
+            ke,
+            kv_scale=kv_scale,
+            clean_logit=clean_logit,
+            D_out=d_out,
+        )
+        return out[:m, :n] if out.shape != (m, n) else out
     return lightop_attention.mqa_logits(
         q,
         kv,
@@ -3005,6 +3028,43 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 weights = self._apply_q_scale_and_softmax_scale(weights, q_scale)
             else:
                 weights = self._get_logits_head_gate(x_for_gate, q_scale)
+
+        prefill_plan = getattr(
+            getattr(forward_batch, "spec_info", None), "prefill_plan", None
+        )
+        if prefill_plan is not None:
+            from dataclasses import replace
+
+            if prefill_plan.num_local_queries == 0:
+                return torch.empty(
+                    (0, self.index_topk), dtype=torch.int32, device=x_meta.device
+                )
+            select = prefill_plan.select_local
+            q_fp8, weights = select(q_fp8), select(weights)
+            attn = metadata.attn_metadata
+            metadata = replace(
+                metadata,
+                attn_metadata=replace(
+                    attn,
+                    dsa_extend_seq_lens_list=prefill_plan.local_query_lens,
+                    dsa_seqlens_expanded=select(attn.dsa_seqlens_expanded),
+                    topk_indices_offset=(
+                        None
+                        if attn.topk_indices_offset is None
+                        else select(attn.topk_indices_offset)
+                    ),
+                    indexer_k_start_end=(
+                        None
+                        if attn.indexer_k_start_end is None
+                        else tuple(select(t) for t in attn.indexer_k_start_end)
+                    ),
+                    token_to_batch_idx=(
+                        None
+                        if attn.token_to_batch_idx is None
+                        else select(attn.token_to_batch_idx)
+                    ),
+                ),
+            )
 
         if _is_cuda or _is_hip or _is_xpu:
             # In piecewise/breakable CUDA graph, any access to seq_lens_cpu
