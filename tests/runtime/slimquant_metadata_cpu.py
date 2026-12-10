@@ -17,7 +17,7 @@ SOURCE = Path(os.environ["SGLANG_SOURCE_ROOT"]) / "python/sglang/srt"
 
 
 def definition(path, name, namespace):
-    tree = ast.parse(path.read_text())
+    tree = ast.parse(path.read_text(encoding="utf-8"))
     node = next(n for n in tree.body if getattr(n, "name", None) == name)
     unit = ast.Module(body=[ast.ImportFrom(module="__future__", names=[
         ast.alias(name="annotations")], level=0), node], type_ignores=[])
@@ -89,8 +89,10 @@ predicate = definition(ROOT / "hcu_sglang/layers/moe/deepep_int8.py",
                        "_is_w8a8_int8_deepgemm_quant", dict(
                            W8A8Int8Config=type("OtherConfig", (), {}),
                            SlimQuantCompressedTensorsMarlinConfig=type("Compressed", (), {})))
-converter = definition(ROOT / "hcu_sglang/layers/quantization/registry.py",
-                       "around_get_all_weights", {})
+registry_scope = {}
+registry_path = ROOT / "hcu_sglang/layers/quantization/registry.py"
+definition(registry_path, "_select_glm5next_weights", registry_scope)
+converter = definition(registry_path, "around_get_all_weights", registry_scope)
 
 with patch.dict(sys.modules, modules):
     legacy = Config.from_config({})

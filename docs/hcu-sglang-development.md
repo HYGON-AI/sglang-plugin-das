@@ -7846,3 +7846,22 @@ bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预�
 ### PR #242：同步 #241、#240 后解决 KPool 对齐冲突
 
 将 INT4 候选变基至官方 `f1f5c06`，保留 #241 的 KPool 64/128 对齐选择、FP8 prefill 门控、draft extend 对齐和 sorted-topk 限制，以及 #240 的 Kimi 改动。冲突位于 `current_dsa/backend.py` 的稀疏 FlashMLA 索引补齐段；删除 INT4 已被上游覆盖的补齐参数和调用参数，复用当前官方统一实现，保留 INT4 prefill 路由和缓存格式选择。`_forward_flashmla_sparse` 方法与此官方基线 AST 一致。重新运行 GLM5Next 回归 78 项，20 项通过、58 项因缺少真实依赖跳过；本次未重跑全库及 GPU/Graph/EPD 验证，前述全库数字仅对应上一轮基线。
+
+### PR #242：修复 SlimQuant CPU 脚本依赖并补充独立执行证据
+
+维护者指出 `slimquant_metadata_cpu.py` 抽取 `around_get_all_weights` 时遗漏同一全局命名空间中的 `_select_glm5next_weights`。`slimquant_review_cpu.py` 开头通过 `runpy` 执行 metadata 脚本，因此也在此前置步骤失败。本次在抽取 converter 前，将真实 helper 抽入同一 namespace，不使用空实现替代权重筛选；源码读取显式采用 UTF-8。
+
+Windows / Python 3.12.15 / CPU Torch `2.6.0+cpu`，配合已有 SGLang 0.5.22 源码快照独立执行两脚本。旧版先复现 `_select_glm5next_weights` 的 `NameError`（退出码 1）；修复后 metadata 和 review 均退出 0。metadata 覆盖混合量化 metadata、名称 mapper、原生 INT8 构造、ignore 规则、MTP/HIPC 选择与加载转换；review 覆盖旧权重修复后输出从 4 变为 1、权重/scale 两种顺序、专家保留、缺失配对拒绝、实际源码 Hook 接线与在线更新修改前拒绝。这里使用真实 CPU Torch 运算，并从 SGLang 源码抽取方法、装配受控 stub；没有运行整套 SGLang 服务或 GPU 算子。
+
+新增 `tests/test_slimquant_cpu_entrypoints.py`，使两个脚本的独立执行进入 unittest discovery；缺少 Torch 或 `SGLANG_SOURCE_ROOT` 时明确跳过。先前全库 440/422 统计未包含这两个 runtime 脚本；两项 Transformers 文档常量兼容用例是另外两项测试，不替代 SlimQuant 验证。复现命令如下，源码路径由执行环境指定：
+
+```bash
+export SGLANG_SOURCE_ROOT=/path/to/sglang-0.5.22
+python tests/runtime/slimquant_metadata_cpu.py
+python tests/runtime/slimquant_review_cpu.py
+python -m unittest discover -s tests -p test_slimquant_cpu_entrypoints.py -v
+```
+
+本次未重新运行全库测试或 GPU/Graph/EPD/精度/性能验收，前述历史全库数字保持原有基线边界。
+
+新增两个入口用例在上述真实 CPU Torch 环境均通过；无 Torch 的解释器中两项均明确跳过。GLM5Next 回归 78 项仍为 20 项通过、58 项跳过，L0 通过（1,042 份 Python 文件、8 项 Skill），差异空白检查通过。
