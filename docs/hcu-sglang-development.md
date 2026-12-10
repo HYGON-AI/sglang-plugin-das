@@ -7865,3 +7865,71 @@ python -m unittest discover -s tests -p test_slimquant_cpu_entrypoints.py -v
 本次未重新运行全库测试或 GPU/Graph/EPD/精度/性能验收，前述历史全库数字保持原有基线边界。
 
 新增两个入口用例在上述真实 CPU Torch 环境均通过；无 Torch 的解释器中两项均明确跳过。GLM5Next 回归 78 项仍为 20 项通过、58 项跳过，L0 通过（1,042 份 Python 文件、8 项 Skill），差异空白检查通过。
+## 2026-12-10 gfx938 64 CU Prefill MoE 局部 Graph
+
+TP8/CP8/EP8、DeepEP Normal、DeepGEMM W4A8 HIPC 支持 384 或 448 个物理专家槽位的计算 Graph。gfx938 的捕获范围为两个 grouped GEMM 和中间 SwiGLU 量化，专家路由、派发、scatter/gather 和 combine 使用原有路径。录制时比对有效专家行与 eager 输出，首次比对不一致或后续输入超出该层捕获容量时使用 eager。
+
+纯文本请求复用 MoE 的视觉路由判定。实际使用视觉路由或在线调整专家映射的请求保留 eager。
+
+P 端沿用 `SGLANG_HCU_DSV41_UNIFIED_PREFILL=1` 和 DeepEP Normal 参数。整段 Prefill Graph 可以保持关闭。gfx936 继续使用原有完整 MoE Graph 和 NVL 接收块配置。
+
+完整 MoE Graph 在 gfx938 上能捕获和回放，但 3 条 32K → 1 请求中有 2 条首 token 与 eager 不同。计算 Graph 版在 8 个 rank 的 40 个层上全部通过有效行的逐位验证。同样 3 条无缓存请求的首 token 与 logprob 均与 eager 相同。
+
+TP4 三个 32768-token 稳态 step 记录到 120 次 `hipGraphLaunch`，240 个 W4A8 grouped GEMM 通过 correlation ID 与 Graph 回放关联。TP4 step 中位数在同一节点的此次采样中为 678.65 ms（eager）和 678.25 ms（计算 Graph）。这组 trace 用于验证捕获范围，未验证吞吐提升或数据集得分。
+
+容器内 8 项专项回归及本机 L0 检查通过。启动日志、同输入输出对照、八个 rank 的 trace 和部署前源码备份保留在启动脚本旁的 `moe_compute_graph_gfx938_20261210/`。
+
+## 2026-12-10 对照 BW1000 的 Prefill Normal MoE Graph
+
+对照用户提供的 `Deepseek-V4.1_prefill_deepgemm.trace.json.gz`。两份 trace 都取 CP4/TP4/EP4 的单请求 EXTEND，每步处理 32,768 个新 token。BW1000 为 80 CU，NMZ2 为 64 CU。GPU 时间按同一步的关联事件计算所有 stream 的包络，空泡为该包络中无 GPU 活动的区间。
+
+| TP4 指标 | BW1000 | NMZ2 计算 Graph |
+| --- | ---: | ---: |
+| CPU EXTEND step 中位数 | 399.26 ms | 678.25 ms |
+| GPU 活动包络中位数 | 613.11 ms | 677.89 ms |
+| GPU 空泡中位数 | 13.54 ms | 129.75 ms |
+| 每步 Graph 回放 | 21 次完整 Normal MoE | 40 次 grouped GEMM 与 SwiGLU |
+| 每步尾层路径 | 19 层 Low Latency | 19 层 Normal 加计算 Graph |
+
+BW1000 的 Normal Graph 包含固定容量派发和合并，晚层的 Low Latency 由 CPU 提交。NMZ2 的计算 Graph 保留 Normal 派发的接收行数等待。在代表步，40 次 `intranode_dispatch` 的 CPU 区间合计 278.74 ms，其中约 3.86 ms 与 GPU 空泡直接重叠。长度至少 100 µs 的空泡共 100.01 ms，其中约 94.17 ms 发生于下一次 GPU 操作尚未提交时。统计 CPU 迟发时间使用下一条 GPU 事件关联的 HIP 提交时间。
+
+gfx938 的优化针对前 21 层，使用 `dispatch_scatter` 固定接收容量。保留正常路径的专家 256 行对齐、默认 HIPC GEMM、加权 gather 和 Normal combine。首次录制将候选的全层输出与普通 eager 输出逐位对比，各 rank 一致才保留 Graph。其余情况下保留已验证的计算 Graph 路径。
+
+## 2026-12-10 对齐 BW1000 的全层 MoE Graph
+
+新参考 trace `1795610998.1745725-TP-4-EP-4.trace.json.gz` 采集 BW1000 的 rank 4，跨 5 个单请求 32,768-token EXTEND step。通过 GPU 事件的 correlation ID 关联 CPU HIP 提交点，确认每步 40 次 `hipGraphLaunch`。原始文件 SHA-256 为 `73dec5a3c9b4f5af79dd14d1d3348e1b0ddb4724a74dbd2c999e0c69841acab2`。
+
+| 每步观察项 | BW1000 新参考 | NMZ2 计算 Graph 基线 |
+| --- | ---: | ---: |
+| 前 21 层的 Graph | 21 个 Normal MoE Graph | 21 个专家计算 Graph |
+| 尾 19 层的 Graph | 19 个 Low Latency MoE Graph | 19 个专家计算 Graph |
+| 图内前段 DeepEP dispatch / combine kernel | 21 / 63 | 0 / 0 |
+| 图内尾段 DeepEP dispatch / combine kernel | 38 / 38 | 0 / 0 |
+| 含 Attention 和 MoE 的尾 19 层 GPU 包络中位数 | 24.96 ms | 168.75 ms |
+| 尾 19 层 GPU 空闲时间中位数 | 0.81 ms | 118.65 ms |
+| CPU step 中位数 | 359.28 ms | 678.25 ms |
+| GPU 活动包络中位数 | 446.74 ms | 677.89 ms |
+| GPU 空闲时间中位数 | 2.02 ms | 129.75 ms |
+
+前段的 63 个 combine kernel 由每层各一个 send、barrier 和 reduce 组成。尾段的每层 dispatch 和 combine 各有两个 kernel。BW1000 每步在切入尾段时单独提交一次 `clean_low_latency_buffer`，RCCL collective 同样由 CPU 单独提交。此前的 `Deepseek-V4.1_prefill_deepgemm.trace.json.gz` 每步仅有 21 次回放，属于另一份运行记录。
+
+gfx938 的固定容量 Normal Graph 在通信流依赖事件之前重置索引。尾段接收上限为每 rank 128 行，设备端的专家计数转为 LightOp scatter 所需的 `int32`。请求边界满足 16 行 bounded replay 时，尾层先尝试 Low Latency MoE Graph，并将首次回放结果与普通 Normal eager 逐位对比。不一致的层尝试固定容量 Normal Graph，最终保留现有计算 Graph 回退。形状 `(M,K,N)=(4096,1280,32768)` 的 gfx938 `wq_b` 另接入 LightOp 通道缩放 GEMM，单算子中位耗时 2.139 ms 降至 0.978 ms，BF16 输出逐位相同。
+
+NMZ2 启动期间有其他任务占用 GPU 0、1，模型构建因设备显存耗尽退出。本次实机验证移至空闲的 NMZ4，沿用 CP8、EP8、64 冗余专家、相同模型及 DeepEP 扩展。NMZ4 仍为 gfx938/64 CU。P 端通过 Prefill 单端入口接收无缓存的 32K → 1 请求，8 条固定 seed 请求的首 token ID 及对应 logprob 均与 NMZ2 基线逐项相同。容器专项测试 14 项通过，仓库 L0 通过。
+
+八个 rank 的前 21 层和尾 19 层均通过固定容量 Normal Graph 首次对拍。尾段 Low Latency Graph 与同路径的 eager 逐位一致，但与现用 Normal eager 的 BF16 输出不同，全部尾层退回已通过对拍的 Normal Graph。逐一核对八个 rank 的 5 个稳态 step。每个 rank 共 200 次 `hipGraphLaunch`，关联到 200 个 Normal DeepEP dispatch、200 个 combine 和 400 个 W4A8 GEMM。原始 trace `NMZ4_BW_ALIGN_32K-1796889735.0358915-TP-4-EP-4-EXTEND.trace.json.gz` 的 SHA-256 为 `482af12e89c5bef53a905cd306a3fc586d445c4f2e4a8859c42bebb2c3e7011f`。
+
+| rank 4 GPU 中位数 | BW1000 参考 | NMZ2 基线 | NMZ4 优化版 |
+| --- | ---: | ---: | ---: |
+| 全 step 活动包络 | 446.74 ms | 677.89 ms | 547.96 ms |
+| 全 step 空闲 | 2.02 ms | 129.75 ms | 8.52 ms |
+| 前 21 层活动包络 | 413.00 ms | 493.87 ms | 499.83 ms |
+| 尾 19 层活动包络 | 24.96 ms | 168.75 ms | 34.86 ms |
+
+前 21 层的设备时间仍比 BW1000 多约 86.83 ms。其中按 kernel 累计的 Normal dispatch 约 60.87 ms，对照 26.80 ms，W4A8 grouped GEMM 约 80.91 ms，对照 68.20 ms。这些累计值存在跨流重叠。NMZ4 和 NMZ2 数据来自不同节点。此次覆盖 CPU/GPU trace 和 8 条请求的输出对拍，PD 端到端性能与数据集得分仍待验证。
+
+评审后补齐两处行为。尾层固定容量 Normal Graph 在分配工作区前检查 DeepEP 的设备计数接口和可用的 LightOp scatter 或设备索引构建接口。条件缺失时沿用计算 Graph 回退，避免录图进入包含 `.item()` 的动态索引构建。普通 eager 在上行 GEMM 后释放分组输入和 scale，在量化后释放 gate-up，再按需分配 down 输出。
+
+在 NMZ4 同一容器的独立目录中，两条针对性回归在修复前分别复现了尾层错误准入和提前分配 down。修复后 16 项 Prefill Graph 专项测试全部通过。前述整模 trace 和 8 条请求对拍来自评审修复前的运行。
+
+重放到 release `1124190` 时，Kimi K3 的 SiTU 量化与 DSV4.1 的 Graph 改动在连续 HIPC MoE 路径上重叠。合并后共用量化入口，保留 SiTU 的 alpha 和 clamp 参数、SiLU 的 Graph 回放条件以及 eager 的中间张量释放顺序。NMZ4 容器内 DSV4.1 的 16 项专项测试和 Kimi K3 的 SiLU/SiTU 分发测试通过。扩展测试中的 4 项 SlimQuant 权重加载错误在同环境的原 release 基线上也能复现。
