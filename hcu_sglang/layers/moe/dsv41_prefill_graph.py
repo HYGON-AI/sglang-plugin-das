@@ -23,6 +23,7 @@ from hcu_sglang.multimodal.dsv41.vl_routing import batch_uses_vl_routing
 
 H, I, WORLD, TOPK = 5120, 2304, 8, 6
 FULL_ROWS, TAIL_ROWS, ALIGN = 4096, 16, 64
+MULTI_TAIL_ROWS = WORLD * TAIL_ROWS
 logger = logging.getLogger(__name__)
 _arenas = {}
 _tail_pools = {}
@@ -108,7 +109,7 @@ class _NormalArena:
         ):
             raise RuntimeError("Unexpected Unified Prefill fixed dispatch input")
         buffer = normal._get_buffer()
-        plain_tail = self.fixed_dispatch and self.rows == TAIL_ROWS
+        plain_tail = self.fixed_dispatch and self.rows < FULL_ROWS
         if self.fixed_dispatch and not plain_tail:
             self.oi.fill_(-1)
             self.mi.fill_(-1)
@@ -150,7 +151,7 @@ class _NormalArena:
         from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc as gemm
         from lightop import fuse_silu_mul_clamp_quant
 
-        if self.fixed_dispatch and self.rows == TAIL_ROWS:
+        if self.fixed_dispatch and self.rows < FULL_ROWS:
             from hcu_sglang.layers.moe.deepep_fp8 import (
                 _ep_gather_with_optional_lightop, _ep_scatter_with_optional_lightop,
             )
@@ -268,9 +269,13 @@ def reserve_for_model(model):
                 fixed_dispatch=fixed_dispatch,
             )
             arena.tail = None
+            arena.multi_tail = None
             if fixed_dispatch and _supports_fixed_tail_dispatch(Buffer):
                 arena.tail = _NormalArena(
                     device, num_local_experts, fixed_dispatch=True, rows=TAIL_ROWS,
+                )
+                arena.multi_tail = _NormalArena(
+                    device, num_local_experts, fixed_dispatch=True, rows=MULTI_TAIL_ROWS,
                 )
             _arenas[device.index] = arena
             logger.info(
@@ -429,22 +434,28 @@ def _warmup_capture(run, pool, result=None, *, eager_reference=None):
     graph.replay()
     equal = torch.equal(result, reference)
     if eager_reference is not None:
-        matches_eager = torch.equal(result, eager_reference)
+        live_rows = eager_reference.shape[0]
+        live_result = result[:live_rows]
+        matches_eager = torch.equal(live_result, eager_reference)
         if not (equal and matches_eager):
             logger.warning(
                 "DSV41 MoE Graph M=%d replay_vs_fixed=%s fixed_vs_eager=%s "
                 "replay_vs_eager_different_elements=%d",
-                result.shape[0], equal, torch.equal(reference, eager_reference),
-                torch.count_nonzero(result != eager_reference).item(),
+                live_rows, equal, torch.equal(reference[:live_rows], eager_reference),
+                torch.count_nonzero(live_result != eager_reference).item(),
             )
         equal = equal and matches_eager
-    matches = torch.tensor(int(equal), dtype=torch.int32, device="cpu")
-    dist.all_reduce(matches, op=dist.ReduceOp.MIN, group=get_parallel().tp_group.cpu_group)
-    if not matches.item():
+    if not _all_ranks_match(equal):
         if eager_reference is not None:
             return False, eager_reference
         raise RuntimeError("DSV41 Unified Prefill Graph does not match eager output")
     return graph, result
+
+
+def _all_ranks_match(equal):
+    matches = torch.tensor(int(equal), dtype=torch.int32, device="cpu")
+    dist.all_reduce(matches, op=dist.ReduceOp.MIN, group=get_parallel().tp_group.cpu_group)
+    return bool(matches.item())
 
 
 def _static_batch(forward_batch, count):
@@ -490,11 +501,23 @@ def _normal_forward(module, x, batch, count, dispatcher, arena):
         or not normal.quant_config.get("hcu_w4a8_int8_dispatch", False)
     ):
         return None
-    graph = getattr(module, "_dsv41_normal_graph", None)
+    rows = x.shape[0]
+    if rows != arena.rows and (rows > arena.rows or count is None):
+        return None
+    graphs = getattr(module, "_dsv41_normal_graphs", None)
+    if graphs is None:
+        graphs = module._dsv41_normal_graphs = {}
+    entry = graphs.get(arena.rows)
+    graph = entry[0] if entry is not None else None
     if graph is False:
         return None
+    count_dtype = None if count is None else count.dtype
+    if entry is not None and entry[1] != count_dtype:
+        raise RuntimeError("DSV41 Normal Graph live-count contract changed")
+    checked_shapes = set() if entry is None else entry[2]
+    shape = (rows, batch.batch_size > 1)
     eager_reference = None
-    if graph is None and arena.fixed_dispatch:
+    if arena.fixed_dispatch and shape not in checked_shapes:
         module._dsv41_graph_active = True
         try:
             eager_reference = module.forward_deepep(x, batch).clone()
@@ -512,7 +535,11 @@ def _normal_forward(module, x, batch, count, dispatcher, arena):
         if getattr(buffer, "_hcu_fixed_dispatch_pending", False) and graph is None:
             buffer._hcu_fixed_dispatch_event.synchronize()
             buffer._hcu_fixed_dispatch_pending = False
-        arena.fixed.copy_(x)
+        if rows == arena.rows:
+            arena.fixed.copy_(x)
+        else:
+            arena.fixed[:rows].copy_(x)
+            arena.fixed[rows:].zero_()
         if graph is None:
             if arena.pool is None:
                 arena.pool = torch.cuda.graph_pool_handle()
@@ -522,22 +549,34 @@ def _normal_forward(module, x, batch, count, dispatcher, arena):
                 arena.pool, arena.result,
                 eager_reference=eager_reference,
             )
-            module._dsv41_normal_graph = graph
-            module._dsv41_normal_count_dtype = None if count is None else count.dtype
             if graph is False:
                 logger.warning("DSV41 Normal Graph fell back after eager comparison layer=%d", module.layer_id)
             else:
                 logger.info("DSV41 Normal Graph captured layer=%d M=%d", module.layer_id, x.shape[0])
         else:
-            if module._dsv41_normal_count_dtype != (None if count is None else count.dtype):
-                raise RuntimeError("DSV41 Normal Graph live-count contract changed")
             graph.replay()
             result = arena.result
+            if eager_reference is not None:
+                if _all_ranks_match(torch.equal(result[:rows], eager_reference)):
+                    logger.info(
+                        "DSV41 Normal Graph replay matches eager layer=%d M=%d bs=%d",
+                        module.layer_id, rows, batch.batch_size,
+                    )
+                else:
+                    graph, result = False, eager_reference
+                    logger.warning(
+                        "DSV41 Normal Graph replay differs from eager layer=%d M=%d bs=%d",
+                        module.layer_id, rows, batch.batch_size,
+                    )
+        if eager_reference is not None and graph is not False:
+            checked_shapes.add(shape)
+        if entry is None or graph is not entry[0]:
+            graphs[arena.rows] = graph, count_dtype, checked_shapes
         arena.event.record(stream)
         arena.stream = stream.cuda_stream
         buffer._hcu_fixed_dispatch_event = arena.event
         buffer._hcu_fixed_dispatch_pending = True
-    return result
+    return result if rows == arena.rows else result[:rows]
 
 
 @contextmanager
@@ -622,9 +661,10 @@ def maybe_forward(module, x, batch):
     if (
         getattr(module, "_dsv41_graph_active", False)
         or batch is None
-        or batch.batch_size != 1
         or not batch.forward_mode.is_context_parallel_extend()
-        or tuple(batch.extend_seq_lens_cpu) != (WORLD * FULL_ROWS,)
+        or not batch.extend_seq_lens_cpu
+        or len(batch.extend_seq_lens_cpu) != batch.batch_size
+        or sum(batch.extend_seq_lens_cpu) != WORLD * FULL_ROWS
         or getattr(batch, "hcu_moe_valid_token_mask", None) is not None
         or module.is_hash
         or batch_uses_vl_routing(module.gate, batch)
@@ -650,20 +690,23 @@ def maybe_forward(module, x, batch):
     arena = _arenas.get(x.device.index)
     if inner is None or arena is None:
         return None
+    multi_request = batch.batch_size > 1
     if arena.compute_only:
-        if x.shape not in ((FULL_ROWS, H), (TAIL_ROWS, H)):
+        rows = x.shape[0]
+        multi_tail = multi_request and 21 <= module.layer_id < 40 and 0 < rows <= MULTI_TAIL_ROWS
+        if x.shape[1:] != (H,) or (rows not in (FULL_ROWS, TAIL_ROWS) and not multi_tail):
             return None
-        head = 0 <= module.layer_id < 21 and x.shape[0] == FULL_ROWS
-        tail = 21 <= module.layer_id < 40 and x.shape[0] == TAIL_ROWS
-        if arena.fixed_dispatch and (head or tail):
+        head = 0 <= module.layer_id < (40 if multi_request else 21) and rows == FULL_ROWS
+        tail = 21 <= module.layer_id < 40 and rows == TAIL_ROWS
+        if arena.fixed_dispatch and (head or tail or multi_tail):
             count = batch.moe_num_token_non_padded()
             if count is not None and (count.device != x.device or count.numel() != 1):
                 raise RuntimeError("DSV41 Prefill Graph requires a device scalar live count")
-            if tail:
+            if tail and not multi_request:
                 result = _tail_forward(module, x, batch, count, inner, compare_normal=True)
                 if result is not None:
                     return result
-            normal_arena = arena if head else arena.tail
+            normal_arena = arena if head else arena.tail if tail else arena.multi_tail
             if normal_arena is not None:
                 result = _normal_forward(module, x, batch, count, inner, normal_arena)
                 if result is not None:
@@ -675,6 +718,8 @@ def maybe_forward(module, x, batch):
         finally:
             module.experts._dsv41_compute_graph = None
             module._dsv41_graph_active = False
+    if multi_request:
+        return None
     normal = 0 <= module.layer_id < 21 and x.shape == (FULL_ROWS, H)
     tail = 21 <= module.layer_id < 40 and x.shape == (TAIL_ROWS, H)
     if not (normal or tail):

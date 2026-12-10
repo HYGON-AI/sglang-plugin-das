@@ -7945,3 +7945,24 @@ NMZ2 启动期间有其他任务占用 GPU 0、1，模型构建因设备显存�
 P/D 服务通过健康检查后，首条跨节点请求在 P 端的 `around_send_extra` 报 `unexpected keyword argument 'dsa_chunk'`。Mooncake worker 调用状态传输时会传入该参数，GLM CP 注册的 Hook 也会收到其他模型的调用。修复在透传路径转发关键字参数，同时保留 GLM CP 对非首 rank 的 DSA 转发限制。针对性用例在修改前复现报错。修复后四项 CP transfer 测试通过，包含非 GLM 透传、GLM 首 rank 和非首 rank 的 LayerSplit 分支测试。源文件已同步到评测 checkout。
 
 NMZ2 Prefill、NMZ8 Decode 使用同一份 W4A8 模型和原服务参数，按 `/home/Deepseek_V4.1/test/jsm8k.sh` 完成 1000 题评测。全部请求返回 HTTP 200，EvalScope 退出码为 0。GSM8K 准确率为 96.8%（968/1000），同评测配置的历史成绩为 96.9%（969/1000）。该轮耗时 6 分 11 秒，Decode 日志包含 1049 条启用 CUDA Graph 的 batch 记录，接受率中位数为 0.65。报告位于测试脚本输出目录的 `20261210-1820/eval_1210182032/20261210_182058/reports/`。
+
+### 2026-12-10 W4A8 Prefill MoE Graph 支持多请求合批
+
+NMZ2 的 64K → 1、并发 32、前缀命中约 90% 的 TP4 trace 中，三个 Prefill step 的请求数为 5、6、6，均处理 32768 个新 token。每个 step 进入 40 次 `maybe_forward`，随后执行 40 次 eager W4A8 MoE，Graph launch 计数为 0。原准入只接受一条 32768-token 请求，导致合批占满 chunk 时也回退。
+
+gfx938 路径按合批的 extend token 总数及实际 CP 本地行数准入。完整块复用 4096 行 Normal Graph，多请求 bounded-replay 尾部使用独立的 128 行容量，单请求仍可使用 16 行路径。Normal Graph 按容量缓存，重放时更新设备有效行计数。首次捕获和首次遇到新的实际行数或单请求／多请求模式时，都用同一份输入与 eager 逐位对拍。任一 rank 不一致时，该容量退回 eager 结果。gfx936 保持单请求准入。
+
+NMZ2 沿用原 `p.sh` 和 `common.sh` 重启，Decode 和 Router 继续运行。16 项 Graph 专项测试通过。实机八个 rank 各捕获 21 层完整块和 19 层尾部，尾部从 80 行切到 96 行时，逐层同输入重放与 eager 均逐位一致。最终 trace 包含三个完整 32768-token step，每 rank 每 step 有 40 次 `hipGraphLaunch`，关联 40 个 DeepEP dispatch、40 个 combine 和 80 个 W4A8 GEMM。另有一个 6656-token 的前置 step 走原回退路径。
+
+定向复验的三轮各完成 32 条 PD 请求。修复前后跨进程随机长输入对拍的首 token 有 30/32 一致，剩余两条差异尚未归因。
+
+沿用相同权重、`humaneval.sh` 和评测参数，各完成 164 条请求。两轮 HumanEval Pass@1 分别为 95.73%（157/164）和 95.12%（156/164），历史对照为 96.95%（159/164）。两轮共同新增失败题为 `HumanEval/103` 和 `HumanEval/106`，第二轮另有 `HumanEval/113` 语法错误。两个评测窗口的 Prefill 单步最多处理 1077 和 679 个新 token，均低于 MoE Graph 的 32768-token 准入条件。
+
+无 profiler 的整轮压测使用 `run/test/bench_prefill_out1.sh` 的负载矩阵，覆盖 4K、50K、64K、128K 输入，输出 1 token，并发 1、2、4、8、16、32。24 组共完成 2016 条请求，长度和缓存校验全部通过。脚本副本省去本容器不支持的 `--stream-interval 5`，汇总副本按每档并发的 8 倍请求量、90% 预热前缀和 256-token 缓存页校验。原始结果和汇总保存在 `run/test/results/prefill_out1_nmz2_graphfix_20261210_200257/`。
+
+| 输入 | 并发 32 缓存命中 | 未缓存输入 tok/s | 平均 TTFT（s） | P99 TTFT（s） |
+| --- | ---: | ---: | ---: | ---: |
+| 4K | 0.00% | 51879 | 2.49 | 3.69 |
+| 50K | 90.00% | 53151 | 2.97 | 4.22 |
+| 64K | 89.84% | 53053 | 3.83 | 5.48 |
+| 128K | 89.84% | 51523 | 7.78 | 9.14 |

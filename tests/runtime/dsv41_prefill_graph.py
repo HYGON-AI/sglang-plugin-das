@@ -106,6 +106,28 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
             arena.tail = object()
             self.assertEqual(G.maybe_forward(module, x, batch), "normal")
             normal_forward.assert_called_once_with(module, x, batch, None, inner, arena.tail)
+            arena.multi_tail = NS(rows=128)
+            batch.batch_size = 6
+            batch.extend_seq_lens_cpu = [6656] * 4 + [4096, 2048]
+            count = NS(device=x.device, numel=lambda: 1)
+            batch.moe_num_token_non_padded = lambda: count
+            module.layer_id = 0
+            x.shape = (4096, 5120)
+            self.assertEqual(G.maybe_forward(module, x, batch), "normal")
+            normal_forward.assert_called_with(module, x, batch, count, inner, arena)
+            module.layer_id = 21
+            x.shape = (96, 5120)
+            self.assertEqual(G.maybe_forward(module, x, batch), "normal")
+            normal_forward.assert_called_with(module, x, batch, count, inner, arena.multi_tail)
+            x.shape = (129, 5120)
+            self.assertIsNone(G.maybe_forward(module, x, batch))
+            x.shape = (96, 5120)
+            batch.extend_seq_lens_cpu[-1] -= 1
+            self.assertIsNone(G.maybe_forward(module, x, batch))
+            batch.batch_size = 1
+            batch.extend_seq_lens_cpu = [32768]
+            batch.moe_num_token_non_padded = lambda: None
+            x.shape = (16, 5120)
             arena.compute_only = False
             module._dsv41_graph_active = True
             self.assertIsNone(G.maybe_forward(module, x, NS()))
@@ -327,8 +349,16 @@ class UnifiedPrefillGraphTests(unittest.TestCase):
             graph, output = G._warmup_capture(
                 lambda: torch.tensor([2.0]), None, result, eager_reference=eager
             )
+            padded_graph, padded_output = G._warmup_capture(
+                lambda: torch.tensor([1.0, 0.0]),
+                None,
+                torch.empty(2),
+                eager_reference=eager,
+            )
         self.assertIs(graph, False)
         self.assertIs(output, eager)
+        self.assertIsNot(padded_graph, False)
+        torch.testing.assert_close(padded_output[:1], eager)
 
     def test_contiguous_eager_releases_intermediates_before_down_allocation(self):
         from hcu_sglang.layers.moe import deepep_fp8, deepep_w4a8
