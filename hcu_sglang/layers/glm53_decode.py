@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -340,8 +341,13 @@ def int8_norm_quant_provider():
         from lightop import rmsnorm
 
         getattr(rmsnorm.op, "rms_norm_dynamic_per_token_quant_sglang")
-        return rmsnorm.rms_norm_dynamic_per_token_quant_sglang
-    except (ImportError, AttributeError, OSError) as exc:
+        fn = rmsnorm.rms_norm_dynamic_per_token_quant_sglang
+        params = inspect.signature(fn).parameters
+        if "norm_output" not in params or "residual_output" not in params:
+            logger.warning("LightOp INT8 norm quant missing v2 output parameters")
+            return None
+        return fn
+    except (ImportError, AttributeError, OSError, TypeError, ValueError) as exc:
         logger.warning("LightOp INT8 norm quant unavailable: %s", exc)
         return None
 
@@ -508,6 +514,7 @@ def prepare_norm_stage(stage, batch):
     from sglang.srt.models.deepseek_common.attention_forward_methods import (
         AttnForwardMethod,
     )
+    from sglang.srt.runtime_context import get_forward
 
     if lightop_int8_norm_quant_enabled() and not torch.compiler.is_compiling():
         from hcu_sglang.layers.quantization.compressed_int8 import (
@@ -528,6 +535,7 @@ def prepare_norm_stage(stage, batch):
             )
         if (
             not get_attn_tp_context().input_scattered
+            and not get_forward().sp_active
             and getattr(getattr(int8_linear, "weight", None), "dtype", None)
             == torch.int8
             and attn.dispatch_attn_forward_method(batch) == AttnForwardMethod.MLA_ROCM
@@ -614,6 +622,7 @@ def around_attn_dispatch(original, attn, batch):
     from sglang.srt.models.deepseek_common.attention_forward_methods import (
         AttnForwardMethod,
     )
+    from sglang.srt.runtime_context import get_forward
     from sglang.srt.runtime_context import get_parallel
 
     mode = effective_forward_mode(batch)
@@ -678,7 +687,8 @@ def around_rocm_core(
                     else {}
                 )
                 if (
-                    attn.current_attention_backend
+                    query is not None
+                    or attn.current_attention_backend
                     in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
                 ):
                     attn_output = attn.attn_mqa(

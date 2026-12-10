@@ -1596,7 +1596,7 @@ class SchedulerDisaggregationPrefillMixin:
         should_retry_storage_prefetch: bool = True,
     ) -> NextBatchPlan:
         self._begin_scheduler_iteration()
-        pending_abort = self._pending_chunked_abort_req
+        pending_abort = getattr(self, "_pending_chunked_abort_req", None)
         if pending_abort is not None and _has_external_kv_failure(pending_abort):
             self._pending_chunked_abort_req = None
         self.process_pending_chunked_abort()

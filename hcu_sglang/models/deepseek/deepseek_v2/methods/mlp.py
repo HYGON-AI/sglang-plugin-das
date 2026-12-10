@@ -27,6 +27,7 @@ from hcu_sglang.models.deepseek.deepseek_v2 import constants as C
 from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.srt import utils as U
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.runtime_context import get_forward
 import sglang.srt.models.deepseek_v2 as N0
 
 
@@ -285,6 +286,7 @@ def forward(
             _, down_tp_size = get_group_rank_size(down_proj.tp_group)
             if (
                 supports_lightop_int8_input_quant(down_proj)
+                and not get_forward().sp_active
                 and (down_proj.input_is_parallel or down_tp_size == 1)
                 and (not down_proj.reduce_results or down_tp_size == 1)
                 and not down_proj.use_decode_attn_tp
@@ -294,7 +296,11 @@ def forward(
                 quantized = (q_act, scale_act, gate_up.dtype)
                 if down_proj.input_is_parallel:
                     return down_proj(quantized)[0]
-                return down_proj.quant_method.apply(down_proj, quantized)
+                return down_proj.quant_method.apply(
+                    down_proj,
+                    quantized,
+                    bias=None if down_proj.skip_bias_add else down_proj.bias,
+                )
         x = self.act_fn(gate_up)
     x, _ = self.down_proj(x)
     return x

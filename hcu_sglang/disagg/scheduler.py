@@ -305,9 +305,12 @@ def copy_to_cpu(
     *,
     prefill_handoff_rows: tuple[int, ...] = (),
 ):
-    from sglang.srt.utils.common import async_d2h as _async_d2h
+    try:
+        from sglang.srt.utils.common import async_d2h as _async_d2h
+    except ImportError:
+        from sglang.srt.managers.utils import _async_d2h
 
-    if return_logprob:
+    if return_logprob and self.logits_output is not None:
         if self.logits_output.next_token_logprobs is not None:
             self.logits_output.next_token_logprobs = _async_d2h(
                 self.logits_output.next_token_logprobs
@@ -331,11 +334,16 @@ def copy_to_cpu(
                 _async_d2h(v) if torch.is_tensor(v) else v
                 for v in self.logits_output.next_token_token_ids_logprobs_val
             ]
-    if return_hidden_states and self.logits_output.hidden_states is not None:
+    if (
+        return_hidden_states
+        and self.logits_output is not None
+        and self.logits_output.hidden_states is not None
+    ):
         self.logits_output.hidden_states = _async_d2h(
             self.logits_output.hidden_states
         )
-    self.next_token_ids = _async_d2h(self.next_token_ids)
+    if self.next_token_ids is not None:
+        self.next_token_ids = _async_d2h(self.next_token_ids)
 
     if self.accept_lens is not None:
         self.accept_lens = _async_d2h(self.accept_lens)
@@ -368,11 +376,25 @@ def copy_to_cpu(
         first, last = prefill_handoff_rows[0], prefill_handoff_rows[-1]
         rows = None
         if last - first + 1 != len(prefill_handoff_rows):
-            rows = torch.tensor(
-                prefill_handoff_rows,
-                dtype=torch.long,
-                pin_memory=draft.topk_p.is_cuda,
-            ).to(draft.topk_p.device, non_blocking=True)
+            ref = next(
+                (
+                    t
+                    for t in (
+                        draft.topk_p,
+                        draft.topk_index,
+                        draft.hidden_states,
+                        draft.dsa_topk_indices,
+                    )
+                    if t is not None
+                ),
+                None,
+            )
+            if ref is not None:
+                rows = torch.tensor(
+                    prefill_handoff_rows,
+                    dtype=torch.long,
+                    pin_memory=ref.is_cuda,
+                ).to(ref.device, non_blocking=True)
 
         def copy_handoff_rows(tensor: Optional[torch.Tensor]):
             if tensor is None:
@@ -659,7 +681,7 @@ def run_batch(
                 can_run_cuda_graph=can_run_cuda_graph,
             )
 
-    if self.enable_unified_cache_external_linker:
+    if getattr(self, "enable_unified_cache_external_linker", False):
         failed = self.tree_cache.finish_external_linker_loads(batch.reqs)
         if self.chunked_req in failed:
             self._pending_chunked_abort_req = self.chunked_req
@@ -743,8 +765,21 @@ def register_hooks():
         init_disaggregation,
         HookType.REPLACE,
     )
+    try:
+        from sglang.srt.observability.scheduler_stage_metrics import (
+            SCHEDULER_STAGE_RUN_BATCH,
+            scheduler_stage_method,
+        )
+    except ImportError:
+        scheduler_stage_method = getattr(native, "scheduler_stage_method", None)
+        SCHEDULER_STAGE_RUN_BATCH = getattr(native, "SCHEDULER_STAGE_RUN_BATCH", None)
+    run_batch_hook = (
+        scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)(run_batch)
+        if scheduler_stage_method is not None and SCHEDULER_STAGE_RUN_BATCH is not None
+        else run_batch
+    )
     HookRegistry.register(
         "sglang.srt.managers.scheduler.Scheduler.run_batch",
-        native.scheduler_stage_method(native.SCHEDULER_STAGE_RUN_BATCH)(run_batch),
+        run_batch_hook,
         HookType.REPLACE,
     )

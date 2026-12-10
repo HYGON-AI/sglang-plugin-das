@@ -103,7 +103,7 @@ def __init__(
     self.alt_stream = alt_stream
     self.routed_quant_stream = routed_quant_stream
     self._hcu_shared_ov_stream = None
-    if C._is_hcu and N0.envs.SGLANG_HCU_SHARED_COMBINE_OVERLAP.get() == "1":
+    if C._is_hcu and N0.envs.SGLANG_HCU_SHARED_COMBINE_OVERLAP.get():
         if alt_stream is not None:
             self._hcu_shared_ov_stream = alt_stream
         else:
@@ -1142,7 +1142,7 @@ def forward_deepep(
     hcu_combine_hooks = ()
     if _hcu_combine_overlap:
         _ov_stream = self._hcu_shared_ov_stream
-        _hcu_ov_sm_cap = int(N0.envs.SGLANG_HCU_COMBINE_OVERLAP_SMS.get())
+        _hcu_ov_sm_cap = N0.envs.SGLANG_HCU_COMBINE_OVERLAP_SMS.get()
         if _hcu_ov_sm_cap <= 0:
             _hcu_ov_sm_cap = None
 

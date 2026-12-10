@@ -18,7 +18,7 @@ _GLM53_ROPE_AOT_SHA256 = "07752f007a0ab720538514eb084e82297136c1d9ec9ac87353b647
 
 
 def _hcu_rope_max_threads() -> int:
-    return int(envs.SGLANG_HCU_ROPE_MAX_THREADS.get())
+    return envs.SGLANG_HCU_ROPE_MAX_THREADS.get()
 
 
 def _glm53_fp8_model(config):

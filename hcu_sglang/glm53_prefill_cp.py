@@ -56,7 +56,8 @@ def _index_topk_gather_cp_seed_rows(self, indices: torch.Tensor) -> torch.Tensor
         == TopkTransformMethod.RAGGED
     ):
         row_bases = backend.forward_metadata.topk_indices_offset
-        batch.spec_info.dsa_seed_topk_request_relative = True
+        if row_bases is not None:
+            batch.spec_info.dsa_seed_topk_request_relative = True
     return get_cp_strategy().gather_rows(
         indices, cp_last_token_rows(batch), row_bases=row_bases
     )
@@ -111,6 +112,8 @@ def _around_execute_extend_cp(original, self, forward_batch, kwargs):
     strategy = get_cp_strategy()
     if (
         getattr(model, "prepare_cp_inputs", None) is not None
+        or getattr(model, "logits_from_body_output", None) is not None
+        or getattr(forward_batch, "return_pooled_hidden_states", False)
         or (
             getattr(getattr(model, "config", None), "model_type", None)
             == "deepseek_v41"
@@ -302,15 +305,15 @@ def _around_forward_prefill_batch(
         ForwardBatch,
         get_server_return_hidden_states_mode,
     )
-    from sglang.srt.runtime_context import draft_tp_context, get_exec, get_parallel
-    from sglang.srt.speculative.eagle_worker_v2 import spec_stage_span
+    from sglang.srt.runtime_context import get_exec, get_parallel
+    from sglang.srt.speculative.spec_utils import draft_tp_context, spec_stage_span
 
     target_capture_mode = (
         CaptureHiddenMode.NULL
         if self.speculative_algorithm.is_standalone()
         else CaptureHiddenMode.FULL
     )
-    if (
+    if not (
         envs.SGLANG_HCU_PREFILL_CP_SHARDED_EAGLE.get()
         and enable_cp_v2()
         and self._draft_worker is not None
@@ -340,27 +343,36 @@ def _around_forward_prefill_batch(
         )
         and not get_exec().features.enable_encoder_swa_bounded_replay
     ):
-        target_runner = self.target_worker.model_runner
-        self.target_worker.set_hicache_consumer(batch.hicache_consumer_index)
-        forward_batch = ForwardBatch.init_new(
+        batch_output = original(
+            self,
             batch,
-            target_runner,
-            capture_hidden_mode=target_capture_mode,
-            return_hidden_states_before_norm=False,
-        )
-        forward_batch.accept_cp_sharded_eagle_hidden = True
-        batch_output = self.target_worker.forward_batch_generation(
-            None,
-            forward_batch=forward_batch,
-            return_kv_loc_plan=self._draft_worker is not None,
-        )
-    else:
-        batch_output = self.target_worker.forward_batch_generation(
-            batch,
+            on_publish=on_publish,
             pp_proxy_tensors=pp_proxy_tensors,
-            capture_hidden_mode=target_capture_mode,
-            return_kv_loc_plan=self._draft_worker is not None,
+            coordination_plan=coordination_plan,
         )
+        prefill_output_valid = getattr(
+            getattr(batch_output, "next_draft_input", None),
+            "_prefill_output_valid",
+            None,
+        )
+        if prefill_output_valid is not None:
+            batch_output.prefill_output_valid = prefill_output_valid
+        return batch_output
+
+    target_runner = self.target_worker.model_runner
+    self.target_worker.set_hicache_consumer(batch.hicache_consumer_index)
+    forward_batch = ForwardBatch.init_new(
+        batch,
+        target_runner,
+        capture_hidden_mode=target_capture_mode,
+        return_hidden_states_before_norm=False,
+    )
+    forward_batch.accept_cp_sharded_eagle_hidden = True
+    batch_output = self.target_worker.forward_batch_generation(
+        None,
+        forward_batch=forward_batch,
+        return_kv_loc_plan=self._draft_worker is not None,
+    )
     kv_loc_plan, batch_output.kv_loc_plan = batch_output.kv_loc_plan, None
 
     batch_output.new_seq_lens = batch.seq_lens

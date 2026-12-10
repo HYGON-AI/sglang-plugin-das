@@ -279,6 +279,7 @@ def forward_absorb_rocm_prepare(
             and not N._SGLANG_EXPERIMENTAL_LORA_OPTI
             and not torch.compiler.is_compiling()
             and get_fused_op_backend() is None
+            and getattr(getattr(forward_batch, "spec_info", None), "prefill_plan", None) is None
         ):
             lightop_plan = prepare_lightop_mla(
                 self, forward_batch, latent_cache, positions
@@ -299,9 +300,11 @@ def forward_absorb_rocm_prepare(
                 supports_lightop_int8_input_quant,
             )
             from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
+            from sglang.srt.runtime_context import get_forward
 
             if (
-                not dsa_use_prefill_cp(forward_batch)
+                not get_forward().sp_active
+                and not dsa_use_prefill_cp(forward_batch)
                 and not mla_use_prefill_cp(forward_batch)
                 and 0 < self.q_lora_rank <= 8192
                 and self.q_lora_rank % 16 == 0

@@ -273,12 +273,19 @@ def forward(
             )
         hidden_states = N.residual_batch.complete_output(hidden_states, forward_batch)
         if not forward_batch.forward_mode.is_idle():
-            hidden_states = N.residual_batch.final_norm(
-                hidden_states,
-                forward_batch,
-                self.shared_head.norm,
-                skip_empty=prefill_plan is not None,
-            )
+            if prefill_plan is not None:
+                hidden_states = N.residual_batch.final_norm(
+                    hidden_states,
+                    forward_batch,
+                    self.shared_head.norm,
+                    skip_empty=True,
+                )
+            else:
+                hidden_states = N.residual_batch.final_norm(
+                    hidden_states,
+                    forward_batch,
+                    self.shared_head.norm,
+                )
 
             if use_platform_cp:
                 local_num_tokens = hidden_states.shape[0]
@@ -298,7 +305,8 @@ def forward(
                     )
                     topk_already_gathered = True
             elif (
-                cp_v2_active
+                H.is_hcu()
+                and cp_v2_active
                 and prefill_plan is None
                 and index_topk_share.should_publish
                 and topk_indices is not None
@@ -327,6 +335,7 @@ def forward(
                     getattr(backend, "use_fused_topk", False)
                     and backend.get_topk_transform_method(forward_batch.forward_mode)
                     == TopkTransformMethod.RAGGED
+                    and backend.forward_metadata.topk_indices_offset is not None
                 ):
                     bases = prefill_plan.select_local(
                         backend.forward_metadata.topk_indices_offset
@@ -342,11 +351,11 @@ def forward(
             else:
                 topk_indices = None
             topk_already_gathered = True
-        if topk_already_gathered:
+        if H.is_hcu() and topk_already_gathered:
             index_topk_share.update(topk_indices, already_gathered=True)
         else:
             index_topk_share.update(topk_indices)
-        if seed_rows_gathered:
+        if H.is_hcu() and seed_rows_gathered:
             index_topk_share.publish(seed_rows_gathered=True)
         else:
             index_topk_share.publish()

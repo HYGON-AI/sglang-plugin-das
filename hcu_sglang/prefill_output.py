@@ -32,25 +32,16 @@ class LogitsProcessorOutput(_NativeLogitsProcessorOutput):
 
 
 def _ensure_logits_metadata_fields() -> None:
+    from hcu_sglang.forward_batch import _ensure_dataclass_fields
     from sglang.srt.layers.logits_processor import LogitsMetadata
 
-    existing = getattr(LogitsMetadata, "__dataclass_fields__", {})
-    fields = {
-        "prefill_last_rows_gathered": (bool, False),
-        "skip_extend_logits_and_sample": (bool, False),
-    }
-    missing = {k: v for k, v in fields.items() if k not in existing}
-    if not missing:
-        return
-    ann = dict(LogitsMetadata.__dict__.get("__annotations__", {}))
-    LogitsMetadata.__annotations__ = ann
-    for name, (tp, default) in missing.items():
-        ann[name] = tp
-        setattr(LogitsMetadata, name, default)
-    for attr in ("__init__", "__repr__", "__eq__"):
-        if attr in LogitsMetadata.__dict__:
-            delattr(LogitsMetadata, attr)
-    dataclass(LogitsMetadata)
+    _ensure_dataclass_fields(
+        LogitsMetadata,
+        {
+            "prefill_last_rows_gathered": (bool, False),
+            "skip_extend_logits_and_sample": (bool, False),
+        },
+    )
 
 
 def _after_from_forward_batch(result, cls, forward_batch):

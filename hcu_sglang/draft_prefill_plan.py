@@ -363,17 +363,9 @@ def maybe_plan_draft_prefill(
 
 
 def _ensure_dataclass_field(cls, name: str, tp: object, default: object) -> None:
-    existing = getattr(cls, "__dataclass_fields__", {})
-    if name in existing:
-        return
-    ann = dict(cls.__dict__.get("__annotations__", {}))
-    cls.__annotations__ = ann
-    ann[name] = tp
-    setattr(cls, name, default)
-    for attr in ("__init__", "__repr__", "__eq__"):
-        if attr in cls.__dict__:
-            delattr(cls, attr)
-    dataclass(cls)
+    from hcu_sglang.forward_batch import _ensure_dataclass_fields
+
+    _ensure_dataclass_fields(cls, {name: (tp, default)})
 
 
 def register_hooks() -> None:

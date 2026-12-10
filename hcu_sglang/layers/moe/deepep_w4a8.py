@@ -182,7 +182,10 @@ def run_masked_moe_core(layer, dispatch):
     tail_graph = getattr(layer, "_dsv41_tail_graph", False)
     widths = getattr(layer, "_hcu_w4a8_hipc_output_sizes", None)
     allow_cache = (
-        getattr(layer.dispatcher, "overlap_args", None) is None
+        all(
+            getattr(d, "overlap_args", None) is None
+            for d in (layer.dispatcher, *getattr(layer.dispatcher, "_inners", ()))
+        )
         and getattr(layer, "down_gemm_overlap_args", None) is None
     )
     with reusable_masked_gate_workspace(layer, x) as gateup:

@@ -375,8 +375,15 @@ class PrefillAdder(N.PrefillAdder):
             _rem_tokens = min(_rem_tokens, self.chunked_req_limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        absorb = self._can_absorb_tail(
-            req, cand_extend_input_len, self.rem_chunk_tokens
+        absorb = (
+            not self.kv_shard_granule
+            and (
+                self.chunked_req_limit is None
+                or cand_extend_input_len <= self.chunked_req_limit
+            )
+            and self._can_absorb_tail(
+                req, cand_extend_input_len, self.rem_chunk_tokens
+            )
         )
         if absorb:
             _rem_tokens = cand_extend_input_len
@@ -508,12 +515,15 @@ class PrefillAdder(N.PrefillAdder):
         absorb = not has_chunked_req and self._can_absorb_tail(
             req, cand_extend_input_len, self.rem_chunk_tokens
         )
-        if absorb:
-            self.rem_chunk_tokens = (
+        new_rem = (
+            (
                 cand_extend_input_len
                 if self.exact_chunk_fill
                 else self.ceil_paged_tokens(cand_extend_input_len)
             )
+            if absorb
+            else self.rem_chunk_tokens
+        )
 
         if self.dllm_config is not None:
             if self.rem_dllm_tokens <= 0:
@@ -524,10 +534,12 @@ class PrefillAdder(N.PrefillAdder):
             ) is not None:
                 return tile_stop
 
+            if absorb:
+                self.rem_chunk_tokens = new_rem
             self._add_dllm_req(req)
         elif (
-            self.rem_chunk_tokens is None  # chunked prefill is disabled
-            or cand_extend_input_len <= self.rem_chunk_tokens  # it is the last chunk
+            new_rem is None
+            or cand_extend_input_len <= new_rem
         ):
             if (
                 tile_stop := self._check_prefill_tile_budget(cand_extend_input_len)
@@ -540,6 +552,8 @@ class PrefillAdder(N.PrefillAdder):
                 extend_len=cand_extend_input_len,
             ):
                 return N.AddReqResult.OTHER
+            if absorb:
+                self.rem_chunk_tokens = new_rem
             self.tail_absorbed = absorb
             req.extend_end = len(req.full_untruncated_fill_ids)
             self.can_run_list.append(req)

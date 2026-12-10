@@ -288,8 +288,8 @@ TOPK_KERNEL void topk_ragged_kernel(const __grid_constant__ TopKRaggedParams par
   if constexpr (kExactLowIdx) {
     static_assert(!kPDL);
     constexpr auto kMaxIndex = std::numeric_limits<int32_t>::max();
-    if (row_start > params.score_width || seq_len > params.score_width - row_start || offset < 0 ||
-        (seq_len != 0 && seq_len - 1 > static_cast<uint32_t>(kMaxIndex - offset))) {
+    if (row_start > params.score_width || seq_len > params.score_width - row_start ||
+        (seq_len != 0 && (offset < 0 || seq_len - 1 > static_cast<uint32_t>(kMaxIndex - offset)))) {
       if (threadIdx.x == 0) {
         __builtin_trap();
       }

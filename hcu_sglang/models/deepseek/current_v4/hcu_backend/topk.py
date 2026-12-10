@@ -161,7 +161,7 @@ def topk_transform_ragged_hcu(
         module.topk_transform_ragged_hcu(scores, seq_lens, row_starts, out_offsets, out)
         spill = out[:, 0].eq(-2)
         fallback = fast_topk_transform_ragged_fused(
-            scores,
+            scores if scores.is_contiguous() else scores.contiguous(),
             torch.where(spill, seq_lens, 0),
             torch.where(spill, out_offsets, 0),
             2048,

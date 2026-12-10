@@ -435,10 +435,17 @@ def process_prealloc_queue(self: Scheduler, prealloc_rids: Optional[List[str]]):
             pp_good_rids=good_consensus_prealloc_rids,
             pp_bad_rids=bad_consensus_prealloc_rids,
         )
+        failed_rids = [req.req.rid for req in failed_reqs]
+        self.disagg_decode_prealloc_queue.locally_aborted_rids.difference_update(
+            bad_consensus_prealloc_rids
+        )
+        self.disagg_decode_prealloc_queue.locally_aborted_rids.difference_update(
+            failed_rids
+        )
         self.disagg_decode_transfer_queue.extend(good_reqs)
         return [
             [req.req.rid for req in good_reqs],
-            [req.req.rid for req in failed_reqs],
+            failed_rids,
         ]
     return None
 

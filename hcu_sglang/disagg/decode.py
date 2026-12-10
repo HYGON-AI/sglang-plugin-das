@@ -2090,7 +2090,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     [use_host_receive], groups, dist.ReduceOp.MIN
                 )[0]
             if use_host_receive:
-                if not self._pre_alloc_host(decode_req):
+                if not self._pre_alloc_host(decode_req, groups=groups):
                     break
                 preallocated_reqs.append(decode_req)
                 removed_rids.add(decode_req.req.rid)
@@ -2662,7 +2662,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self._num_published_destinations += 1
         decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
 
-    def _pre_alloc_host(self, decode_req: DecodeRequest) -> bool:
+    def _pre_alloc_host(self, decode_req: DecodeRequest, groups=None) -> bool:
         seq_len = len(decode_req.req.origin_input_ids)
         page_size = self.host_pool.page_size
         num_tokens = ceil_align(seq_len, page_size)
@@ -2672,9 +2672,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and not self.tree_cache.disable
         ):
             self.tree_cache.evict_host(required_tokens)
-        if self.host_pool.available_size() < required_tokens:
-            return False
+        host_indices = (
+            self.host_pool.alloc(num_tokens)
+            if self.host_pool.available_size() >= required_tokens
+            else None
+        )
         swa_num_tokens = 0
+        swa_host_indices = None
+        swa_ok = True
         if self.host_swa_pool is not None:
             window_start = page_align_floor(
                 max(0, seq_len - self.scheduler.sliding_window_size), page_size
@@ -2685,19 +2690,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 entry = self.tree_cache.host_pool_group.get_entry(PoolName.SWA)
                 if entry.host_evict_fn is not None:
                     entry.host_evict_fn(required_swa_tokens)
-            if self.host_swa_pool.available_size() < required_swa_tokens:
-                return False
-        host_indices = self.host_pool.alloc(num_tokens)
-        if host_indices is None:
+            if self.host_swa_pool.available_size() >= required_swa_tokens:
+                swa_host_indices = self.host_swa_pool.alloc(swa_num_tokens)
+            swa_ok = swa_host_indices is not None
+        ok = host_indices is not None and swa_ok
+        if groups:
+            ok = all_reduce_cpu_flags([ok], groups, dist.ReduceOp.MIN)[0]
+        if not ok:
+            if swa_host_indices is not None:
+                self.host_swa_pool.free(swa_host_indices)
+            if host_indices is not None:
+                self.host_pool.free(host_indices)
             return False
         indices_by_pool = {PoolName.KV: host_indices}
         transfers = []
         state_indices = None
         if self.host_swa_pool is not None:
-            swa_host_indices = self.host_swa_pool.alloc(swa_num_tokens)
-            if swa_host_indices is None:
-                self.host_pool.free(host_indices)
-                return False
             indices_by_pool[PoolName.SWA] = swa_host_indices
             transfers.append(
                 PoolTransfer(name=PoolName.SWA, host_indices=swa_host_indices)
@@ -4112,8 +4120,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                             decode_req.req
                         )
                     self._release_request(decode_req)
-                    decode_req.kv_receiver.clear()
-                    decode_req.kv_receiver = None
+                    if decode_req.kv_receiver is not None:
+                        decode_req.kv_receiver.clear()
+                        decode_req.kv_receiver = None
                     self._release_completed_transfer_buffers(decode_req)
                 removed_rids.add(decode_req.req.rid)
                 self._record_transfer_failure(failure_reason)

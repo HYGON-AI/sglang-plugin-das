@@ -139,12 +139,14 @@ def _hcu_mqa_logits(
     kv_scale: Optional[torch.Tensor],
     *,
     clean_logit: bool = True,
+    pad_d_out_4: bool = False,
 ) -> torch.Tensor:
     if kv.dtype == torch.bfloat16 and kv.ndim == 3:
         kv = kv.squeeze(1)
     m, n = q.shape[0], kv.shape[0]
     if (
-        m > 0
+        pad_d_out_4
+        and m > 0
         and n >= 4096
         and n % 4 != 0
         and envs.SGLANG_OPT_USE_TOPK_V2.get()
@@ -2048,6 +2050,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         ke,
                         kv_scale=None,
                         clean_logit=not align_mqa_requests,
+                        pad_d_out_4=self.index_topk == 2048 and _is_hcu,
                     )
                 elif _is_hcu:
                     kv, scale = kv_fp8
@@ -2059,6 +2062,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         ke,
                         kv_scale=scale,
                         clean_logit=not align_mqa_requests,
+                        pad_d_out_4=self.index_topk == 2048 and _is_hcu,
                     )
                 elif _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
@@ -2136,6 +2140,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         chunk_ke,
                         kv_scale=None,
                         clean_logit=not align_mqa_requests,
+                        pad_d_out_4=self.index_topk == 2048 and _is_hcu,
                     )
                 elif _is_hcu:
                     kv, scale = kv_fp8
@@ -2152,6 +2157,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         chunk_ke,
                         kv_scale=scale,
                         clean_logit=not align_mqa_requests,
+                        pad_d_out_4=self.index_topk == 2048 and _is_hcu,
                     )
                 elif _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
@@ -3036,6 +3042,29 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             from dataclasses import replace
 
             if prefill_plan.num_local_queries == 0:
+                if (
+                    (_is_cuda or _is_hip or _is_xpu)
+                    and not in_piecewise_or_breakable_cuda_graph
+                    and forward_batch.seq_lens.numel() > 0
+                    and not (
+                        forward_mode.is_decode_or_idle()
+                        or forward_mode.is_target_verify()
+                        or forward_mode.is_draft_extend_v2()
+                    )
+                ):
+                    pool = get_token_to_kv_pool()
+                    if hasattr(pool, "prefetch_kv_buffer") and not self._use_hcu_bf16_indexer_compute(pool):
+                        attn = metadata.attn_metadata
+                        block_tables = (
+                            attn.get_page_table_1()
+                            if (_is_hip and not _is_hcu and not _use_aiter_preshuffle)
+                            else attn.get_page_table_64()
+                        )
+                        if len(block_tables) > 0:
+                            index_k_cache = getattr(pool, "index_k_cache", None)
+                            if index_k_cache is not None and hasattr(index_k_cache, "get_buffer"):
+                                index_k_cache.get_buffer(layer_id)
+                            pool.prefetch_kv_buffer(layer_id)
                 return torch.empty(
                     (0, self.index_topk), dtype=torch.int32, device=x_meta.device
                 )

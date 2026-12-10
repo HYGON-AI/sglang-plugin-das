@@ -515,6 +515,7 @@ def _interleave_gather_interleaved_tensor(
         and is_hcu()
         and x.dtype in _UNPACK_DTYPES
         and 0 < gathered.numel() < 2**31
+        and total_tokens > 0
         and not torch.compiler.is_compiling()
         and not get_is_capture_mode()
         and not torch.cuda.is_current_stream_capturing()
@@ -557,6 +558,8 @@ def _interleave_gather_rows(
     )
     from sglang.srt.layers.dp_attention import is_allocation_symmetric
 
+    if not global_row_indices:
+        return x.new_empty((0, *x.shape[1:]))
     local_rows = [[] for _ in range(self.cp_size)]
     for index in global_row_indices:
         rank, row = index % self.cp_size, index // self.cp_size
@@ -590,9 +593,22 @@ def _interleave_gather_rows(
     return gathered[order]
 
 
-def _around_gather_interleaved_tensor(original, self, x, forward_batch, *, rank_major: bool = False):
+def _around_gather_interleaved_tensor(
+    original, self, x, forward_batch, *, rank_major: bool = False, chunk_large_output: bool = False
+):
     if not is_hcu() and not rank_major:
+        if chunk_large_output:
+            return original(self, x, forward_batch, chunk_large_output=chunk_large_output)
         return original(self, x, forward_batch)
+    if chunk_large_output and not rank_major:
+        metadata = getattr(forward_batch, "attn_cp_metadata", None)
+        if (
+            metadata is not None
+            and x.ndim == 2
+            and metadata.gather_index is None
+            and int(metadata.total_seq_lens) * x.shape[1] * x.element_size() >= 512 * 1024 * 1024
+        ):
+            return original(self, x, forward_batch, chunk_large_output=True)
     return _interleave_gather_interleaved_tensor(
         self, x, forward_batch, rank_major=rank_major
     )
@@ -610,6 +626,9 @@ def register_hooks():
     if not is_hcu():
         return
     from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
+    from hcu_sglang.models.deepseek.current_v4.hcu_backend.interleave import (
+        InterleaveCPStrategy as HcuInterleaveCPStrategy,
+    )
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     for name in ('_enter_cp_local_dp_state', '_restore_cp_local_dp_state', 'cp_last_token_rows', 'cp_local_dp_state', 'cp_materialize_global_token_order', 'cp_shard_model_inputs', 'cp_v2_dp_token_counts_for_strategy', 'enable_cp_v2', 'get_cp_v2_physical_token_count', 'get_glm_dsa_layer_split_effective_num_layers', 'is_cp_active', 'is_glm_dsa_cache_layer_split_enabled', 'is_mla_prefill_cp_enabled', 'mla_use_prefill_cp', 'normalize_dp_cp_token_counts', 'prepare_cp_forward'):
         implementation = globals()[name]
@@ -624,5 +643,6 @@ def register_hooks():
         _around_gather_interleaved_tensor,
         HookType.AROUND,
     )
-    InterleaveCPStrategy.gather_packed_kv_rank_major = _interleave_gather_packed_kv_rank_major
-    InterleaveCPStrategy.gather_rows = _interleave_gather_rows
+    for strategy_cls in (InterleaveCPStrategy, HcuInterleaveCPStrategy):
+        strategy_cls.gather_packed_kv_rank_major = _interleave_gather_packed_kv_rank_major
+        strategy_cls.gather_rows = _interleave_gather_rows

@@ -76,6 +76,7 @@ class MainKVPagePlan:
     history_page_ids: torch.Tensor
     all_page_ids: torch.Tensor
     compact_order: bool = False
+    num_pool_pages: Optional[int] = None
 
 
 def _build_physical_pages(
@@ -157,7 +158,9 @@ def _compact_main_kv_pages(
     device = history_pages.device
     pages = torch.cat((history_pages, current_pages))
     if pages.numel() == 0:
-        return MainKVPagePlan(pages, pages, compact_order=True)
+        return MainKVPagePlan(
+            pages, pages, compact_order=True, num_pool_pages=num_pool_pages
+        )
 
     out_of_bounds = pages >= num_pool_pages
     valid = (pages > 0) & ~out_of_bounds
@@ -206,7 +209,10 @@ def _compact_main_kv_pages(
             f"pages={total_count}, capacity_pages={num_pool_pages - 1}"
         )
     return MainKVPagePlan(
-        compact[:history_count], compact[:total_count], compact_order=True
+        compact[:history_count],
+        compact[:total_count],
+        compact_order=True,
+        num_pool_pages=num_pool_pages,
     )
 
 
@@ -1244,7 +1250,12 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
 
         active_plan = (
             page_plan
-            if page_plan.compact_order
+            if (
+                page_plan.compact_order
+                and page_plan.num_pool_pages == self.num_pool_pages
+                and page_plan.all_page_ids.device == self.device
+                and page_plan.all_page_ids.dtype == torch.long
+            )
             else _compact_main_kv_pages(
                 page_plan.history_page_ids.to(device=self.device, dtype=torch.long),
                 page_plan.all_page_ids.to(device=self.device, dtype=torch.long),
