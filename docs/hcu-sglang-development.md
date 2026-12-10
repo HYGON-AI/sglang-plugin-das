@@ -7522,7 +7522,7 @@ bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预�
 - 本次增加的 5 项 CPU 回归和 L0 结构门禁通过。BW47 容器全量 unittest 对照基线，两侧有相同的 6 项错误。离线导览在临时输出上完成重建和检查，仓库快照由维护流程统一刷新。
 ## 2026-12-10 Qwen4-35B VERIFY QSA 输出后处理
 
-以 `release/sglang_v0.5.22` 的 `4302913` 为接入基线。`SGLANG_HCU_QWEN4_VERIFY_QSA_GATE_FUSION=1` 启用 [Triton 后处理](../hcu_sglang/kernels/attention/qwen4_qsa_gate.py)。范围为已有 Qwen4-35B-A3B BF16 TP2 融合 VERIFY attention 的 gfx936 原生 paged 路径，每 rank 1–256 行，主 KV 为 NHD E5M2。原生稀疏 attention 生成 `[M,8,256]`，插件用同一份 `[M,2051]` INT32 索引做空行规约、NaN 填充与 BF16 门控，结果原地写回并送入输出投影。只有原生 paged 分支实际执行融合后，模型层才跳过独立门控。开关默认关闭，未命中时走当前后处理。
+以 `release/sglang_v0.5.22` 的 `4302913` 为接入基线。[Triton 后处理](../hcu_sglang/kernels/attention/qwen4_qsa_gate.py)默认开启，设 `SGLANG_HCU_QWEN4_VERIFY_QSA_GATE_FUSION=0` 可关闭。范围为已有 Qwen4-35B-A3B BF16 TP2 融合 VERIFY attention 的 gfx936 原生 paged 路径，每 rank 1–256 行，主 KV 为 NHD E5M2。原生稀疏 attention 生成 `[M,8,256]`，插件用同一份 `[M,2051]` INT32 索引做空行规约、NaN 填充与 BF16 门控，结果原地写回并送入输出投影。只有原生 paged 分支实际执行融合后，模型层才跳过独立门控。关闭开关或未命中时走当前后处理。
 
 每 CTA 使用 4 个 wave。按行数使用 256、1024 或 2048 个输出元素的分块。大尺寸先检查首列与尾三列，找到有效索引时跳过完整规约。其余行遍历全部索引。唯一有效索引位于尾三列时，以 CPU 完整规约作为空行判定参考，保留有效输出。融合门控以 FP32 计算并舍入到 BF16。
 
