@@ -60,8 +60,8 @@
 - [2026-12-05 Qwen4 BF16 DP/EP 的 MoE-C 接入](#2026-12-05-qwen4-bf16-dpep-的-moe-c-接入)
 - [2026-12-06 Mooncake Store 本地缓冲区接线](#2026-12-06-mooncake-store-本地缓冲区接线)
 - [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
-- [2026-12-10 Qwen4-35B VERIFY MoE 路由五合一](#2026-12-10-qwen4-35b-verify-moe-路由五合一)
 - [2026-12-08 Qwen4-35B 前向单流开关](#2026-12-08-qwen4-35b-前向单流开关)
+- [2026-12-10 Qwen4-35B VERIFY MoE 路由五合一](#2026-12-10-qwen4-35b-verify-moe-路由五合一)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -6994,6 +6994,81 @@ rank 和预分配输出，跳过进程组和整模加载。每个 BF16 分片形
 每个进程写入首、中、末三行，改变两次索引顺序后 Graph 回放均与预期逐位一致。
 未重启线上服务，未验证整模生成、吞吐和秒级停顿是否消失。
 
+## 2026-12-07 MiniMax-M3 分批迁入：01-compat
+
+保留实际调用参数和 HCU IDLE 返回；RMS/Gemma 同时覆盖 CUDA 语义入口；CP1 不进入 CP 分支。保留上游 Qwen norm 融合及已有 TopK padding 实现。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/submission-base-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 30 tests in 8.366s; FAILED (failures=1, errors=1, skipped=1)`。两项为纯上游同环境可复现的 PD capture 测试 group 夹具与 routing fused-gate 失败，原日志保留；未声明全绿。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+### 2026-12-08 首批 fork 分支整理与复验
+
+本轮从上游 `60a48eaa07ad2221935c2444a63c7659bc8873bf` 重新整理 `01-compat`；
+保留该基点新增的 Qwen 修改。本批运行时增量与原 `e98cb48be45a7a40defff04e851419e1f0c111d0`
+一致；另外补入 routing CPU 测试的显式开关夹具和三个禁用分支断言，不改变运行时。
+组合固定 adapter `e22e88fa2bf534e59dd8b48df66710da50e66e29`，
+official `baa9befa381511cd4d56f83980951e5a45fffc6d`。
+
+nmz26 既有 Python 3.12 / Torch 2.13.0 / HIP 7.2.26365 环境，实际源码来源检查通过；
+metadata 配置与已构建版本逐字节核对一致，仅在任务目录使用其 dist-info，未更换全局安装。
+本次结果：
+
+- L0 通过；official plugin loader 实际应用 818/818 个 Hook，跳过 0。
+- 四个定向模块原样运行 30 项，29 项通过，1 项 PD capture 夹具错误。
+  按本轮非 PD 范围显式排除 `test_pd_capture_layer_disagreement_uses_the_actual_cp_group`
+  后，29 项全部通过；首次失败日志保留。
+- 完整 unittest 运行 402 项，14 skipped、1 error。错误为
+  `test_release_after_return_and_exception`，在 official 多模态平台模块导入
+  `current_platform` 时失败。
+- 对两个失败在上述干净上游 plugin 基点定向复验，均以相同原因失败：PD 测试用
+  未初始化的通信组对象查询 backend；多模态测试在导入阶段失败。此结果只说明
+  两项现象不由本批新增，未将其笼统归为上游缺陷，也未修改或静默跳过门禁。
+
+本轮仅保存个人 fork 首批候选，没有创建上游 PR。完整 unittest 和 adapter 全量门禁
+仍有失败；没有为此首批分支重跑 MiniMax-M3 整模、性能或精度，不复用后续批次组合的结果。
+
+### 2026-12-09 首批迁入最新 release 基点
+
+本轮基点为 plugin `e0847c1f15b09ddfd68981bb21044ee4a7657c7c`，测试源码提交为
+`5770e54f117cb2e0aac8d6f9621577b477f6a16d`。组合 adapter 测试源码为
+`9b6d1a72a706d03c07be58709c9cf644aca593d8`，其 release 基点为
+`060260abc6b0cdc94615f394207050a753ec70dc`；official 仍固定为
+`baa9befa381511cd4d56f83980951e5a45fffc6d`。这些是个人分支的验证坐标，
+不代表前置能力已合入上游。
+
+首批运行时代码和定向测试与 12 月 8 日分支逐字节一致。迁入冲突仅涉及
+Hook 合同的排序；保留最新上游新增的三个目标，未修改其源码 SHA 或扩大本批能力。
+nmz26 既有容器、Python 3.12 / Torch 2.13.0 / HIP 7.2.26365 下，显式绑定
+本轮源码和已核对 pyproject 的任务目录 dist-info，未改全局安装：
+
+- L0 通过；实际 official plugin loader 应用 821/821 个 Hook，0 skipped。
+- 四个定向模块原样运行 30 项，29 项通过、1 项 PD capture 夹具错误。
+  按既定非 PD 范围显式排除该项后，29 项全部通过；原始失败日志保留。
+- 完整 unittest 为 404 项，14 skipped、1 error，仍为
+  `test_release_after_return_and_exception` 导入 official `current_platform` 失败。
+- 两个错误在上述干净最新 plugin 基点同环境定向复现：多模态导入失败与
+  未初始化通信组对象查询 backend。没有修改 PD 实现，也没有把排除后的通过
+  写成完整门禁通过。
+
+对应命令和日志为本轮 `checks.json`、`plugin-cpu.log`、`plugin-unit.log`、
+`plugin-hooks.log`、`plugin-cpu-nonpd.log` 和 `plugin-baseline-failures.log`。
+本轮仅准备并保存个人 fork 首批候选；未创建上游 PR，未验证首批整模生成、
+精度或性能，adapter 全量检查单独记录，不外推为组合完整验收。
+
+### 2026-12-09 PR #231 同步 release
+
+将 `release/sglang_v0.5.22` 的 `4fecdc99a541e2bbc84835723641c626b89ab22a`
+合入首批兼容分支。目标合同完整保留该上游的 889 条 Hook 目标及来源元数据，
+移除本批对原有清单的纯排序差异；本批 5 个运行时文件和 4 个定向测试文件
+与同步前 `c79f23776545cf2216f4f7e495b2a76712bf3176` 逐字节一致。
+指定容器内 L0、6 项离线 Hook 清单回归及相对新上游的差异检查通过。
+本次 GPU 被既有服务占用，未复跑完整 unittest、设备 Graph、整模精度或性能；
+此前完整门禁中的失败记录保留，本次不作完整组合验收结论。
+
 ## 2026-12-08 Qwen4-35B 前向单流开关
 
 面向 `release/sglang_v0.5.22`。Qwen4-35B-A3B 在 HCU 上默认开启前向单流。
@@ -7410,6 +7485,30 @@ Prefill 从静态负载文件计算专家布局。按日志里的 EP8 和 `auto`
 PD 实机验证确认 8 个 CP rank 均使用插件视觉 Top-K 和静态映射信息。相同红蓝图请求均返回正确颜色并正常结束。沿用原模型、MMMU 900 题、并发 8、seed 42 和 2,048 token 输出上限，正确数从 1 题提高到 421 题，准确率由 0.11% 提高到 46.78%。触及上限的题数由 875 降到 461，未提取到最终答案的题数由 897 降到 460。评测无请求错误，Prefill 日志无 VMFault。
 
 从修复后触及 2,048 token 上限的题目中选取 12 道进行同题抽测。将上限升至 8,192 后，4 题给出正确答案，8 题仍触及上限。本次 8,192 token 结果覆盖该抽测子集。
+
+## 2026-12-09 Qwen4-35B 线性 VERIFY attention 融合
+
+以 `release/sglang_v0.5.22` 的 `4fecdc9` 为基线，在 [Qwen4 attention Hook](../hcu_sglang/models/qwen/qwen4_verify_attention.py) 接入此前 BW47 实测的三个阶段。目标仅为 Qwen4-35B-A3B BF16，在 gfx936 单流、TP2、非分离式部署、NHD FP8 E5M2 主 KV 与 BF16 QSA 缓存下运行 EAGLE topk=1 的线性 VERIFY Graph。当前接线支持每请求等长 4–16 行。配置或张量布局不匹配时，调用已注册的原 attention 实现。
+
+1. 在 ModelRunner 分配 KV 池后，把每个符合条件的 attention 层已按 TP 加载的 QKVG 和复制的 QSA 索引 QK 权重打包成 BF16 `[5248, 2048]`。原 Parameter 保留各自的加载器，并通过切片与打包矩阵共享存储。VERIFY 用一次 GEMM 生成 `[M,5248]`。
+2. [前处理融合](../hcu_sglang/kernels/attention/qwen4_attention_prep.py)从投影读入 split、RMSNorm 和 MRoPE 的输入，完成主 KV FP4 模拟量化、E5M2 直写，以及索引 Q、pending ring 和压缩索引 K 更新。
+3. [QSA selector](../hcu_sglang/kernels/attention/qwen4_qsa_selector.py)对更新后的索引 K 做打分、确定性 TopK、展开与越界掩码。小 `M` 走按 K 页分块的 Triton 打分和后处理两个 kernel，同页的四个查询共享 K。大 `M` 走 Triton 单 kernel。稀疏 attention 沿用原后端消费已写好的 KV。
+
+历史 BW47 算子测试固定投影输入。201 个约 4K 前缀小 `M` 形状共 27,054,741 个索引与确定性 FA 加掩码逐位一致。合并投影在已有 checkpoint 抽样中主 QKVG 逐位一致，索引 QK 有 580 / 2,232,320 个 BF16 元素变化。发布版 FA 默认的组顺序随运行可变。整模生成、接受率和服务性能需要与发布版及确定性 FA 分别对照。
+
+本次 Windows L0 通过。CPU 专项覆盖模型范围、回退和缓存写入顺序。全量 unittest 与同机基线有相同的 2 项失败和 64 项错误。HCU 入口对照使用独立进程。
+
+BW47 gfx936 在核心 1500 MHz、HBM 1800 MHz 的独立进程中验证了 B1×4 和 B32×4。入口对照检查了真实合并 GEMM、前处理及 selector 在 eager 与 Graph replay 下的输出，以及原地修改 hidden states 后再次 replay。原生算子链对照使用同一份投影，在两个形状下核对 Q、Gate、主 KV、QSA ring、压缩 K 和最终索引。待验证项为完整 TP2 服务的生成和端到端吞吐。
+
+## Qwen4-35B VERIFY 主 KV 页表跨层复用
+
+基于 `68b755b`。同一次目标 VERIFY forward 中，第一个命中融合的全注意力层把主 KV 页表生成并入现有 Triton QSA selector，后续全注意力层复用同一页表及 Graph 行号。候选沿用 `req_to_token[requests.long(), ::64] // 64` 的完整输出宽度和有符号向下整除。73,728 上下文的验收配方分别有 1,154 列主 KV 页表和 1,152 列 QSA 页表。候选继续传递原来的 1,152 列页表给 QSA 打分。首层在 Graph replay 中重写主 KV 页表，随后同流的稀疏 attention 读取。目标范围沿用已有的 Qwen4-35B-A3B BF16、gfx936、TP2、单流、NHD E5M2 与线性 VERIFY 限制。
+
+[GPU 对拍与计时](../tests/runtime/qwen4_verify_pages_gpu.py)比较候选和原路径的全部页表元素、QSA 索引及原生 FP8 sparse attention 的 BF16 输出位型。用例覆盖重复请求、Graph 原地更新输入、长上下文和尾页、负槽位、全 padding 与全掩码。计时包含 10 层 selector 和页表读写，B32 对应的 128 行另测含稀疏 attention 的整段。
+
+bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预热再配对测量 13 组 Graph replay。4、32、96、128、192 行各通过四类 eager 与 Graph 对拍。128 行验证了包含原生 FP8 稀疏 attention 的十层 BF16 输出位型。128 行的 selector 加页表处理十层合计从 855.88 µs 降至 694.72 µs，13 组配对均缩短 160.40–162.46 µs。含真实 FP8 attention 的合成链也完成配对计时。完整模型服务的 VERIFY trace 和吞吐未在本轮重测。原始样本保留在 bw46 实验目录的 `outputs/formal.json`。测试结束后恢复测试卡自动调频并释放。
+
+基于 `eda8448` 修复页表写入的越界处理。写主 KV 页表的单 kernel 和 grouped selector launch 均显式启用现有设备端断言。越界请求行跳过写入，合法负索引仍按原规则从表尾索引。主机侧验证了两条 selector 仅在生成主 KV 页表时显式启用断言。CPU 专项 15 项通过，1 项因本机缺少 PyTorch 跳过。[gfx936 回放回归](../tests/runtime/qwen4_qsa_selector.py)加入正负越界用例，先比对合法页表，再原地改写请求编号并回放同一张 Graph。该设备端回归待在 gfx936 执行。
 
 ## 2026-12-10 Qwen4-35B VERIFY MoE 路由五合一
 
