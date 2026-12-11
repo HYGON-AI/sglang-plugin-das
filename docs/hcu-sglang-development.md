@@ -2672,3 +2672,19 @@ BF16 专家结果。固定归约布局后，使用实际权重与已采集输入
 处理完整批次。真机对照和服务复验显式使用了 `SGLANG_MINIMAX_BATCH_INVARIANT_ROUTER=1`。
 插件缺省为 `0`。启动注册回归覆盖缺省、显式 `1` 和显式 `0` 分别搭配原 GEMV 开关的六种
 组合，逐项检查注册目标和绑定参数。[配置说明](configuration.md#minimax-moe-路由精度回放)
+
+## 2026-12-11 MiniMax 多 tokenizer worker 初始化插件
+
+以插件 `e0f6cb2`、归档镜像中的 SGLang 0.5.23、adapter `82b433e` 和真实
+Mooncake 1P1D 为基线。将 `--tokenizer-worker-num` 设为 4 后，Uvicorn
+子进程重新导入 HTTP 应用并创建 ModelConfig。该进程缺少 MiniMax 量化 Hook，
+`slimquant_w4a8` 与 `slimquant_w4a8_marlin` 的兼容校验因此失败。
+
+MiniMax 注册入口在 `SGLANG_HTTP_SERVER_APP_PATH` 未设置时提供插件的应用入口。
+新入口在子进程中调用 SGLang 的 `load_plugins()`，并复用原 HTTP 应用。
+显式设置的应用路径优先。单 worker 由 SGLang 直接传入应用，P/D 使用相同模型与
+量化参数。修复覆盖已启用 `hcu_minimax_m31` 的独立入口。
+
+CPU 契约回归检查默认路径、显式覆盖、注册门控、子进程 Hook 加载以及原 HTTP
+应用的复用。真实 4 worker 的 Mooncake 冒烟、长输入连续生成和性能结论以本轮
+目标节点的日志与基准结果为准。
