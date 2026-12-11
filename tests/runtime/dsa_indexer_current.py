@@ -13,7 +13,7 @@ from hcu_sglang.mem_cache.dsa_index_cache_mode import IndexKCacheMode
 class IndexerCurrentTests(unittest.TestCase):
     def test_cache_read_uses_broadcast_storage_and_hcu_page64_abi(self):
         owner=torch.ones(3,64*132,dtype=torch.uint8);read=torch.full_like(owner,2)
-        pool=SimpleNamespace(page_size=64,index_k_cache_mode=IndexKCacheMode.FP8_SCALED,get_index_k_with_scale_buffer=lambda **kw:owner,get_broadcastable_index_k_with_scale_buffer=lambda layer:read)
+        pool=SimpleNamespace(page_size=64,index_page_size=64,index_k_cache_mode=IndexKCacheMode.FP8_SCALED,get_index_k_with_scale_buffer=lambda **kw:owner,get_broadcastable_index_k_with_scale_buffer=lambda layer:read)
         indexer=object.__new__(I.Indexer);torch.nn.Module.__init__(indexer);indexer.head_dim=128
         with patch.object(I,'_is_hcu',True):
             result,bf16=indexer._get_hcu_paged_index_k_cache(pool,2,torch.zeros(1,1,dtype=torch.int32),torch.ones(1,dtype=torch.int32))
