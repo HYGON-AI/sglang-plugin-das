@@ -2686,5 +2686,12 @@ MiniMax 注册入口在 `SGLANG_HTTP_SERVER_APP_PATH` 未设置时提供插件�
 量化参数。修复覆盖已启用 `hcu_minimax_m31` 的独立入口。
 
 CPU 契约回归检查默认路径、显式覆盖、注册门控、子进程 Hook 加载以及原 HTTP
-应用的复用。真实 4 worker 的 Mooncake 冒烟、长输入连续生成和性能结论以本轮
-目标节点的日志与基准结果为准。
+应用的复用。两项针对性测试与 L0 通过。Windows 全量检查与上游基线的
+79 项失败、40 项错误和 16 项跳过相同。
+
+在 nmz16 CP8EP8 Prefill 和 nmz18 DP8EP8 Decode（各 8 张 96 GiB DCU）的
+固定 Mooncake 1P1D 中，两端加载插件提交 `b97a6d8` 后各有 4 个 tokenizer
+worker 完成 HTTP 应用启动并通过存活检查。Router 的 128 输入、16 输出
+冒烟请求完整结束。该镜像加载子进程较慢，复测用
+`SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT=90`，并在两端子进程到齐后发压。
+长输入及性能以当轮压测结果为准。
