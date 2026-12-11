@@ -454,3 +454,15 @@ python3 tools/build_guide.py --check → Guide is up to date
 ## 2026-12-07 Qwen4-35B-A3B BF16 TP2 AR+HC
 
 在 SGLang 0.5.22 / DTK 26.10 验证 gfx936 BS32、gfx938 BS32 与 BS48 的 Target Verify Graph。L0 和 8 项定向测试通过，WSL 全量的失败集合与基线一致。gfx936 的入包 kernel 在 M=32、128、192 的 eager 与换输入 Graph 对拍中，四路残差逐位一致，norm 最大差 1 ULP。开关融合的短生成对照有 15/32 路 token 逐位一致，整模等价仍在定位。测试服务已停止并恢复卡频率。具体接线、回退和验证范围见[开发记录](hcu-sglang-development.md#2026-12-07-qwen4-35b-a3b-bf16-tp2-通信与-hc-归一化融合)。
+
+
+## 2026-12-10 LTX PR 1 1080p TP2 预热性能
+
+PR 1 在 release/sglang_v0.5.22、镜像 `094394255c4d` 的 BW1101 两卡 TP2 上完成
+1920×1088、121 帧、24 fps、原生 30+3 步的预热 A-B-A，每侧正式 4 条 B1。
+API 推理均值 186.555 → 143.148 秒，耗时下降 23.27%，
+基线前后漂移 +0.35%；正式请求无新增签名验证或 fallback。
+11 条含预热视频均完整解码，服务退出、端口和两卡资源已回收。
+限定范围、共同 allocator 配置、先行 OOM 失败及证据包见
+[开发记录](hcu-sglang-development.md#2026-12-10-ltx-pr-1-1080p-tp2-预热性能)。
+未证明普遍加速、整模数学/时序等价或 1080p B2；main 尚未验证，本轮向发布分支提交 Draft PR。

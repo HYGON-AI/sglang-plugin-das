@@ -1,0 +1,444 @@
+{
+  "schema_version": 1,
+  "reference": {
+    "kind": "read-only snapshot of the last verified optimized container",
+    "verified_on": "2026-12-09",
+    "container_id": "7b1fb59f71a6fc17984b388260d2ad611e99c49dafcaecddcc3a9684893c4cc2",
+    "image_sha256": "80c3a02c4e96c403b89766db79099d825c34f774742506e9ddae226ae95ab774",
+    "entrypoint": "ltx23_serve/ltx_serve.py",
+    "entrypoint_sha256": "978e5b44e641f006110a96e34754965b5ed032ef27b14fff0480888fb110c5b3",
+    "model_sha256": "b37ebee166d7c96d651caee058db66a631fd9b2d96a99ecc44ffaf75c7afa258",
+    "video_sha256": "5cbc8a7dbe5820a23f792117dea4a60c4491e7b52b3ea19815c387015a1145ed",
+    "sglang": "0.5.22",
+    "torch": "2.13.0+dtk2610.2611161236.g6ac259",
+    "cache_dit": "1.5.1"
+  },
+  "unchanged_definitions": [
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "current_runtime",
+      "ast_sha256": "cdb50cb5d4239b37fdc09fca8ace94b6c05e1e6c561fc0e074aff6bc2e731d51"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "_modulate",
+      "ast_sha256": "994d3f10b8a494a338428eb6c4d7828a5c34fa3a5073ddac1fc6639ed2cd268a"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "_residual",
+      "ast_sha256": "f55868dcc929860a26c8d27a72b1686ba98bc6395aaee1ecb5603e6766897ef6"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "_masked_residual",
+      "ast_sha256": "df6b44388aadfa97f3215c9e5d94e6f4f90f58645774a0d8384ad81c875c2355"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "_norm_epilogue",
+      "ast_sha256": "d4e4ed56b9c01faa6e7ec176723fff9612397fe53879907374c85bece8946d4d"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "_attention_scale_gate",
+      "ast_sha256": "1fdc51182859233d1386714d980adc45613a425100bc764d24ad21bdc0432a33"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "_ada9",
+      "ast_sha256": "e97297dde21ae0aed8da6b732497efe26efc4b0827e977e6969bba60a795ba9a"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "_signature",
+      "ast_sha256": "719195fe16ecc96cc495902475bfe1ad4bb575e2014627b590520e54b1bbfd15"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "_bf16_inputs",
+      "ast_sha256": "13d0259cd3b01a83fe5c12a5c98e1e89fed84ba42b5e1beffc76273f279ee380"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_adaln.py",
+      "symbol": "Scope",
+      "ast_sha256": "d47ae4583e738af154d9eeb0781c7cd56c0e5e02dd2371e596a17d5947329cad"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_adaln.py",
+      "symbol": "eligible",
+      "ast_sha256": "11778895a9524e65cc8505a994378686ecd71513ad04a47c37d01f14326b09d1"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_adaln.py",
+      "symbol": "compact_projected",
+      "ast_sha256": "1094f44b7c7c77717693d41ac2a9c5eeb78068b2bbed2432550c4615f6dd47f0"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "PointwiseRuntime.modulate",
+      "ast_sha256": "776b069c3eeb03a4342bb335921133951560852af00e926411bdc860a3422ae9"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "PointwiseRuntime.residual",
+      "ast_sha256": "fcb8c493ca71912a92e6b4334cecec60833ae95d4ae207689c8b4fa5168d2660"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "PointwiseRuntime.masked_residual",
+      "ast_sha256": "9d6d08c90647aa0dfc182f1450002eb5f774026b80fd7476ff3532614f3a4e22"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "PointwiseRuntime.norm_epilogue",
+      "ast_sha256": "a351e261506a3f74c6d070d4a2cb804437fcf1734f4897b8099ea836fd4b9c5e"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "PointwiseRuntime.attention_scale_gate",
+      "ast_sha256": "824ffa652f053077f744aa393c9bfa882a7e9ae28ceccf37c20c97332542b8b7"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "PointwiseRuntime.ada9",
+      "ast_sha256": "031e9ab10ee3cbb4f847a44f6ab53b28e17e1b1d2890284d13ee6982ea0f9fba"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
+      "symbol": "PointwiseRuntime.stats",
+      "ast_sha256": "ac1612707149e24a652fc406a3f692ca2ff0df4708c517f845e3e37cffa2dc09"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_methods.py",
+      "symbol": "residual_gate_add",
+      "ast_sha256": "7661088ef03abc1d99bcf8e18765cb46f0d4fde1d89ed1b70c704daa7edcdc22"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_methods.py",
+      "symbol": "_ltx2_masked_residual_gate_add",
+      "ast_sha256": "806fc75e11be7eb33ede62b74b51c2f549998807da8a7f48e360cd92b3240cd8"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_methods.py",
+      "symbol": "_ltx2_attention_scale_gate",
+      "ast_sha256": "d6d3a06e8fb646183d6b3992c611fab50e09b96f43df559d8eb76dab9f2136b3"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_methods.py",
+      "symbol": "LTX2Attention.forward",
+      "ast_sha256": "82be0f7087c575f2b47af073f65364bf71d5f6dbe779ba486c4d2b9afd83b660"
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_methods.py",
+      "symbol": "LTX2TransformerBlock.forward",
+      "ast_sha256": "889e67fe3c0393af452db85c4b2c0cc45db117b25d79968412d3bbaac37ffd1f"
+    }
+  ],
+  "intentional_changes": [
+    "Use package modules and registered hooks instead of a private framework tree, synthetic modules and source text substitution.",
+    "Pass emulate_precision_casts=True and triton.cudagraphs=False to each compiled leaf, rather than changing process-global compiler options.",
+    "Remove global compiler-option assertions from PointwiseRuntime.__init__; retain its state initialization.",
+    "Use plugin-owned startup flags and per-model-forward ContextVars instead of external control files and per-stage JSONL writers.",
+    "Only the verified post-projection AdaLN mode is migrated; the input-compaction experiment is excluded.",
+    "Copy only the verified Attention/Block forward methods into plugin-owned donors; retain current class/constructor and outer hooks, reject unknown native methods by AST fingerprint; bind a private namespace without source eval or framework file changes."
+  ],
+  "validation": {
+    "cpu": {
+      "status": "passed",
+      "targeted_tests": 14,
+      "local_torch": "2.2.2+CPU compiler stub",
+      "image_torch": "2.13.0+dtk2610.2612041716.g00a6d0",
+      "shared_local_tests_passed": 13,
+      "shared_image_attention_tests_passed": 5,
+      "local_shared_import_error": "One existing attention module could not import under local Torch 2.2.2 (custom_op unavailable); all five actual tests passed under image Torch 2.13.0.",
+      "b2_negative_mask_tests": 7,
+      "current_combined_tests": 21
+    },
+    "hcu": {
+      "status": "passed",
+      "ranks": 2,
+      "cases_per_rank": 14,
+      "all_cases_bitwise_equal": true,
+      "tp_norm_bitwise_equal": true,
+      "all_reduce_calls_per_rank": 2,
+      "fallbacks": 0,
+      "unsupported": 0,
+      "disabled": 0,
+      "limit": "Leaf compilation and real collective test; native norm globals temporarily rebound and restored, not full model construction."
+    },
+    "tp2_service": {
+      "status": "partial",
+      "load_targets_applied": 8,
+      "b1_small_video": "passed",
+      "b1_1080p_video": "passed",
+      "b2_batch": "initially failed before connector compatibility fix; passed after N06 migration in two repeated TP2 B2 batches per mode",
+      "pointwise_compile_fallbacks": 0,
+      "adaln_hit": "both ranks and both stages",
+      "adaln_actual_projection_verify": "small full workflow completed with strict uniform check"
+    },
+    "tp2_model_parity": {
+      "status": "not_accepted",
+      "reason": "Two baseline replays inside the same model-forward context with cloned inputs, one model instance and reset CPU/current-device RNG states did not agree bitwise. First differing state/operator has not been localized; full-model candidate equivalence is not accepted.",
+      "sdpa_math_diagnostic": {
+        "status": "baseline_not_repeatable",
+        "flags": {
+          "flash": false,
+          "efficient": false,
+          "cudnn": false,
+          "math": true
+        },
+        "records": 4,
+        "original_profile_accepted": false,
+        "limit": "Diagnostic configuration only; no individual kernel attribution."
+      }
+    },
+    "performance": {
+      "small_b1_baseline_s": [
+        14.18391572899418,
+        14.309589405020233
+      ],
+      "small_b1_candidate_s": [
+        17.500414983951487,
+        17.3506420479971
+      ],
+      "first_1080p_baseline_s": 190.36568943003658,
+      "first_1080p_candidate_s": 185.58731716300827,
+      "strict_warm_1080p_ab": {
+        "status": "passed_limited_scope",
+        "measured_on": "2026-12-10",
+        "run_id": "run_20261210_1080p_aba_expandable",
+        "order": [
+          "A1 baseline",
+          "B optimized",
+          "A2 baseline"
+        ],
+        "protocol": "One full 1080p warmup excluded per launch; 4 paired measured requests per mode; no outlier exclusion; existing disk compilation caches preserved.",
+        "configuration": "Single fixed prompt, four paired seeds, B1, 1920x1088, 121 frames, 24 fps, 30+3 native steps, TP2",
+        "allocator": "PYTORCH_ALLOC_CONF=expandable_segments:True in both modes; verified expandable segments on physical devices 0 and 1.",
+        "summary": {
+          "baseline": {
+            "n": 4,
+            "mean_s": 186.55488181924738,
+            "median_s": 186.28489669549162,
+            "stdev_s": 0.596446911404419,
+            "min_s": 186.20249509398127,
+            "max_s": 187.44723879202502
+          },
+          "optimized": {
+            "n": 4,
+            "mean_s": 143.14791358599905,
+            "median_s": 142.905637363001,
+            "stdev_s": 0.7549531972380933,
+            "min_s": 142.5710043979925,
+            "max_s": 144.20937522000168
+          }
+        },
+        "samples": [
+          {
+            "phase": "A1",
+            "mode": "baseline",
+            "seed": 2000,
+            "server_inference_s": 186.20249509398127,
+            "client_elapsed_s": 188.29768773796968,
+            "peak_memory_mb": 81530.0
+          },
+          {
+            "phase": "A1",
+            "mode": "baseline",
+            "seed": 2001,
+            "server_inference_s": 186.26269929402042,
+            "client_elapsed_s": 191.30652235099114,
+            "peak_memory_mb": 81572.0
+          },
+          {
+            "phase": "B",
+            "mode": "optimized",
+            "seed": 2000,
+            "server_inference_s": 143.1634574959753,
+            "client_elapsed_s": 145.2284471699968,
+            "peak_memory_mb": 81530.0
+          },
+          {
+            "phase": "B",
+            "mode": "optimized",
+            "seed": 2001,
+            "server_inference_s": 142.6478172300267,
+            "client_elapsed_s": 147.23493943799986,
+            "peak_memory_mb": 81572.0
+          },
+          {
+            "phase": "B",
+            "mode": "optimized",
+            "seed": 2002,
+            "server_inference_s": 144.20937522000168,
+            "client_elapsed_s": 149.2296917340136,
+            "peak_memory_mb": 81552.0
+          },
+          {
+            "phase": "B",
+            "mode": "optimized",
+            "seed": 2003,
+            "server_inference_s": 142.5710043979925,
+            "client_elapsed_s": 146.2199301670189,
+            "peak_memory_mb": 81530.0
+          },
+          {
+            "phase": "A2",
+            "mode": "baseline",
+            "seed": 2002,
+            "server_inference_s": 186.30709409696283,
+            "client_elapsed_s": 189.30727297696285,
+            "peak_memory_mb": 81548.0
+          },
+          {
+            "phase": "A2",
+            "mode": "baseline",
+            "seed": 2003,
+            "server_inference_s": 187.44723879202502,
+            "client_elapsed_s": 191.30816017795587,
+            "peak_memory_mb": 81572.0
+          }
+        ],
+        "speedup_ratio": 1.3032315815568678,
+        "latency_reduction_pct": 23.26766676377049,
+        "baseline_bracket_drift_pct": 0.3461097896957436,
+        "client_summary": {
+          "baseline": {
+            "mean_s": 190.0549108109699,
+            "median_s": 190.306897663977,
+            "stdev_s": 1.5037686748176142
+          },
+          "optimized": {
+            "mean_s": 146.9782521272573,
+            "median_s": 146.72743480250938,
+            "stdev_s": 1.7099452488506275
+          }
+        },
+        "media_validation": "11/11 complete videos decoded with expected dimensions, fps, audio and finite samples",
+        "new_signature_validations_in_measured_requests": 0,
+        "compile_fallbacks": 0,
+        "warmup_compile_ready_count": 88,
+        "adaln_ready_count": 4,
+        "runtime_source_sha256": {
+          "hcu_sglang/config.py": "af8abd1db847795081d0e7eb411a34a846836cb4bd1c0bc164a00aa3e23fe9ce",
+          "hcu_sglang/multimodal_gen/__init__.py": "7129cf38e222e28e34e642b3caad5d0a85acfc94a88ea9fe44d75daba06023ca",
+          "hcu_sglang/multimodal_gen/config_compat.py": "f447f0d497a8acdfe3610d91c938af585ceaaed287ddc8b0f9958b410fcd4d1f",
+          "hcu_sglang/multimodal_gen/ltx_pointwise.py": "3496972de7c7f233265b2e64d1bf41a66e2f089bd3c268232477deb02b88bba9",
+          "hcu_sglang/multimodal_gen/ltx_adaln.py": "1c09b734377f6f48389b62605e79b00611c0c990bb8c813575ea2ffc9aae5acd",
+          "hcu_sglang/multimodal_gen/ltx_methods.py": "2a4abf21cdf2952a650bff86ac94af7df20b7f11c383820391c6dda198fae4bb",
+          "hcu_sglang/multimodal_gen/ltx_transformer.py": "47df223d0ec92023eb58a613b91c87629c16f028b52bc495adf28733c3b11d4c"
+        },
+        "model_fingerprint_manifest_sha256": "ac123769d481fe329306b0709fbe863fb2d3cb1f46dbde4927ff2e8263a7f124",
+        "prior_failed_attempt": "Default-allocator baseline OOM in native VAE after warmup; requested 15.25 GiB with 12.07 GiB free and 17.25 GiB reserved but unallocated. No completed hot timing; failure retained independently.",
+        "raw_archive_sha256": "0c4f752fabbf383f68c60f694e73d24d2140c24dd80c665e81be0786972426ab",
+        "evidence_location": "docs/hcu-sglang-development.md#2026-12-10-ltx-pr-1-1080p-tp2-预热性能; complete timing samples/source hashes are preserved in this contract; raw archive retained separately.",
+        "general_speedup_claim": false
+      },
+      "default_flags": "off",
+      "claim": "Measured 23.27% latency reduction in the recorded 1080p TP2 B1 configuration only; no general speedup claim; historical small B1 regression retained."
+    },
+    "environment": {
+      "sglang": "0.5.22",
+      "plugin_base": "7e51babc0ef6c8fc483e3c15df190c3af98a56bb",
+      "adapter_actual": "0.1.0+dtk2610.torch2130.2612051648.g72d250",
+      "image_sha256": "094394255c4db4bfbe8d0b5452fd88f65e91b7eedc59e1adfa8dec508013f906",
+      "platform_override": "rocm",
+      "hardware": "gfx938",
+      "max_gpus": 2,
+      "max_ranks": 2
+    },
+    "excluded_runs": [
+      "Initial explicit original LTX-2 VAE component override selected non-native semantics; preserved as invalid setup and excluded from LTX-2.3 acceptance."
+    ],
+    "pending": [
+      "Native SDPA same-input full-model bitwise equivalence",
+      "main/v1.0.0 synchronization and its own validation"
+    ],
+    "cleanup": {
+      "owned_servers_running": 0,
+      "selected_gpu_memory_mib": [
+        2,
+        2
+      ]
+    },
+    "b2_compatibility_fix": {
+      "status": "passed_functional_scope",
+      "before_mask": [
+        2,
+        1,
+        1024
+      ],
+      "native_mask": [
+        2,
+        1024
+      ],
+      "b2_videos": 8,
+      "all_videos_decoded": 10,
+      "ranks": 2,
+      "gpus": 2,
+      "production_config_compat_sha256": "f447f0d497a8acdfe3610d91c938af585ceaaed287ddc8b0f9958b410fcd4d1f",
+      "general_speedup_claim": false
+    },
+    "acceptance_scope": {
+      "updated_on": "2026-12-10",
+      "user_requested": "1080p video only",
+      "current_native_aligned_size": [
+        1920,
+        1088
+      ],
+      "max_gpus": 2,
+      "max_ranks": 2,
+      "small_resolution_latency_regression_is_blocking": false,
+      "baseline_model_repeatability_diagnostic_scope": "512x320 only; not established at 1080p",
+      "existing_1080p_comparison": "one baseline and one candidate video, 121 frames at 24 fps; frame60 preview inspected; complete temporal/perceptual acceptance not performed",
+      "next_required": [
+        "1080p baseline repeatability and candidate variance attribution",
+        "1080p spatial/temporal video quality"
+      ]
+    }
+  },
+  "host_baseline": {
+    "version": "0.5.22",
+    "model_sha256": "a16dfaa7d052462be4eeb9fca56b243fed4e4ba63b8f7f362620be6758e39270",
+    "method_hashes": {
+      "LTX2Attention.forward": "d348147dea5d4770aad1744847f5ada4f9dfcc3412af10f19582f6194a35d0de",
+      "LTX2TransformerBlock.forward": "0a7547fa09e75d32b9ed7e6fdf83b3398b1e859041afe1bd8278fbcb9d3cb102",
+      "LTX2TPRMSNormAcrossHeads.forward": "1abb04eea15a3120ff55c78011abfe57277dc321e0883e5171a17cc3c4265b66"
+    },
+    "fixture_sha256": "08a3ba919f7f8b289845bed2bc3873238e0a83a381513785c64d35f38903ae49"
+  },
+  "b2_negative_mask": {
+    "reference": "verified optimized ltx23_serve/ltx_serve.py snapshot",
+    "reference_entrypoint_sha256": "978e5b44e641f006110a96e34754965b5ed032ef27b14fff0480888fb110c5b3",
+    "normalize_ast_sha256": "d56450f2e120a16cba51f46c4ccfefc3d251557767ea52c194cb0078a24fd46c",
+    "target": "hcu_sglang/multimodal_gen/config_compat.py:before_ltx_text_connector",
+    "hook": "BEFORE LTX2TextConnectorStage.forward",
+    "semantics": "Only squeeze dimension 1 of [B,1,L] negative masks, including list entries. Preserve each request, mask values and all other shapes. Common compatibility fix independent of both optimization flags.",
+    "validation": {
+      "cpu": "7 new + 14 existing tests passed on local CPU and image Torch 2.13.0",
+      "live_reference": "Shared original launcher read back; SHA256 identical to earlier verified old-container snapshot.",
+      "producer_sha256": "b72b1ce8a4dcc0c7587c53d2961e70969092721f6818c8655d77e2f92fe9c5ec",
+      "stage_sha256": "82baac8cce5e6cbb9ec18286a0c04ab18e01b5b6b317d0d7f128afac1281f26e",
+      "consumer_sha256": "a3b29350194224234d0acc7e550a56a3f8ad8f89415157ac97100cbfde2984cf",
+      "tp2_b2_service": "passed in baseline and candidate: two real batches of two requests per mode; eight B2 videos decoded",
+      "mask_trace_per_rank": {
+        "raw_shape": [
+          2,
+          1,
+          1024
+        ],
+        "native_shape": [
+          2,
+          1024
+        ],
+        "raw_b2_observations_per_mode": 2,
+        "native_b2_calls_per_mode": 4
+      },
+      "framework_files_modified": false,
+      "max_gpus": 2,
+      "max_ranks": 2,
+      "scope": "512x320, 25 actual frames, 24 fps, same prompt/shared empty negative prompt, different seeds; larger B2 and different-negative GPU cases not validated"
+    }
+  }
+}
