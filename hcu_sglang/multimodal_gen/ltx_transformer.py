@@ -41,7 +41,7 @@ def _supports_inference(hidden_states):
 
 
 def around_model_forward(original, model, hidden_states, *args, **kwargs):
-    pointwise, adaln, verify = ltx_transformer_options()
+    pointwise, adaln = ltx_transformer_options()
     proof = kwargs.pop("_ltx_uniform_adaln_condition", False)
     if not (pointwise or adaln) or not _supports_inference(hidden_states):
         return original(model, hidden_states, *args, **kwargs)
@@ -63,7 +63,7 @@ def around_model_forward(original, model, hidden_states, *args, **kwargs):
 
             arguments = _signature(original).bind(model, hidden_states, *args, **kwargs)
             if not arguments.arguments.get("video_memory_prefix_len", 0):
-                scope = Scope("post_projection", "plugin", verify)
+                scope = Scope("post_projection", "plugin")
                 scope.model = model
                 scope.batch_size = hidden_states.shape[0]
                 token = _ADALN_CURRENT.set(scope)
@@ -96,7 +96,7 @@ def around_adaln_forward(original, module, *args, **kwargs):
     if len(result) != 2 or any(x.ndim != 2 or x.shape[0] % scope.batch_size for x in result):
         raise RuntimeError("LTX AdaLN projection output contract changed")
     temb, embedded = (x.view(scope.batch_size, -1, x.shape[-1]) for x in result)
-    compact = compact_projected(scope.model, name, temb, embedded,
+    compact = compact_projected(temb, embedded,
                                 eligible_uniform=True, video_memory_prefix_len=0)
     return tuple(x.view(-1, x.shape[-1]) for x in compact)
 
@@ -195,7 +195,7 @@ def _replacement(original, donor, expected):
 
 
 def register_hooks(registry=None):
-    pointwise, adaln, _ = ltx_transformer_options()
+    pointwise, adaln = ltx_transformer_options()
     if not (pointwise or adaln):
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType

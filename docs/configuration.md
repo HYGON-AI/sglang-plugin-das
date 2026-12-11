@@ -472,7 +472,6 @@ residual。显式选择 LightOp、启用 AITER AllReduce + RMSNorm、遇到未�
 |---|---|
 | `HCU_PLUGIN_LTX_POINTWISE` | 启用六类 BF16 逐元素 Inductor 融合，首次签名逐元素比对，失败签名回退 |
 | `HCU_PLUGIN_LTX_ADALN_POST_PROJECTION` | 对已证明均匀的双阶段 T2V，完整投影后 clone 每样本首行；SP>1、图像/mask/clean latent 或 memory prefix 保留基线 |
-| `HCU_PLUGIN_LTX_ADALN_VERIFY` | 诊断时核对压缩前投影严格均匀；会同步设备，性能测试设 `0` |
 
 启动普通 TP2 命令时，前置
 `HCU_PLUGIN_LTX_POINTWISE=1 HCU_PLUGIN_LTX_ADALN_POST_PROJECTION=1`。

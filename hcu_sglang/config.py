@@ -166,12 +166,11 @@ def generic_legacy_cp_mode(config):
 
 LTX_POINTWISE_ENV = "HCU_PLUGIN_LTX_POINTWISE"
 LTX_ADALN_ENV = "HCU_PLUGIN_LTX_ADALN_POST_PROJECTION"
-LTX_ADALN_VERIFY_ENV = "HCU_PLUGIN_LTX_ADALN_VERIFY"
 
 
 def ltx_transformer_options():
     result = []
-    for name in (LTX_POINTWISE_ENV, LTX_ADALN_ENV, LTX_ADALN_VERIFY_ENV):
+    for name in (LTX_POINTWISE_ENV, LTX_ADALN_ENV):
         value = os.environ.get(name, "0").strip().lower()
         if value not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
             raise ValueError(f"{name}: invalid boolean {value!r}")

@@ -57,10 +57,10 @@ def main():
                 report["cases"].append({"kind": "ada9", "batch": batch, "exact": True})
 
                 full = torch.randn(batch, 1, 64, device=device, dtype=x.dtype).expand(batch, 17, 64).clone()
-                scope = adaln.Scope("post_projection", "tp2", True)
+                scope = adaln.Scope("post_projection", "tp2")
                 token = adaln._ADALN_CURRENT.set(scope)
                 try:
-                    selected = adaln.compact_projected(object(), "video", full, full,
+                    selected = adaln.compact_projected(full, full,
                                                      eligible_uniform=True, video_memory_prefix_len=0)
                 finally:
                     adaln._ADALN_CURRENT.reset(token)

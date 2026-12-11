@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hcu_sglang.config import (
-    LTX_ADALN_ENV, LTX_ADALN_VERIFY_ENV, LTX_POINTWISE_ENV, ltx_transformer_options,
+    LTX_ADALN_ENV, LTX_POINTWISE_ENV, ltx_transformer_options,
 )
 from hcu_sglang.multimodal_gen import ltx_transformer as hooks
 
@@ -36,9 +36,9 @@ def _donor_probe(layer, x):
 
 
 class LtxSourceTests(unittest.TestCase):
-    def test_verified_container_definitions_are_preserved(self):
+    def test_reference_and_modified_definitions_match_recorded_fingerprints(self):
         manifest = json.loads((ROOT / "tests/contracts/ltx_transformer_reference.json").read_text())
-        for row in manifest["unchanged_definitions"]:
+        for row in manifest["unchanged_definitions"] + manifest["modified_definitions"]:
             with self.subTest(symbol=row["symbol"]):
                 node = ast.parse((ROOT / row["target"]).read_text())
                 for name in row["symbol"].split("."):
@@ -52,9 +52,9 @@ class LtxSourceTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(), manifest["host_baseline"]["fixture_sha256"])
 
     def test_flags_are_independent_and_invalid_values_are_rejected(self):
-        names = (LTX_POINTWISE_ENV, LTX_ADALN_ENV, LTX_ADALN_VERIFY_ENV)
+        names = (LTX_POINTWISE_ENV, LTX_ADALN_ENV)
         with patch.dict(os.environ, {name: "0" for name in names}):
-            self.assertEqual(ltx_transformer_options(), (False, False, False))
+            self.assertEqual(ltx_transformer_options(), (False, False))
             for name in names:
                 with patch.dict(os.environ, {name: "true"}):
                     values = ltx_transformer_options()
@@ -64,7 +64,7 @@ class LtxSourceTests(unittest.TestCase):
                         ltx_transformer_options()
 
     def test_disabled_registration_has_no_framework_dependency(self):
-        with patch.dict(os.environ, {LTX_POINTWISE_ENV: "0", LTX_ADALN_ENV: "0", LTX_ADALN_VERIFY_ENV: "0"}):
+        with patch.dict(os.environ, {LTX_POINTWISE_ENV: "0", LTX_ADALN_ENV: "0"}):
             registry = Mock()
             hooks.register_hooks(registry)
             registry.register.assert_not_called()
@@ -81,7 +81,7 @@ class LtxSourceTests(unittest.TestCase):
         module.HookType = SimpleNamespace(AROUND="around", AFTER="after", REPLACE="replace")
         module.HookRegistry = Mock()
         contract = json.loads((ROOT / "tests/contracts/hcu_source_alignment_targets.json").read_text())["expected_hook_targets"]
-        for options, count in [((True, False, False), 6), ((False, True, False), 3), ((True, True, False), 8)]:
+        for options, count in [((True, False), 6), ((False, True), 3), ((True, True), 8)]:
             registry = Mock()
             with patch.dict("sys.modules", {module.__name__: module}), patch.object(hooks, "ltx_transformer_options", return_value=options), patch.object(hooks, "_native_ltx", return_value=SimpleNamespace(LTX2Attention=SimpleNamespace(forward=lambda *a: None), LTX2TransformerBlock=SimpleNamespace(forward=lambda *a: None))):
                 hooks.register_hooks(registry)
@@ -231,7 +231,7 @@ class LtxTensorTests(unittest.TestCase):
                 model = SimpleNamespace(adaln_single=module, audio_adaln_single=other)
                 timestep = torch.arange(1, batch + 1, dtype=torch.float32).view(batch, 1).expand(batch, 5).reshape(-1)
                 reference = module(timestep, hidden_dtype=torch.float32)
-                scope = a.Scope("post_projection", "test", True)
+                scope = a.Scope("post_projection", "test")
                 scope.model, scope.batch_size = model, batch
                 token = a._ADALN_CURRENT.set(scope)
                 try:
@@ -247,13 +247,18 @@ class LtxTensorTests(unittest.TestCase):
                 self.assertEqual(untouched[0].shape[0], batch * 5)
                 self.assertEqual(scope.counts["post_projection_calls"], 1)
 
-    def test_nonuniform_projection_is_rejected_in_verification_mode(self):
+    def test_ineligible_projection_keeps_original_storage(self):
         a = self.adaln
-        token = a._ADALN_CURRENT.set(a.Scope("post_projection", "test", True))
+        scope = a.Scope("post_projection", "test")
+        token = a._ADALN_CURRENT.set(scope)
         self.addCleanup(a._ADALN_CURRENT.reset, token)
         x = torch.arange(12).view(1, 3, 4)
-        with self.assertRaisesRegex(ValueError, "not bitwise uniform"):
-            a.compact_projected(object(), "video", x, x, eligible_uniform=True, video_memory_prefix_len=0)
+        for eligible, prefix in [(False, 0), (True, 1)]:
+            with self.subTest(eligible=eligible, prefix=prefix):
+                result = a.compact_projected(x, x, eligible_uniform=eligible,
+                                             video_memory_prefix_len=prefix)
+                self.assertTrue(all(value is x for value in result))
+                self.assertEqual(scope.counts["post_projection_calls"], 0)
 
     def test_model_scope_is_restored_on_exception_and_prefix_falls_back(self):
         a = self.adaln
@@ -264,7 +269,7 @@ class LtxTensorTests(unittest.TestCase):
             self.assertEqual(a._ADALN_CURRENT.get() is None, bool(video_memory_prefix_len))
             raise RuntimeError("model failure")
 
-        with patch.object(hooks, "ltx_transformer_options", return_value=(False, True, False)), patch.object(hooks, "_supports_inference", return_value=True):
+        with patch.object(hooks, "ltx_transformer_options", return_value=(False, True)), patch.object(hooks, "_supports_inference", return_value=True):
             for prefix in (0, 2):
                 with self.assertRaisesRegex(RuntimeError, "model failure"):
                     hooks.around_model_forward(original, model, x, prefix, _ltx_uniform_adaln_condition=True)

@@ -61,18 +61,8 @@
     },
     {
       "target": "hcu_sglang/multimodal_gen/ltx_adaln.py",
-      "symbol": "Scope",
-      "ast_sha256": "d47ae4583e738af154d9eeb0781c7cd56c0e5e02dd2371e596a17d5947329cad"
-    },
-    {
-      "target": "hcu_sglang/multimodal_gen/ltx_adaln.py",
       "symbol": "eligible",
       "ast_sha256": "11778895a9524e65cc8505a994378686ecd71513ad04a47c37d01f14326b09d1"
-    },
-    {
-      "target": "hcu_sglang/multimodal_gen/ltx_adaln.py",
-      "symbol": "compact_projected",
-      "ast_sha256": "1094f44b7c7c77717693d41ac2a9c5eeb78068b2bbed2432550c4615f6dd47f0"
     },
     {
       "target": "hcu_sglang/multimodal_gen/ltx_pointwise.py",
@@ -141,7 +131,8 @@
     "Remove global compiler-option assertions from PointwiseRuntime.__init__; retain its state initialization.",
     "Use plugin-owned startup flags and per-model-forward ContextVars instead of external control files and per-stage JSONL writers.",
     "Only the verified post-projection AdaLN mode is migrated; the input-compaction experiment is excluded.",
-    "Copy only the verified Attention/Block forward methods into plugin-owned donors; retain current class/constructor and outer hooks, reject unknown native methods by AST fingerprint; bind a private namespace without source eval or framework file changes."
+    "Copy only the verified Attention/Block forward methods into plugin-owned donors; retain current class/constructor and outer hooks, reject unknown native methods by AST fingerprint; bind a private namespace without source eval or framework file changes.",
+    "Remove HCU_PLUGIN_LTX_ADALN_VERIFY, optional serving-time projection equality checks and diagnostic state at user request; retain independent CPU/TP2 equality assertions and both optimization switches."
   ],
   "validation": {
     "cpu": {
@@ -419,6 +410,47 @@
         },
         "full_framework_registration_suite": "Expected call count updated for common BEFORE hook and paired BEFORE/AFTER asserted; full SGLang dependency suite not run locally.",
         "diff_check": "passed against synchronized release target; inherited upstream architecture.html CRLF changes are outside the PR diff."
+      },
+      "recorded_for_commit": "16e48620eff039af751e45b5b67cfc49db6d8d61"
+    },
+    "auxiliary_check_removal": {
+      "requested_on": "2026-12-11",
+      "previous_head": "16e48620eff039af751e45b5b67cfc49db6d8d61",
+      "remaining_environment_options": [
+        "HCU_PLUGIN_LTX_POINTWISE",
+        "HCU_PLUGIN_LTX_ADALN_POST_PROJECTION"
+      ],
+      "numerical_change": "No change to compaction selection, cloning, inference/eligibility guards, pointwise leaf validation or TP reduction.",
+      "historical_gpu_evidence": "All previous GPU/1080p timing and diagnostic observations retain their pinned source hashes; the removed AdaLN diagnostic was disabled in the performance run.",
+      "current_hcu_rerun": "not run",
+      "current_local_checks": {
+        "ltx_tests": {
+          "passed": 21,
+          "skipped": 0,
+          "torch": "2.2.2",
+          "compiler": "CPU stub"
+        },
+        "l0": {
+          "status": "passed",
+          "python_files": 1105,
+          "skills": 8
+        },
+        "diff_check": "passed",
+        "ast_deletion_equivalence": {
+          "status": "passed",
+          "reference_commit": "16e48620eff039af751e45b5b67cfc49db6d8d61",
+          "modules": 3,
+          "meaning": "Entire ASTs of config, AdaLN helper and transformer wrappers match the explicit deletion of the diagnostic option/state/branch and unused diagnostic arguments; computation and eligibility code is retained."
+        }
+      },
+      "current_runtime_source_sha256": {
+        "hcu_sglang/config.py": "be3a3df0c5929adc5f5664dae61ba140491ba4038b8597c92b5c8c07cb4e874b",
+        "hcu_sglang/multimodal_gen/__init__.py": "1936b0cc9516ed781b16fa6dc0520b6cbcfd76b12789d2987afbb672582335cc",
+        "hcu_sglang/multimodal_gen/config_compat.py": "f447f0d497a8acdfe3610d91c938af585ceaaed287ddc8b0f9958b410fcd4d1f",
+        "hcu_sglang/multimodal_gen/ltx_pointwise.py": "3496972de7c7f233265b2e64d1bf41a66e2f089bd3c268232477deb02b88bba9",
+        "hcu_sglang/multimodal_gen/ltx_adaln.py": "704eeb7ffad97a0d103fd78346a5ee46416d55aba1e77a61e312751fa801a4ed",
+        "hcu_sglang/multimodal_gen/ltx_methods.py": "2a4abf21cdf2952a650bff86ac94af7df20b7f11c383820391c6dda198fae4bb",
+        "hcu_sglang/multimodal_gen/ltx_transformer.py": "f9e36aa61d41fef99593ededd8ea9d64495ba7c6ba5cc7f29a9e6146fe2a169d"
       }
     }
   },
@@ -464,5 +496,21 @@
       "max_ranks": 2,
       "scope": "512x320, 25 actual frames, 24 fps, same prompt/shared empty negative prompt, different seeds; larger B2 and different-negative GPU cases not validated"
     }
-  }
+  },
+  "modified_definitions": [
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_adaln.py",
+      "symbol": "Scope",
+      "ast_sha256": "df5a6631c2a47853eb56f3b4c7979b1bb1043f58b635ae02234f7200c5a697c4",
+      "reference_ast_sha256": "d47ae4583e738af154d9eeb0781c7cd56c0e5e02dd2371e596a17d5947329cad",
+      "reason": "Remove optional production diagnostic equality scan and its state; keep projection compaction math and eligibility gates."
+    },
+    {
+      "target": "hcu_sglang/multimodal_gen/ltx_adaln.py",
+      "symbol": "compact_projected",
+      "ast_sha256": "bfaad39aec21bea5f358c757d17b5d586942b6efbba4dbaad25897bee63531df",
+      "reference_ast_sha256": "1094f44b7c7c77717693d41ac2a9c5eeb78068b2bbed2432550c4615f6dd47f0",
+      "reason": "Remove optional production diagnostic equality scan and its state; keep projection compaction math and eligibility gates."
+    }
+  ]
 }
