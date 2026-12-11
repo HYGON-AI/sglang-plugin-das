@@ -8224,3 +8224,30 @@ SGLang 加 adapter 与 Plugin 完成 FLUX.2 Klein 9B FP8 的
 FFmpeg 完整解码全部 17 帧。模型结束后仍记录了既有的 worker 强制清理
 与 semaphore 退出警告。L0、导览构建和快照检查通过。
 量化多卡与 FSDP 的完整模型加载仍待单独验证。
+
+## SGLang 0.5.22 MiniMax-H3 TeaCache 回移
+
+在 `release/sglang_v0.5.22` 的 MiniMax-H3 INT8 和 Spectrum 支持之上，
+回移 Plugin 提交 `a772f88f97ddd4cc17085f3f301e53c47d685c02` 的 TeaCache
+实现和 `0209f04975ac0bba3e4487e1e7968b79d2eb5ac8` 的默认参数。
+通过 release 的 diffusion registry 注册 MiniMax-H3 的采样校验及 DiT Hook。
+请求状态随去噪调用建立和释放，release 原有的 VAE 与去噪缓冲区清理路径继续生效。
+
+TeaCache 默认关闭。视频请求以 `enable_teacache=true` 开启，可以通过
+`teacache_params` 逐项覆盖参数。默认阈值为 `0.10`，`start_skipping=5`，
+`end_skipping=-1`，系数为 `[1.0, 0.0]`，即开头 5 步和末尾 1 步完整计算。
+数值来自 Sana 提交 `b4f23614124de8333141ca08ecf847b81db8dd5b` 中
+`models/minimax_h3/RTX5090/README.md` 及其引用的
+`config/minimax_h3/rtx5090_fullopt.toml`。实际步数取当前请求的 sigma schedule。
+Sol-Attn 首个稀疏步也完整计算。阈值为 0 时按全算路径执行。
+
+首层 AdaLN 调制后分别采样视频与音频目标 token，取较大的相对 L1 变化累积到
+阈值判断中。命中缓存时复用上一个完整步的目标残差，保留本步的输出头和
+音视频调度。功能限于原生 MiniMax-H3 基础采样器、单卡 eager、常驻 DiT blocks
+和 AdaLN，接受 Sol-Attn、FA、AITER 和 Torch SDPA。开启 TeaCache 代表接受近似
+计算，`quality=lossless` 选择底层算子配置。开启时关闭 Spectrum、Cache-DiT
+和 rollout。
+
+当前变更包含默认窗口、请求参数、残差复用、异常清理和 release 注册表的测试。
+原功能分支已有单卡 INT8 T2VA 普通及压缩权重的 4 步冒烟记录。此次回移先做静态
+检查，容器内验证及默认参数的 49 步生成、画质和性能待验证。
