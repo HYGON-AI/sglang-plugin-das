@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import MISSING, Field, dataclass, field
+import os
 from typing import TYPE_CHECKING, Optional, Union
 
 if TYPE_CHECKING:
@@ -16,6 +18,7 @@ from hcu_sglang.disagg.hidden_state import get_pd_hidden_capture_layer_ids
 from hcu_sglang.disagg.hidden_capture_consensus import agree_pd_hidden_capture_layers
 
 _is_hcu = is_hcu()
+_NATIVE_PAD_INPUTS = []
 
 
 def _pin_host_metadata(device):
@@ -158,9 +161,15 @@ class ForwardBatchMethods:
 
         pd_hidden_capture_layer_ids = get_pd_hidden_capture_layer_ids(batch.reqs)
         if (
-            model_runner.server_args.disaggregation_mode == "prefill"
+            not getattr(batch, "pd_hidden_capture_disabled", False)
+            and model_runner.server_args.disaggregation_mode == "prefill"
             and N.get_parallel().attn_cp_size > 1
-            and (N.get_parallel().dp_size > 1 or N.get_parallel().attn_dp_size > 1)
+            and (
+                N.get_parallel().dp_size > 1
+                or N.get_parallel().attn_dp_size > 1
+                or model_runner.server_args.nnodes != 1
+                or int(os.getenv("SGLANG_PD_HIDDEN_POOL_TOKENS") or 0) > 0
+            )
         ):
             pd_hidden_capture_layer_ids = agree_pd_hidden_capture_layers(
                 model_runner,
@@ -284,6 +293,20 @@ class ForwardBatchMethods:
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
+            skip_extend_logits_and_sample=(
+                not model_runner.is_draft_worker
+                and batch.forward_mode == N.ForwardMode.EXTEND
+                and getattr(batch, "skip_extend_logits_and_sample", False)
+                and batch.sampling_info is not None
+                and batch.sampling_info.is_all_greedy
+                and not batch.sampling_info.has_custom_logit_processor
+                and capture_hidden_mode is not None
+                and capture_hidden_mode.is_full()
+                and N.get_parallel().attn_dp_size == 1
+            ),
+            extend_next_prompt_tokens=getattr(
+                batch, "draft_prefill_next_prompt_tokens", None
+            ),
             pd_hidden_capture_layer_ids=pd_hidden_capture_layer_ids,
             tbo_split_seq_index=batch.tbo_split_seq_index,
             # Host-side metadata
@@ -369,7 +392,21 @@ class ForwardBatchMethods:
                 device, non_blocking=True
             )
 
-        num_tokens = len(batch.input_ids) if batch.input_ids is not None else 0
+        if ret.forward_mode.is_idle():
+            num_tokens = 0
+        elif batch.input_ids is not None:
+            num_tokens = len(batch.input_ids)
+        elif batch.input_embeds is not None:
+            num_tokens = batch.input_embeds.shape[0]
+        elif (
+            model_runner.is_draft_worker
+            and ret.forward_mode.is_decode()
+            and ret.spec_info is not None
+            and ret.spec_info.is_draft_input()
+        ):
+            num_tokens = ret.batch_size * ret.spec_info.num_tokens_per_req
+        else:
+            num_tokens = 0
         if N.enable_num_token_non_padded():
             if not defer_device_metadata:
                 ret.global_num_token_non_padded = N.torch.tensor(
@@ -528,18 +565,29 @@ class ForwardBatchMethods:
         from sglang.srt.layers.layer_boundary import batch_gathers_over_moe_cp
         from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
 
+        metadata = self.attn_cp_metadata
         if (
             is_moe_input_scattered_across_dp_ranks()
-            and self.attn_cp_metadata is not None
+            and metadata is not None
             and self.forward_mode.is_context_parallel_extend()
         ):
-            from sglang.srt.layers.cp.base import get_cp_strategy
-
             if enable_cp_v2():
+                from sglang.srt.layers.cp.base import get_cp_strategy
+
                 strategy = get_cp_strategy()
                 if strategy is not None:
                     return strategy.moe_num_token_non_padded(self)
             elif _is_hcu:
+                from hcu_sglang.models.deepseek.current_v4.hcu_backend.hcu_cp_utils import (
+                    ContextParallelMetadata,
+                )
+
+                if (
+                    isinstance(metadata, ContextParallelMetadata)
+                    and metadata.moe_local_token_count is not None
+                ):
+                    return metadata.moe_local_token_count
+
                 from sglang.srt.layers.attention.dsa.utils import (
                     dsa_use_prefill_cp,
                     is_dsa_prefill_cp_round_robin_split,
@@ -548,7 +596,6 @@ class ForwardBatchMethods:
                 if dsa_use_prefill_cp(self) and is_dsa_prefill_cp_round_robin_split():
                     # Legacy HCU metadata is not InterleaveCPStrategy metadata.
                     # Its real rows still form a prefix of each strided shard.
-                    metadata = self.attn_cp_metadata
                     if metadata.moe_local_token_count is None:
                         total = self.global_num_token_non_padded_cpu
                         if total is None:
@@ -962,7 +1009,8 @@ class ForwardBatchMethods:
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                if logits_output.hidden_states is not None:
+                    logits_output.hidden_states = logits_output.hidden_states[:bs]
             elif self.forward_mode.is_extend() or self.forward_mode.is_idle():
                 if self.forward_mode.is_idle():
                     self.positions = self.positions[:bs]
@@ -974,7 +1022,8 @@ class ForwardBatchMethods:
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                if logits_output.hidden_states is not None:
+                    logits_output.hidden_states = logits_output.hidden_states[:bs]
 
             if hasattr(self, "hidden_states_backup"):
                 self.spec_info.hidden_states = self.hidden_states_backup
@@ -995,9 +1044,99 @@ class ForwardBatchMethods:
 
 
 
+    def _pad_inputs_to_size(self, model_runner: ModelRunner, num_tokens, bs):
+        if (
+            getattr(self, "eagle_hidden_is_cp_sharded", False)
+            and self.spec_info is not None
+            and self.spec_info.is_draft_input()
+        ):
+            saved_hidden = self.spec_info.hidden_states
+            self.spec_info.hidden_states = None
+            try:
+                _NATIVE_PAD_INPUTS[0](self, model_runner, num_tokens, bs)
+            finally:
+                self.spec_info.hidden_states = saved_hidden
+            self.hidden_states_backup = saved_hidden
+            return
+        _NATIVE_PAD_INPUTS[0](self, model_runner, num_tokens, bs)
+
+
+def _ensure_dataclass_fields(cls, fields: dict[str, tuple[object, object]]) -> None:
+    existing = getattr(cls, "__dataclass_fields__", {})
+    missing = {k: v for k, v in fields.items() if k not in existing}
+    if not missing:
+        return
+    ann = dict(cls.__dict__.get("__annotations__", {}))
+    cls.__annotations__ = ann
+    for existing_field in existing.values():
+        if existing_field.name in ann and not isinstance(
+            cls.__dict__.get(existing_field.name), Field
+        ) and (
+            existing_field.default_factory is not MISSING
+            or not existing_field.init
+            or not existing_field.repr
+            or not existing_field.compare
+            or existing_field.hash is not None
+            or existing_field.metadata
+            or existing_field.kw_only
+        ):
+            field_kwargs = {
+                "init": existing_field.init,
+                "repr": existing_field.repr,
+                "hash": existing_field.hash,
+                "compare": existing_field.compare,
+                "metadata": existing_field.metadata,
+                "kw_only": existing_field.kw_only,
+            }
+            if existing_field.default_factory is not MISSING:
+                field_kwargs["default_factory"] = existing_field.default_factory
+            elif existing_field.default is not MISSING:
+                field_kwargs["default"] = existing_field.default
+            setattr(cls, existing_field.name, field(**field_kwargs))
+    for name, (tp, default) in missing.items():
+        ann[name] = tp
+        setattr(cls, name, default)
+    params = getattr(cls, "__dataclass_params__", None)
+    for attr, param_name in (
+        ("__init__", "init"),
+        ("__repr__", "repr"),
+        ("__eq__", "eq"),
+    ):
+        if (params is None or getattr(params, param_name, True)) and attr in cls.__dict__:
+            delattr(cls, attr)
+    dc_kwargs = {}
+    if params is not None:
+        for param_name in (
+            "init",
+            "repr",
+            "eq",
+            "order",
+            "unsafe_hash",
+            "frozen",
+            "match_args",
+            "kw_only",
+        ):
+            if hasattr(params, param_name):
+                dc_kwargs[param_name] = getattr(params, param_name)
+    dataclass(cls, **dc_kwargs)
+
+
 def register_hooks():
     if not is_hcu():
         return
     from hcu_sglang.models.deepseek.current_v4.hcu_backend.forward_batch import ForwardBatch
-    for name in ('init_mlp_sync_metadata', 'init_new', 'logical_forward_mode', 'materialize_deferred_device_metadata', 'moe_num_token_non_padded', 'post_forward_mlp_sync_batch', 'prepare_attn_tp_scatter_input', 'prepare_mlp_sync_batch', 'set_local_num_token_non_padded'):
+    _NATIVE_PAD_INPUTS[:] = [ForwardBatch.__bases__[0]._pad_inputs_to_size]
+    _ensure_dataclass_fields(
+        ForwardBatch,
+        {
+            "accept_cp_sharded_eagle_hidden": (bool, False),
+            "eagle_hidden_is_cp_sharded": (bool, False),
+            "skip_extend_logits_and_sample": (bool, False),
+            "extend_next_prompt_tokens": (
+                Optional[tuple[Optional[int], ...]],
+                None,
+            ),
+        },
+    )
+    for name in ('_pad_inputs_to_size', 'init_mlp_sync_metadata', 'init_new', 'logical_forward_mode', 'materialize_deferred_device_metadata', 'moe_num_token_non_padded', 'post_forward_mlp_sync_batch', 'prepare_attn_tp_scatter_input', 'prepare_mlp_sync_batch', 'set_local_num_token_non_padded'):
         setattr(ForwardBatch, name, ForwardBatchMethods.__dict__[name])

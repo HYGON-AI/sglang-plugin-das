@@ -8,6 +8,7 @@ import triton
 import triton.language as tl
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as N
 from hcu_sglang.models.qwen.qsa_select import _is_hcu_gfx936
+from hcu_sglang.models.qwen.qwen4_verify_attention import verify_attention_inputs
 
 logger = logging.getLogger("sglang.srt.layers.attention.qwen_sparse_attn_backend")
 
@@ -145,13 +146,18 @@ def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
     attention = resolve_paged_attention(k.dtype)
     if attention is None:
         return None
-    requests = meta.row_req_pool_indices
-    if requests is None:
-        requests = forward_batch.req_pool_indices
-    table = backend.req_to_token_pool.req_to_token
-    block_table = (table[requests.long(), ::page] // page).to(torch.int32).contiguous()
-    token_to_req = torch.arange(q.shape[0], dtype=torch.int32, device=q.device)
-    indices = indices.masked_fill(indices >= meta.sequence_lengths[:, None], -1)
+    shared = verify_attention_inputs(indices)
+    if shared is not None and shared.block_table is not None:
+        block_table, token_to_req = shared.block_table, shared.row_ids
+    else:
+        requests = meta.row_req_pool_indices
+        if requests is None:
+            requests = forward_batch.req_pool_indices
+        table = backend.req_to_token_pool.req_to_token
+        block_table = (table[requests.long(), ::page] // page).to(torch.int32).contiguous()
+        token_to_req = torch.arange(q.shape[0], dtype=torch.int32, device=q.device)
+    if shared is None:
+        indices = indices.masked_fill(indices >= meta.sequence_lengths[:, None], -1)
     if k.dtype == torch.bfloat16:
         output = attention(q.contiguous(), paged_k, paged_v, indices, block_table, token_to_req)
     else:
@@ -170,7 +176,14 @@ def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
             q.contiguous(), paged_k, paged_v, indices, block_table, token_to_req,
             k_scale=scales[key][0], v_scale=scales[key][1],
         )
-    output.masked_fill_((indices < 0).all(dim=-1)[:, None, None], float("nan"))
+    epilogue_applied = False
+    if shared is not None and shared.gate is not None:
+        from hcu_sglang.kernels.attention.qwen4_qsa_gate import try_qwen4_qsa_gate
+
+        epilogue_applied = try_qwen4_qsa_gate(output, shared.gate, indices)
+        shared.epilogue_applied = epilogue_applied
+    if not epilogue_applied:
+        output.masked_fill_((indices < 0).all(dim=-1)[:, None, None], float("nan"))
     if not getattr(backend, "_hcu_native_decode_logged", False):
         logger.info("HCU QSA native paged decode active: Q=%s, KV=%s, dtype=%s, page=%s",
                     tuple(q.shape), tuple(k.shape), k.dtype, page)

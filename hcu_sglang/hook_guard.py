@@ -74,11 +74,24 @@ SAFE_AROUND_PAIRS: dict[str, str] = {
         "lightop channelwise gate vs aiter gate, both fall through to original",
     "sglang.srt.layers.quantization.compressed_tensors.schemes."
     "compressed_tensors_w8a8_fp8_moe.CompressedTensorsW8A8Fp8MoE."
+    "create_moe_runner":
+        "the outer lightop wrapper delegates unless the selected backend is "
+        "lightop; the MiniMax wrapper skips original only for the mutually "
+        "exclusive deep_gemm backend",
+    "sglang.srt.layers.quantization.compressed_tensors.schemes."
+    "compressed_tensors_w8a8_fp8_moe.CompressedTensorsW8A8Fp8MoE."
     "process_weights_after_loading":
         "MegaMoE owns its expert packing before LightOp/DeepEP preprocessing; other routes delegate",
     "sglang.srt.arg_groups.parallel_hook.handle_eplb_and_dispatch":
         "placement and integration each call original(server_args) first, then "
         "apply their own validation; neither can skip the other",
+    "sglang.srt.model_executor.runner.eager_runner.EagerRunner._execute_extend_cp":
+        "dsv41 multimodal EPD gate (model_type == deepseek_v41 and supports_mm_embed) "
+        "and GLM/NextN InterleaveCPStrategy slimming gate (prepare_cp_inputs is None "
+        "and non-multimodal) are mutually exclusive; both miss-cases delegate to original",
+    "sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker.draft_forward":
+        "the MiniMax direct-Top1 wrapper delegates while disabled; when enabled, "
+        "speculative VP does not register its draft_forward wrapper",
 }
 
 # Target -> exception type name that made it unresolvable, in encounter order.

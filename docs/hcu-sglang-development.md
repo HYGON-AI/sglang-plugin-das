@@ -1,8 +1,22 @@
 # hcu_sglang 开发迁移记录
 
+MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3-validation.md)。
+
 > **本文用途**：持续记录本仓 `hcu_sglang` 每次代码迁移或开发完成的步骤、提交范围、实际验证与未完成条件。2026-10-28 起，本仓从仅维护方法推进到同时维护运行时代码；早期方法库限制不再禁止当前包落地。
 
 ## 时间索引
+
+- [2026-12-07 EPD Encoder 异常响应](#2026-12-07-epd-encoder-异常响应)
+- [2026-12-06 DSV4.1 Prefill SWA checkpoint](#2026-12-06-dsv41-prefill-swa-checkpoint)
+- [2026-12-02：核实并复用 LightOp 基线，DeepEP copy5 源码追溯](#2026-12-02-核实并复用-lightop-基线deepep-copy5-源码追溯)
+- [2026-11-30：DSPARK 临时诊断代码清理](#2026-11-30-dspark-临时诊断代码清理)
+- [2026-11-27：DSPARK CT 专家加载绕过 target 重排](#2026-11-27-dspark-ct-专家加载绕过-target-重排)
+- [2026-11-27：DSPARK KV 采集修正与传输核对](#2026-11-27-dspark-kv-采集修正与传输核对)
+- [2026-11-27：DSPARK 专家权重与实际 GEMM 单轮隔离诊断](#2026-11-27-dspark-专家权重与实际-gemm-单轮隔离诊断)
+- [2026-11-26：DSPARK FFN 单轮采集](#2026-11-26-dspark-ffn-单轮采集)
+- [2026-11-26：DSPARK stage 边界采集与离线判定](#2026-11-26-dspark-stage-边界采集与离线判定)
+- [2026-11-26：DSPARK base 生成链有界诊断](#2026-11-26-dspark-base-生成链有界诊断)
+- [2026-11-25：DSPARK 真实采样入口有界诊断](#2026-11-25-dspark-真实采样入口有界诊断)
 
 开发与验证记录按日期从早到晚排列；同一天沿用原记录顺序，未提供具体时刻的条目不推定先后。跨日执行的历史记录按起始日期归档，保留原文中的实际执行日期与验证边界。
 
@@ -35,6 +49,8 @@
 - [2026-11-23：Qwen-Image 2.1 Ulysses 直收 PR 同步](#2026-11-23-qwen-image-21-ulysses-直收-pr-同步)
 - [2026-11-24：Qwen-Image 2.1 Ulysses 直收 release 更新](#2026-11-24-qwen-image-21-ulysses-直收-release-更新)
 - [2026-11-24：Diffusion FP8 W8A16 回退](#2026-11-24-diffusion-fp8-w8a16-回退)
+- [2026-11-26：NMZ Channel FP8 适配合入 0.5.22 release](#2026-11-26-nmz-channel-fp8-适配合入-0522-release)
+- [2026-11-27：GLM Flash CP Prefill 与 Mooncake 分离接入](#2026-11-27-glm-flash-cp-prefill-与-mooncake-分离接入)
 - [2026-11-27：GDN 与 KDA VERIFY 掩码延迟求值](#2026-11-27-gdn-与-kda-verify-掩码延迟求值)
 - [2026-12-01 GLM-5.3 CT W4A8 0.5.22 回移](#2026-12-01-glm-53-ct-w4a8-0522-回移)
 - [2026-12-02 Qwen3.8 6P1D 调度与排空](#2026-12-02-qwen38-6p1d-调度与排空)
@@ -44,13 +60,66 @@
 - [2026-12-04 DeepSeek V4.1 W4A8 合入后起服与精度复验](#2026-12-04-deepseek-v41-w4a8-合入后起服与精度复验)
 - [2026-12-05 DeepSeek V4.1 HCU P/D SBO 启动兼容](#2026-12-05-deepseek-v41-hcu-pd-sbo-启动兼容)
 - [2026-12-05 Mooncake L4 合入 dev4.1](#2026-12-05-mooncake-l4-合入-dev41)
+- [2026-12-10 PD prefill deferred-replay 官方宿主兼容](#2026-12-10-pd-prefill-deferred-replay-官方宿主兼容)
 - [2026-12-05 QSA 分页确定性选点](#2026-12-05-qsa-分页确定性选点)
 - [2026-12-05 Qwen4 BF16 DP/EP 的 MoE-C 接入](#2026-12-05-qwen4-bf16-dpep-的-moe-c-接入)
 - [2026-12-06 Mooncake Store 本地缓冲区接线](#2026-12-06-mooncake-store-本地缓冲区接线)
 - [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
+- [2026-12-08 Qwen4-35B 前向单流开关](#2026-12-08-qwen4-35b-前向单流开关)
+- [2026-12-09 GLM-5.3 Flash FP8 同步 release/sglang_v0.5.22](#2026-12-09-glm-53-flash-fp8-同步-releasesglang_v0522)
+- [2026-12-10 Qwen4-35B VERIFY MoE 路由五合一](#2026-12-10-qwen4-35b-verify-moe-路由五合一)
+- [2026-12-10 GLM-5.3 W4A8 21 笔全链路优化与 PD/CP 修复同步](#2026-12-10-glm-53-w4a8-21-笔全链路优化与-pdcp-修复同步)
+- [2026-12-10 GLM-5.3 Flash FP8 线性变基同步与 Prefill 超时日志修复](#2026-12-10-glm-53-flash-fp8-线性变基同步与-prefill-超时日志修复)
+- [2026-12-10 GLM-5.3 Flash FP8 0.5.18 对齐与评审缺陷修复](#2026-12-10-glm-53-flash-fp8-0518-对齐与评审缺陷修复)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-10 PD prefill deferred-replay 官方宿主兼容
+
+基于 `release/sglang_v0.5.22`（镜像 `sglang:0.5.22-ubuntu22.04-dtk2610-py3.12-20261208-1416`，
+宿主 SGLang `0.5.22`、Plugin `0.3.2.dev77+hcu.2612071703.g60a48ea`）。现象：
+Qwen3-0.6B 以 `--disaggregation-mode prefill --disable-overlap-schedule` 起服，
+权重加载与 KV 分配全部完成后，第一个 scheduler 迭代即退出，堆栈为
+`hcu_sglang/disagg/prefill.py:1519 → AttributeError: 'Scheduler' object has no attribute '_process_deferred_reqs'`。
+同一脚本在 0.5.18 上正常。
+
+原因：插件用 `HookType.REPLACE` 整体替换了 `event_loop_normal_disagg_prefill` 与
+`event_loop_overlap_disagg_prefill`，两份实现都按内部 fork 的 forward-ingress 模型编写。
+内部 fork 在 forward 运行期间由 `_forward_with_waiting_queue_ingress` 把无法即时处理的
+控制请求塞进 `Scheduler._forward_deferred_reqs`，再由 `_process_deferred_reqs` 在下一轮循环
+开头回放。官方 0.5.22 没有 ingress 线程，`_forward_deferred_reqs`、`_process_deferred_reqs`
+以及 `_init_waiting_queue_prefetch_runtime`、`_begin_scheduler_iteration` 全都不存在。
+后两者此前已在 `hcu_sglang/disagg/scheduler.py` 装了 no-op 兜底，deferred-replay 这一处漏了，
+所以只有「非 overlap + PD prefill」这条最早进入 `_process_deferred_reqs` 的路径被打中；
+overlap 路径走 `ingest_requests`，不碰这个方法，因此只有该组合报错。
+
+修改范围：`hcu_sglang/disagg/scheduler.py` 的 `register_hooks` 增加
+`_process_deferred_reqs` 的兜底，语义与既有两个兜底一致——只在宿主缺失时安装，
+宿主自带实现永远优先；无 ingress 线程时队列必然为空，兜底为 no-op，队列非空才回放一次并清空。
+`tests/runtime/fix_pd_official_host.py` 增补三项用例：缺失时安装 no-op、队列只回放一次、
+宿主已有实现不被覆盖。
+
+本次实际验证：nmz26 容器 `yht-qwen38-0522`，gfx936 上 Qwen3-0.6B。
+补丁前用 BUG.txt 原始脚本复现 AttributeError；补丁后同脚本 P 端起服到
+`The server is fired up and ready to roll!`，`/health` 返回 200，不再出现该异常。
+对照实验去掉 `--disable-overlap-schedule` 后未打补丁也能起服，确认只有
+非 overlap 路径触发。随后起 decode（同容器另一张卡）、
+`sglang_router --pd-disaggregation --mini-lb`，经 router 发出 3 条
+`/generate` 请求全部 200 且返回正常文本，PD 传输链路通。
+
+GSM8K smoke（200 题、5-shot、`--api completion`、temperature 0、
+`--max-tokens 512`、16 并发）：PD 分离 0.400（80/200），单实例非 PD 对照
+0.405（81/200），差 1 题，属同规模抽样波动，PD 链路未引入精度退化。绝对
+分数受 Qwen3-0.6B 规模与 thinking 模板限制，不是本次改动引入。首轮曾跑出
+0.0，经查是上一轮遗留 router 仍占用 8400、新 router 绑定失败
+（`address already in use`），请求打到失去后端的旧进程返回 500，属无效数据，
+清理后重跑得到上述结果。
+
+`tests/runtime/fix_pd_official_host.py` 11 项全部通过。
+未验证：未跑全量 GSM8K 或其它精度基准，未验证 overlap 路径与 PP、DP attention、
+HiCache、大规模 EP 组合，也未在 0.5.18 宿主上回归（该镜像是内部 fork，该方法
+原生存在，属既有用法）。
 
 ## 2026-12-05 QSA 分页确定性选点
 
@@ -128,6 +197,71 @@ NextN draft 使用 DCP 时，未压缩的 index-K 以 64 个 token 为一页。g
 GLM-5.3 Channel FP8 的 IFB 初始 Draft Prefill 开启 seed 复用时，fused RAGGED TopK 记录拼接 KV 中的位置，首轮 fused PAGED Draft Decode 使用本地 KV 槽位。在 NextN 发布并选出每请求的 seed 行后，使用现有 DSA 后端逻辑转换 capture buffer。保留原 Prefill TopK 和正常 Draft Extend 的 PAGED 结果。
 
 200Ki@97% c4 的原配置已定位故障在首轮 Draft Decode 消费 seed 时。槽位转换后的同输入复验中，TP0–7 都执行转换，四条请求各返回 16 token 和 198656 cached tokens，VMFault 计数为 0。双开关配置的完整调用核验和端到端精度待测。
+## 2026-12-07 EPD Encoder 异常响应
+
+- PR 审查指出 `/encode` 会把未知异常原文放进 HTTP 500 响应。沿同一请求核对后，DP worker 的错误回传、Mooncake metadata 和暂存的 embedding 错误也可能携带异常原文。
+- `encoder_error_methods.py` 为未知异常统一返回 `Internal encoder error`。`encoder_errors.py` 在暂存错误前保留服务端异常堆栈，再调用有效的原生 `_stage_errors` 生成通用错误。专用 `MMError`、媒体异常和超时沿用现有状态码与消息。同步更新 Hook 合同及回归。
+- SGLang 0.5.22 的 CPU 夹具在修复前复现直接 HTTP 和暂存错误两条路径。修复后 EPD CPU 20/20 通过，包含 FastAPI 路由、DP worker 错误回传、metadata、原生暂存入口、服务端堆栈及专用错误。设备编码、实际多 rank 和跨节点传输未在本机运行。
+
+## 2026-12-06 DSV4.1 Prefill SWA checkpoint
+
+- 故障来自 EPD P 端的 `UnifiedRadixCache.checkpoint_into_tree`。日志显示 `cache_protected_len=256, len(new_indices)=0, page_aligned_len=256`，scheduler 退出后出现 SIGQUIT 和 NCCL 清理。原始日志 SHA256 `11a9a29757895e4924a3d8eee1bade66b93e4357d57cfc3f90c9c721b2d7a2c8`。插件起点 `e7abab4035564222b528e0e2f9e8ef7155a11706`，本地 SGLang 0.5.22 的断言位置与堆栈一致，远端安装文件哈希待核对。
+- Decoder SWA bounded replay 在准入时允许 Full KV 命中并预留需重算的 SWA 尾部。CPU 反例中，checkpoint 页对齐后只覆盖已锁定的 Full KV，SWA 校验将同一段匹配退回根节点。修复通过两个 HCU AROUND Hook 将 Full KV 匹配限制在同一个 cache 和请求的 checkpoint 内，且对齐长度必须等于已保护前缀。新页的发布、Mamba、可借用 SWA 的流式请求和原生锁、页写入及断言继续走各自的原有流程。
+- 修改范围为 `mem_cache/prefix_protocol.py`、当前 Hook 目标合同、专项回归和本记录及导览。对照保留 SGLang 0.5.22 的 checkpoint 和断言，修复前两项同边界复现 256→0。修复后专项 CPU 5/5、EPD CPU 19/19。专项使用原生 checkpoint 代码和插件 SWA 校验器，以夹具提供缓存树匹配、分配器和锁，覆盖重复 checkpoint、完成 checkpoint、新页校验以及请求作用域复位。直接导入完整缓存模块在本机受 Windows 缺少 `resource` 等依赖阻碍。全仓 unittest 运行 136 项，5 failures、7 errors、13 skipped，涉及审计、等价性、重建、ledger、Windows symlink 权限和 SGLang 依赖。日志保存在 `artifacts/prefill-swa-checkpoint-20261206/`。
+- 本轮未验证现场 HCU 的 P/D 协作、实际页面分配器、设备生成及 adapter 与插件组合。部署后按原 P 启动配置复跑同一请求，确认冷请求和再次命中缓存的请求均生成正常结果，并核对 KV 传输及请求释放。
+- 2026-12-07 合并工作区的 EPD D 配方。它移除脚本中的模拟接受长度设置，启用 Verify compact gather、masked HIPC 调参和 INT8 Indexer。INT8 Indexer 启动要求 P、D 使用相同的 Index-K 布局，并加载兼容的 LightOp INT8 ABI。本次提交未重跑现场服务。
+- L0 通过，离线导览已重建并通过 `--check`。Chrome 1440px 和 390px 实际截图已检查，搜索、记录锚点和窄屏菜单通过。
+
+## 2026-12-02 核实并复用 LightOp 基线，DeepEP copy5 源码追溯
+
+- 目标与来源：用户明确要求核实并复用基线LightOp/DeepEP优化源码，随后确认以其指定sglang-das项目为基线（HEAD `75f1e451fcd59a71be287c081f9502a32d7671c5`）。本仓运行时未改，保留用户现有D脚本变更和ZIP；LightOp来源使用[17bba8c](https://github.com/Rich-Bao/lightop/commit/17bba8c08b377a0273dfcd68f3da649f7a2718a5)，compact引入提交[16af73d8](https://github.com/Rich-Bao/lightop/commit/16af73d8b22d4298feeb63e16879e276fd962ad9)。不以本地源码/wheel标识代替远端已加载文件哈希。
+- 核实：下载目录LightOp基线wheel的version.py报告17bba8c，原生扩展存在trace中的compact wave1/wave2符号；从同源Git提交读取原文件。当前LightOp HEAD a6895c7d与来源只在本次两份目标文件上存在compact/测试差异，其他模块不回退。
+- 实现归属与范围：在独立 `${LIGHTOP_ROOT}` 原生仓直接复用 `csrc/kernels/gated_activation/fuse_silu_mul_clamp_quant.cu` 和 `test/ci_tests/test_fuse_silu_mul_clamp_quant.py`，逐字等同来源。2026-12-01的row-index候选及自加ABI标记/测试已按先前manifest逐项确认未被用户修改，归档后移除；原生导出恢复当前HEAD，不再需要 `LIGHTOP_SWIGLU_COMPACT_EP`。源码保留原许可和已有注释，不添加说明性生成标记。
+- 分发与数学：来源在gfx936/BF16/SiLU/无smooth/hidden2304、round_silu=True以及指定专家布局/容量/expect_m范围内自动选择 `swiglu_compact_rows<1/2>`，直接wave scan有效行并量化，不额外申请row-index工作区，不读取CPU count；其他输入走来源fallback，未改round_silu默认值或激活/量化数学。边界和构建命令在LightOp `docs/swiglu_baseline_reuse.md`。
+- DeepEP追溯：只读stock与copy5 wheel，buffer.py相同，copy5扩展有 `DSV41_DEEPEP_COMBINE_COPY_OPT`，stock没有；native模板签名匹配基线现象，但尚不能确认copy5是服务实际加载包。基线项目与当前plugin两个 `_combine_core` 定义AST一致，groupgemm均zero_copy=False；基线项目未包含copy5原生源码或固定其wheel，所带build_sgl_deepep.sh要求外部源码且为CUDA13构建，不能恢复HCU copy5。已在ignored目录获取HYGON-AI/DeepEP-das公开源码；主仓和已查公开fork均未解析到ac3937a，已查公开主线和历史adaptive文件未找到copy5开关实现。wheel构建目录指向 `${BASELINE_NATIVE_ROOT}/1125/dsv41-side-framework-1125/a12r2n10/deepep-copy5-wheel/source`，另有1124的 `deepep-copy-build/source`。copy5源码尚待提供；不将公开不同算法或新写优化伪装成基线复用，不把旧DTK `.so` 安装到当前环境。
+- 实际检查：LightOp两份目标文件与17bba8c逐字校验、补丁反向只读检查、Python语法及差异空白检查通过；624组独立CPU行索引/静态调度检查通过。来源366项gfx936分发/数值设备矩阵完成收集后全部skip（本机CPU Torch），不是GPU通过。本仓L0通过（675个Python、8个Skill），导览重建、快照及新增索引锚点检查通过；未运行无关的全仓工具测试。导览仅同步记录，未执行浏览器截图/交互/窄屏验收。
+- 未验证与交付：无HIP编译器/HCU/远端服务，原生编译、device bitwise、Graph、LightOp收益、DeepEP原生迁入、跨rank通信与真实接受率待验。补丁、来源hash、退役候选和测试摘要保存在ignored `artifacts/native-baseline-reuse-20261202`；不修改原始trace，不提交、推送或部署。
+- 同日补充核对完整调用链：两个 `_combine_core` AST相同只说明底层调用参数一致，不代表整个MoE/dispatcher生命周期相同。基线 `ep_moe/layer.py` 在W4A8 LL专家计算后调用 `record_combine_input_ready_event()`；当前 `deepep_w4a8.run_masked_moe_core` 没有调用，事件配置/record方法/wait消费者虽已存在，pending不会由该路径置位。该同步链可以按基线补齐，但不是已确认的kernel延迟根因，也不是zero-copy优化。
+- dispatcher差异：基线用 `_active_dispatcher` 固定dispatch到combine_b期间的实现，并在finally清除；当前每阶段重新resolve。基线另有AUTO/extend下的CP尾部LL切换，依赖tail token运行时字段、模型阶段和量化布局配套。当前固定low_latency的D性能测试不命中此CP尾部分支，不能把它当作该测试的主要加速项。
+- SwiGLU差异：routed W4A8 masked两边都把BF16 gate-up、mask_m、expect_m和limit传入LightOp EP接口，未显式改round_silu，均为True；原生compact来源复用状态如上。另一个shared/dense INT8 clamp分支中，基线RowParallelLinear采用能力检查后的round_silu=False，并允许HCU按层启用；当前row_fusion仍依赖全局开关并使用默认True。复用这部分必须同时核对MLP门控和BF16输入限制，不能把False套到routed EP来追求命中compact。本次仅对照并记录这些差异，未修改运行时或宣称性能通过；ignored `current-baseline-callers.json` 保存本次AST结果。
+
+### Rebase 后的本仓调用链对齐
+
+- 当前输入：用户已撤销此前LightOp改动并重新rebase；重新读取 `${LIGHTOP_ROOT}` HEAD `e60d0181b8f2c0ec38167c2f4e25e2995e559dd9`，工作树干净。该版本提供product-only rounding能力检查和 `round_silu=False`，没有 `swiglu_compact_rows`；EP仍使用expert/grid_y调度。新 `group_matmul_swiglu_quant` 面向ND grouped projection，没有本路径所需的clamp/masked接口，不能直接替换。前文“本机LightOp已迁入compact”仅记录撤销前状态，旧交付包不代表当前LightOp内容；本轮没有重新修改LightOp。
+- 本仓实现：`row_fusion.py` 按基线在HCU加载product-rounding能力，通过检查才绑定 `round_silu=False`，支持按层 `fused_silu_mul_int8_quant_enabled`，缺能力时保持既有MLP回退；MLP融合入口补BF16限制。routed W4A8 EP调用和默认True保持基线数学；FP8路径不在本轮修改范围。
+- DeepEP同步：masked HIPC配置统一启用既有producer event，在GEMM2返回后记录；`deepep_current.register_hooks` 给官方 `MaybeTboDeepEPDispatcher` 补上基线的单inner转发方法，双inner按基线明确拒绝，避免调用点存在而包装类方法缺失。配置、专家生产者、包装类、底层record与combine等待消费者均已检查。dispatcher按基线锁定 `_active_dispatcher` 并在combine_b的finally清理；两个native `_combine_core` 和zero_copy=False参数没有改动。未新增Hook注册目标；不从基线工作树动态导入运行时代码。
+- 范围：四个运行时文件、相关回归fixture和本记录/导览；保留用户D脚本及ZIP。CP尾部AUTO切换还依赖模型、运行时字段和多布局配置，不包含在本次固定low_latency D链路修复中；DeepEP copy5原生源码仍缺，不能将本轮同步修复宣称为copy5加速。
+- 实际验证：在隔离HEAD源码快照执行四项新回归，修改前3 failures、1 error；修改后CPU专项22/22通过，覆盖shared舍入能力启停、BF16/FP32门控、masked输入与两次GEMM、producer记录、当前/overlap流等待、重复记录拒绝、固定dispatcher与异常清理、TBO拒绝和zero_copy透传。昂贵框架导入/硬件通信使用fixture，不能代替HCU数学/Graph验证。dispatch_a/b、combine_a/b及两个native combine核心与指定基线AST一致。L0通过（675个Python、8个Skill）；系统Python全仓unittest 135项，5 failures、7 errors、13 skipped，涉及审计/等价性/重建/ledger、Windows权限及缺少依赖，不能记作全仓通过。直接导入row_fusion_current的额外测试受Windows缺resource阻碍，改用专项fixture执行本次能力分支，未宣称前者通过。
+- 证据与限制：日志和源对照位于ignored `artifacts/baseline-callchain-alignment-20261202`。导览重建/快照及差异空白检查按本次最终文件执行；未执行浏览器截图/交互/窄屏验收。无HCU和远程D服务，本次不编译安装LightOp、不验证GPU数值/Graph/性能/真实接受率，不提交或推送。
+
+### 最新 trace 后补齐 shared 专家融合初始化
+
+- 新证据：用户最新rank4 trace SHA256 `beca88c83fdb0adc1d40532af3f994718e4391adbcf5d99df8c8d09ada42b68f`，10轮bs7/world8；每轮target span59.305ms、1464个kernel，combine10.723ms。仍有40次独立clamp、169次INT8量化，无shared二维round_silu=False融合和compact。历史同rank4 target59.455ms、combine10.976ms，变化较小；相对上次rank6的变化不能当作单补丁因果。
+- 遗漏与修复：上次RowParallelLinear能力检查/舍入修复未覆盖基线V4.1构造中的 `opt_shared_expert_into_fused_silu_mul_quant`，仅设置全局变量仍可能因CT down_proj未opt-in而保持旧路径。本次沿 `DeepseekV4DecoderLayerBase.__init__`→新helper→既有 `opt_into_int8_operand` 补齐初始化，在HCU V4.1创建MoE后执行，helper除docstring外与基线AST一致；仅动态对称channel INT8消费者声明输入能力。补齐row_fusion的FP8按层标记与HCU加载条件，与基线helper配套；保留native capability、不支持scheme和显式关闭回退。未新增Hook目标，不从基线动态import。
+- 范围与验证：新增运行时改动为execution/core.py、execution/hip.py和row_fusion.py，更新两份针对性回归及本记录；保留此前修改、用户D脚本和ZIP。新回归修改前缺helper失败；修改后CPU专项23/23、真实decoder构造生命周期5/5，覆盖初始化调用、开关默认/关闭、不支持scheme、消费者实际接收q/scale且不重做量化。L0通过（675个Python、8个Skill）；本次全仓unittest135项为5 failures、7 errors、13 skipped，审计/等价性/ledger及Windows依赖/权限等检查未全过，日志保留，不能宣称全仓通过。导览重建/快照与差异空白检查通过。测试mock硬件、昂贵模型组件和GEMM，不代表设备数学/Graph通过。
+- 交付与边界：报告/统计/日志在ignored `artifacts/trace-review-20261202-latest-rank4`。部署需更新安装并重启D重新capture，旧trace不作为新补丁验收；可显式设置INT8融合为1、FP8融合为0固定路径，但不得绕过native product-rounding能力检查。LightOp compact与DeepEP copy5原生缺口保持pending；无HCU，不宣称性能、真实接受或Graph已恢复。不提交、推送或改原始trace；导览仅同步记录，未执行截图/交互/窄屏验收。
+
+## 2026-11-30 DSPARK 临时诊断代码清理
+
+- 输入与目标：用户确认当前接受率和接受长度恢复正常，要求移除定位问题时插入的代码。该确认是用户现场反馈，不冒称本机重新执行 HCU 验收。工作树已有大量变更，保留既有功能及脏输入，不清理来源仓库、不提交或推送。
+- 步骤与范围：先将涉及文件和 SHA256 清单保存到 ignored `artifacts/dspark-diagnostic-cleanup-20261130/before`，再移除临时 Markov/base、stage/FFN、KV、专家权重探针、三个离线分析模块及五份专用探针测试；删除入口 register、optional Hook 目标合同、worker prefill/decode、masked MoE core 与 CT 转换的采集调用，以及 sampler 的 `.item()`/`.tolist()` 诊断和 prefill 初始化日志。FlashMLA 仅移除 kernel-image 元数据捕获/日志包装，保留 backend 分发、BF16 支持和异常原样传播。
+- 保留边界：草稿专家 `_skip_expert_location` 的 physical loader 修复及其 9 项回归保留；VP/Markov/量化/投影、KV 写入、EP/TP 处理、已有官方 observability 和用户选择的 Graph/folded/采样配置均未改动。官方和 adapter 源码未修改。收到的服务器启动包中 `SGLANG_DSPARK_DEBUG_DUMP=core,reqs` 属官方诊断开关，部署时应取消该 export；本仓当前 examples 没有此 export，未覆盖用户服务器脚本或历史压缩包。
+- 文档与证据：当前配置页移除已退役变量说明，排障入口改为历史状态，Skill 参考移除旧采集操作；保留历史记录的当时验证语义、原始日志及快照。运行时包不再提供诊断模块，不执行旧 probe 命令；更新部署时应按实际安装方式更新插件，并重启 P/D 载入新代码，已有采样目录无需删除。
+- 测试与限制：本次专项及仓库检查结果在下方补记。无 HCU/远程进程/完整模型，实际 Graph replay、清理后整模型生成与性能未本机验证。导览只同步文档，既有浏览器 host 不可用，本次未做截图/交互/窄屏验收，不以结构或 DOM 检查替代。
+- 本次验证：CPU Torch venv + 官方 0.5.22，专家加载 9/9、decode 19/19、decode 优化/VP 13/13、草稿加载 6/6、上下文 3/3、EPD 19/19，共 69 项通过。sampler eager/capture 分支显式拒绝 `.item()`、`.tolist()`、`.cpu()` 同步读取仍通过；FlashMLA 参数透传及异常原样传播通过；VP 包含真实两进程 Gloo。首轮优化测试暴露既有注册 fixture 未包含 proposer 导出，补齐真实 proposer 导出后暴露目标合同漏列，已补记实际存在的两项 proposer Hook；未更改其运行时实现，原失败日志保留。AST 对比确认专家加载修复的两处函数体与清理前完全一致，扫描运行时代码未发现本轮临时诊断标记或引用残留。
+- 仓库检查：L0 通过（675 个 Python、8 个 Skill）；系统 Python 全仓 unittest 135 项，5 failures、7 errors、13 skipped，涉及审计/等价性/重建/ledger 断言、Windows symlink 权限及缺少 sglang 等依赖；不能记作全仓通过，未执行撤销清理的基线重跑。完整日志保存在本次 artifacts。导览重建及 `--check`、相关差异空白检查通过；历史原始运行证据未修改。
+- 后续测试清理：用户要求删除无用测试，在前述五份专用探针测试已归档移除的基础上，继续删除 `dsv41_decode_cpu.py` 中源自临时 FlashMLA 诊断包装、仅检查直接透传的用例；BF16 KV/掩码/Graph、EPD、VP 和专家加载错位回归仍保留。未修改运行时代码；本次清理前测试文件保存到 ignored `artifacts/dspark-test-cleanup-20261130`。CPU decode 18/18、L0 通过，导览重建/快照及相关 diff 检查通过；未重跑全仓或实机，前述全仓失败不记作本次通过。
+
+## 2026-11-27 DSPARK CT 专家加载绕过 target 重排
+
+- 输入与证据：用户提供 `dspark-expert-BOTvXLpC.tar.gz`，SHA256 `8b8cfb969c742926e31f487b47e4e3b33807496bf3b2afc74f3e95b9db1cd5e0`。只读 CPU 分析发现 stage 0/expert 7 的 W1、W3 packed 与两份 scale 哈希均对应历史 checkpoint 的 expert 88；stage 0/expert 87 与 stage 2/expert 11 的 loaded W13/W2 CT 整数已全为 0，offset-8 解码为 -8。四个专家的 loaded→converted 逐值一致。历史 checkpoint 哈希不冒充本次重读完整 checkpoint；本地没有完整模型。原包缺 live/FFN/stage 与 response/status，不能据此验收 GEMM 或接受率。
+- 首次分歧：草稿 stage 已设置 `_skip_expert_location=True`，路由以 `is_nextn` 跳过 target 重排；官方 0.5.22 `FusedMoE.weight_loader` 仍无条件使用全局 target 专家位置表。保留官方 public/physical loader、真实 CT 切片与复制的 CPU 反例，在有非恒等全局表时复现错位，修复前 8 项测试出现 20 个失败子用例。
+- 实现及归属：按 `hcu-plugin-triage` 定位后转 `hcu-plugin-dev`，仅在本插件新增 CT DeepEP/MegaMoE quant loader 闭包保存 layer，在实际加载时读取草稿标记并调用其已有 `_weight_loader_physical`；保留 EP 本地化、TP 切片、全局参数与 shared slot。未标记/target 保留传入的有效 loader（含合法前序包装），不修改全局 metadata。官方和 adapter 源码未修改，无新全局 Hook；现有 quant 构造入口与注册范围不变。
+- 修改范围：`hcu_sglang/layers/quantization/slimquant_w4a8_marlin.py` 两处加载代码、`tests/runtime/dspark_expert_loading_cpu.py` 与本记录/导览。保留已有脏输入，不清理、不提交。ignored `artifacts/dspark-expert-loader-fix-20261127` 保存源匹配补丁脚本、直接 checkpoint 对拍及复测说明；运行中错误权重需通过重启 D 重新加载，不能以热改文件修复。
+- 本次实际验证：Windows CPU Torch venv + 官方 0.5.22 源码，专家加载 9/9，专家探针 8/8，已有草稿加载 6/6、decode 20/20 通过。覆盖 EP8 各存储 rank、stage 0/2、TP2 的 W1/W3/W2 及 scale、非本地/无加载状态、global 参数、shared slot、target 有效 loader 调用和 metadata 不变，并执行草稿 stage 的真实标记设置时机。昂贵 decoder 构造为 fixture；未宣称完整模型构造或 GPU 数学通过。
+- 仓库检查：L0 通过（688 个 Python、8 个 Skill）；系统 Python 全仓 unittest 135 项为 5 failures、7 errors、13 skipped，涉及审计/等价性/来源/ledger 断言、Windows symlink 权限及系统缺少 sglang 等依赖。本轮未移除修改重跑基线，不能认定这些全为既有失败。日志与前后反例均保存在本次结果目录。
+- 交付检查：补丁脚本在隔离目录实际通过源匹配、备份、重复应用及来源漂移拒绝；直接 checkpoint CLI 的合成 safetensors/4 专家快照通过，篡改权重和缺失证据均返回失败。两个 Bash 脚本通过 Git Bash `-n`，真实 HTTP/服务流程未执行。导览重建、`--check` 与相关 diff 空白检查通过。输入插件 HEAD `f9145926f54c6d1945e0fe8cccaf5103ce362f27`、adapter HEAD `58c986d81a5f0079fbb5c895b81c6a5b69806c81`；两仓工作树未清理，官方 0.5.22 为无 Git 元数据的源码快照。
+- 未验证项：无 HCU、完整 checkpoint 或远程进程访问；实际加载哈希复验、接受率恢复、Graph 和完整模型生成 pending。不得继续把独立 native 回放 no-kernel-image 称为已确认的接受率根因。导览只同步文档内容，浏览器 host 先前不可用，本次未执行截图/交互/窄屏验收，不以结构检查替代。
 
 ## 2026-10-26 V3 2026-10-26 实施与验证记录
 
@@ -1746,6 +1880,29 @@ n19 Prefill 使用 Torch MLA 路径。2026-11-20 17:27:25 向 P 端直接发送�
 请求进到 W4A8 contiguous HIPC WASP，HIP 启动返回 209。单卡对照中 gfx936 Code
 Object V5 可执行，V6 无法解析 kernel 符号。该版本组合的 DeepEP + DeepGEMM
 端到端生成仍待验证。
+
+## 2026-11-26 NMZ Channel FP8 适配合入 0.5.22 release
+
+- 范围为 GLM-5.3 Flash Channel FP8 的 HCU IFB 与 P/D。基线为插件 release `792f7d4` 和 SGLang v0.5.22 `baa9bef`，以功能分支 `43bb7b8` 为迁移来源。
+- Release 保留现有 DSA 注册、KPool FP8 数据布局、Draft Extend 固定宽度与原生图捕获。NMZ 新增窄范围的 FlashMLA 长度对齐、空 verify 和可选 eager head gate。KPool 的查询量化及 cache 布局遵循 release 实现。
+- 接入 GLM5Next 旧版视觉 processor。视觉 RoPE Hook 调整 0.5.22 现有位置嵌入方法的输出 dtype。Mooncake 接收和单图布局复用 release 的 P/D 注册与调度。
+- 保留现有 W4A8、QSA、HiSparse、MoriDAS 和普通 mHC 分发。NMZ 增量包含 mHC 原生开关、gfx938 masked FP8 MODE 1001、显式 BF16 router、Draft 概率与 KDA ReplaySSM，以及 P/D prefill 的队列与 hidden metadata 调整。
+- 本轮交付范围为冲突解决和本地门禁。八 rank 真实请求、Graph 同址换输入、端到端精度与性能需要用合并后的组合重新验证。
+
+## 2026-11-27 GLM Flash CP Prefill 与 Mooncake 分离接入
+
+- 在 Plugin `7165a1f`、Adapter `7ea3a71` 和 SGLang `baa9bef` 的组合上，CP Prefill 在分离启动检查退出。关闭 CP 后，模型构造又因旧 GLM indexer 模块路径退出。旧冻结组合在同机 E1/P8/D4 上完成过真图请求，P 使用 CP8。
+- 恢复 GLM5Next HCU Prefill 的 CP-TP 组共享解析和 Mooncake 状态传输 Hook。沿用历史约束，包括 `interleave`、Mooncake、同一 TP/CP 组、单 PP/DP/DCP、原生 MTP top-k 1 和 Decode attention TP1。每个 Prefill CP rank 发送自己的线性状态，KV 及可复制状态由负责的 rank 发送。
+- Attention 构造沿用宿主已绑定的 `Indexer` 与 `IndexerKPool`。普通与 KPool 路径继续使用模型的 `index_kpool` 选择。
+- 分离实跑中 P 的 CP8 已就绪，D 在 Verify 图捕获时因 KPool 写计划为空退出。针对 4:1 KPool 的 Flash FP8 P/D 保留 256 的逻辑页和 64 的索引页，P 与 D 使用一致的布局。528 字节无 RoPE FP8 KV 写入沿用宿主分块量化和 Triton 写入。
+- D 的 KPool 写计划生成后，Verify 将原始 TopK 与尾部 token 一起交给 FlashMLA。对于 attention CP1 与 528 字节缓存，复用 LightOp 从 FP8 缓存 gather 并解量化到 BF16，保留尾部索引并以 `-1` 填齐 64 列边界。Graph 捕获使用预分配的 gather 输出。
+- 该组合完成 E1/P CP8/D4 启动及 D 的三类 MTP Graph 捕获，首张真图完成编码。P 原先在 HCU 自有 KDA 路径读取了未创建的通用 dispatcher。仅通用 dispatcher 负责初始化 checkpoint 元数据；实装 LightOp 未导出 v2 ragged TopK 时沿用现有 ragged 实现。
+- 完整 E/P/D 真图、跨 rank 状态迁移、Graph 同址换输入、性能和数据集精度仍待分别复验。
+
+## 2026-11-27 GLM Flash Channel FP8 IFB KPool
+
+- 原样 Plugin `1947346`、Adapter `7ea3a71`、宿主 `baa9bef` 在八卡 IFB 启动时将逻辑页设为 64。八个 rank 开始捕获 Target Verify Graph，rank 2 在 `_forward_cuda_target_verify` 因缺少 KPool 写计划退出。
+- 对 CP1、DCP1 的 Flash Channel FP8 IFB 复用已接入的 256 逻辑页、64 索引页和 528 字节 KV 的 FlashMLA gather。使用原有 Channel FP8 权重、动态 per-token FP8 激活以及 FP8 KV 读写。调用、同址换输入重放、性能与端到端精度分别复验。
 
 ## 附录：布局、操作方式与汇总
 
@@ -7129,3 +7286,1127 @@ A1/A2 基线均值漂移 +0.35%。客户端提交至完成的
 不外推 1080p B2、SP>1、Graph、main/v1.0.0 或所有提示词；小尺寸回退和此前
 整模重复性未证明的边界继续保留。自有服务全部退出，验证端口关闭，两张卡
 恢复空闲；未停止其他作业。本轮只补性能证据，没有改变生产运行时代码。
+## 2026-12-07 MiniMax-M3 分批迁入：01-compat
+
+保留实际调用参数和 HCU IDLE 返回；RMS/Gemma 同时覆盖 CUDA 语义入口；CP1 不进入 CP 分支。保留上游 Qwen norm 融合及已有 TopK padding 实现。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/submission-base-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 30 tests in 8.366s; FAILED (failures=1, errors=1, skipped=1)`。两项为纯上游同环境可复现的 PD capture 测试 group 夹具与 routing fused-gate 失败，原日志保留；未声明全绿。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+### 2026-12-08 首批 fork 分支整理与复验
+
+本轮从上游 `60a48eaa07ad2221935c2444a63c7659bc8873bf` 重新整理 `01-compat`；
+保留该基点新增的 Qwen 修改。本批运行时增量与原 `e98cb48be45a7a40defff04e851419e1f0c111d0`
+一致；另外补入 routing CPU 测试的显式开关夹具和三个禁用分支断言，不改变运行时。
+组合固定 adapter `e22e88fa2bf534e59dd8b48df66710da50e66e29`，
+official `baa9befa381511cd4d56f83980951e5a45fffc6d`。
+
+nmz26 既有 Python 3.12 / Torch 2.13.0 / HIP 7.2.26365 环境，实际源码来源检查通过；
+metadata 配置与已构建版本逐字节核对一致，仅在任务目录使用其 dist-info，未更换全局安装。
+本次结果：
+
+- L0 通过；official plugin loader 实际应用 818/818 个 Hook，跳过 0。
+- 四个定向模块原样运行 30 项，29 项通过，1 项 PD capture 夹具错误。
+  按本轮非 PD 范围显式排除 `test_pd_capture_layer_disagreement_uses_the_actual_cp_group`
+  后，29 项全部通过；首次失败日志保留。
+- 完整 unittest 运行 402 项，14 skipped、1 error。错误为
+  `test_release_after_return_and_exception`，在 official 多模态平台模块导入
+  `current_platform` 时失败。
+- 对两个失败在上述干净上游 plugin 基点定向复验，均以相同原因失败：PD 测试用
+  未初始化的通信组对象查询 backend；多模态测试在导入阶段失败。此结果只说明
+  两项现象不由本批新增，未将其笼统归为上游缺陷，也未修改或静默跳过门禁。
+
+本轮仅保存个人 fork 首批候选，没有创建上游 PR。完整 unittest 和 adapter 全量门禁
+仍有失败；没有为此首批分支重跑 MiniMax-M3 整模、性能或精度，不复用后续批次组合的结果。
+
+### 2026-12-09 首批迁入最新 release 基点
+
+本轮基点为 plugin `e0847c1f15b09ddfd68981bb21044ee4a7657c7c`，测试源码提交为
+`5770e54f117cb2e0aac8d6f9621577b477f6a16d`。组合 adapter 测试源码为
+`9b6d1a72a706d03c07be58709c9cf644aca593d8`，其 release 基点为
+`060260abc6b0cdc94615f394207050a753ec70dc`；official 仍固定为
+`baa9befa381511cd4d56f83980951e5a45fffc6d`。这些是个人分支的验证坐标，
+不代表前置能力已合入上游。
+
+首批运行时代码和定向测试与 12 月 8 日分支逐字节一致。迁入冲突仅涉及
+Hook 合同的排序；保留最新上游新增的三个目标，未修改其源码 SHA 或扩大本批能力。
+nmz26 既有容器、Python 3.12 / Torch 2.13.0 / HIP 7.2.26365 下，显式绑定
+本轮源码和已核对 pyproject 的任务目录 dist-info，未改全局安装：
+
+- L0 通过；实际 official plugin loader 应用 821/821 个 Hook，0 skipped。
+- 四个定向模块原样运行 30 项，29 项通过、1 项 PD capture 夹具错误。
+  按既定非 PD 范围显式排除该项后，29 项全部通过；原始失败日志保留。
+- 完整 unittest 为 404 项，14 skipped、1 error，仍为
+  `test_release_after_return_and_exception` 导入 official `current_platform` 失败。
+- 两个错误在上述干净最新 plugin 基点同环境定向复现：多模态导入失败与
+  未初始化通信组对象查询 backend。没有修改 PD 实现，也没有把排除后的通过
+  写成完整门禁通过。
+
+对应命令和日志为本轮 `checks.json`、`plugin-cpu.log`、`plugin-unit.log`、
+`plugin-hooks.log`、`plugin-cpu-nonpd.log` 和 `plugin-baseline-failures.log`。
+本轮仅准备并保存个人 fork 首批候选；未创建上游 PR，未验证首批整模生成、
+精度或性能，adapter 全量检查单独记录，不外推为组合完整验收。
+
+### 2026-12-09 PR #231 同步 release
+
+将 `release/sglang_v0.5.22` 的 `4fecdc99a541e2bbc84835723641c626b89ab22a`
+合入首批兼容分支。目标合同完整保留该上游的 889 条 Hook 目标及来源元数据，
+移除本批对原有清单的纯排序差异；本批 5 个运行时文件和 4 个定向测试文件
+与同步前 `c79f23776545cf2216f4f7e495b2a76712bf3176` 逐字节一致。
+指定容器内 L0、6 项离线 Hook 清单回归及相对新上游的差异检查通过。
+本次 GPU 被既有服务占用，未复跑完整 unittest、设备 Graph、整模精度或性能；
+此前完整门禁中的失败记录保留，本次不作完整组合验收结论。
+
+## 2026-12-08 Qwen4-35B 前向单流开关
+
+面向 `release/sglang_v0.5.22`。Qwen4-35B-A3B 在 HCU 上默认开启前向单流。
+服务启动前设置 `SGLANG_HCU_QWEN4_35B_SINGLE_STREAM=0` 可关闭，设为 `1` 或取消设置可恢复默认行为。
+配置在插件注册时读取，切换后需重启服务并重新捕获 Graph。关闭时沿用原生流策略。
+
+`hcu_sglang/models/qwen/qwen4_single_stream.py` 同时检查归一化架构、文本配置的
+`source_model_type=qwen4_moe` 和 35B 结构。MTP 改写深度前还要验证原始 40 层配置。
+Qwen3.8-Flash-Next 也使用 Qwen4Exp 类，因此类名、模型路径或服务别名均不足以放行。
+可直接传入发布版模型目录。Plugin 对原始配置执行 `normalize_released_config` 后，
+得到与早期兼容目录相同的配置，无需按路径识别模型。
+KV 池分配完成后，Hook 仅清除命中实例上的注意力、GDN、MoE 和 KV 辅流引用。
+PLE 仍在当前流预取，只有命中的层跳过消费前的跨流等待。未改动社区源码或 Adapter。
+
+模型包装、KV 池或层布局无法识别时保留原策略并告警。
+`tests/test_qwen4_single_stream.py` 覆盖开关默认值与显式覆盖、Hook 注册、主模型和 MTP、
+同形缺来源、错误结构、未知布局和实例隔离。`tests/runtime/qwen4_ple_prefetch.py`
+的两种等待策略都通过。改为默认开启前，Linux 全量单测基线 404 项、改后 409 项，均跳过 14 项，
+均有 1 项 MiniMax USP 测试因无法导入 `current_platform` 报错。
+
+在 gfx936 上使用独立进程分别取消设置和显式设为 `0`。加载完整 Plugin、SGLang ModelConfig
+及本地 Qwen4-35B-A3B、Qwen3.8-Flash-Next 的真实配置，使用轻量层和 KV 池调用
+已注册 Hook 的 `ModelRunner.alloc_memory_pool`。未设置时仅 35B 的主模型和 MTP 命中，
+关闭时两个 Hook 均未注册。未加载 Flash-Next 的整模权重。
+
+对照组 B 使用 SGLang 源码补丁实现单流。Plugin 整模验证沿用 B 的 Plugin 运行基线，
+仅接入本次涉及的三个运行时文件的单流改动，避免同时引入其他融合优化。
+Plugin 组中原先需要打补丁的四个 SGLang 文件均通过原版 SHA256 核对。
+单独启用 FULL_PROFILE 后，BS11 两个 rank 各采集 8 轮，每轮 DRAFT、VERIFY、
+DRAFT_EXTEND 分别有 230、2619、187 个 kernel。48 次 Graph 回放内部均只有一条流，
+按时间顺序逐项核对的 kernel 名称、grid、block 与旧 B 相同。Graph 外仍有索引操作
+在另一条流上运行。普通模式的采集存在漏记，未用于判断覆盖率。
+
+压测在关闭 profiler 的独立进程中进行。两卡核心和 HBM 时钟分别为 1500、1800 MHz，
+TP2、BF16、FP8 E5M2 KV、EAGLE 3/1/4，模拟接受长度 3。逐档使用相同的随机
+token ID，输入 4096、输出 1024，每波清空缓存。该模拟条件下旧 B 重跑相同输入时
+生成文本也会变化，结果仅用于性能比较，未验证输出逐 token 一致性。
+
+下表比较同一对卡上的三组单流结果。显式开启组使用兼容目录，默认开启组直接加载
+发布版模型和 tokenizer。主进程及两个 TP 进程均未设置单流变量，两个 rank 均记录了
+主模型和 MTP 单流启用日志。BS11 各三波取均值，其他档位各一波。TPOT 和输出吞吐使用客户端指标。
+
+| BS | B 吞吐 (tok/s) | 显式开启吞吐 (tok/s) | 默认开启吞吐 (tok/s) | 默认开启 TPOT (ms) |
+| --- | --- | --- | --- | --- |
+| 10 | 636.32 | 649.10 | 644.86 | 13.69 |
+| 11 | 651.13 | 666.17 | 664.15 | 14.61 |
+| 12 | 704.92 | 707.52 | 703.52 | 14.95 |
+| 14 | 766.79 | 768.69 | 766.83 | 15.89 |
+
+加入未知布局保护前的首次独立捕获，BS11 三波均值为 663.11 tok/s，TPOT 14.63 ms。
+完整 trace 来自该版本。加入保护后重启，核对两卡命中层数一致，重新生成并复测上表。
+默认开启组的 69 个请求均成功，2040 个满批稳态间隔中最大值为 53.34 ms。
+两组 Plugin 吞吐差异均小于 0.7%，样本量不足以把小幅变化归因于 Hook。
+
+## 2026-11-16 接入 DSV4.1-Flash CT W4A8 的 DeepEP EP/DP 路由
+
+- 基线：SGLang `baa9befa`（v0.5.22）、plugin `81315b2`、adapter-das `766879b`。来源对照 `sglang-das` `6122bbbe`（分支 `feat/20260920_deepseek-v4.1`，工作树脏，脏改动不纳入本轮；逐文件 blob 见 W4A8 Decode 迁移分析）。
+- 问题：`HCUW4A8Int8DeepEPMoEMethod` 在本仓已存在，但改动前全仓**只有类定义一处引用**，没有任何路由选中它，`DeepEPMoE.run_moe_core` 也不会进入 HIPC core。DeepSeek-V4.1-Flash-Channel-INT4-w4a8 是原生 compressed-tensors `pack-quantized` 检查点，上游 v0.5.22 把 INT4 通道权重 + 动态 per-token INT8 激活解析到 CUTLASS W4AFP8（HIP 无核）；且该检查点的 `config_groups` 使用 regex targets（无 `"Linear"` 键）、专家投影名为 `w1`/`w3`/`w2`（非 `gate_proj`/`up_proj`/`down_proj`），取 unfused 投影 scheme 先抛 ValueError。
+- 范围：新增 历史 CT W4A8 路由 `compressed_w4a8_int8_moe.py`，以 AROUND 挂 `CompressedTensorsConfig.get_quant_method`。仅当 HCU + `moe_runner_backend=deep_gemm` + `moe_a2a_backend=deepep` + `pack-quantized`，且三投影共享 scheme 通过宿主 `_is_dynamic_token_w4a8` 加 INT4-channel / INT 激活 / 对称 / 无 actorder 判据时返回 `HCUW4A8Int8DeepEPMoEMethod`；其余一律委托 `original`。V4.1 别名仅在 stock 投影名查找失败且检查点同时满足 `ignore` 含 `engram`、regex target 含 `w[123]` 时启用。
+- 官方已有能力一律调用不复制：`_is_dynamic_token_w4a8`、`_add_fused_moe_to_target_scheme_map`、`get_scheme_dict` 在固定官方 `baa9befa` 的 `compressed_tensors.py`（blob `9950075c4bc8`，由 `plans/sglang-das-execution.json` 的 `official_oid` 取出核对）中分别位于第 430 / 256 / 1131 行，其中 `_is_dynamic_token_w4a8` 与 DAS 版逐字节相同。本仓只实现官方没有的 V4.1 检查点识别与投影名别名回退。宿主谓词按 `QuantizationStrategy.<X>.value` 字符串形态比较，而来源内联门控比较裸枚举；本仓对宿主不读的 `type`/`strategy`/`actorder`/`input.symmetric` 按归一名判断，原生枚举形态下宿主谓词返回 False 则不接管、回落宿主解析。
+- MegaMoE 与 TP-MoE 的 CT W4A8 不在本轮路由内（MegaMoE 自行解析权重且为 prefill-only），行为与改动前一致。
+- `HCUW4A8Int8DeepEPMoEMethod.process_weights_after_loading` 在打包出 HIPC 布局后复用 [configure_hipc](../hcu_sglang/layers/moe/deepep_w4a8.py)，让 `run_moe_core` 的 `_hcu_slimquant_w4a8_hipc` / `_hcu_slimquant_w4a8_contiguous_hipc` 门控生效，并由其在既有 dispatcher 配置之上合并 masked/contiguous 键；mode/groupgemm/quant_type ABI/激活前置条件沿用该函数的既有校验。
+- 同时修正 masked core 三处与来源不一致：auto 模式下改读 `w13_weight_low_latency` / `w2_weight_low_latency`（原先固定读 normal 布局权重）；GEMM2 前按 `w4a8_ll_padded_intermediate_size` 补 128 对齐 padding，宽于打包宽度时响亮报错；补齐 scale 形状、`masked_m` dtype/shape、device 一致与 contiguous 断言。contiguous core 按 `w4a8_padded_intermediate_size` 作同样的 padding 处理。
+- 本地验证：新增 历史路由离线回归 `test_compressed_w4a8_routing.py` 19 项通过（不依赖 torch/sglang，覆盖 enum 与字符串两形态、W4A8/W4A16/W8A8/非对称/静态激活的拒绝、dsv41 检查点识别与否、别名回退与 stock 优先、投影不一致拒绝、ignored 层返回 None）。[runtime 回归](../tests/runtime/deepep_w4a8.py) 新增 low-latency 权重选择、padding、过宽拒绝与元数据校验四项。L0 门禁 611 Python 文件 + 8 Skill 零错误；Python AST、导览重建与 `--check` 通过。
+- **未验证项**：本轮环境无 torch、无 sglang、无 HCU 设备，新增 runtime 回归与现有 `tests/runtime/*` 均**未执行**；未做真实检查点加载、权重 nibble/scale 对拍、两段 GEMM 数值对拍、Graph capture/replay、EP8/DP8 服务启动与生成、精度与性能。deepgemm W4A8 HIPC 内核在 [2026-11-10 两条记录](hcu-sglang-development.md#2026-11-10-接入-slimquant-w4a8-deepep-masked-hipc) 中于 `gfx936` 单卡仍报 `no kernel image is available` / `W4A8 WASP kernel launch failed`，该内核阻塞未因本轮解除。auto 模式下 `contiguous_hipc=0` 与 `masked_hipc=1` 混配时 normal dispatch 仍走 `apply_ep` Marlin 回退，未覆盖。
+
+## 2026-11-18 DSV4.1 Flash EPD 首版实施
+
+本条记录本轮 Encode/Prefill/Decode 分离迁移的实际改动、验证和未验证项；保留前文全部历史记录，追加在文件末尾。主要使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md)，详细契约与验收边界见 EPD 迁移分析 §9。
+
+### 固定来源与改动范围
+
+- 官方 SGLang `baa9befa381511cd4d56f83980951e5a45fffc6d`（v0.5.22），DAS `b7a1eb6a751637249458ba697206a3c215baa1e9`，adapter-das `bcec3e046cb5835410d0c8ab5503acbfdf0a3e9c`，plugin 基线 `5f285d04de871efae819dbe3cfb0bf2b3a698a21`。逐文件来源、哈希和有意差异见 [EPD 来源清单](../plans/dsv41-epd-source.json)。未修改官方 Python 文件，未运行时导入 DAS；adapter 工作树未修改。
+- 在 [模型构造与执行](../hcu_sglang/models/deepseek/current_v4/execution/core.py) 及 [causal LM hooks](../hcu_sglang/models/deepseek/deepseek_v4/hooks/causal_lm.py) 区分 E/P/纯文本角色与权重加载：E 不构造 LM/head，不执行 LM 预热或 DSPARK；P 保留 VL、Engram 和 bias 语义。当前准入 E=TP1、E/P=PP1，非法组合提前拒绝。
+- 新增 `hcu_sglang/multimodal/dsv41/{config,encoder,processor,epd}.py`，接入架构名与 processor，复用官方 patchify、完整 start/rows/newline/end span；P 重建 grid/offset，混合 batch 按官方请求索引 split/scatter，保留 scheduler hash IDs。[padding](../hcu_sglang/models/deepseek/current_v4/execution/mm_padding.py) 改用官方 item 的 `set_pad_value`/`pad_value`。
+- 新增 [encoder pool](../hcu_sglang/disagg/encoder_pool.py)：lease 绑定 item 的非序列化属性，按流记录事件，最后 chunk 消费后 D2H，事件完成后归还池；覆盖 GC、重建容器、abort、重复释放及分配等待。新增 [错误链路](../hcu_sglang/disagg/encoder_errors.py) 和 [固定版本方法](../hcu_sglang/disagg/encoder_error_methods.py)，贯通 pipeline、DP worker、metadata、HTTP、receiver，并同步 FastAPI route endpoint/dependant。
+- 新增 [CP 接缝](../hcu_sglang/multimodal/dsv41/cp.py)：shard 前构造全局 embedding 与模型 IDs，递归 gather hidden，复用已有 logits 收尾；多模态 V4.1 prefill 拒绝 Graph replay。[staging](../hcu_sglang/mem_cache/cp_cache_layer_split/staging.py) 修正越界与未映射页处理。
+- 顶层注册及 [Hook 合同](../tests/contracts/hcu_source_alignment_targets.json) 新增 24 个目标（18 个 EPD/错误/receiver 目标、6 个既有模型方法），直接附加 helper 和实例 `prepare_cp_inputs` 单列。未引入固定官方没有的 `encoder_part_routes` 模式，未复制最新 packed ViT/Graph provider，未补齐前述 W4A8 decode 路由缺口。
+
+### 2026-11-18 实际验证
+
+以下是迁移实施时的验证结果，不作为后续文档整理时重新运行的证据。完整日志保存在 ignored `artifacts/dsv41-epd-implementation-20261118/`。
+
+- [EPD CPU 回归](../tests/runtime/dsv41_epd_cpu.py) 19/19 通过：Windows/Python 3.12、Torch `2.15.0+cpu`、msgspec `0.22.0`、FastAPI `0.163.2`；使用固定官方容器、allocator、split/scatter、图像预处理与 HookRegistry，昂贵计算使用边界夹具。18 个 EPD 目标和 causal LM 14 个方法分别 apply 并调用宿主实例，尚不代表完整 entry point 在宿主环境加载通过。
+- 修复前反例已复现：原 padding 访问不存在的 `padding_sequence`；原外层容器 GC 后过早复用仍由 item 持有的 slot；原 metadata publish 丢失 `error_code`。当前 CPU 用例覆盖对应修复。
+- 运行时包结构、轻量启动与 spawn 回归 6/6 通过。全量 unittest 运行 132 项，5 failures、7 errors、13 skipped；只读导出的原 HEAD 复跑后失败/错误集合相同，涉及系统 Python 缺 torch、Windows 符号链接权限、JIT 审计、POSIX mode 和路径/台账工具，不能宣称全仓测试通过。
+- L0 完成 655 个 Python 文件、8 个 Skill 的检查，仅报告前述历史记录中两个缺失文件链接：`compressed_w4a8_int8_moe.py`、`test_compressed_w4a8_routing.py`。保留历史原文，不为消除链接错误删除记录。
+- 官方 25 份快照及 DAS 7 个来源文件 SHA-256 核验通过；导览 build/`--check`、`git diff --check` 及当时最终 232 处文档相对链接/锚点检查通过。浏览器访问主机不可用、原生窗口未取得可验收页面，实际截图、搜索/跳转交互与窄屏布局未验证。
+
+### 两仓组合与未验证项
+
+adapter 负责已有 V41→V4 模型别名、host pointer 和平台/算子兼容，plugin 负责模型角色、processor、pool、错误链路及 CP 策略。最低已审阅组合为上述官方、adapter 和 plugin 工作树；完整两仓加载顺序、配置与停用后的有效基线仍需单独验证。首轮设备配方为 E=TP1、P=language-only/CP1/eager、D=普通 decode，adapter 在宿主首次 import 前加载，随后启用 `SGLANG_PLUGINS=hcu`。
+
+未验证完整宿主 import、真实 ViT/权重与 Engram、HCU/RDMA、E→P 字节、多流事件和 D2H、取消/断线/长期 pool、三角色服务和真实生成、精度与性能；CP8、PD hidden、DSPARK、bounded replay、packed ViT Graph 及 W4A8 组合均保持 pending。M1/M2 源码接入记 implemented，设备服务验收 pending；M3 仅完成 CP/staging 边界代码，M4 性能批次 pending。本轮未提交或推送，后续验收不以本条 CPU 结果代替设备证据。
+
+## 2026-11-19 DSV4.1 Flash EPD 两仓启动脚本与使用指南
+
+- 范围：新增 两仓启动指南 和 `examples/deepseek_v41_epd/` 的配置模板、E/P/D/Router 脚本、共享启动逻辑及预检；同步安装、文档导航与 `hcu-plugin-install` Skill。本轮未改运行时实现和 adapter；保留前文全部记录，仅在末尾追加本条，未提交或推送。
+- 配方：完整官方 `baa9befa` + adapter + 当前 plugin 工作树；adapter 在首次 import 前加载，plugin 经 `SGLANG_PLUGINS=hcu` 启用，服务使用 `python -m hcu_sglang`。E=TP1/PP1，P/D=CP1/PP1/eager、无投机，P 显式指定 E URL；E→P 可配 ZMQ/Mooncake，P→D 固定 Mooncake；Router 单独运行并登记 P/D 的 HTTP 与 KV bootstrap。当前缺失 CT W4A8 路由时 P/D 预检拒绝启动。
+- 实际检查：5 份 Bash 脚本语法、四角色 dry-run、含空格路径/JSON 参数、覆盖继承的 DAS 搜索路径、不同 bootstrap 端口、非法 backend 拒绝、Mooncake HCA 与尾部参数透传通过；shell shim 证明四角色先预检再启动且预检失败阻止服务执行。固定官方 Router 的真实 argparse/配置校验通过，模型脚本参数与固定官方字段逐项匹配；这些不是完整宿主 import 或模型运行。
+- 实际门禁：全量 unittest 132 项，5 failures、7 errors、13 skipped，与已保存原 HEAD 基线的失败/错误集合相同；L0 检查 656 个 Python 文件和 8 个 Skill，仅报告前文两个既有缺失文件链接。安装 Skill validator 通过（PyYAML 安装在本轮 ignored 临时目录，不修改系统环境）。新增指南/安装/Skill/示例的 30 处相对链接与锚点检查、文档 fence、导览导航解析、build/`--check` 和差异检查通过。
+- 未验证项：当前为 Windows 离线检查，无 HCU/DTK 模型服务，未执行实际预检的设备/宿主导入分支、完整 Hook 加载、真实 ViT/权重、ZMQ/Mooncake/RDMA、E→P embedding、P→D KV、图像生成或精度性能。浏览器访问主机仍报不可用，实际截图、交互与窄屏布局未验；不以链接或解析检查代替。脚本存在不等于部署已通过，CP8/DSPARK/Graph/W4A8 组合仍需独立验收。
+
+本轮本地证据：ignored `artifacts/dsv41-epd-launch-20261119/`，含固定官方来源快照/哈希、dry-run、shell/CLI 检查、L0、unittest 与基线比较、Skill validator 和文档检查；不改写旧验证日志。
+
+## 2026-11-19 EPD 语言角色与 TP8/DP8/EP8 启动条件复核
+
+- 纠正前两条记录的判断：历史文件名 `compressed_w4a8_int8_moe.py` 不存在，不能推出 CT W4A8 路由功能缺失。当前 [compressed_w4a8.py](../hcu_sglang/layers/quantization/compressed_w4a8.py) 已由量化聚合入口注册初始化与 `get_quant_method` Hook，选择 `slimquant_w4a8_marlin.py` 的 `HCUW4A8Int8DeepEPMoEMethod`；当前回归入口为 `tests/runtime/compressed_w4a8.py` 和 `compressed_w4a8_loader.py`。本次只做源码核对，未执行这两份依赖完整宿主的 runtime 回归。
+- 修改范围：EPD `preflight.py` 改查实际路由和权重方法模块，修复旧文件名检查对 W4A8 P/D 的误拦；启动指南 §3.1 补 attention DP8 / EP8 的 Decode 候选参数、HIPC 依赖和语言角色说明，同步迁移分析、安装、阅读指南、示例与安装 Skill。本轮未改 adapter 或模型/量化运行时代码，未提交或推送。
+- 角色结论：P 用 `--language-only --disaggregation-mode prefill` 接收 E embedding，D 用 `--disaggregation-mode decode` 且构造模型时关闭视觉塔。两端均不加载 ViT；P 仍保留多模态 span/VL/Engram 处理，不能用 `--language-model-only` 替换。模板默认只有 TP8，TP8/attention-DP8/EP8 与 W4A8 EPD 的组合仍为待设备验收。
+- 实际检查：修复前复现路由与权重方法均存在、预检条件仍为 false；修复后模块存在/缺失、encoder/其他量化旁路、5 份 Bash 语法与四角色 dry-run 共 13 项检查通过。117 处相对链接/锚点、文档 fence、安装 Skill validator 通过；导览重建、`--check` 与差异检查通过。
+- 实际门禁：L0 检查 656 个 Python 文件与 8 个 Skill，仅报告历史原文中的两个失效链接；全量 unittest 132 项，5 failures、7 errors、13 skipped，失败/错误测试名称与上轮保存日志一致。保留前文所有字节，只在 EOF 追加本条；不为消除门禁错误改写他人历史记录。
+- 未验证项：Windows 本机无 HCU 服务，未执行完整宿主加载、真实权重/内核、DeepEP INT8 ABI、Mooncake KV、EPD 图像生成与 TP8/DP8/EP8 精度性能；实际 `preflight.main` 未运行。浏览器访问主机报不可用，导览截图、交互与窄屏验收未完成。证据保存在 ignored `artifacts/dsv41-epd-readiness-20261119/`，本次检查不外推成设备服务已通过。
+
+## 2026-11-19 EPD 启动脚本对齐 5f285d04 原配方
+
+- 输入与范围：按用户指定提交 `5f285d04de871efae819dbe3cfb0bf2b3a698a21` 的 `examples/deepseek_v41_w4a8/{prefill,decode,env,router}.sh` 调整 EPD 示例；保留原目录不变。本次修改 EPD 角色脚本、公共 env/common、配置模板与使用指南，同步导航及安装 Skill，未修改 adapter 或模型运行时代码，未提交或推送。
+- 默认配方：P 恢复 TP8/CP8/EP8、interleave、cache layer split、bounded replay、MegaMoE/normal、显存 0.85、并发 32 与 32768 prefill budget；D 恢复 TP8/DP8/EP8、DeepEP/DeepGEMM low_latency、single batch overlap、显存 0.86、并发/Graph max batch 64。两端 DSPARK block size 5、LightOp/Engram/HIPC/BLAS/SHCA 环境开关保留原值，不再默认使用此前的 CP1/eager/无投机模板。
+- EPD 增量：新增 E=TP1/PP1 的显式 encoder-only 启动参数；P 添加 language-only、E URL/backend/bootstrap，D 保持原模型参数。复用原 `sglang serve` 与“端口 模型路径”位置参数、日志 tee；Router 恢复 API 30003、metrics 29003、timeout 120000、P/D HTTP 均 30000、KV bootstrap 8998。env 增加完整官方源码路径，公共配置保留 provider/Mooncake SDK/tuning/EPLB 输入，支持环境变量或 ignored .env、dry-run 和启动前预检。
+- 实际验证：参考提交全部 P/D 模型参数逐 token 保持原顺序；环境 export 逐项一致（P no_proxy 仅增加 E 地址）。6 份 Bash 语法、四角色 dry-run、位置参数/含空格路径/JSON 尾部透传、无 .env 的 export 配置、非法 encoder backend 拒绝共 13 项检查通过；12 个 shell shim 用例覆盖四角色预检成功/失败、服务退出码传播。shim 仅在 ignored 副本中移除 LD_PRELOAD，未运行宿主 Python 或真实服务。原 W4A8 四脚本与指定提交内容一致；来源/目标 SHA256 保存在本轮证据。
+- 文档与门禁：186 处相对链接/锚点、文档 fence、安装 Skill validator、导览 build/--check 与差异检查通过。全量 unittest 132 项，5 failures、7 errors、13 skipped，失败/错误测试名称与已保存基线运行一致；L0 检查 656 个 Python 文件与 8 个 Skill，仍仅报告历史原文中的两个失效链接。开发记录仅 EOF 追加，前文全部字节保留。
+- 未验证项：新增 EPD + CP8/MegaMoE/DSPARK/W4A8 组合、真实权重、HCU kernel/provider、完整 Hook 加载、E embedding、KV/hidden 传输、图像生成与精度性能均未实测；原普通 PD 历史结果不外推为本次 EPD 验收。浏览器访问主机不可用，导览截图、交互与窄屏验收受阻。证据为 ignored `artifacts/dsv41-epd-script-alignment-20261119/`，不改写旧日志。
+
+## 2026-11-19 EPD 直接 source 配置与路径查找
+
+- 范围：按用户要求修改 [env.sh](../examples/deepseek_v41_epd/env.sh)，可在项目根目录直接 source；common 先加载默认配置，E/P/D 启动时才应用各自运行环境。用户指定 E/Router、P、D 分别为 `10.6.14.7`、`10.6.14.6`、`10.6.14.4`，Router 默认绑定 E 地址；已有显式变量优先。保留此前全部记录，本条仅 EOF 追加；未修改 adapter、模型实现或原 W4A8 四脚本，未提交或推送。
+- 配置边界：source 不再要求预设 EPD_DRY_RUN/EPD_DEVICES，不修改当前 shell 选项、GPU 可见性、PYTHONPATH 或动态库变量；plugin 根据脚本定位，adapter 默认同级。模型、SDK、tuning、专家路径未知时不填写虚构位置，角色启动缺输入会明确报错；模型路径删除未经确认的默认值，可通过位置参数提供。已安装 provider 无需额外 PYTHONPATH，私有 provider site 仍需显式配置。旧 .env/EPD_CONFIG 的覆盖顺序在指南说明。
+- 新增 [find_paths.py](../examples/deepseek_v41_epd/find_paths.py) 与 epd_find_paths 函数：通过 `python -S` 只读安装 metadata、完整官方 checkout 和限定目录深度的候选文件，不执行 sitecustomize、.pth 或推理包导入；官方 editable direct_url 对应完整 checkout 时可自动定位，其余结果只打印候选，不自动选择权重、SDK、tuning 或专家配置。查找不是 SHA、ABI、权重或服务验收。
+- 本次实际验证：13 组离线检查通过，覆盖六份 Bash 语法、原脚本 source 失败反例、重复 source 和 shell/设备/库环境保持、显式覆盖、三节点四角色 dry-run、含空格路径、无额外 provider site、TP1/CP8/DP8/EP8 参数与 Router 地址、非法 backend/缺路径/缺模型阻断、限定扫描与不合规候选拒绝、editable metadata 定位、实际 `python -S` 子进程不执行 PYTHONPATH 上的 sitecustomize，以及原 W4A8 四脚本与指定提交一致。证据保存在 ignored `artifacts/dsv41-epd-source-env-20261119/`，不改写此前原始日志。
+- 仓库检查：unittest 132 项，5 failures、7 errors、13 skipped，失败/错误测试名与此前脚本对齐轮保存结果相同；L0 检查 657 个 Python 文件、8 个 Skill，仍只有历史原文两个缺失文件链接。23 处相对链接/锚点与文档 fence、安装 Skill validator、差异检查通过；开发记录原字节前缀核验通过。导览随本次文档重建并检查快照。
+- 未验证：当前为 Windows 离线环境，三台容器的路径查找、完整宿主/Hook 加载、provider ABI、真实模型/HCU、SHCA/RDMA 和 EPD 请求未执行。浏览器 inventory 再次返回 browser access host unavailable，实际导览截图、交互与窄屏验收受阻；不以解析检查替代设备或视觉验收。
+
+## 2026-11-19 EPD 补入用户提供的 tuning 与专家文件目录
+
+- 输入与范围：用户确认 tuning 目录与两份专家文件位于其工作目录，本次仅在 [env.sh](../examples/deepseek_v41_epd/env.sh) 补入 BLAS_TUNING_ROOT、PREFILL_EXPERT_LOCATION、DECODE_EXPERT_LOCATION 的默认值；专家文件名沿用来源脚本的 prefill_static_load.pt 与 decode_static_load.pt，既有显式变量仍优先。未改 adapter、模型实现或原 W4A8 配方，未提交或推送；开发记录仅在 EOF 追加并核验原字节前缀。
+- 实际验证：六份 Bash 语法、直接 source 默认值、显式路径覆盖、四角色 dry-run、P/D 四项 tuning 环境与专家 CLI 参数检查通过。L0 检查 657 个 Python 文件与 8 个 Skill，仍仅报告前文两个既有失效链接。本次仅修改配置默认值，未重复全量 unittest；此前执行结果见上一条，不能计作本次验证。导览随本条记录重建并核对快照，差异检查通过。
+- 未验证项：Windows 本机无法访问三台容器的实际文件，未核验 tuning 内部四项布局、专家文件名与内容、模型与 SDK 路径或 HCU/EPD 服务。实际导览截图、交互与窄屏未复验，上一轮浏览器访问主机不可用的限制仍保留。本轮证据位于 ignored artifacts/dsv41-epd-user-paths-20261119/，不改写既有日志。
+
+## 2026-11-19 EPD 配置用户选定的 W4A8 模型目录
+
+- 输入与范围：按用户提供的路径查找结果，在 [env.sh](../examples/deepseek_v41_epd/env.sh) 将 MODEL_PATH 默认值设为其选定的完整多模态 W4A8 模型目录；E/P/D 共用该默认值，既有显式环境变量和模型位置参数仍可覆盖。同步 两仓启动指南 的默认值说明，保留官方完整 checkout 与 Mooncake SDK 尚未定位的事实。未改 adapter、模型实现、其他配置默认值或原 W4A8 配方，未提交或推送。
+- 实际验证：六份 Bash 语法、source 默认模型与显式覆盖、四角色 dry-run、E/P/D 默认模型 CLI 参数及模型位置参数覆盖检查通过。L0 检查 657 个 Python 文件与 8 个 Skill，仍仅报告历史原文中的两个失效链接。本次仅修改模型目录配置及说明，未重复全量 unittest；文档链接/锚点与 fence、开发记录原字节前缀、导览 build/--check 和差异检查单独核验。
+- 未验证项：Windows 本机未访问服务器模型内容、补齐官方源码或 SDK 路径、启动 HCU 服务或执行图像请求。实际导览截图、交互与窄屏未复验，保留此前浏览器访问主机不可用的限制；不把 dry-run 或用户提供的候选目录记为设备验收。本轮证据位于 ignored artifacts/dsv41-epd-model-path-20261119/；本条仅 EOF 追加，不改写既有记录与日志。
+
+## 2026-11-19 EPD 支持系统安装的 Mooncake 与 RDMA 库
+
+- 输入与范围：用户提供 Mooncake engine.so 成功导入、ldd 无缺失、libibverbs 解析到系统库及真实 SHCA provider 位于系统目录的日志。此前路径查找只匹配私有 SDK 布局，不能据此判断系统未安装依赖。本轮按安装 Skill 修改 [env.sh](../examples/deepseek_v41_epd/env.sh)、[预检](../examples/deepseek_v41_epd/preflight.py)、路径查找提示和配置模板，同步指南、示例说明与 Skill；未改 adapter、模型实现、官方源码要求、原 W4A8 四脚本或 P/D 模型参数，未提交或推送。
+- 行为：MOONCAKE_ROOT 空值使用当前 Python 中的 Mooncake 和现有动态库环境；设置时保留原私有 SDK preload/library/include，并加入其 Python site，预检核对实际扩展归属。私有库的文件检查改为非空，拒绝此前离线 fixture 的零字节占位文件。预检导入 TransferEngine、记录扩展路径和 distribution 版本，不隐藏导入异常，也不声称完成 SHCA 设备初始化或 ABI 验证。
+- 本轮实际验证：七组离线检查通过，覆盖修复前空 root 失败反例、系统模式保留未设置/已有动态库环境、两模式四角色 dry-run、含空格私有路径与 Python site、私有零字节库拒绝及完整 fixture 布局、预检符号/归属/缺包异常边界、原 W4A8 四脚本与指定提交一致。fixture 与 fake 模块仅用于离线边界检查，不计作原生扩展或设备运行。
+- 仓库检查：全量 unittest 132 项，5 failures、7 errors、13 skipped，失败/错误测试名称与此前保存日志一致；L0 检查 657 个 Python 文件和 8 个 Skill，仍只有历史原文两个失效链接。安装 Skill 元信息校验通过；文档链接/锚点、fence、开发记录原字节前缀、导览 build/--check 与差异检查单独核验。证据保存在 ignored artifacts/dsv41-epd-system-mooncake-20261119/；本条仅 EOF 追加，不改写原记录与旧日志。
+- 未验证项：用户日志仅证明所示容器的扩展导入与文件解析，不证明 E/P/D 三端环境一致、系统 SHCA ABI 匹配或 RDMA/EPD 传输可用。Windows 本机无 HCU，未运行真实预检 main、官方/adapter/plugin 完整加载或模型服务；官方完整 checkout 路径仍未补齐。浏览器 inventory 本轮仍返回 browser access host unavailable，实际导览截图、交互与窄屏验收受阻；不以解析或 dry-run 代替。
+
+## 2026-11-19 EPD 复用当前环境安装的 SGLang
+
+- 输入与范围：用户要求去掉 EPD 的 OFFICIAL_ROOT，沿用提交 `5f285d04de871efae819dbe3cfb0bf2b3a698a21` 使用已安装 SGLang 的方式。核对原 W4A8 四脚本不含该变量；本轮修改 [env.sh](../examples/deepseek_v41_epd/env.sh)、[预检](../examples/deepseek_v41_epd/preflight.py)、[路径查找](../examples/deepseek_v41_epd/find_paths.py) 与配置模板，同步示例说明、部署指南和安装 Skill。未改 adapter、模型实现、E/P/D 模型参数或原 W4A8 四脚本，未提交或推送。
+- 行为：删除官方 checkout 变量、自动定位及 PYTHONPATH 注入，不再要求官方 Git SHA 或源码树状态；SGLang 由当前 Python 环境解析，预检记录 distribution 版本和实际模块路径，保留 adapter/plugin 来源、启动、模型、设备与 Mooncake 检查。路径查找保留已安装包 metadata 和其他依赖候选，不再扫描官方源码目录或生成其 export。
+- 本轮实际验证：九组离线检查通过，覆盖修改前缺变量失败反例、source 不调用 Python 且保留 shell/设备/库环境、未设置/空值/遗留变量三种状态下四角色 dry-run、系统与私有 Mooncake/provider 搜索路径、非 dry-run 路径检查无需官方源码、三个模型角色的离线预检版本/来源与两仓 Git 查询、metadata-only 路径查找、原 W4A8 四脚本与指定提交一致、当前 EPD 示例无该变量引用。fake 模块仅用于预检控制流，不计作真实依赖或设备验证。
+- 仓库检查：全量 unittest 132 项，5 failures、7 errors、13 skipped，失败/错误测试名称与上一轮日志一致；L0 检查 657 个 Python 文件和 8 个 Skill，仍仅报告历史原文中的两个失效链接。安装 Skill 元信息校验通过；文档链接/锚点、fence、开发记录原字节前缀、导览 build/--check 与差异检查单独核验。本轮证据保存在 ignored artifacts/dsv41-epd-installed-sglang-20261119/；本条仅 EOF 追加，保留原记录与旧日志。
+- 未验证项：Windows 本机无 HCU，实际容器中的 SGLang/adapter/plugin 完整加载、provider ABI、模型服务、SHCA/RDMA 与 EPD 请求未执行。当前已安装 SGLang 的真实版本与兼容性仍需在三端运行时核对。实际导览截图、交互与窄屏本轮未复验，保留上一轮 browser access host unavailable 的限制，不以解析检查代替视觉验收。
+
+## 2026-11-19 EPD P 允许显式选择 DeepGEMM runtime
+
+- 输入与范围：用户提供当前 Python 3.12 中 deepgemm 与 deepgemm.mega 的真实路径，并确认 pack_w4a8_moe_hipc_weight、get_symm_buffer_for_mega_moe、mega_moe_preprocess、fp8_mega_moe、tile256_gate_up 五个接口可调用；此前 standalone megamoe 缺包导致 P 在参数检查阶段退出。本轮仅调整 [EPD P 脚本](../examples/deepseek_v41_epd/prefill.sh) 保留调用方显式 runtime 选择，并打印实际值；同步配置模板、示例说明、部署指南 §3.2 和安装 Skill。默认仍为原提交的 megamoe，不自动选择其他 provider；未改 adapter、plugin 模型数学或原 W4A8 四脚本，未提交或推送。
+- 行为与启动：显式设置 SGLANG_HCU_MEGA_MOE_RUNTIME=deep_gemm 使用 plugin 已有的 DeepGEMM W4A8 路径，框架参数 --moe-a2a-backend megamoe 保持不变。P 原脚本已关闭 prefill Graph，文档命令再传 --cuda-graph-backend-decode disabled，满足当前 W4A8 loader 的两阶段 Graph 禁用条件；D 不受此命令影响。接口存在不证明 mode/quant_mode 的原生 ABI、模型布局或生成正确，DeepGEMM 路径的 H=5120、I=2304、本地专家不超过 64 和离线 EPLB 约束保留。
+- 本轮实际验证：六组脚本检查通过，覆盖六份 Bash 语法、两种显式 runtime 的保留/export、两阶段 P Graph 与原 TP8/CP8/EP8/DSPARK 参数、空值/未设置回到 megamoe、修改前脚本覆盖选择的反例、默认服务 argv 不变、E/D/Router dry-run、原 W4A8 四脚本与 5f285d04 逐字一致。已有 provider 准入回归本轮重跑通过；CPU Torch 配合显式原生/collective 替身的八项路由、空 rank、权重/scale 布局及非法形状检查通过，不计作真实 HCU 数值或 ABI 证据。
+- 仓库检查：全量 unittest 132 项，5 failures、7 errors、13 skipped，失败/错误名称与上一轮保存日志相同；L0 检查 657 个 Python 文件、8 个 Skill，仍仅历史记录中的两个失效链接。安装 Skill validator、24 处文档链接/锚点与 fence、开发记录原字节前缀、导览 build/--check 和差异检查单独核验。证据位于 ignored artifacts/dsv41-epd-deepgemm-runtime-20261119/；本条仅 EOF 追加，保留全部已有记录和原始日志。
+- 未验证项：Windows 本机无 HCU，未操作远端容器，未运行真实 DeepGEMM kernel/ABI、完整三仓加载、模型请求、CP8/DSPARK、SHCA/RDMA 或 EPD 传输；用户接口输出不作上述通过结论。实际导览截图、交互与窄屏本轮未复验，保留此前 browser access host unavailable 的限制；不以结构检查代替视觉验收。
+
+## 2026-11-22 EPD 迁移本地提交前核验
+
+- 提交范围：将当前 proj/deepseek4.1 分支自 5f285d04 起积累的 EPD 运行时、角色启动脚本、来源与 Hook 合同、CPU 回归和文档整理为一次本地提交。E 运行视觉塔，P/D 使用 language-only；包括完整图像 span、embedding pool lease、错误状态传播、CP/staging 索引边界及多模态 prefill Graph 准入。启动脚本复用已安装 SGLang，支持系统 Mooncake 与显式 DeepGEMM runtime，原 W4A8 四脚本保持不变。
+- 仓库边界：本次仅提交 sglang-plugin-das。adapter-das 的 FlashInfer top-p/top-k renorm 导出修复仍为另一仓的独立工作树改动，不包含在本提交中；用户日志显示 D 端仍加载 site-packages 中的旧 hcu_adapter，需同步并重新安装后重启验证。此结论不表示远端修复已经生效。
+- 本次实际验证：Windows/Python 3.12.10 下，用既有隔离 CPU 测试环境和固定官方文件快照执行 tests/runtime/dsv41_epd_cpu.py，19 项通过。系统 Python 执行全量 unittest，132 项中 5 failures、7 errors、13 skipped，失败/错误集合与此前保留的原 HEAD 对照一致。L0 检查 657 个 Python 文件、8 个 Skill，仅报告历史原文两处既有缺失文件链接，不改写历史记录来消除报告。日志为 ignored artifacts/local-commit-epd-cpu.log 和 artifacts/local-commit-unittest.log；这两类检查不能宣称全仓门禁通过。
+- 本次辅助检查：六份 EPD Bash 脚本语法通过，原 W4A8 四脚本与 HEAD 一致；两个修改的 Skill 使用系统 Python 的 quick_validate.py 校验通过。开发记录追加前的原字节前缀保持不变；导览已重建并通过快照检查。
+- 未验证与风险：真实 HCU 数值、Graph、完整两仓加载、SHCA/RDMA、EPD 原请求和性能未在本机执行；保留远端日志中独立的 P 端 hipBLASLt OOM 与 D 端 Missing 导出问题，不能记作 EPD 服务验收完成。本次浏览器 inventory 报 Computer Use native pipe is unavailable（os error 2），实际截图、交互与窄屏验收受阻。开发记录仅在 EOF 追加，已有记录保留；提交只落本地，不推送远程。
+
+## 2026-11-22 DSV4.1 Flash W4A8 decode 两仓迁移
+
+- 需求与来源：将 DAS 已提交的 `ee0cfdbdd553f036c89a3492deddb831493e002e` 中 W4A8 decode 增量迁入 plugin 与 adapter。plugin 起点 `8770e00`，adapter 起点 `bcec3e046cb5835410d0c8ab5503acbfdf0a3e9c`；官方参照 `baa9befa381511cd4d56f83980951e5a45fffc6d`。来源只读 Git blobs，不消费脏 README 或未跟踪 ZIP，不 reset/clean 来源。22 份来源 blob、25 个目标文件哈希与边界见 [本轮清单](../plans/dsv41-w4a8-decode-source.json)。
+- plugin 范围：W4A8 LL/normal 权重与 GEMM2 padding、正式 clamp EP API、INT8 WoA/Markov/head packed service、QNorm 与逆 RoPE→WoA→WoB 预量化载体、主/draft 接线、mHC sinkhorn/norm/量化、BF16 FlashMLA compact gather/dedup、可选 BF16 MegaGate/static remap、Engram gate 与 indexer prep/query pack。模型专用 mHC 状态留在 plugin，通用 INT8 native ABI 由 adapter 独立提供；TP-MoE Triton INT4、prefill MegaMoE unpack 和 CP inplace-cycle 不在本轮范围内。
+- 真实消费者修正：固定官方 CT LinearMethod 不接受 input_quant_args，新增窄 AROUND Hook 补齐，不传扩展参数时保留有效 original 链。QNorm/mHC caller 显式接纳真实 HCU，不依赖 adapter 对外的 HIP facade；packed 量化按 Torch 的实际 HIP 选择 libdevice。修正 cold capture 的 indexer 能力探测缓存；WoA fused 输出限 BF16，检查 pitched INT8 pair。新增两个 Hook 与三个 TopK helper 同步当前目标合同。
+- adapter 范围与版本：本地提交 `58c986d` 提供七个 `torch.ops.sgl_kernel.dsv41_int8_*` 接口、AOT 构建接入、随包 .cu 与离线 JIT loader。完整 ABI 复用、部分 ABI/cold capture 明确拒绝；没有新增 adapter 环境键或改官方 Python。原有四项 sampling/shadow-matrix 工作树修改原样保留且未混入此提交。新 plugin 必须搭配该 ABI，关闭 packed service 仍依赖 unpacked native 算子。
+- CPU 实际检查：Windows/Python 3.12.10；既有 CPU 测试解释器执行 tests/runtime/dsv41_decode_cpu.py，14 项通过；固定官方局部快照执行 tests/runtime/dsv41_epd_cpu.py，19 项通过。adapter tests/kernels/test_dsv41_int8_native.py 四项 ABI 通过，HIP 数值/Graph 一项因无设备跳过。CPU 使用实际函数与模拟框架/provider 边界，不表示完整两仓加载。系统 Python 全量 unittest 132 项，5 failures、7 errors、13 skipped，与保存基线的失败/错误集合一致。
+- 结构与产物检查：plugin L0 检查 661 个 Python 文件、8 个 Skill，仅有历史原文两处既有缺失文件链接；adapter L0 为 45 项既有 shell CRLF 失败、497 warnings，不能记全绿。453 个 plugin Python AST 和新增 adapter Python 文件解析通过；两份 decode 脚本 Bash 语法与 LF 检查通过；两份修改的 Skill 使用 Python UTF-8 模式完成元信息校验。adapter 普通 wheel 内容探针构建成功，loader 与 .cu 随包且字节一致；该包包含原有 dirty sampling，仅作包内容检查，不是发布包。系统 Python 首次构建因缺 setuptools.build_meta 失败，随后改用已有 CPU 工具解释器成功，没有安装或升级用户依赖。
+- 文档与配置：更新 专项记录 §7、来源清单、导航、Skill、看板和交付记录；adapter 新增 docs/dsv41-int8-projection.md。保留 EPD 配方，两个 decode 脚本已有 SERVICE_OPT/FUSED_MHC_BOUNDARY/ENGRAM_GATE 默认 1 改为允许外部设 0，不引入 OFFICIAL_ROOT。导览已重建并完成快照检查。开发记录仅 EOF 追加，原始字节前缀保留。
+- 未验证与风险：本机无 HCU/RDMA 和完整官方安装；HIP native 编译/数值、vendor ABI/算法编号、变输入 Graph、多流、TP8/DP8/EP8、DSPARK、EPD language-only 请求、精度与预热 A/B 均 pending。不得继承历史模型运行证据；旧 FlashMLA/DeepGEMM kernel-image 问题未据此解除。Computer Use 的浏览器访问 host 不可用，native Chrome 选择又因无法核验当前 URL 许可被停止，已停止 UI 操作；实际截图、交互、窄屏检查未完成。证据在 ignored artifacts/dsv41-w4a8-decode-20261122/；本轮只做本地提交，不推送。
+
+## 2026-11-22 W4A8 decode BF16 gather 与 Torch FlashMLA 消费修复
+
+- 输入与根因：用户新日志 SHA-256 为 `10c72e6717cbe61f63f84406a449f3a5c964ef9009a9bfcb754b42c035ace9e2`；plugin 基线 `f914592`。EPD D 在 Graph 初始化预热时走新 BF16 gather，而已有 `SGLANG_HACK_FLASHMLA_BACKEND=torch` 消费端仍强制按 FP8 packed 解包，将 `[96,128,1,512]` BF16 视为 `[96,128,1,1024]` 字节后断言失败。该错误已进入模型，与先前端口参数错误分开处理。
+- 修改范围：仅 plugin 的 `hcu_sglang/layers/attention/debug_flash_mla_adapter.py` 增加 BF16 paged cache 分支，严格检查三维/四维单 KV-head 与 512 维布局，按原索引读取 NoPE/RoPE；FP8 packed 分支保持原实现。主/extra cache 可独立选择布局，保留 masking、sink 与 NaN 传播。启动脚本、环境默认值、BF16 gather 优化和 adapter 均未修改；adapter 原四项 sampling 工作树改动原样保留。不修改官方 SGLang。
+- 反例与 CPU 验证：先执行真实 decode caller→Hook→Torch consumer 回归，修复前在 decode/verify/draft 三个子例复现与用户日志相同的 1024 字节 shape 断言；修复后 `tests/runtime/dsv41_decode_cpu.py -v` 共 18 项通过。新增 4 项覆盖 BF16/FP8/混合 cache、两种 FP8 dtype、448/512 维 value、独立 FP64 参考、跨页/跨 tile、masked/live NaN、sink 和非法 BF16 布局。CPU 执行真实 attention 实现，昂贵框架及 gather provider 使用夹具，不宣称完整两仓加载。固定官方局部快照上的 `tests/runtime/dsv41_epd_cpu.py -v` 共 19 项通过。
+- GPU 回归与边界：`tests/runtime/flashmla_masked_kv_gpu.py` 增加 BF16 paged 模式，并在该测试中明确选择 Torch backend，保留真实公开 Hook、变 cache 内容的 Graph replay 检查。本机无 HCU，GPU 回归未执行；原 TP8/DP8/EP8、DSPARK、EPD 请求和性能均待容器复验。本项修复 Torch 消费兼容，不表示 vendor FlashMLA 加速、kernel-image 或 native ABI 已验收。
+- 检查与证据：系统 Python 3.12.10 执行 L0，661 个 Python 文件、8 个 Skill，仅报告开发记录中两处既有缺失文件链接，门禁仍非全绿。Windows `python3` 命中 Microsoft Store 别名、退出 9009，随后使用实际 `python` 完成检查；没有安装或升级依赖。本次不重复运行全量工具 unittest。专项文档补充 §7.4，导览重建并核对快照；开发记录仅在 EOF 追加并核对原字节前缀。原失败、修复后、EPD 和 L0 日志保存于 ignored `artifacts/dsv41-bf16-flashmla-fix-20261122/`。本次 Computer Use inventory 仍报 `The browser access host is unavailable`，实际导览截图、交互与窄屏检查受阻，未以 DOM 检查替代。本次未提交或推送。
+
+## 2026-11-22 EPD D Engram 图像历史参数修复
+
+- 输入与观察：用户提供 D 日志 `running_dpsk-v41_EPD_D_DP8EP8_f14r1n04.log`，SHA-256 为 `8abec83b8b0e405de452bec6d8d507f2250bab7d093194c61ce12c163152f247`。14:37:34 完成全部 8 个 DP rank 预热并 ready，未再出现上一条 BF16 shape 断言；14:51:04 的最后一次 health 后出现非法地址访问，队列 read index 对应 `_engram_hash_kernel`。ready、health 和 Graph 捕获不计作图像生成验收。未修改用户原日志。
+- 代码缺陷与边界：当前 D 未设 language_only，构造时自动将 vision_n_layers 置 0，随后 supports_mm 返回 false，导致 EngramHasher.from_config 的 image_token_id 丢失。固定 DAS 提交 `ee0cfdbdd553f036c89a3492deddb831493e002e` 的 kernel 会在有图像 sentinel 时归一化历史 hash pad ID，再索引词表映射；缺失 sentinel 的路径与 dump 中的 -1 及故障位置吻合。尚未取得远端 kernel 源码和 GPU history/slot 内存快照，不能排除其他越界原因；这是确认的配置缺陷与对应修复，实机故障消除待复验。
+- 修改范围：仅 plugin 的 hcu_sglang/models/deepseek/current_v4/execution/core.py 改用多模态 deepseek_v41 配置选择 Engram 图像 token，关闭视觉塔仍保留图像历史语义；显式 language_model_only 和其他模型保持无 sentinel。没有向 D 脚本添加 language-only 或启用额外 encoder receiver，没有修改 adapter 或官方 SGLang，也没有截断 token、关闭 Engram 或改变已有 BF16 修复。原有两仓工作树改动保留。
+- 反例与实际验证：扩展 tests/runtime/dsv41_epd_cpu.py 的真实 CausalLM 构造测试，并执行 Body 内实际 Engram 参数构造代码，昂贵 LM 和 Engram provider 使用替身；修复前 D 子例失败 None != 9，修复后 EPD 19 项通过，decode CPU 18 项通过。覆盖 E/P/D、关闭视觉塔、V4 和显式 language-model-only 排除。该测试确认参数选择，不执行真实 Engram kernel 或完整模型。
+- 仓库检查与证据：系统 Python 执行 L0，661 个 Python 文件、8 个 Skill，仅报告历史原文两处既有失效链接，门禁仍非全绿。两份修改 Python AST 和差异空白检查通过；未修改工具，本轮不重跑全量工具 unittest。更新部署指南与 decode 专项 §7.5，导览重建及快照检查；开发记录通过二进制 EOF 追加并核对原字节前缀。证据在 ignored artifacts/dsv41-engram-image-history-20261122/，含原日志副本、SHA、反例与修复后日志。本轮未提交或推送。
+- 未验证项：本机无 HCU/RDMA，未操作远端进程，真实 Engram GPU、动态 history/slot Graph、TP8/DP8/EP8、DSPARK、EPD 图像请求均待容器重启后复验。当前会话已观测 browser access host unavailable，本轮未重试 UI；实际导览截图、交互与窄屏检查未执行，不以链接或结构检查替代。
+
+## 2026-11-22 DSV4.1 Flash decode 优化补齐
+
+- 输入：plugin `f9145926f54c6d1945e0fe8cccaf5103ce362f27` 与原有 9 份脏文件；DAS `ee0cfdbdd553f036c89a3492deddb831493e002e` 已提交 blob；官方接口 `baa9befa381511cd4d56f83980951e5a45fffc6d`；adapter `58c986d81a5f0079fbb5c895b81c6a5b69806c81` 与原有脏文件。来源 README/ZIP 不作为实现输入，未修改来源、官方或 adapter，未清理原有工作。
+- 步骤与提交范围：审计 decode 生产/消费和既有注册，补齐 DSPARK VP、Engram hash、Mega mHC、packed W4A8 Triton TP-MoE、channelwise FP8、BF16 WoA token-major、BF16 NN 缓存 7 类缺项。接入主模型/draft 与聚合注册，扩展环境和配置准入；EPD D 默认 kernel、VP8 与适用优化，FP8 保留 auto 检查点识别。来源、适配与回退见 decode §8 和 [本轮 manifest](../plans/dsv41-decode-optimizations-source.json)。没有提交或推送已有脏工作树。
+- 接口审阅：DSPARK 保留 pinned native 的 noise/temperatures/step-logits/confidence_raw，未复制旧 DAS sampler ABI；VP 双 head 共享 scratch 但独立输出，eager 不等长 rank 协商，Graph 使用公共行数，派生 shard 存活时拒绝 refit；CT scheme 保持 layer 所有权及 packed unsigned nibble；FP8 和 INT8 Markov AROUND 按前序链回退。当前合同增至 697 个 Hook 目标，直接 helper 单列，不据此声称整体 apply。
+- 本次验证：Windows/Python 3.12、Torch `2.15.0+cpu`，decode CPU 18/18、EPD CPU 19/19、新优化 CPU 13/13。新回归含两 rank Gloo VP 实际通信/数值、空/不等长行、缓冲别名、初始化与更新拒绝、sampler 数据流、Engram ABI 回退、W4A8 launch 参数、FP8 布局、Mega stats 消费、BF16 缓存/输出、注册组合及 Bash 默认/显式覆盖。provider 数学以夹具模拟，未冒充完整宿主执行。
+- 门禁：L0 672 Python 文件、8 Skill 通过；compileall 通过。系统 Python 全量 unittest 132 项、CPU venv 135 项均为 5 failures / 7 errors / 13 skipped；涉及 Windows 符号链接权限、JIT/POSIX/路径/台账工具与缺少完整 torch/sglang，不记全仓通过。历史记录中两条已不存在文件的链接改为原文件名文本，保留原叙述与历史验证计数。
+- 未验证：完整官方+adapter+plugin 加载、HCU provider/原生编译与量化精度、变输入/空 rank Graph、真实 TP8/DP8/EP8 DSPARK EPD 文本/图像生成、RDMA、预热 A/B 时延/吞吐/显存。环境没有 HCU/RDMA，默认开启不等于所有分支实际命中或性能验收。
+- 文档检查：导览 build/`--check`、相对文件链接与 Skill 元信息门禁通过，差异空白检查通过。Computer Use 能列出窗口，但在激活浏览器并读取页面时被自动审查中止，原因是无法确认当前浏览器 URL 是否允许访问；未继续 UI 操作，实际截图、搜索/跳转与窄屏验收未完成，未以结构检查替代。
+
+## 2026-11-22 decode 优化范围收敛为 W4A8
+
+- 用户明确仅需要 W4A8。本轮撤回上一轮新增的 G5 channelwise FP8 投影，包括两个模块、环境键、聚合注册及主模型/draft 的 WoA、Markov/head、LM-head 和 VP 接入，decode 脚本删除 FP8 auto export。保留 W4A8 专家 INT4 权重/INT8 激活、现有 INT8 投影，以及适用的 BF16/通信/索引/mHC 优化；已有宿主通用 FP8 与 KV cache 存储路径保持有效。
+- 回退与范围：DSPARK VP 保留浮点与 channelwise INT8 head，FP8 与不匹配 scale 在通信前拒绝，未启用 VP 时直接调用有效原路径。保留原有脏输入、Engram 图像历史与 BF16 FlashMLA 消费修复，不修改 DAS、adapter 或官方源码；未提交或推送。
+- 本次验证：Torch CPU 下 decode 18/18、EPD 19/19、优化专项 13/13 通过，专项改为验证 INT8 scale、FP8 head 拒绝、原路径回退、W4A8 launch 与真实两 rank Gloo。L0 670 Python 文件、8 Skill 通过；compileall、Bash 语法及差异空白检查通过。本次未改工具，不重复全量工具 unittest；上一轮的失败与错误保持历史结论。
+- 文档与证据：更新 decode 专项 §8、EPD 指南和示例说明；来源清单保留撤回前哈希/验证快照，G5 改为 excluded 并记录当前实现哈希。导览重新构建并检查快照，链接/锚点与元信息执行本次检查。证据脚本在 ignored `artifacts/dsv41-w4a8-scope-20261122/`。
+- 未验证项：当前无 HCU/RDMA 或完整宿主安装，未执行设备数值、Graph、TP8/DP8/EP8 DSPARK EPD 生成及性能。沿用本会话先前的 Computer Use 自动审查中止：无法核验当前浏览器 URL 许可，未重试 UI；截图、交互及窄屏检查仍未完成。
+
+## 2026-11-22 mHC packed 权重类型与加载生命周期修复
+
+- 输入与根因：用户新日志 SHA-256 为 `9096826e8d16071962aa192b449c557c0332880d676f6be16fd79ba7f35d854b`，插件仍为 `f914592` 加已有脏工作树。G3 迁入的本地 HcSubLayer 包含 fn_packed，但模块末尾的官方别名将其覆盖，实际构造对象缺少该字段；加载刷新在开关判断前读取，优化关闭及非 HCU 也会失败。本次日志首个模型错误在权重后处理阶段，不能归为 FlashMLA kernel 或前一条 MegaMoE provider 缺失。
+- 步骤与修改范围：仅 plugin 的 execution/mhc.py 将扩展类型命名为 HcuHcSubLayer，core.py 在 HCU 构造时明确选用；共享的原生 HcSubLayer、HcState、HcNormed 等身份保留。刷新与融合消费者允许原生记录不含 packed 字段，HCU 仍执行 prepare 与 _replace，重载复用已有 packed 缓冲并由平台方法失效旧边界。未关闭优化，未新增 FP8 优化，未修改脚本、DAS、adapter 或官方，原有工作树改动保留；本轮未提交或推送。
+- 反例与 CPU 验证：新增 tests/runtime/dsv41_mhc_lifecycle_cpu.py，完整导入固定官方 mHC（SHA-256 `bf2d1eeacaf864f7df1f554bd897834b31b01a76641b0d33684517203d557734`）与插件 mHC，执行末尾别名；保留 decoder 实际构造、刷新、平台 super 与边界方法，昂贵 attention/MoE 构造及 provider 数学使用夹具。修复前 5 项测试共 8 个子例复现相同 AttributeError，修复后 5/5；验证关闭/确定性模式、原生类型身份、checkpoint 参数归属、packed 地址复用、边界重建、真实 run_attn_post 到 combine 的 stats 载体。原 decode 18/18、EPD 19/19、优化专项 13/13 通过，不能外推为完整宿主或 GPU 数学验证。
+- 证据与检查：反例、修复后及三组回归日志存于 ignored artifacts/dsv41-mhc-lifecycle-fix-20261122/，保留输入副本及修改前文件。专项文档补充 §8.4，manifest 追加修复快照，保留初始迁入与 W4A8 收敛快照语义。L0、Python 编译、链接/锚点、导览重建与快照检查执行本次检查；未修改工具，不重复全量工具 unittest。
+- 未验证项：本机没有 HCU/RDMA 或完整官方安装，未执行设备 provider 数值、真实权重加载、变输入 Graph、TP8/DP8/EP8、DSPARK、EPD 文本/图像请求和性能。沿用本会话先前 Computer Use 自动审查中止：无法核验当前浏览器 URL 许可，未重试 UI；导览实际截图、交互及窄屏仍未验收。
+
+## 2026-11-23 Decode FlashMLA kernel-image 异常诊断
+
+- 输入与首次失败：用户提供 2026-11-22 23:44 的 D 栈，SHA-256 为 `8445f5de997550dc416704768b11e21507d8a4739c722d6da5fae78ff31de394`。两个可见 rank 均经插件 attention 入口、FlashMLA kernel Python wrapper，进入厂商 sparse_decode_fwd 后在 gfx93/prefill/sparse/phase1_hip.cuh:1590 报 no kernel image；Graph runner 随后包装异常。日志证明 kernel 后端已生效，前一项 mHC 字段异常不再是本份栈首个失败，尚不能据此宣称模型 ready。
+- 诊断范围：核对当前 decode.sh 默认 kernel、公共 env 保留显式选择、Hook 与实际调用方；未将源码 prefill 目录解释为模型 prefill。HIP 文档将该错误归为缺少兼容设备二进制，具体设备架构、wheel/扩展来源、DTK 和失败 shape 未在日志中，已向用户询问版本；不能直接断言整个架构或 BF16 变体不受支持。关闭 Graph、缩小显存或 batch 不会提供缺失 code object。没有修改运行时代码、启动默认值、DAS、adapter、官方或依赖，没有自动吞异常回退。
+- 临时诊断与后续：专项文档 §8.5 给出显式 Torch attention 选择，说明 .env 可覆盖命令前缀；W4A8 与其他优化开关保留，不能将此降级记为 FlashMLA 加速成功。提供同环境的 GPU 架构、Torch/HIP、FlashMLA interface/extension/版本收集命令；取得实际产物与 dispatch 源码后核验架构、DTK/ABI 和内核特化，再复验原 kernel 配置。
+- 本次本地检查：脚本默认 kernel/显式 Torch 单项回归通过。首次单独执行 BF16 消费测试时，sys.modules 夹具恢复移除了首次惰性导入的 Torch DTensor 模块，后两个子例因重复 TORCH_LIBRARY 注册失败；与用户的设备内核错误不同，保留失败日志。随后按既有完整 decode CPU 套件复验 18/18 通过。L0 检查 671 个 Python 文件、8 个 Skill 通过，223 个相对链接/锚点、导览重建与快照及差异空白检查通过。结果见 ignored artifacts/dsv41-flashmla-image-diagnosis-20261123/；框架/provider 采用既有 CPU 夹具，未启动服务。仅文档改动，不重复全量工具 unittest。保留既有脏工作树，未提交或推送。
+- 未验证：无 HCU/远端 wheel/厂商 FlashMLA 源码，未核验 code object、编译与设备数值，未执行 Graph、TP8/DP8/EP8、DSPARK、EPD 请求及性能。沿用本会话前述 Computer Use 自动审查中止，无法核验浏览器 URL 许可，未重试 UI；导览实际截图、交互及窄屏仍未验收。
+
+## 2026-11-23 FlashMLA gfx936 bundle 与失败参数诊断
+
+- 新证据：用户补充 gfx936:sramecc+:xnack-、Torch 2.13.0/HIP 7.2.26365，FlashMLA `1.2.0+dtk2610.torch2130.2611201041.g5ef71a`。扩展 offload 列表 SHA-256 为 `907d949efb788f7d045c0f7ac0cfa8a348f82fecb1b123be0ddec7f4ea30fac0`，gfx928/gfx936/gfx938 各 41 个 bundle（.0 至 .40），工具位于 /opt/dtk/aillvm/bin/llvm-objdump。不能再将错误泛化为整个 wheel 没有 gfx936；具体特化、符号、feature 与加载兼容性尚未确定。厂商 Python wrapper 的 BF16/FP8 分支均调用 sparse_decode_fwd，不能仅凭入口判定是哪一变体；用户未提供有效 BF16 开关打印，后续失败栈不记作确认的 BF16-off A/B。
+- 步骤与修改范围：在 plugin 的 debug_flash_mla_adapter.py 现有 native 入口捕获含 no kernel image 的 RuntimeError，仅输出 provider 文件及实际参数元数据后直接重新抛出。张量只取 shape/dtype/stride/device，单列 scheduler 两个缓冲；不读取张量内容或同步，不重试、不切后端。成功/其他异常/Torch 分派保持原行为，不修改 W4A8 路径、脚本默认值、DAS、adapter、官方或依赖；原有脏工作树保留，未提交或推送。
+- 反例与实际验证：完整导入模块的新增回归，改动前因没有 ERROR 日志失败，改动后 Windows/Python 3.12、Torch 2.15.0+cpu 上 `tests/runtime/dsv41_decode_cpu.py -v` 20/20 通过。native provider 使用替身，核验原异常对象、调用一次、kwargs/返回对象身份、非连续 Q、空/可选输入、scheduler 缓冲及静默成功/无关异常；meta 张量和禁止 repr/item/tolist/cpu/synchronize/device-properties 证明诊断不读取设备内容。未冒充 native 数学、Graph 或完整宿主验证。
+- 文档与检查：专项文档补充 §8.6；开发记录仅 EOF 追加，原字节前缀核验通过。L0 的 671 个 Python 文件、8 个 Skill 通过，225 个相对链接/锚点通过；导览重建与快照、差异空白检查通过。反例、修改后与检查结果保存于 ignored artifacts/dsv41-flashmla-failure-metadata-20261123/。本轮未改工具，不重复全量工具 unittest；未改变此前工具测试的历史失败结论。
+- 未验证与交接：无 HCU/远端 wheel/厂商 dispatch 源码，未执行设备内核、Graph、TP8/DP8/EP8、DSPARK、EPD 生成与性能。同步插件后需按原 kernel 配置重启 D，保存 FlashMLA kernel-image failure metadata 与首个原异常，供核对所选特化和产物。弱引用退出清理的 qualname.split 异常仍为单独待查项。沿用本会话前述 Computer Use 自动审查中止：无法核验当前浏览器 URL 许可，未重试 UI；导览实际截图、交互与窄屏未验收。
+
+
+## 2026-11-23 DSPARK 前向上下文显式导入修复
+
+- 输入与首次失败：用户 13:37:47 的两个 rank 均在 draft Graph 初始化时，经 DSparkAttention.forward 的 wo_a INT8／wo_b 输出量化门控报 get_forward 未定义。日志 SHA-256 为 `2cedf629c4680d84679a48963a5e2f69130120ed2b5a36396aa54af4ad700f63`。这是 Python 名称绑定错误，本份栈不能证明所有 FlashMLA 特化、Graph 或服务已通过。
+- 步骤与修改范围：在 plugin 的 [dspark.py](../hcu_sglang/models/deepseek/current_v4/dspark.py) 复制上游 globals 后，从 sglang.srt.runtime_context 显式导入 get_forward；不依赖官方 DSpark 模块的间接导出，也不让复制的同名别名覆盖该绑定。保留原有 sp_active 门控和 INT8 carrier 传递，未改 FlashMLA、启动配方、W4A8 开关、adapter、官方或依赖。输入为 `f914592` 加既有脏工作树，本次只增加该导入、专项回归与本记录，导览随共享内容重建；未提交或推送。
+- 反例与实际验证：新增 [DSPARK 上下文 CPU 回归](../tests/runtime/dsv41_dspark_context_cpu.py)，完整执行插件模块的导入与 globals 复制，再运行真实 forward；官方模块、attention 基类、KV／RoPE／量化计算使用轻量夹具，未向被测模块注入 get_forward。修复前两个 BF16 融合子例复现相同 NameError，另一个子例证明同名上游别名可错误接管；修复后 3/3 通过，覆盖 BF16／FP32、融合开关、sp_active 开关的 8 个组合、规范上下文绑定、INT8QuantizedInput 到 wo_b 的对象身份、skip_all_reduce 与 idle 早退。原 decode 20/20、优化专项 13/13、EPD CPU 19/19 通过。EPD 首次因未设置 SGLANG_EPD_OFFICIAL_ROOT 在收集前失败，设置既有固定源码夹具后通过；不计作设备故障。测试使用 Windows／Python 3.12 与 CPU Torch，未验证完整宿主构造或 vendor 数学。
+- 文档与检查：L0 的 672 个 Python 文件、8 个 Skill 通过；开发记录保留原字节前缀，运行时代码相对本轮输入仅增加一行导入。执行本次链接／锚点、导览重建／快照及差异空白检查，证据存于 ignored artifacts/dsv41-dspark-context-fix-20261123/。未修改工具，不重复全量工具 unittest，保留此前工具测试的历史结论。
+- 未验证与交接：本机无 HCU／RDMA 和完整宿主安装，真实 DSPARK Graph capture／变输入 replay、TP8／DP8／EP8、EPD 生成与性能仍待验收。同步修复后保留当前私有 FlashMLA provider 与原 kernel 配方重启 D，保存首个异常或完整 ready／生成证据；ABI-marker probe 的 BF16 eager PASS 仅作为用户提供的单例证据。沿用本会话前述 Computer Use 自动审查中止，未重试 UI；导览实际截图、交互与窄屏仍未验收。
+
+## 2026-11-23 DSPARK VP 集合通信参与补齐与 CP/prepack 缺口迁移
+
+- 输入与基线：plugin `f9145926f54c6d1945e0fe8cccaf5103ce362f27` 加既有脏工作树；宿主官方 `0e6cc9636264c9dcea0659f42317a4593b426fc0`；DAS 来源 `ee0cfdbdd553f036c89a3492deddb831493e002e`（`D:\sglang-das`，分支 feat/20260920_deepseek-v4.1）。用户报告 DSPARK 接受长度与接受率偏低；本轮按来源逐点对照，未修改 DAS、adapter 或官方源码，未提交或推送。
+- 根因对照（静态）：`DSparkLMHeadVocabParallel` 与来源 `srt/speculative/draft_lm_head_vp.py` 的投影数学逐行一致，缺的是 `dspark_draft.py` 的两处参与者接线。其一，来源 `run_idle_participation` 在未走折叠图时让空闲 DP rank 调用 `project_logits(local_hidden[:0])` 加入集合通信，官方同名方法只做空闲前向，本仓此前无对应 Hook；其二，来源 `_propose` 的非折叠分支复用 `draft_vp.full_logits[: bs*gamma]`，官方无条件再调 `compute_base_logits`，本仓 AROUND 会重复发起投影。VP8/TP8 下本仓复用 TP 组 pynccl communicator，参与者分叉会与模型自身 TP 集合通信错配，表现为数值悄悄出错而非报错。第二处在当前 `SGLANG_DSPARK_FOLDED_PROPOSAL=1` 配方下不激活，第一处在 DP8 空闲 rank 走 eager 时激活。
+- VP 修改范围：新增 `hcu_sglang/speculative_vp/dspark_proposer.py`，对 `DraftBlockProposer._run_forward` 挂 AFTER 记录本次是否由折叠图完成投影，对 `run_idle_participation` 挂 AROUND 在未投影时补发空行投影；`speculative_vp/dspark.py` 的 `around_compute_base_logits` 增加复用分支并注册两个新 Hook。来源用 `draft_out.can_run_graph` 判别，本仓官方方法不返回该值，改为在 AROUND 内临时记录 runner 前向返回值后原样恢复实例属性，这是适配不是来源行为改写；折叠路径、捕获路径（`vp_padded_rows` 非空）与未启用 VP 的原路径保持不变。
+- 脚本修正：`examples/deepseek_v41_epd/decode.sh` 恢复本轮被删除的三个开关为可覆盖形式——`SGLANG_OPT_SWIGLU_CLAMP_FUSION` 恢复显式 `false`（DAS 与官方默认均为 True，删除等于改变 decode 数值）、`SGLANG_USE_LIGHTOP_GROUP_FP8_QUANT` 与 `SGLANG_USE_DPSKV4_LIGHTOP_RMSNORM` 恢复 1；删除 `SGLANG_DSPARK_FAST_SAMPLING`（官方 `environ.py` 已列为 `_DeprecatedEnv`，设置只告警后忽略），改为显式 `SGLANG_DSPARK_USE_GREEDY_DRAFT=0` 对齐官方非贪婪 draft 语义。
+- W4A8 缺口迁移：按来源补齐三项。G8 draft BF16 `main_proj` prepack 落 `speculative_dspark_worker.py`，沿用来源的 `disaggregation_mode == "prefill"` 门控与未量化/BF16/连续判据；G9 CP 输出 in-place 重排落 `hcu_backend/hcu_cp_utils.py`，含循环长度判据、`SGLANG_DSV4_CP_OUTPUT_INPLACE(_MAX_CYCLE)` 与 LightOp `interleave_cp_output_`，gather_index 紧凑选择保持原样；G10 CP 本地 compressor 投影落 `hcu_backend/dsv41_sparse.py` 的 `project_packed` 与 `hcu_backend/backend.py` 的 CP 分支，保留来源 4096 行与整分片判据。新增四个环境键，默认值与来源一致。
+- 未迁移并说明原因：来源 `SGLANG_HCU_DSV41_TAIL_MOE_LOW_LATENCY` / `_CUDA_GRAPH` 的 tail MoE 不具备可落地前提——官方既无 `deepep_tail_max_tokens` 前向上下文字段，也无 `HcuDSV41TailGraphRunner`，且 `quant_method.get_deepep_mode()` 在官方没有任何调用方（只存在于 DAS `fused_moe_triton/layer.py`）。本轮曾写入该方法又撤回，避免留下死代码；环境键一并不登记。该项需要单独一轮，连同前向上下文字段、dispatcher 分支与 tail 图运行器一起迁移。`SGLANG_DSV41_PREFILL_TOPK_KV_WORKSPACE` 属 prefill，不在本轮 decode 范围。
+- 作用域说明：G8/G9/G10 三项均为 prefill 或 CP>1 作用域，EPD 的 D 角色是 DP8/EP8、CP1，不经过这些路径；脚本接线因此落在 `prefill.sh`（`BF16_MAIN_PROJ_PREPACK` 改为可覆盖，新增两个 CP 键默认 0，待 LightOp `interleave_cp_output_` 符号在目标 wheel 核实后再开），`decode.sh` 不新增这三项。不能把它们记为 decode 路径收益。
+- 本次实际检查：系统 Python 3.12 对改动的 7 个 Python 文件 `compileall` 通过；`decode.sh` 与 `prefill.sh` `bash -n` 通过；L0 门禁 673 个 Python 文件、8 个 Skill 通过。
+- 未验证项：本会话未找到带 torch 的 CPU 解释器，`tests/runtime/*` 全部**未执行**，本轮也未新增回归（用户明确要求跳过测试）。没有 HCU/RDMA 与完整宿主安装，未执行真实 DSPARK 空闲 rank 集合通信、Graph capture/replay、TP8/DP8/EP8、EPD 生成、接受率 A/B 与性能。VP 两处修复是按来源与宿主原文做的静态对齐，"接受率偏低由此解释"仍是推断，需按 `HCU_PLUGIN_DRAFT_LM_HEAD_VP_SIZE=1 SGLANG_DSPARK_TARGET_LM_HEAD_VP_SIZE=1` 的 A/B 证实。LightOp `interleave_cp_output_` 与来源 prepack 的实机数值均未核对。
+
+
+## 2026-11-23 DSPARK main_proj 后处理方法漏绑与旧包核验
+
+- 输入与首次失败：用户 16:21:41 的 D 启动栈在 draft model 的 load_weights 调用 `_maybe_prepack_bf16_main_proj` 时抛 AttributeError，随后 scheduler 子进程退出。调用发生在 prepack 开关和 prefill 角色门控之前；关闭开关不能补上类缺失的方法。该栈未进入本次 draft Graph 初始化，不构成 Graph 或完整服务通过证据。
+- 来源核验与步骤：plugin `f914592` 加已有脏工作树；根目录用户现有 hcu_sglang.zip 中的 worker SHA-256 为 `174d6cc82ff6fac7b81cfc504078b8bce9d59585b15703128284a7b09a614e44`，包含调用和 helper 定义，但 register_hooks 的模型绑定列表漏了 helper；与日志一致。接手时 [当前 worker](../hcu_sglang/speculative_dspark_worker.py) 已包含该绑定，SHA-256 为 `29d2bb9303e71f83dadbfa088ff71fdf935fd53d900795d6139ecfaa1cc95e92`，本轮未再改运行时代码。三组本地定义／绑定分别为 13/13、7/7、30/30，无其他同类漏项。远端文件哈希尚未获取，旧压缩包是本地复现证据，不能冒充远端实际来源已核验。
+- 本轮范围与交付：新增 [DSPARK 加载 CPU 回归](../tests/runtime/dsv41_dspark_loading_cpu.py)，记录修正的行为边界；保留用户已有源码、根目录压缩包和先前文档字节。本轮未改 adapter、官方、依赖、启动脚本、量化开关或 FlashMLA。ignored artifacts/dsv41-dspark-registration-fix-20261123/dspark-registration-update.zip 仅包含当前 worker 一个文件，解压后的字节／SHA-256 与工作区一致，manifest 单独记录来源；供同步到插件仓根目录后重启进程。未提交或推送。
+- 反例与实际检查：相同加载回归通过 HCU_DSPARK_LOADING_SOURCE 指向旧压缩包的 worker 时，复现缺少同名方法；指向当前源码时 6/6 通过。夹具保留真实 register_hooks／_bind、方法描述符和 torch.nn.Module 的方法查找，执行实际模型构造／load_weights／后处理，昂贵 stage、官方配置与 native 计算依赖使用替身；不能记为完整官方模块导入或 vendor 数学验证。另执行上下文回归 3/3、decode CPU 20/20；环境为 Windows／Python 3.12.10、Torch 2.15.0+cpu。本次 L0、文档链接／锚点、导览重建／快照、差异空白与单文件更新包一致性检查见同目录记录。未修改工具，不重复全量工具 unittest。
+- 未验证与交接：当前无 HCU／RDMA／完整宿主安装，远端实际类注册、权重加载、Graph capture／变输入 replay、TP8／DP8／EP8、EPD 生成和性能待原配方重启复验。沿用本会话先前 Computer Use 自动审查中止，未重试 UI；导览实际截图、交互和窄屏未验收。同步修正文件后需完整重启 D，已有 Python 进程不会因磁盘文件变化自动重新注册方法。
+
+## 2026-11-24 纯文本批次绕开 V4.1 VL 路由
+
+- 输入与现象：plugin `f9145926f54c6d1945e0fe8cccaf5103ce362f27` 加既有脏工作树。用户报告 `8770e008311cecf195b53d264c9e588ab8aa9104` 之后 EPD 分离部署下纯文本请求复读（"我叫你，你叫谁？"循环至 max_tokens），P 为 CP8；对照实验删除 `--enable-prefill-cp` 与 `--cp-strategy interleave`、`--attn-cp-size` 改 1 后输出正确。该对照同时关闭了整条 legacy prefill CP 路径，不是单独的 CP 大小变量，不能据此认定差异必来自 CP 切分本身。
+- 静态对照：`8770e00` 把 MoE gate 的 `vl_correction_bias` 与 `late_layer_vl_routing` 从"有视觉塔且非 language_model_only"改为 [supports_mm](../hcu_sglang/multimodal/dsv41/config.py)，后者在 language-only 下即使 `vision_n_layers=0` 也为真（该分支是 EPD 接收远端 embedding 所需）。P 端 `--language-only` 因此让每个 gate 建出 `e_score_correction_bias_vl`，使 `use_vision_topk` 对纯文本批次也成立。`forward_normal` 原有 `N0._hip_moe.batch_has_images` 守卫只在 `_is_hip` 下生效，`forward_deepep` 与 MegaMoE 的 `_run_mega_routed` 没有同类守卫，纯文本 prefill 因而改道 `vision_topk`；该函数的 HCU lightop 快路径直接返回 StandardTopKOutput，不经 `_finish_vision_topk`，跳过 `_post_process_topk_ids` 的 EPLB 逻辑→物理专家映射与 MegaMoE home-rank shared slot 处理，而 P 配方启用 `--ep-size 8 --init-expert-location`。
+- 修改范围：[vl_routing.py](../hcu_sglang/multimodal/dsv41/vl_routing.py) 新增 `batch_uses_vl_routing`，判据为"gate 持有 VL bias 且该批次是携带图像输入的非投机 extend"，`forward_batch is None`（空闲 DP padding）保持原 VL 分支；[moe.py](../hcu_sglang/models/deepseek/deepseek_v2/methods/moe.py) 的 `forward_normal`、`forward_deepep` 与 [mega_moe.py](../hcu_sglang/layers/moe/mega_moe.py) 的 `_run_mega_routed` 三处统一改用该判据，原 HIP 专用守卫随之去除。未改 `supports_mm`、embedding 接收链路、staging、CP 切分、启动脚本、adapter、官方或依赖。
+- 数值等价性：`vision_topk` 按 `input_ids == image_token_id` 逐行选 bias，纯文本批次该掩码恒假，选出的恒为 `e_score_correction_bias`；改回标准 top-k 在 bias 选择上等价，差别只在是否经过已验证的 EPLB/shared-slot 后处理与 HCU 融合 gate。带图批次的 VL 路由完整保留。
+- 本次实际检查：L0 门禁 674 个 Python 文件、8 个 Skill 通过。改动三文件 `py_compile` 通过。独立判据仿真覆盖五种组合（纯文本模型、language-only 文本 prefill、language-only 图像 prefill、decode、空闲 padding）全部符合预期。全量 `unittest discover -s tests` 61 项，2 failures、16 errors、13 skipped；与同一工作树移除本轮改动后的失败集合逐条比对**完全一致**，均为 Windows 缺 PyTorch、`tools` 模块路径与既有审计断言，非本轮引入。
+- 未验证项：本机无 PyTorch，`tests/runtime/*`（含 EPD 19 项、decode 20 项）本轮**未执行**，本轮未新增运行时回归。无 HCU/RDMA 与完整宿主，未执行设备数值、Graph、TP8/CP8/EP8、DSPARK 与 EPD 生成。**根因未经实机确认**：上述链路不能解释为何 CP1 对照正常（按该链路 CP1 的 language-only 同样会走 `vision_topk`），差异可能另有来源或为多因叠加。本修复应按 CP8 原配方重启 P 复验纯文本输出，并单独验证带图请求的 VL 路由未退化；`artifacts/cp8-first-divergence/` 的首分叉采集可用于证实或证伪：落在 `layer_out[k]` 支持本判断，落在 `layer_input` 或 `attn_out[k]` 则需另查。
+
+
+## 2026-11-25 DSPARK 真实采样入口有界诊断
+
+- 本次范围：新增 `hcu_sglang/dspark_probe.py`，在插件 register 末尾聚合；两个 Hook 分别围绕官方 `_draft_step`、观察已有量化包装之后的 `DSparkV4MarkovHead.step_bias`。默认不注册，保留既有执行链；官方与 adapter 源码未改。工作树已有大量修改，未清理、未提交。
+- 依据与边界：用户实机 Markov 独立投影四组测试均 15/15 Top-1 一致，BF16 最大绝对误差 0.125、FP32 0.0268774；这是外部输入，本次只解析，不能记作本轮实机运行或完整模型通过。接受率恢复尚未证实。
+- 行为：默认跳过 8 次 proposal，采集随后 32 次（上限 128），每 step 最多两个请求行；输出真实 base/bias/sum、chosen、候选分数、权重行哈希和同量化 CPU 局部参考。同步会降低吞吐，捕获时明确拒绝，仅用于关闭 Graph 与 folded proposal 的诊断。配置、Skill 输入及交付边界见[排障入口](troubleshooting.md#5-dspark-低接受率的真实采样诊断)。
+- 实际验证：Python 3.12 CPU Torch 环境，设置 `SGLANG_OFFICIAL_ROOT` 指定官方 0.5.22，执行 `tests/runtime/dspark_probe_cpu.py -v`，6 项通过。保留官方真实 draft block/step 和 HookRegistry，mock 昂贵投影/采样内核；验证多 step 消费、预导入别名传播、输出与输入不变、关闭路径、skip/limit、幂等、异常清理、参数拒绝；前序 AROUND 注入 bias 偏差 2 时诊断明确记录误差 2。仓库门禁结果见后续记录。
+- 未验证项：无 HCU、模型及远程服务访问，未执行 DP8/EP8、真实量化 Hook 组合、分片 collective、Graph/服务请求或接受率恢复。本功能是定位工具，不能当成低接受率已修复。
+- 仓库检查：`python ci/l0_gate.py` 通过（676 个 Python 文件、8 个 Skill）；`python tools/build_guide.py` 和 `--check` 通过，相关文件 `git diff --check` 通过。`python -m unittest discover -s tests -v` 共 132 项，5 failures、7 errors、13 skipped；错误涉及 Windows 符号链接权限、系统 Python 缺少 Torch，失败涉及审计/等价性/重建断言，未执行移除本轮改动的基线重跑，故不宣称全部为既有失败。该系统 Python 与上述 CPU Torch 专项使用的 venv 不同。本轮未修改导览 UI，只执行生成与快照检查，浏览器截图、交互及窄屏渲染尚未验收。
+
+## 2026-11-26 DSPARK base 生成链有界诊断
+
+- 输入与判断：解析用户提供的在线探针压缩包，SHA256 为 `ccdeaa5eb68c1e0c1808a5152b7a1079ce4238b49ad099aa2b9582f590c1bfd0`。两 rank 共 320 条记录的 greedy 选择均与 base+bias 一致，包含一次按最小 ID 处理的并列；候选 Markov bias 302 条逐位一致，其余最大绝对误差 0.0625；318 条 base Top1 为 36769。该外部实机输入只缩小排查范围，不记作本机执行或修复通过。
+- 本次范围：扩展 `hcu_sglang/dspark_probe.py`，增加默认关闭的 `HCU_PLUGIN_DSPARK_PROBE_BASE=1`；沿实际 `_logits_from_x_post_hc` 临时观察最后 norm 的输入/输出，并计算实例配置对应的 CPU norm 和候选 LM head INT8 参考。保存每次最多 10 行张量、局部 LM head 权重/scale、形状与环境信息，以及 JSON 摘要。沿用 skip/limit，投影计数单独记录；未更改模型推理数学或采样结果。入口原有聚合不变，optional Hook 目标合同、配置与排障文档同步。官方与 adapter 源码未改，脏工作树未清理、未提交。
+- 支持与撤销：只支持关闭全部 Graph/folded proposal 的 eager、draft VP=1、共享 LM head TP=1 和 ChannelwiseInt8Method；不支持形态明确报错。关闭新开关不增加 base Hook；取消整个探针目录及开关并重启 D 则恢复当前有效基线。临时 PyTorch norm 观察器在正常返回或异常时移除，额外同步与 CPU 参考仅用于诊断，会降低吞吐。
+- 实际专项验证：Windows Python 3.12 CPU Torch venv，设置 `SGLANG_OFFICIAL_ROOT` 指向官方 0.5.22，运行 `tests/runtime/dspark_probe_cpu.py -v`，11 项通过。保留官方 HookRegistry、draft block/step、`_logits_from_x_post_hc`、`project_through_lm_head` 与 RMSNorm.forward_native 的实际函数；mock 设备投影内核。新增覆盖 CPU 张量保存与读回、输入不变、BF16 和零激活、norm 配置语义、skip/limit/10 行上限、VP 拒绝、异常清理；分别注入 norm 偏差 3 和投影偏差 2，局部指标成功区分。
+- 未验证项：本机没有 HCU/完整 checkpoint/远程服务访问；未执行真实 K=5120 的设备对拍、DP8/EP8、量化与 VP Hook 的完整实机组合、Graph、正常请求生成或接受率恢复。CPU 参考覆盖候选位置，不是全词表验收，也不验证 checkpoint 加载。当前工具是下一步现场定位交付，不是低接受率修复。
+- 仓库检查与交付：本轮 `python ci/l0_gate.py` 通过（676 个 Python 文件、8 个 Skill），导览重建与 `--check`、相关文件 `git diff --check` 通过。本轮未修改 tools，未重跑全仓 unittest；前一记录的全仓失败不能记作本轮通过。未修改导览交互，未执行浏览器截图、交互和窄屏渲染。交付压缩包仅包含更新后的 `hcu_sglang/dspark_probe.py`，要求前一版探针已通过 `__init__.py` 注册；附文件哈希清单。实机需在原有源码加载方式下更新并重启 D，再采集整个目录及日志。
+
+## 2026-11-26 DSPARK FFN 单轮采集
+
+- 目标与步骤：用户要求一次测试缩小 FFN 异常范围。在已有 stage 证据上增加默认关闭 `dspark_ffn_probe`，从现有 `_forward_impl` AROUND 入口观察实际 shared、router/topk、routed after combine、FFN 进入/返回；masked W4A8 core 在 dispatch/W13/激活/W2 边界调用临时实例观察器，不更换计算。有效专家行每专家最多 10 行，忽略未初始化 padding；本地空输入 rank 仍采集其远端专家计算。ARM_FILE 在 ready 后启用，避免预热耗尽窗口。保留当前有效 callable，正常和异常均恢复临时属性及 module hooks。
+- 范围与交付：本仓六个诊断/接入文件、CPU 测试、配置/排障/Skill reference、开发记录和生成导览；官方和 adapter 不修改、不重装。默认关闭时不注册额外 root Hook；FFN 开启仍使用已有 optional `_forward_impl` target，无新增 target。新分析器读取目录/tar/ZIP，CPU weights_only 加载，报告分支分布、SiLU/BF16/INT8 反量化参考、两种 routed scale 合并与返回比较；缺 rank、必要边界或 stage 文件返回 2。操作脚本与打包入口见 `artifacts/dsv41-dspark-acceptance-triage-20261125/ffn-probe-usage.md`。保留脏工作区、不提交。
+- 实际验证：Windows CPU Torch venv，official 0.5.22 源码。新 FFN 专项 8/8，stage 11/11、base/Markov 11/11、decode 合同 20/20。新测试执行实际插件 `forward_deepep` 和 masked W4A8 core，mock vendor 计算及 transport；包括 shared 原地相加前快照、W13/激活/W2/shared/transport 注入偏差、有效行筛选、空输入远端专家、arm/limit/关闭、异常恢复、非有限值、缺 rank/缺边界、ZIP CLI，以及与真实 stage 采集的合并 CLI 正反例。测试日志保留于本次 artifacts。
+- 仓库检查：L0 通过（682 个 Python、8 个 Skill）。系统 Python 全仓 unittest 132 项，5 failures、7 errors、13 skipped；涉及 WinError 1314 符号链接权限、系统 Python 缺 Torch、审计字段、等价性/重建/ledger 断言。保留本次完整日志 `ffn-probe-unittest.txt`，未做移除本次更改的基线重跑，不能宣称这些均为既有失败。导览重建、`--check` 和本次文件差异空白检查通过；5 处 FFN 文档/Skill 链接和锚点检查通过。交付 ZIP 的 9 个成员读取、CRC 和 manifest SHA256 逐项核对通过。
+- 未验证项：无 HCU、完整 checkpoint 或远程服务；未执行真实 DP8/EP8/跨流/DeepEP 采集。分布变化仅缩小边界；HIPC packed 权重、加载、GEMM 与跨 rank dispatch/combine 未做独立数学重放，采样窗口外及每专家第 11 行后不能排除。激活 CPU 参考的诊断预算不是准确率门槛；backend 决定应选择的 merge scale，transport 仅在无需重分布时可直接比较相等。rank/call 覆盖不证明 token 身份；未证明接受率恢复。无 Bash/HCU 环境，未端到端执行请求打包脚本。导览无浏览器截图/交互/窄屏验收，不以结构检查替代。
+
+## 2026-11-26 DSPARK FFN 实机采集离线复算与覆盖修正
+
+- 输入与范围：用户提供 FFN tar.gz，SHA256 为 `dce98a47ff8f2795c1dc4aed40d14c280ee47dd350bf7c0c3ba25dfc0600afdb`；64 个 FFN 文件覆盖 8 rank × 8 call，8 个非空 stage 文件，360 条专家路由，无专家有效行截断。原始压缩包与包内报告保持不变；plugin 工作树已有大量改动，未清理、未提交，官方及 adapter 未修改。
+- 分析器修改：`hcu_sglang/dspark_ffn_analysis.py` 原按 call/mode 分组，误把同 call 中非空 TARGET_VERIFY 与空输入 IDLE 的合法参与判为缺 rank。改为按 call 检查 rank 覆盖、拒绝重复 rank/call、要求非空 rank 模式一致并允许空输入 IDLE。对原包重算后 `complete=true`、无缺边界/缺 rank/解析错误；只修正诊断判据，不改变推理数学。排障文档与操作说明同步。
+- 实机证据的本地复算：根据保存的实际 top-k、dispatch 与专家 W2 输出重建，360 条路由的输入量化最大 INT8 差 1（舍入），scale 最大差 4.66e-10；24 组跨 rank combine 共 614,400 个 BF16 值全部精确一致。shared+routed×1.5 和 FFN 返回各 24 组精确一致。116 个非空专家批次激活无超既有诊断预算，无非有限值。该采样窗口的巨大负偏移在专家内部已经形成，不能归因于此次 combine 或返回；不外推为完整 transport 验收。
+- 首个可疑投影边界：stage 0 专家 87 的 W13 仅三种值（1.3359375/2/2.671875），W2 仅 -1088/-816/-544；部分其他专家仍有上千种输出值。stage 2 专家 11 出现 W13 84/126/168、激活饱和为 100、W2 -32768/-24576/-16384。优先范围为 checkpoint 专家内容、加载、CT 编码转换、HIPC 打包和 GEMM 读取，未证明其中某一项为根因，不修改 XOR/scale 或关闭量化作为修复。接受率 8.86%、长度 1.4545 的计数自洽。
+- 交付与实际验证：本次 ignored artifacts 保存完整分析、独立跨 rank 复算脚本/JSON、中文结果说明及 standalone `expert-checkpoint-probe.py`；后者以实际 INT8 输入读取原始 safetensors，分别对拍 W13 与使用现场激活的 W2，原 FP32 scale 和 BF16 存储舍入假设均报告。FFN CPU 专项 9/9 通过（官方 0.5.22，CPU Torch venv），包含合法混合 IDLE 参与和缺失/重复/不兼容模式反例；checkpoint 脚本 self-test、真实 CLI 合成 index/safetensors/tar 精确参考与独立 W13/W2 偏差检出通过。L0 通过（682 个 Python、8 个 Skill）。
+- 仓库检查：本次系统 Python 全量 unittest 132 项，5 failures、7 errors、13 skipped；错误为三个 WinError 1314 符号链接权限、两个系统 Python 缺 Torch、两个审计字段 KeyError，失败涉及审计/等价性/重建/ledger 断言。日志保存为 `ffn-LevMKz5P-unittest.txt`，未做撤销本次修改的基线重跑，不宣称这些均为既有失败。导览重建、`--check` 与相关 diff 空白检查通过。
+- 未验证项：无 HCU、原始模型 checkpoint 或远程服务访问，真实 checkpoint 对拍待用户运行；未读取 live packed 权重、验证 vendor HIPC pack/GEMM、证明接受率恢复。设备数据为外部输入，本机只执行 CPU 离线分析。详细结果与命令见 `artifacts/dsv41-dspark-acceptance-triage-20261125/ffn-LevMKz5P-findings.md`。导览未改交互，浏览器 host 不可用的限制沿用前次记录，实际截图/交互/窄屏布局未验收。
+
+## 2026-11-26 DSPARK stage 边界采集与离线判定
+
+- 输入：用户要求提供可判定脚本。前一份外部 base 探针压缩包 SHA256 为 `cabd29b00f73466a317f3e051d84103ffaed9c97aefcf94a2afb5a647f1ebec0`；已观察的 norm 输入全部为负、均值方向能量很高，局部 norm/LM head 对照未解释该偏移。历史实机输入不记作本次设备验证。
+- 本次范围：新增 `dspark_stage_probe.py`、`dspark_stage_analysis.py`，扩展已有 `dspark_probe.register_hooks` 的可选 `_forward_impl` AROUND 目标，默认关闭。对当前 HCU `hc_pre_from_prev_sublayer` stage 路径有界记录 Attention、FFN、mHC post 与最终 combine 的现场边界，保留有效原调用链，临时包装和模块观察器均在 finally 清理；不改模型数学。分析器可读取目录、单文件或 tar 压缩包，不解压 tar，CPU weights_only 读取，独立报告负偏移启发式、非有限值和同输入 mHC 公式误差。配置、撤销、阈值及输出判读见 [排障入口](troubleshooting.md#草稿-stage-首个异常边界与-mhc-公式对照)。
+- 归属与提交边界：本仓默认关闭诊断能力及测试、optional target 合同、配置/排障/开发文档和生成导览；官方及 adapter 源码未改。保留当前脏输入，不清理、不提交。交付包仅包含三个诊断模块、命令说明及哈希清单，要求已有 `__init__.py` 探针注册。
+- 专项验证：Windows Python 3.12 CPU Torch venv，设置 `SGLANG_OFFICIAL_ROOT` 指向官方 0.5.22，stage 专项 11/11、已有 base/Markov 专项 11/11 通过。stage 专项执行真实插件模型 `_forward_impl`、NonCudaDSparkMixin 的 forward/hc_pre_from_prev/FFN 方法和官方 HookRegistry，mock Attention/MoE/设备 mHC；覆盖 FFN 首次负偏移、hc_post 偏差、非对称 comb 转置、最后 combine 偏差、前序 AROUND、BF16、NaN、异常清理、实例已有包装、关闭/空输入/skip/limit/行上限、重入与不支持路径、真实 CLI/tar 读取和缺采集拒绝。CPU 同量化参考不作为实机数学验收。
+- 仓库检查：L0 通过（679 个 Python 文件、8 个 Skill）；导览重建及 `--check`、相关差异空白检查通过。系统 Python 全仓 unittest 执行 132 项，5 failures、7 errors、13 skipped；涉及 Windows 符号链接权限、缺少 Torch、审计字段及等价性/来源/ledger 断言。完整日志保存在本次 artifacts；未执行移除本次改动的基线重跑，不能宣称均为既有失败。文档新增标题锚点另行核对，未改 Skill 元信息。
+- 未验证项：无 HCU、完整模型或远程服务访问；未在 DP8/EP8 的现场 Attention/DeepEP W4A8/mHC provider 组合上采集，不验证 KV、路由、专家权重、mHC coefficient 计算、checkpoint 对齐或接受率恢复。Graph 配置下不支持此探针，需回原 profile 单独验收。导览只更改内嵌文档；尝试浏览器验收时返回 `The browser access host is unavailable` 且 browser inventory 为空，未完成浏览器截图、交互与窄屏布局验收，不以 DOM 或快照检查替代。
+
+
+## 2026-11-27 DSPARK KV 采集修正与传输核对
+
+本节为历史记录。2026-11-30 根据保留的源码、验证 JSON 和测试日志重新整理被问号替换的中文；不宣称逐字恢复原文。以下数字属于当时验证，不记作本次重新执行。临时探针已于 2026-11-30 退役，见 [清理记录](#2026-11-30-dspark-临时诊断代码清理)。
+
+- 输入与首次问题：用户要求比较 P 写入与 D 首次 proposal 前的 draft KV。旧诊断将 D 的 `self.model_runner` 当作 draft runner，但它实际指向 target，与 `target_worker.model_runner` 是同一对象；旧采集还将 SWA token 行号直接用于可能按页存储的缓冲，并对越界位置做 clamp。因此旧的 draft/target 相同、`oob` 或 `absmean=0` 不能直接证明 draft KV 正确或错误，也不能据此归因 DeepGEMM。
+- 当时修改范围：新增 `hcu_sglang/dspark_kv_probe.py`，在 worker prefill 注入后和 decode proposal 前分别读取 `draft_model_runner` 与 target runner。按实际 KVLayout、page_size、request ring/window、state/tag 与 valid_from 读取数据及 scale；不再把 packed uint8 的均值当作 KV 数学含义。不支持的布局明确报告 unsupported，不通过 clamp 掩盖越界。worker 移除旧的 KV/hidden_abs 诊断，调用新入口，并处理 `_bind` 的运行时命名空间。
+- 采集边界：当时以 `HCU_PLUGIN_DSPARK_PROBE_KV=1` 和独立输出目录开启，仅支持 eager；每进程最多采集 8 个请求，每个 phase/rid 最多两次，每次最多 8 个 token、3 个 layer。记录 bootstrap_room、prompt 摘要、位置、pool/layout/dtype、data/scale 哈希与状态，P/D 比较同一请求的 draft 数据，不以 draft 与 target 的数值相等作为判据。涉及 capture 的路径明确拒绝同步采集；未改变推理数学或配置默认值。
+- 交付与证据：当时的运行时代码、测试、配置和排障说明保存在 ignored `artifacts/dspark-kv-probe-fix-20261127`。CPU 回归保留真实 KVLayout 与 packed token writer/reader 边界，覆盖 BF16/uniform-FP8、ring/floor、window tags、draft/target 隔离、请求及 token_indices、捕获拒绝和方法绑定。未修改官方或 adapter 源码，没有 reset/clean 来源仓库。
+- 当时实际验证：Windows CPU Torch venv + 官方 0.5.22，KV 11/11、草稿加载 6/6、草稿上下文 3/3 通过。EPD 首次因未设置 `SGLANG_EPD_OFFICIAL_ROOT` 未能完成收集；补齐既有官方源码路径后 19/19 通过，见 `dsv41_epd_cpu-with-env.txt`。L0 通过（684 个 Python、8 个 Skill）。系统 Python 全仓 unittest 135 项为 5 failures、7 errors、13 skipped，日志见该证据目录的 `unittest.txt`；未执行移除改动后的基线重跑，不能宣称这些均为既有失败。
+- 检查与限制：当时导览重建、`--check`、差异空白与相关结构检查通过。浏览器 inventory 为空且 host 不可用，截图、交互和窄屏布局未验收，不以 DOM 检查替代。无 HCU/远程服务/完整 checkpoint，未实际验证本轮 P/D KV 传输、Graph、草稿 logits、verify/accept 或接受率恢复；CPU 数据读取通过不证明 KV 的数学内容正确。
+
+## 2026-11-27 DSPARK 专家权重与实际 GEMM 单轮隔离诊断
+
+本节为历史记录。2026-11-30 根据保留的操作说明、验证 JSON 和测试日志重新整理损坏中文；以下结果属于原执行轮次。后续专家加载错位修复见 [加载修复记录](#2026-11-27-dspark-ct-专家加载绕过-target-重排)，临时诊断源码和测试现已退役归档。
+
+- 输入与判断边界：此前同一业务 room 的 P/D draft KV 采样相符，但选定专家的 W13/W2 输出与 checkpoint CPU 参考差异明显。独立 native 回放出现 no-kernel-image，只能说明该回放配置没有成功执行，不能作为原低接受率的已确认根因。该轮改为在原 D 服务的一次请求中串联 checkpoint、加载、CT 转换、live HIPC 存储和 GEMM 输出证据。
+- 当时实现：新增 `dspark_expert_probe.py` 与 `dspark_expert_analysis.py`；在 CT 后处理转换前后保存选定 draft 专家的权重/scale，在实际 masked FFN dispatch 首次使用时保存 low_latency packed 权重、scale、expected_m、provider/op 来源和相关环境。`dspark_ffn_probe` 与 masked core 临时观察器补传 expected_m；只采有效专家行，不更换 native GEMM、自动配置或推理数学。
+- 作用域：探针以 `_skip_expert_location` 限定 draft，要求连续 EP 专家存储及 storage_rank 一致，默认四个 stage:expert，允许 1～4 个采样案例。加载快照在启动期保存，不受 arm 门控；live/FFN/stage 窗口在 ready 后 arm，避免被预热耗尽。每个专家最多保存 10 个有效行，不能据选定专家通过外推整个模型。
+- 离线判定：分析器读取原始 checkpoint、loaded/converted/live CPU 快照，逐项核对 CT offset-8/nibble 转换、HIPC N32 反解、scale/16 和现场 INT8 输入的 W13/W2 INT32 参考。N32 反解限定已核验的 vendor pack 源码版本；未知布局、缺 live 或缺有效行返回错误，不伪装为完整通过。前序边界一致后仍有输出偏差，只能缩小到执行/布局/scale/ABI 等范围，不能仅凭 Python selector 断言 native 内部所选 kernel。
+- 交付边界：该轮代码、安装/启动说明、一次请求脚本、分析输出与撤销方法保存在 ignored `artifacts/dspark-expert-isolation-20261127`，按 `hcu-plugin-triage` 定位、`hcu-plugin-dev` 实现。服务端原始 `.pt` 包含选定模型专家权重；请求脚本生成的回传包只含 JSON/日志/响应/状态，不含 `.pt`。官方和 adapter 源码未修改，不将诊断降级配置当作生产验收 profile。
+- 当时实际验证：Windows CPU Torch venv，专家专项 8/8、FFN 9/9、stage 11/11、decode 20/20 通过；CPU 检查覆盖 loading/convert/pack/scale/GEMM 偏差区分、masked core 的 low_latency 和 expected_m、版本/layout 限制及 CLI 错误报告。反解与所提供 vendor pack 源函数做过 CPU 对照，但不构成真实 HCU pack/GEMM 验收。Git Bash `-n` 通过；注入请求和分析失败时仍保存报告并返回失败，回传归档排除 `.pt` 的检查通过，真实 HTTP/HCU 服务未执行。
+- 仓库检查与限制：当时 L0 通过（687 个 Python、8 个 Skill），系统 Python 全仓 unittest 135 项为 5 failures、7 errors、13 skipped；未做撤销本轮改动的基线重跑，不能记作全仓通过或失败全为既有问题。导览重建及 `--check`、相关 AST/结构和差异检查通过。无 HCU、完整 checkpoint 或远程服务，未证明实际专家加载、native 内部执行、Graph 或接受率恢复。浏览器 host 不可用，截图/交互/窄屏布局未验收。
+
+
+## 2026-12-02 EPD E 端多图打包、融合 ViT 与分桶 Graph 迁移
+
+- 输入与前置提交：按用户要求先提交当前共享专家融合、LightOp product-rounding、DeepEP producer event/dispatcher 生命周期、D 启动配置与回归，提交为 `5ded6ac`，提交信息只写修改内容。本轮提交前实际执行 decode CPU 23/23、mHC 生命周期 5/5、L0 和导览快照检查；原 ZIP 留在工作树。随后以该提交为 plugin 基线迁移 E 端优化，不将前置验证当成本轮 E 验收。
+- 固定来源：只读提取 DAS `6122bbbeb49f3efc931405a5bbc9c590d6028db1` 的 ViT、Graph runner、模型图像方法、VisionAttention 和环境字段；没有使用 DAS 的脏 attention/MoE 改动。宿主为既有 SGLang v0.5.22 源码快照，adapter 输入 HEAD `0d30a246e54002d0b2128794e3f8678cae816afc`。来源/宿主哈希、目标文件和有意适配见 [E 优化来源清单](../plans/dsv41-encoder-optimizations-source.json)，旧 EPD manifest 保持历史快照语义。
+- 模型与打包：新增 [E 端 ViT/Aligner](../hcu_sglang/multimodal/dsv41/vit.py)，仅 encoder-only 构造选用；P/D 和本地非 E 视觉模型继续使用原实现。[图像入口](../hcu_sglang/multimodal/dsv41/encoder.py) 沿既有 `get_image_feature` Hook 接入 E 专用 packed 路径，按来源 65536 patch 上限分组，单张超大图单独执行；ViT 通过 varlen 边界隔离图像，Aligner 合并投影后按图切分，预分配完整 start/rows/newline/end span 输出并保持原有 Tensor 返回合同。保留来源 IPC borrow、显式 consumer count 与 finally 释放逻辑。
+- 融合与宿主适配：迁入来源 mixed-dtype RMSNorm、residual-add RMSNorm Triton、FP32 RoPE、SiluAndMul 和 Aligner 拆分投影。固定官方 VisionAttention 接受额外 kwargs 但未消费 strided-QKV 准入参数，因此在 E 专用 Attention 子类按宿主 backend 白名单补设置 `pass_strided_qkv`/`pass_strided_v`，继续调用宿主实际构造与 forward，不全局替换其他模型的 VisionAttention。源注释与 docstring 保留，不新增生成标记、来源说明或 lint 抑制。
+- Graph 生命周期：新增 [ViT 分桶 Graph runner](../hcu_sglang/multimodal/dsv41/vit_graph.py)，按图片数及 padded patch 数匹配，padding 独立成段，复用宿主 graph pool。仅权重加载后的启动预热捕获，服务路径只 replay 或 eager。当前 plugin 的 E `load_weights` 原来直接 return，会绕过模型 post-load；已补齐严格加载成功后调用 `post_load_weights`，加载失败不预热，NextN 不触发。新增 warmup key 的图像数/patch 数及 bucket 对齐检查。
+- 参数与边界：[环境注册](../hcu_sglang/environ.py) 增加来源的融合开关、bucket/max patches/capacity/warmup packs，已有宿主 descriptor 保持不变。[E 启动脚本](../examples/deepseek_v41_epd/encoder.sh) 默认开启 `SGLANG_DSV41_VIT_FUSED_KERNELS=1` 与 `SGLANG_VIT_ENABLE_CUDA_GRAPH=1`，可显式设 0 回到原生算子或 eager；prefill/decode Graph backend 参数仍独立。E 准入继续 TP1/PP1；没有改 adapter、官方文件、P/D 配方、E→P hash 协议或 adaptive dispatch 行为。沿既有构造、图像入口和 post-load Hook 接入，没有新增 registry target。
+- 本轮实际回归：[E CPU 专项](../tests/runtime/dsv41_encoder_cpu.py) 11/11 通过，使用 SHA 固定的官方环境 descriptor、VisionAttention 实际构造/forward 和 RMSNorm 实际方法，昂贵 linear/通信接口及 attention 内核使用 CPU 分段参考。覆盖逐图与 packed 对照、改第二图不影响第一图、奇数 grid padding、BF16 residual 舍入顺序、完整 span、IPC 异常释放、分组上限、同 bucket 变输入/边界和未捕获形状 eager 回退。提交前 `5ded6ac` 的真实图像入口在同一双图用例失败：期望一次 packed 调用，实际两次；迁移后通过。既有 [EPD CPU](../tests/runtime/dsv41_epd_cpu.py) 19/19 通过，并补充 E 构造、加载成功/失败及 NextN 的 warmup 时序断言。
+- 设备与服务限制：新增 [设备回归入口](../tests/runtime/dsv41_encoder_gpu.py)，显式 `HCU_PLUGIN_RUN_GPU_TESTS=1` 后验证 residual norm、strided RoPE 和变输入/边界 Graph；本机无 HCU，此次 3 项全部 skip，不能记作 GPU 通过。未执行 Triton/HIP 设备编译、LightOp 数学、完整宿主加插件加载、真实 ViT 权重、E→P 传输、CP8/DSPARK 图像请求及性能。missing-embedding 异常的 adaptive dispatch 合同仍单独待处理，不能由本次 E 优化认定修复。
+- 交付与证据：本轮新代码留在工作树，未提交、推送或部署；证据位于 ignored `artifacts/epd-encoder-optimization-20261202/`。只更新本开发记录与生成导览，不新增其他 Markdown 或修改 Skill。浏览器 inventory 本次再次返回 `The browser access host is unavailable`，实际截图、交互与窄屏验收受阻，不以 CPU/DOM 检查代替。最终 L0 通过（679 个 Python、8 个 Skill），运行时结构/轻量导入与 spawn 6/6 通过，9 处本条相对链接/锚点、文档 fence、E Bash 语法、导览重建/快照与差异空白检查通过。导览工具回归 6 项中 5 项通过，1 项因 Windows 缺少创建 symlink 权限报 WinError 1314，未记为全绿；没有修改权限或测试。未改工具，不扩大到全仓工具 unittest。检查结果在同目录验证报告保存。
+
+
+## 2026-12-03 EPD ViT Graph 捕获流预热修复
+
+- 输入与现场：用户提供 E 端 11:11:28 日志，打印 bucket=256/max_patches=8192/capacity=24 及 warmup packs 后出现 `operation not permitted when stream is capturing (900)`，位置为 hipBLASLt `hipblaslt.cpp:202`。当前 plugin HEAD 为 `5ded6ac`，E 优化在既有脏工作树中；没有完整 Python/native traceback、DTK/Torch wheel 哈希或可访问的远程进程。保留原有修改和 ZIP，不清理其他仓库或现场服务。
+- 已确认的代码缺口与推断：旧 `vit_graph._capture` 在调用方当前流 eager 预热一次，随后未给 `torch.cuda.graph` 指定 stream。PyTorch 的 graph 上下文默认切入内部 side stream，当前流预热不保证捕获流的 BLAS handle/workspace 已初始化。真实机制与现场 hipBLASLt 捕获错误相符，但缺设备复现，不能认定已证明是唯一根因。参考 PyTorch 官方 [CUDA Graph 预热说明](https://docs.pytorch.org/docs/main/notes/cuda.html#cuda-graphs) 及 [graph stream 参数](https://docs.pytorch.org/docs/stable/generated/torch.cuda.graph.html)。此前新增的 Graph GPU 用例只有 RoPE/norm，没有 GEMM，未覆盖这类 BLAS 初始化边界。
+- 修改范围：仅调整 [ViT Graph runner](../hcu_sglang/multimodal/dsv41/vit_graph.py) 的捕获准备，复用宿主 `get_or_create_global_graph_capture_stream`，捕获流先等待调用流，在同一捕获流上显式初始化 `current_blas_handle`、执行三次完整 eager forward，再于 capture 外同步；`torch.cuda.graph` 显式传同一 stream，完成后调用流等待捕获流，再 replay。保留 global capture error mode、原生 GEMM、融合算子、分桶和 padding 语义，不以 relaxed capture 或全局改 BLAS 后端绕过错误。
+- 回归与证据：[CPU 专项](../tests/runtime/dsv41_encoder_cpu.py) 新增带独立调用流/隐式流/捕获流的 BLAS 懒初始化夹具，执行真实 `_capture`；修改前复现 `BLAS initialization not permitted when stream is capturing`，修改后验证三次预热、BLAS 初始化均在同一 capture stream 且位于 capture 外，双向 stream wait 与调用流恢复通过。E CPU 12/12、既有 EPD 19/19 通过。更新 [GPU 回归](../tests/runtime/dsv41_encoder_gpu.py)，让 bucket Graph 实际执行两次 BF16 Linear/GEMM，再改变输入、RoPE 和分段边界重放；本机没有 HCU，3 个 opt-in GPU 用例 skip，不能记作设备通过。
+- 交付与未验证项：只更新开发记录及生成导览，不修改其他 Markdown、Skill、adapter、官方或启动默认值，不提交/推送/部署。原始待迁移来源清单不改写成全量当前性声明，新增本次有意差异与目标 hash。证据在 ignored `artifacts/vit-capture-stream-20261203/`。缺设备数值、真实 hipBLASLt/ViT Graph capture、完整权重与 E→P 服务验证；需要同步 runner 后完整重启 E，在相同配方下确认出现 captured/warmed-up 日志再做图像请求。诊断可显式设置 `SGLANG_VIT_ENABLE_CUDA_GRAPH=0`，保留 packed/fused E 功能，但它不是原 Graph 配方验收。浏览器访问主机在本会话前次 inventory 已不可用，本次未重新操作 UI，实际导览截图、交互与窄屏未验收。
+
+- 本次最终检查：L0（679 Python、8 Skill）、导览 build/`--check`、差异空白检查和本条 3 处相对链接检查通过。未改工具，未重跑全仓工具 unittest；GPU opt-in 3 项仅收集并 skip。本次只修复已确认的流预热覆盖缺口，现场卡住是否解除仍需原设备复验。
+
+## 2026-12-03 EPD 图像隔离与视觉专家路由修复
+
+- 基线和范围。以 `9a1b08a`、plugin HEAD `5ded6ac` 及已有 ViT 优化工作树为对照，使用本机官方 SGLang 0.5.22 源码快照和 adapter HEAD `0d30a246e54002d0b2128794e3f8678cae816afc` 核对接口。改动涉及 E 端 ViT、P 端视觉 top-k 和共享的 expert ID 后处理，以及两组 CPU 回归。在已有 Hook 和启动配方上生效，未提交或部署。
+- E 端隔离。官方 SDPA 通过显式掩码或 `cu_seqlens` 确定图像边界，插件传入的 `forward_metadata` 未被它消费。[ViT](../hcu_sglang/multimodal/dsv41/vit.py) 识别构造后实际选中的 attention backend，只为消费该分段元数据的 Triton、AITER、FA3、FA4 启用多图 attention 和分桶 Graph。SDPA 等其余 backend 由现有 attention 实现逐图 eager 编码，按原顺序拼接供 Aligner 使用。
+- P 端路由。[LightOp 视觉 top-k](../hcu_sglang/multimodal/dsv41/vl_routing.py) 统一调用既有路由后处理。[MegaMoE 的 EPLB 映射](../hcu_sglang/layers/moe/topk_source.py) 将已附加的共享专家列暂时取出，让负载求解、映射和统计只接收路由专家 ID。映射完成后恢复共享列，由既有逻辑分配本 rank 的共享专家 slot，最后清空 padding 行。
+- CPU 验证。修复前，真实官方 SDPA 在小型双图模型中产生与逐图结果不一致的特征。真实 MegaMoE 调用链在缩减的 CPU 夹具中将逻辑 ID 直接传给 dispatcher，接回后处理后又暴露共享占位 ID 256 超出长度为 256 的映射表。两处修复后，E CPU 13/13、decode CPU 24/24、EPD CPU 19/19 通过。路由用例替换了 LightOp 内核和最终派发，保留真实分支与后处理，覆盖非恒等 EP8 映射、带或不带共享专家、路由统计和 padding。EPD 的 Pillow、FastAPI、HTTPX 和 orjson 依赖安装在临时测试目录。
+- 未验证项。本机为 CPU Torch，未执行 HCU 上的 ViT Graph、LightOp 数学、完整官方与 adapter 加载、EP8/RDMA、真实请求 logits 或 MMMU 重测。发布后按原配方重启 E、P，检查实际的 E attention backend、E→P span 和 P 首个命中 VL 分支的 MoE 层的物理专家 ID，再复测原样本。
+- 仓库检查。L0 通过，导览已重建并执行快照检查。Chrome 检查了桌面搜索和文档跳转、390px 窄屏导航及本节渲染。GPU 专项 3 项均跳过。
+
+## 2026-12-05 DSV4.1 EPD 与 W4A8 提交重放
+
+- 基线使用 HYGON `upstream/proj/deepseek4.1` 的 `477f027`。将从共同祖先 `5f285d0` 派生的 `9a1b08a`、`5585cb2`、`1b49715`、`5ded6ac` 依次重放，先暂存工作区再解决冲突。
+- EPD 合并到上游 P/D、CP 和权重 IPC 生命周期。Encoder-only 保留预编译短路，语言模型沿用上游权重准备。W4A8 保留 INT8 投影、低延迟专家权重布局及 compact KV gather，同时沿用上游 FP8 路径。DSPARK VP 与专家位置映射接入上游路由，Engram、mHC 和 BF16 转置权重复用上游入口。DeepEP 在一次 dispatch/combine 内保持同一 dispatcher。
+- Windows CPU 回归使用本机固定 SGLang 0.5.22 源码。EPD 19 项、Decode 23 项、Decode 优化 13 项、DSPARK 上下文与加载 9 项、mHC 生命周期 5 项通过。仓库单测 136 项中 5 项失败、7 项报错、13 项跳过，HYGON 基线在同一主机复现相同结果，涉及 Windows 路径、文件权限与 SGLang 运行时依赖。
+- HCU 实机、CUDA Graph 数值对齐、Mooncake 跨节点 EPD 和压测数据待验证。
+
+## 2026-12-09 DeepSeek V4.1 Prefill 默认加载视觉塔
+
+带视觉权重的 V4.1 checkpoint 在 HCU、PP1、DeepEP 的 Prefill 服务中默认加载本地视觉塔。支持 CP1 和交错 CP，图像 embedding 沿既有入口在 CP 切分前生成。
+
+显式设置 `--language-model-only` 可保持纯文本部署。EPD 模式的 Encoder 负责视觉编码，`--language-only` Prefill 接收图像 embedding。Decode 保持纯文本权重配置。
+
+容器内 SGLang 0.5.22 的 EPD CPU 专项通过 20 项及 13 个子用例，覆盖默认 Prefill 构造、CP 限制、Decode、纯文本覆盖和 EPD 角色。L0 与差异空白检查通过。完整 P/D 图像推理的验证单独记录。
+
+## 2026-12-09 DeepSeek V4.1 视觉路由的静态专家映射
+
+`e72e722` 在 DeepGEMM + DeepEP normal、EP8 和交错 CP8 的 PD 服务上完成 900 题 MMMU 验证集评测，答对 1 题。875 题触及 2,048 token 上限，897 题没有提取到最终答案，900 个请求均成功返回。
+
+Prefill 从静态负载文件计算专家布局。按日志里的 EP8 和 `auto` EPLB 参数复算，40 层均重排，15,360 个物理槽位中有 15,315 个发生变化。含图 batch 的视觉 Top-K 原先仅在 MegaMoE 路径应用物理映射。DeepEP 调用遗漏了已有的 `ExpertLocationDispatchInfo`，并引用已安装 SGLang 的视觉函数，因此会拿逻辑 ID 去派发。
+
+[MoE 调用点](../hcu_sglang/models/deepseek/deepseek_v2/methods/moe.py)将已有的 dispatch info 传给[视觉 Top-K](../hcu_sglang/multimodal/dsv41/vl_routing.py)。[共用后处理](../hcu_sglang/layers/moe/topk_source.py)完成专家映射和统计，已附加的共享专家列绕过路由专家映射表，padding 仍按后端要求标记。
+
+[Decode CPU 回归](../tests/runtime/dsv41_decode_cpu.py)从 DeepEP `forward_deepep` 入口验证文字行、图像行和 padding 行。旧版本调用旧视觉函数，单独检查路由时两个有效行返回了错误专家 ID。修复后 25 项测试和 40 个子用例通过。
+
+PD 实机验证确认 8 个 CP rank 均使用插件视觉 Top-K 和静态映射信息。相同红蓝图请求均返回正确颜色并正常结束。沿用原模型、MMMU 900 题、并发 8、seed 42 和 2,048 token 输出上限，正确数从 1 题提高到 421 题，准确率由 0.11% 提高到 46.78%。触及上限的题数由 875 降到 461，未提取到最终答案的题数由 897 降到 460。评测无请求错误，Prefill 日志无 VMFault。
+
+从修复后触及 2,048 token 上限的题目中选取 12 道进行同题抽测。将上限升至 8,192 后，4 题给出正确答案，8 题仍触及上限。本次 8,192 token 结果覆盖该抽测子集。
+
+## GLM-5.3-Flash Channel FP8 的 Prefill 单批次重叠
+
+r23 的 E1/P8/D4 TCP 实验在宿主上额外挂载了两份 MoE 补丁。Plugin 已在 HCU 上为 MoE 初始化保留物理后端判定，避免触发 NVIDIA SM90 限制。本次在同一注册入口回移上游 main #81 的 DeepEP normal 二维保护。通过 0.5.22 的 dispatch format 识别宿主和插件的 normal 输出。二维 token 张量跳过 combine/down GEMM overlap 参数，非法 normal 维度报错，其他 dispatch 格式委托宿主。
+
+CPU 回归覆盖 HCU Hook 注册、二维 normal、非法 normal 维度和 low-latency 委托。历史真实请求依赖宿主挂载补丁，当前组合的 P 端 warmup、各 rank 调用链和 Graph 仍待实机验证。
+
+## GLM-5.3 Flash FP8 KPool 预填充与单图兼容
+
+Plugin PR #138 在 `3b4d9b3` 上修复普通 `EXTEND` 的分发、legacy
+GLM-5-Next processor 初始化和 TopK 源码行尾。宿主源码基线为
+SGLang v0.5.22 `baa9befa`。
+
+528 字节 FP8 KPool4 使用原有模型、量化和页布局门控。未启用 LightOp
+decode gather 时，普通 EXTEND 的 `flashmla_auto` 在元数据构造前选定 RAGGED
+`flashmla_sparse`，覆盖 KV/Q 比值低于 512 和达到或超过 512 的批次。
+D 和 IFB CP1 继续沿用 LightOp gather。此路径调用 FlashMLA wrapper，以
+`-1` 将 2051 列补到 2112 并使用 `topk_length=None`，保留历史选中项及
+最多三个 live tail。HCU FlashMLA `master-aicc` 本地源码快照 `07ceff18`
+中的 D512 H64 sparse 路径使用 64 列分块，其他 HCU sparse 头数使用
+通用入口时要求 128 列对齐。wrapper 接受 `-1` 并将
+可选长度和 sink 传给原生入口。
+
+有 prefix 时，RAGGED ID 指向按本 rank 请求顺序展开的 KV，物理槽通过
+`page_table_1_flattened` 交给宿主通用反量化。每 128 个 FP8 元素使用
+一个 FP32 scale，输出 512 维 BF16。无 prefix 时使用汇聚后的新 K。
+CP rank 跳过没有本地 Q 的请求时，按元数据选取该 rank 对应的新 K 行。
+CPU 回归执行元数据、分发、padding 和 MTP seed 槽转换，并用替身记录
+FlashMLA 和 LightOp 入参。
+
+Transformers 5.12.1 和 5.19.0 均已用实装 CPU 依赖构建单图及图像加视频
+processor。视频模块对可选文档常量做缺省处理，组合类允许缺省视频组件，
+并继续校验非空组件类型。TopK 源码仅清理 PR 新增或替换行的八处 CRLF。
+
+独立审查返工以 `638b421` 为起点。CP-v2 的 attention 元数据与长度 padding
+使用同一门控，跟随 eager runner 的 `is_cp_active`。在阈值为 32 的 CP8
+冷请求上，16 token 的各 rank 都保留因果长度 1 到 16。35 token 的批次
+按实际 interleave 分片。GLM-5-Next 的 CP 分片由 eager runner
+负责。关闭 CP-v2 时，普通 GLM 入口保留整批 Q，元数据与长度 padding
+也保留整批。CPU 测试执行锁定宿主的 `_execute_extend`，由模型入口收到的
+token 行数构造 Q，在 CP8 的八个模拟 rank 上逐行检查 16 个有效长度。
+由模型自行分片的 legacy 路径仍使用原整除条件。
+短请求和长请求的 KPool indexer 均向普通 sparse 消费者返回索引张量。
+零行张量可以补成全 `-1`，`None` 用于无需生成索引的调用，未作为
+普通 sparse 输入处理。
+
+单图 processor 保存时跳过缺省的视频组件。两版 Transformers 都通过实际
+`save_pretrained` 与本地重载，图像输出逐元素一致。配置视频组件时，保存和
+重载均保留视频配置及类型校验。随包和内置组件可独立选择本地类或对应
+Auto 加载器。两版均对单图及带视频配置验证了按组件覆盖 `do_resize`、
+`resample`、`fps` 和 tokenizer 参数，也验证了注册 AutoProcessor 后的
+源码导出及从保存目录加载。快速图像与视频类的直接缩放和 pad 前缩放均传入
+`resample`，两版的 bicubic 输出与 torchvision 参考逐元素一致。外部
+checkpoint 的图像兼容适配继续用于其原有入口。
+
+旧式目录中的视频配置独立于图像配置查找。加载顺序为 `processor_config.json`
+内嵌视频、`video_preprocessor_config.json`、明确声明视频组件的共享
+`preprocessor_config.json`。两版实装测试覆盖本地目录和离线 Hub 快照中的
+分文件及共享布局，并确认单图目录仍保留 `video_processor=None`。媒体参数
+使用实际组件类和独立组件配置筛选。Qwen2VL 独立图像配置在关闭缩放、覆盖
+`patch_size=28` 时，56×56 图像得到 `image_grid_thw=[[1,2,2]]` 和
+`pixel_values.shape=(4,4704)`。在线 Hub 下载未在本机复验。
+
+独立 processor、服务端和 Encoder 共用媒体加载器。Transformers Auto 类解析
+checkpoint 的 `auto_map`、`trust_remote_code` 与模型类型，随包兼容类只处理无
+对应 `auto_map` 的随包类名。随包类在首次构造前合入适用覆盖值，Auto 路径把
+覆盖值交给组件原生加载流程。标准 tokenizer 覆盖与未消费的平铺参数仍传给
+tokenizer，其中也保护实际 tokenizer 类声明的参数和模型特殊 token。两版
+Transformers 均验证 tokenizer 配置中的 BERT 类和 encoder-decoder 的 encoder
+映射能保留同名媒体覆盖下的 `tokenize_chinese_chars=False`，编码结果为
+`中文 → [5]`。Tokenizer 配置声明本地 BERT 与远端映射时，关闭远端代码
+信任的 Qwen2 配置仍以 BERT 保护覆盖参数，两版实测结果均为 `[5]`。
+模型配置里的 `AutoTokenizer` 映射不参与此选类。覆盖参数保护使用
+原生 `AutoConfig` 或其 `PreTrainedConfig` 回退解析出的实际配置，
+两版的版本化配置和可信 `AutoConfig` 用例均保留 BERT 的 `中文 → [5]`。
+
+配置解析前排除媒体独占的覆盖。获准的动态配置和 checkpoint 使用的自定义
+注册配置分别从原生的 `from_pretrained` 和 `from_dict` 入口发现加载字段。
+本地配置遵循宿主的模型类型重映射，并保留 `from_dict` 对已有配置属性的覆盖。
+参数归属优先使用实际类与父类的加载签名。注册配置额外考虑
+`from_dict` 收到的现有属性、配置文件键及 `attribute_map`。自定义
+加载器的源码检查限于字面量键、简单字典副本、局部覆盖和允许缺参的
+隔离断言。带字面量键的 `dict.update()` 与下标赋值都视为局部覆盖。
+转发最多检查六层，只跟踪可静态定位的辅助函数、类方法和 `super()`。
+显式通过 `__func__` 转发的类方法按实际接收类检查签名。更复杂的自定义
+参数可用分域 kwargs 明确归属。
+
+两版 Transformers 均以原生 tokenizer 对照直载和独立进程离线重载。
+BERT 仍将 `中文` 编为 `[5]`，MarkupLM 对 `/div[123]` 的下标限制为 64。
+媒体独占的 `fps`、`size` 和 `max_width` 在重新保存时保持与 tokenizer
+配置隔离。离线重载核对导出的 Python 源码与 Git 提交逐字节一致。
+
+每次发现新增共用字段并刷新配置后，按新配置重新选择 tokenizer。
+先用无交互的本地候选完成可做的配置刷新，再决定是否需要动态 tokenizer
+授权。动态 `AutoConfig` 与 `AutoTokenizer` 各自作信任决定，每次加载各至多
+询问一次。两版直载及离线导出回归覆盖一次配置询问后得到 BERT
+`中文 → [5]`，以及辅助函数同时读取两项覆盖后选中 MarkupLM，将
+`/div[123]` 的下标限制为 64。双版也验证了本地注册配置读取宽度 64，以及
+通过绑定的父加载器与简单映射副本保留预算 17。
+5.12.1 保留向动态配置传递
+`mistral_format` 的行为，5.19.0 使用原生强制 Mistral 入口。
+Qwen3.5 GGUF 最小文件按原生元数据选类，5.19.0 实测 `a → [0]`。
+GGUF 预查沿用原生缓存定位参数。离线对照覆盖 5.12.1 仅在指定
+commit 缓存中的 GGUF，以及使用 dataset 代码仓和独立代码 revision
+的动态 tokenizer。
+5.19.0 的配置和词表使用
+同一份已解析的 tokenizer revision。真实 encoder-decoder 配置只解包一层。
+空子配置兼容回退要求 encoder 和 decoder 均为对象或 null。可用
+`image_processor_kwargs`、`video_processor_kwargs`、
+`tokenizer_kwargs` 指定参数归属，分域值优先于同名平铺值。旧 `backend=pil`
+和 `backend=torchvision` 仍选择图像后端，`backend=tokenizers` 传给 tokenizer。
+`image_backend` 与 `video_backend` 分别设置对应的媒体后端。分域子目录、
+revision 和显式配置文件在媒体选类前生效。显式文件名（含标准名）优先于
+内嵌配置，省略文件名时沿用内嵌优先。显式视频文件缺失时省略可选视频
+组件，已有文件无效时报告文件名。服务端保留宿主
+tokenizer、后端校验和 checkpoint 插值适配。两版均通过组件类名省略时的
+Qwen2VL 像素输出及视频 `fps` 回归。专用视频文件存在但包含 `null`、其他非对象
+值或无效 JSON 时，加载报错并给出文件名。Encoder hook 以宿主依赖替身和真实
+媒体组件验证，尚未运行完整服务。
+
+分目录部署中，非空旧式 GLM 内嵌图像和视频配置省略类名时，可选用随包默认类。
+媒体目录显式声明其他模型类型时，继续由 Transformers 推断。配置文件读取在
+服务端、Encoder 和独立加载间共用。两条 hook 和直接加载遇到已有但损坏的顶层
+`processor_config.json` 会报告文件名，文件缺失的对照仍可从独立配置加载。
+服务端在同一 checkpoint 使用 `subfolder` 探测模型类型，显式分离的模型目录
+使用自身根目录。Encoder 宿主传入的目录已经定位到模型或 tokenizer。
+GLM 服务端将分域选择的 tokenizer revision 同时传给宿主与 Hugging Face，
+无需缓存 `main` 即可按 SHA 加载。宿主返回后应用显式清理空格设置，模板回退
+使用 tokenizer 的同一快照和子目录。非 GLM 路径仍以原参数委派给
+宿主。已用锁定宿主函数和真实 Qwen2VL 组件验证同目录的 `subfolder` 加载。
+
+目标 GLM CP P/D 配置 hook 显式将 prefill graph 设为 `DISABLED`。
+锁定宿主的 `bcg.py` 在 interleave 分支只接纳 `dsv4`，目标 DSA CP8
+走 eager。将来若启用该 graph，pooled indexer 桥仍需核对按整批新增
+token 数校验的 CP-local 行数，并验证同址换输入重放。容器实装
+FlashMLA 与 LightOp ABI、八个 P rank 的完整 profile、性能和端到端精度
+仍待设备验证。
+
+## GLM-5.3-Flash FP8 的 TileLang mHC COv5 兼容
+
+在 `3d402a64` 的 native mHC pre/post hook 上接入 Adapter `39719885`
+之后新增的 TileLang 兼容桥。现有 AITER 开关启用后，兼容桥核对 residual
+所在卡为 `gfx938`、已加载的 `libgalaxyhip.so.5.2.26365.2328-0599bcb4`
+返回 HIP 版本 `70226365`，以及 TileLang 选择 HCU/AICC 源码编译路径。
+命中时各 worker 首次记录 COv5 启用日志。`HCU_MHC_UNFUSE` 继续由 Adapter
+原有逻辑处理。关闭现有 AITER 开关时，hook 继续调用下游原函数。
+
+Pre 与 post 使用独立的 TileLang JIT 对象，split-K 工厂也有独立缓存。
+`-mcode-object-version=5` 先合入 `tl.device_compile_flags`，随显式配置参与
+磁盘键生成。其他入口共享的 AITER JIT 对象及其预热结果保持原有作用域。
+
+验收范围为两仓 L0 与 PR 门禁，以及 DTK 26.10 单卡 `S=6/48/512` 的
+native pre/post 调用、COv5 ELF ABI 3 和 PyTorch 输出对照。非 split-K
+pre、共享内存 post、真实模型请求、全 rank profile、Graph 换输入重放、
+性能及端到端精度另行验证。
+
+## 2026-12-09 GLM-5.3 Flash FP8 同步 release/sglang_v0.5.22
+
+在 `12b60ba` 上先提交空 attention 批次处理与 IFB initial seed 槽位局部化改动（`e244a32`，覆盖 [forward_batch.py](../hcu_sglang/forward_batch.py)、[current_dsa/backend.py](../hcu_sglang/layers/attention/current_dsa/backend.py)、[kda_backend.py](../hcu_sglang/layers/attention/linear/kda_backend.py)、[index_share.py](../hcu_sglang/models/deepseek/deepseek_nextn/methods/index_share.py) 与 [model.py](../hcu_sglang/models/deepseek/deepseek_nextn/methods/model.py)），再合并 `upstream/release/sglang_v0.5.22`（`4fecdc9`），保留共同祖先 `3d402a6`。
+
+- 合并 [environ.py](../hcu_sglang/environ.py) 中上游新增开关与本地 GLM-5.3 / Flash FP8 环境变量并去除重复键；[batch_overlap.py](../hcu_sglang/batch_overlap.py) 保留上游按 `initialize_moe_config` 作用域的 HCU 判定、DeepSeek V4.1 overlap hooks 与量化/非 3D 保护，同时合并本地 DeepEP normal 二维校验与早退，保持单次 hook 注册并同步对应单测。
+- [prefill.py](../hcu_sglang/disagg/prefill.py) 采用上游 `d859b4b` 的 `all_reduce_bootstrap_vote` 投票与重叠传输轮询，保留将本地前端入队标记折叠进同一次投票的合并逻辑、pause 边界与最多两个在途批次限制，避免叠加两套批合并等待；[forward_batch.py](../hcu_sglang/forward_batch.py) 采用上游 `agree_pd_hidden_capture_layers` 共识，同时保留多节点或显式 `SGLANG_PD_HIDDEN_POOL_TOKENS` 的 CP 一致性入口及非填充 token 数计算修复。
+- [glm53_decode.py](../hcu_sglang/layers/glm53_decode.py) 与 [fp8_linear.py](../hcu_sglang/layers/quantization/fp8_linear.py) 保留 GLM skinny FP8 GEMM 优先、上游 `fallback` 参数及填充行裁剪；[topk_source.py](../hcu_sglang/layers/moe/topk_source.py) 统一为 LF 行尾并基于 `7d11ad2` 的融合重排路径合并本地 `SGLANG_HCU_DEEPEP_HIP_PAD_MASK` 门控。
+- 合并并去重排序 [hcu_source_alignment_targets.json](../tests/contracts/hcu_source_alignment_targets.json)，补充本轮开发记录并基于上游基准重建 [architecture.html](../architecture.html)。
+
+本轮本地验证覆盖 `ci/l0_gate.py`、`tools/build_migration_plan.py --check`、`tools/build_guide.py --check`、全量离线单元测试（macOS 无 HCU/SGLang 运行时环境的基线跳过/缺依赖项除外）以及同版本质量/合规/安全门禁。实机 GPU 推理、各 rank 调用链核对、CUDA Graph 同址换输入重放与端到端精度待在 HCU 节点复验。
+## 2026-12-09 Qwen4-35B 线性 VERIFY attention 融合
+
+以 `release/sglang_v0.5.22` 的 `4fecdc9` 为基线，在 [Qwen4 attention Hook](../hcu_sglang/models/qwen/qwen4_verify_attention.py) 接入此前 BW47 实测的三个阶段。目标仅为 Qwen4-35B-A3B BF16，在 gfx936 单流、TP2、非分离式部署、NHD FP8 E5M2 主 KV 与 BF16 QSA 缓存下运行 EAGLE topk=1 的线性 VERIFY Graph。当前接线支持每请求等长 4–16 行。配置或张量布局不匹配时，调用已注册的原 attention 实现。
+
+1. 在 ModelRunner 分配 KV 池后，把每个符合条件的 attention 层已按 TP 加载的 QKVG 和复制的 QSA 索引 QK 权重打包成 BF16 `[5248, 2048]`。原 Parameter 保留各自的加载器，并通过切片与打包矩阵共享存储。VERIFY 用一次 GEMM 生成 `[M,5248]`。
+2. [前处理融合](../hcu_sglang/kernels/attention/qwen4_attention_prep.py)从投影读入 split、RMSNorm 和 MRoPE 的输入，完成主 KV FP4 模拟量化、E5M2 直写，以及索引 Q、pending ring 和压缩索引 K 更新。
+3. [QSA selector](../hcu_sglang/kernels/attention/qwen4_qsa_selector.py)对更新后的索引 K 做打分、确定性 TopK、展开与越界掩码。小 `M` 走按 K 页分块的 Triton 打分和后处理两个 kernel，同页的四个查询共享 K。大 `M` 走 Triton 单 kernel。稀疏 attention 沿用原后端消费已写好的 KV。
+
+历史 BW47 算子测试固定投影输入。201 个约 4K 前缀小 `M` 形状共 27,054,741 个索引与确定性 FA 加掩码逐位一致。合并投影在已有 checkpoint 抽样中主 QKVG 逐位一致，索引 QK 有 580 / 2,232,320 个 BF16 元素变化。发布版 FA 默认的组顺序随运行可变。整模生成、接受率和服务性能需要与发布版及确定性 FA 分别对照。
+
+本次 Windows L0 通过。CPU 专项覆盖模型范围、回退和缓存写入顺序。全量 unittest 与同机基线有相同的 2 项失败和 64 项错误。HCU 入口对照使用独立进程。
+
+BW47 gfx936 在核心 1500 MHz、HBM 1800 MHz 的独立进程中验证了 B1×4 和 B32×4。入口对照检查了真实合并 GEMM、前处理及 selector 在 eager 与 Graph replay 下的输出，以及原地修改 hidden states 后再次 replay。原生算子链对照使用同一份投影，在两个形状下核对 Q、Gate、主 KV、QSA ring、压缩 K 和最终索引。待验证项为完整 TP2 服务的生成和端到端吞吐。
+
+## Qwen4-35B VERIFY 主 KV 页表跨层复用
+
+基于 `68b755b`。同一次目标 VERIFY forward 中，第一个命中融合的全注意力层把主 KV 页表生成并入现有 Triton QSA selector，后续全注意力层复用同一页表及 Graph 行号。候选沿用 `req_to_token[requests.long(), ::64] // 64` 的完整输出宽度和有符号向下整除。73,728 上下文的验收配方分别有 1,154 列主 KV 页表和 1,152 列 QSA 页表。候选继续传递原来的 1,152 列页表给 QSA 打分。首层在 Graph replay 中重写主 KV 页表，随后同流的稀疏 attention 读取。目标范围沿用已有的 Qwen4-35B-A3B BF16、gfx936、TP2、单流、NHD E5M2 与线性 VERIFY 限制。
+
+[GPU 对拍与计时](../tests/runtime/qwen4_verify_pages_gpu.py)比较候选和原路径的全部页表元素、QSA 索引及原生 FP8 sparse attention 的 BF16 输出位型。用例覆盖重复请求、Graph 原地更新输入、长上下文和尾页、负槽位、全 padding 与全掩码。计时包含 10 层 selector 和页表读写，B32 对应的 128 行另测含稀疏 attention 的整段。
+
+bw46 gfx936 单卡定频验证使用 1,500 MHz 核心和 1,800 MHz HBM，先预热再配对测量 13 组 Graph replay。4、32、96、128、192 行各通过四类 eager 与 Graph 对拍。128 行验证了包含原生 FP8 稀疏 attention 的十层 BF16 输出位型。128 行的 selector 加页表处理十层合计从 855.88 µs 降至 694.72 µs，13 组配对均缩短 160.40–162.46 µs。含真实 FP8 attention 的合成链也完成配对计时。完整模型服务的 VERIFY trace 和吞吐未在本轮重测。原始样本保留在 bw46 实验目录的 `outputs/formal.json`。测试结束后恢复测试卡自动调频并释放。
+
+基于 `eda8448` 修复页表写入的越界处理。写主 KV 页表的单 kernel 和 grouped selector launch 均显式启用现有设备端断言。越界请求行跳过写入，合法负索引仍按原规则从表尾索引。主机侧验证了两条 selector 仅在生成主 KV 页表时显式启用断言。CPU 专项 15 项通过，1 项因本机缺少 PyTorch 跳过。[gfx936 回放回归](../tests/runtime/qwen4_qsa_selector.py)加入正负越界用例，先比对合法页表，再原地改写请求编号并回放同一张 Graph。该设备端回归待在 gfx936 执行。
+
+## 2026-12-10 Qwen4-35B VERIFY MoE 路由五合一
+
+本次能力开发使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md)，基线为 `release/sglang_v0.5.22` 的 `4fecdc99`。运行时实现位于 `hcu_sglang/kernels/moe/qwen4_verify_routing.py` 和 `hcu_sglang/layers/moe/qwen4_verify.py`。Qwen4 FFN Hook 识别 TARGET_VERIFY，原 Qwen2 routed-expert 入口在计算 gate 后生成标准 TopK 输出。标准 dispatch、combine、shared expert 和 TP 归约仍由 SGLang 调用。W16A16 消费端复用 AITER 原有的两次 ASM GEMM、激活和专家聚合函数。
+
+- 通过 [配置开关](configuration.md) `SGLANG_HCU_QWEN4_VERIFY_MOE_FUSION=1` 启用。范围为 gfx936、TP2、EP1、DP1、CP1、BF16、256 专家、TopK 8、每请求 4 token、BS1–64，排序 tile 为 16。要求已启用 Lightop Softmax TopK 和 AITER W16A16，使用经验证的 Lightop `g4ba1b6` 和 AITER `g1de16f` 构建。
+- 按五段选择 kernel。BS1 的排序 CTA 独立计算元数据。BS2–19 使用形状桶位图。BS20–32 按 32 条路由分组计算位置。BS33–64 使用按实际形状编译的位图。归一化沿用 Lightop 的 FP32 树形求和和舍入，适用有限 BF16 logits。
+- Full Graph 的 warmup 初始化独占计数器和位图，每张 Graph 实例持有其工作区，同一张图的不同流分别持有工作区。停用时调用既有 Hook 链。未匹配的形状、非 VERIFY、重映射、LoRA、非 ASM 或非支持的 Graph 路径进入原流程。
+- BW47 gfx936，核心/HBM 1500/1800 MHz。以本次提交中的生产 Triton 入口运行 64 档 × 10 类输入 × eager/Graph，完成 1,280 项逐位对拍。代表 BS1/16/32/64 的 Graph 路由中位延迟分别为 5.79/8.21/10.22/13.29 µs。设备计数器和输出布局按实际加载的代码对象检查。仓库测试与集成结果见本次 PR 的验证记录。
+- 集成校验使用第 26 层 TP rank 1 检查点权重与合成 hidden states。9 个代表 BS 通过标准 dispatcher、既有 unquantized Hook 和实际 ASM 专家消费，1,540,096 个 BF16 元素逐位一致。BS12 的两张独立 Full Graph 共回放 16 次，1,572,864 个 BF16 元素逐位一致。完整 Graph trace 显示 gate GEMM、单次路由、GEMM1、激活、GEMM2、专家聚合。该测试使用单层集成环境，整模型生成与吞吐待测。
+- 本次增加的 5 项 CPU 回归和 L0 结构门禁通过。BW47 容器全量 unittest 对照基线，两侧有相同的 6 项错误。离线导览在临时输出上完成重建和检查，仓库快照由维护流程统一刷新。
+## 2026-12-10 Qwen4-35B VERIFY QSA 输出后处理
+
+以 `release/sglang_v0.5.22` 的 `4302913` 为接入基线。[Triton 后处理](../hcu_sglang/kernels/attention/qwen4_qsa_gate.py)默认开启，设 `SGLANG_HCU_QWEN4_VERIFY_QSA_GATE_FUSION=0` 可关闭。范围为已有 Qwen4-35B-A3B BF16 TP2 融合 VERIFY attention 的 gfx936 原生 paged 路径，每 rank 1–256 行，主 KV 为 NHD E5M2。原生稀疏 attention 生成 `[M,8,256]`，插件用同一份 `[M,2051]` INT32 索引做空行规约、NaN 填充与 BF16 门控，结果原地写回并送入输出投影。只有原生 paged 分支实际执行融合后，模型层才跳过独立门控。关闭开关或未命中时走当前后处理。
+
+每 CTA 使用 4 个 wave。按行数使用 256、1024 或 2048 个输出元素的分块。大尺寸先检查首列与尾三列，找到有效索引时跳过完整规约。其余行遍历全部索引。唯一有效索引位于尾三列时，以 CPU 完整规约作为空行判定参考，保留有效输出。融合门控以 FP32 计算并舍入到 BF16。
+
+在 BW47 的 SGLang 0.5.22 容器复验插件入口。341 次 eager 和 Graph 比较覆盖 46,352,384 个 BF16 输出，逐位差异为 0。扫过全部 2,051 列与四种行地址对齐，并检查全部 BF16 gate 编码。[原生 paged 路径回归](../tests/runtime/qwen4_qsa_native_decode.py)通过 8 项，覆盖真实 E5M2 FA、8/32/128 行、尾三列单独有效、空行与更新输入后的 Graph replay。L0 通过。同一容器全库 427 项测试与基线有相同的 3 项失败、1 项错误和 14 项跳过。
+
+插件入口的 BW47 gfx936 算子微基准使用 1500/1800 MHz。128 行混合输入的 Graph P50 为原四步操作 14.09 µs、初版 Triton 4.18 µs、插件 3.79 µs。每行首列均有效时，插件为 3.19 µs。4、32、128、256 行的 profiler 均确认后处理合为一次 kernel。整模型生成、端到端吞吐及推测接受率待验证。
+
+## 2026-12-10 GLM-5.3 Flash FP8 线性变基同步与 Prefill 超时日志修复
+
+将 GLM-5.3-Flash Channel FP8 分支线性变基至最新 `release/sglang_v0.5.22`（`a76be7a`），保留上游 `#230`、`#231`、`#233`、`#234`、`#235` 的全部改动与当前仓库 `architecture.html` 基线快照约定。同步修复 [prefill.py](../hcu_sglang/disagg/prefill.py) 在途请求超 60 秒未清理告警日志中的 `self.ps.tp_rank` 属性误用，统一改用 `get_parallel().tp_rank`，与同文件其余告警日志读取方式一致。
+
+实际验证覆盖 HCU 节点上 GLM-5.3-Flash Channel FP8 的 IFB 8 卡调用对齐、Decode Full CUDA Graph 捕获与重放、性能对比、GSM8K 全集与 GPQA 精度验收，以及 EPD 分离（含真图多模态）功能与性能对照；本次变基与日志修复在本地完成 `ci/l0_gate.py`、`tools/build_migration_plan.py --check`、`git diff --check` 及质量/合规/安全门禁复核，未在变基后重复启动远端 GPU 服务。
+
+## 2026-12-10 GLM-5.3 W4A8 21 笔全链路优化与 PD/CP 修复同步
+
+以 `release/sglang_v0.5.22` 的 `61e6930` 为基线（原迁移以 `a76be7a` 起步，已先后 rebase 保留 `#236` 的 `_process_deferred_reqs` 兼容修复与 `#138` 的 GLM-5.3-Flash Channel FP8 运行时支持），将上游优化分支的 21 笔 GLM-5.3 W4A8 优化与修复同步至 `hcu_sglang`（其中组 1 `5e7c914` 与组 2 `c783b42` 已在 `0.5.22` 对齐并跳过，`PR #75` 暂不合入）。全部实现保持零 `hcu_ops` 依赖（Decode / Verify / Draft Extend 融合走纯 LightOp），并通过 HCU 与 GLM-5.3 模型开关做 opt-in 作用域隔离。
+
+- **W4A8 MoE 与重叠**：[DeepEP W4A8 缓存复用](../hcu_sglang/layers/moe/deepep_w4a8.py)按 `(device, stream, dtype)` 复用 `gateup` 与 `down_output` masked 工作区；[MegaMoE 运行时](../hcu_sglang/layers/moe/mega_moe.py)与 [DeepSeek MoE 方法](../hcu_sglang/models/deepseek/deepseek_v2/methods/moe.py)同步 `SGLANG_HCU_W4A8_SHARED_OVERLAP`、`SGLANG_HCU_SHARED_COMBINE_OVERLAP`、`SGLANG_HCU_COMBINE_OVERLAP_SMS` 及 `SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK`。
+- **PD 分离与共识可靠性**：[分离工具](../hcu_sglang/disagg/utils.py)、[Prefill 队列与调度](../hcu_sglang/disagg/prefill.py)、[Decode 调度](../hcu_sglang/disagg/decode.py)、[调度混入](../hcu_sglang/disagg/scheduler.py)、[PP 协作](../hcu_sglang/disagg/pp.py)、[Mooncake 连接与传输](../hcu_sglang/disagg/mooncake.py)及 [Mooncake 传输器](../hcu_sglang/disagg/transport_mooncake.py)同步 Gloo 队列对齐 `consensus_align_queue_items` / `all_reduce_cpu_flags`、两阶段 bootstrap 预留回滚提交、`kv_write_done_event` 与 `source_event` 流水线传递、NextN 草稿窄 D2H 拷贝、`SGLANG_DISAGG_CP0_ONLY_AUX`、`SGLANG_DISAGG_STREAM_DSA_INDEX_K` 与 `can_omit_final_dsa_state`。
+- **LayerSplit 页表去重与直写**：[DSA 层切分缓存池](../hcu_sglang/mem_cache/dsa_cache_layer_split.py)与 [FP8 KV 生产者](../hcu_sglang/layers/attention/current_dsa/glm53_fp8_kv_producer.py)同步历史页优先的固定形状紧凑页表 `_compact_main_kv_pages` 与 `SGLANG_GLM_PREFILL_PACKED_KV_DIRECT_STORE`，并同步更新 [DSA 计划回归](../tests/runtime/dsa_plan_fix.py)对 `all_page_ids` 的紧凑顺序预期。
+- **Ragged TopK v2 与纯 LightOp 融合**：[TopK v2 内核](../hcu_sglang/jit_overlay/csrc/deepseek_v4/topk_v2.cuh)、[TopK 实现头](../hcu_sglang/jit_overlay/include/sgl_kernel/deepseek_v4/topk_impl.cuh)、[DSA TopK 封装](../hcu_sglang/layers/attention/dsa_topk.py)与 [Indexer](../hcu_sglang/layers/attention/current_dsa/indexer.py)补齐 `topk_transform_ragged_hcu` 与 `D_out` 对齐；[路由后处理](../hcu_sglang/layers/moe/topk_source.py)、[GLM-5.3 Decode 融合](../hcu_sglang/layers/glm53_decode.py)、[RoPE 封装](../hcu_sglang/layers/rotary.py)、[INT8 量化方案](../hcu_sglang/layers/quantization/compressed_int8.py)、[W4A8 量化方案](../hcu_sglang/layers/quantization/slimquant_w4a8.py)、[DeepSeek MLP 方法](../hcu_sglang/models/deepseek/deepseek_v2/methods/mlp.py)、[DeepSeek Attention 方法](../hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py)及[环境变量表](../hcu_sglang/environ.py)同步 `moe_fused_gate` 动态 `num_token_non_padded` 探测、`SGLANG_GLM_INT8_NORM_QUANT` / `SGLANG_GLM_INT8_SILU_QUANT`、`SGLANG_HCU_ROPE_MAX_THREADS` 与默认 `SGLANG_LIGHTOP_FUSION_PHASES="verify,draft_decode,draft_extend"`。
+- **Prefill CP 瘦身与分段规划**：新增 [Prefill CP 瘦身](../hcu_sglang/glm53_prefill_cp.py)与 [草稿尾行规划](../hcu_sglang/draft_prefill_plan.py)并在 [插件入口](../hcu_sglang/__init__.py)注册；联动 [CP 运行时](../hcu_sglang/cp_runtime.py)、[Prefill 输出](../hcu_sglang/prefill_output.py)、[准入拆分](../hcu_sglang/prefill_admission.py)及 [NextN 模型方法](../hcu_sglang/models/deepseek/deepseek_nextn/methods/model.py)启用 `SGLANG_HCU_PREFILL_CP_SHARDED_EAGLE`、`SGLANG_PREFILL_SKIP_INTERMEDIATE_LM_HEAD`、`SGLANG_GLM_DRAFT_PREFILL_TAIL_ROWS` 与 `SGLANG_PREFILL_MIN_SPLIT_TOKENS` / `SGLANG_PREFILL_TAIL_ABSORB_SLACK`。
+
+当前完成本机 Python 3.12 环境下的 `ci/l0_gate.py`、`ruff`、`py_compile`、`git diff --check`、共识契约测试、HCU 模拟 Hook 注册与 `GenerationBatchResult` dataclass 字段检验，以及对应 CPU 单元测试。HCU `0.5.22` 容器内的超节点 1P8/1D16 与 3P1D 端到端实机推理、CUDA Graph 重放及数据集精度门禁待上机验证。
+## 2026-12-07 MiniMax-M3 分批迁入：02-fp8-ifb
+
+MiniMax swiglu-oai 的 alpha/beta/clamp 与 channel-FP8 scale 成对接入 DeepEP；保留上游 GLM53、MORI 和 W4A8 分支。legacy 默认保留，modern 为显式 A/B。支持 FP8 sparse attention、标定 KV 存储及模型 scale 加载。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/01-compat-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+来源 AST 合同按原 Python 3.10/3.11 表示比较；Python 3.12+ 仅剔除新增的空 `type_params` 字段，非空泛型参数仍参与比较。原 source commit/blob/SHA256 与全部符号哈希保持不变。已确认 FP8 KV 两个符号在该归一化后与固定来源哈希一致。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 34 tests in 0.532s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：03-cp-prefill
+
+query-sharded zigzag CP 打包 KV gather 和查询 metadata；page128 的 gfx938 FlashMLA 为显式启用，依赖外部兼容 wheel。沿用上游 varlen 公共入口，补独立 Q descale，不引入被提前返回覆盖的重复分支。draft window 元数据与此 backend 成套交付。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/02-fp8-ifb-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 17 tests in 0.033s; OK (skipped=1)`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：04-grouped-verify
+
+gfx938、MiniMax、64/4 heads、topk1、FP8 KV、page64/128 且 DCP1 时准入 grouped split-KV；其他输入保留当前基线。预算参数独立配置，不扩大到其他模型。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/03-cp-prefill-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 7 tests in 0.012s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：05-eagle3
+
+direct FP8 LM-head Top1、worker/Graph 输出字段和 multi-query scoring 成套注册；关闭时委托有效 original，VP wrapper 与 Top1 互斥。acceptance 诊断默认关闭，仅限 Graph-off 定位，不能用于正式性能或精度。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/04-grouped-verify-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 11 tests in 0.043s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：06-router-gemv
+
+默认关闭的 gfx938 BF16 router GEMV，按形状和设备准入；不符合时保留模型 router。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/05-eagle3-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 3 tests in 0.003s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：07-qkv-fusion
+
+主 QKV 与 index 投影融合并接通 MiniMax QK norm 路由；保留已拒绝的 rotary cache dtype 实验为未启用状态。默认开启仅作用于实现的窄合同。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/06-router-gemv-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 11 tests in 0.015s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：08-prefill-indexer
+
+长 prefill indexer 显式开启，score 配置和 TopK provider 严格校验；Triton/AITER 与 compact score 由 typed env 管理。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/07-qkv-fusion-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 5 tests in 0.006s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 分批迁入：09-prefill-sync
+
+调度行从 gather+broadcast 改为单次 all_gather；通信参与者和行布局保持原契约。作为共享调度变化独立评审，不能用 IFB 历史性能证明 PD 传输通过。
+
+本批以 `release/sglang_v0.5.22` 为目标，基础 plugin SHA `1ac774818c7c9e5115ad6fbad24e27f6d1b72ece`；本地验证组合使用 official `baa9befa381511cd4d56f83980951e5a45fffc6d` 与同期 adapter。前置分支：`m3/08-prefill-indexer-20261207`。由 hcu-plugin-dev Skill 整理，关闭路径保留当前有效 original。
+
+验证范围：本批 L0 与定向 CPU 合同；GPU/变输入 Graph、整模精度及三轮性能需单独记录。迁入前的历史性能不视为新基点验收。正式上游 PR 在前置批次 squash 合入后，基于实际合入 SHA 整理。
+
+本批实际检查（nmz26，既有 `sglang_0.5.22_ycy_minimaxm3`，Python 3.12）：L0 通过；定向 CPU `Ran 7 tests in 9.765s; OK`。完整 unittest 在基础 release 与最终组合均为 332 项、5 errors、17 skips，错误名称一致，主要涉及隐藏 GPU/provider 导入。
+
+
+## 2026-12-07 MiniMax-M3 非 PD 验证补齐
+
+本批基于功能批次 09，独立保留此前分批提交。plugin 仅修改测试、测试入口与文档；
+adapter 另将 native extend 的正常选择日志降为 INFO，计算逻辑不变。
+不含 PD 批次 10。复现入口、固定版本
+与验证边界见 [MiniMax-M3 非 PD 验证](minimax-m3-validation.md)。
+
+移除 public FP8 测试对私有标记的过期假设，保留 scale/数值/变输入 Graph；
+typed env 在导入和直接执行时均注册；Top1 在 capture 前显式预热。
+BF16 official 参考用单阶段编译并恢复 autotuner 的配置列表与缓存，同时增加独立 dense
+oracle 的变 Q Graph。routing CPU 测试显式设置 feature flags 并覆盖禁用分支。
+
+测试入口核对实际 official、adapter、plugin 与 FlashMLA 来源，拒绝缺失 provider、
+关闭必要 LightOp 条件和空选集。旧安装态 entry point 通过候选 wheel metadata
+隔离，未改容器全局安装或伪造已退役接口。
+
+本次 nmz26 / Python 3.12 实际结果：完整单元测试 400 项、14 skipped、无错误；
+11 个设备模块合计 21 项通过，覆盖数值与变输入 Graph；routing CPU 7 项通过。
+真实 official 插件加载器应用 852/852 Hook、错误 0。BF16 默认多阶段 Triton
+参考仍有独立编译失败记录，不据此声明默认参考生产调度已修复。
+整模服务及性能单独记录，短问答不代替正式模型准确率。此前批次的失败日志
+与历史门禁结论原样保留，最终补证不能倒写成那些旧执行已通过。
+
+当前组合 Channel FP8 IFB 使用 TP8 / attention DP8 / EP8、page64 FP8 KV、
+full decode Graph，三组完整回答及正常 stop 检查通过。缓存 16K 的三轮
+prefill（新增 4096、C1）为 2168.86–2171.33 token/s、TTFT 1886.03–1888.23 ms；
+decode（输出 512、C4）为 102.88–103.16 token/s、TTFT 469.24–474.48 ms。
+Graph forward 计数增加 30645，另有 15 次 decode_none，包含 seed/warmup。
+服务前后源码摘要一致；服务停止后端口关闭、8 卡释放。完整 adapter 扩展门禁
+仍失败，基点定向复现与独立 native Torch capture 限制见专项验证说明。
+
+## 2026-12-10 MiniMax-M3 非 PD 组合上游候选
+
+本轮按一次评审的方式，将原 02–09 批次迁到 plugin release
+`0e6cbbfa6f23a9a974988ec1116707a3779787b2`，验证期间再同步到
+`112419012d06cd39e954c79290c5e2cb3563df21`。范围包括 Channel-FP8 IFB、
+query-sharded CP 与 FlashMLA prefill、page64/page128 grouped verify、EAGLE3
+Top1/multi-query、router GEMV、QKV/index projection fusion、prefill indexer 与
+调度行 all-gather；PD draft 批次仍不包含。共享 `__init__.py`、typed env、
+Hook guard、Hook 目标合同和 DeepEP 路径保留最新上游的 GLM/Qwen/DSV 内容，
+MiniMax 专用新增文件与此前验证组合逐字节一致。
+
+验证组合使用 adapter release `8c161ec046c886d4a977d62e874a71141a7ea0a4`
+上的非 PD 组合候选，official 固定
+`baa9befa381511cd4d56f83980951e5a45fffc6d`，FlashMLA wheel SHA256 为
+`75f3f07937a3b8a8329a2f59db209e2e52310d66425fc2c4a0cf83493a4137f8`。
+nmz26 / gfx938 / Python 3.12 / Torch 2.13.0 / HIP 7.2.26365 实际结果：
+
+- L0 通过；同步最新 release 后真实 official loader 应用 964/964 Hook，
+  0 skipped、0 unapplied。
+- 11 个 MiniMax GPU/Graph 模块共 21 项通过，无失败或跳过。
+- prefill sync CPU 7 项通过；4 进程 Gloo 的 DP4、DP2/CP2、world reduction
+  与非零全局 root subgroup 全部通过。
+- 同步前完整 unittest 为 508 项、4 errors、14 skipped；同步最新 release 后为
+  528 项、4 errors、16 skipped，错误集合不变。同一干净 plugin 基点定向复现
+  相同四项错误：两个 GLM CP fixture 缺少 `get_parallel`、multimodal
+  `current_platform` 导入失败、Mooncake 私有 helper 未定义。本组合未改这些路径。
+
+本轮未重新运行完整模型生成、正式准确率或性能。2026-12-07 的 Channel-FP8
+IFB 结果保留为历史组合证据，不作为本次最新基点的性能验收；组件通过也不
+外推为 BF16/EAGLE3 整模或真实 PD 通过。
+
+### Quality Gate 静态导入修正
+
+组合 PR 的 Quality Gate 报告 `triton_hcu.py` 中动态注入名称为 F821。该模块
+运行时会从 official `triton_backend` 复制公开 globals，因此设备回归已执行成功；
+静态检查无法推断这些绑定。本次从同一 official 模块及其原依赖显式导入
+`torch`、attention 类型、KV pool/write metadata 和 forward batch 类型，保持
+grouped verify、AITER extend 和 official fallback 的运行逻辑不变。版权头扫描提示保留为来源
+复核项：已有第三方声明继续保留，无声明的迁入文件按来源合同与验证记录审查，
+不将第三方代码机械改记为 HYGON 原创。
+## 2026-12-10 GLM-5.3 Flash FP8 0.5.18 对齐与评审缺陷修复
+
+基于 `release/sglang_v0.5.22`（`61e6930`，承接 `#138`），对照 `0.5.18` 参考源码与 `#138` 评审意见完成以下收敛对齐与边界修复（零 `hcu_ops`、零新增运行时注释/`noqa`、不破坏官方非 HCU 宿主行为）：
+
+1. **KDA TileLang Verify 与 Defer Commit 补全**
+   - [kda_backend.py](../hcu_sglang/layers/attention/linear/kda_backend.py)：在 `_KdaMethods` 上补齐 `init_cuda_graph_state` 与 `_precompile_tilelang_verify` 并注册到 `KDAAttnBackend`，使用 `hcu_sglang` 自有 `kda_tilelang_verify.precompile`。
+   - [kda_deferred.py](../hcu_sglang/layers/attention/linear/kda_deferred.py) 与 [mamba_pool.py](../hcu_sglang/mem_cache/mamba_pool.py)：`around_forward_raw` 刷新覆盖 `MIXED` 等非 `TARGET_VERIFY`/非 `IDLE` 前向；`initialize_pool` 与 `around_init` 校验 `use_hcu_kda_replayssm`、`SGLANG_KDA_USE_TILELANG_VERIFY`、`topk == 1` 与 `2 <= draft_tokens <= 8`。
+   - [kda_hcu.py](../hcu_sglang/layers/attention/linear/kda_hcu.py)：独立开启 `SGLANG_KDA_USE_TILELANG_VERIFY=1`（未启用 Defer Commit）时同样优先走 `tilelang_target_verify_or_none(..., replayssm_pending=None)` 并在返回 `None` 时回退 Triton。
+   - [server_args_hooks.py](../hcu_sglang/server_args_hooks.py)：启动解析校验 `SGLANG_KDA_REPLAYSSM_DEFER_COMMIT=1` 所需启动开关与参数约束。
+2. **DSA KPool / Draft Extend / Disagg 缺陷修复**
+   - [current_dsa/backend.py](../hcu_sglang/layers/attention/current_dsa/backend.py)：补记 `_hcu_kpool_fp8`，在 `null`/IFB `MIXED` 走 `flashmla_sparse` 时覆盖 64/128 列对齐填充与 `topk_length=None` 语义，禁止 `dsa_index_kpool > 1` 误开 `skip_reused_topk_sort`，并在 `init_forward_metadata` 的 eager `DRAFT_EXTEND_V2` 路径同步 64 对齐 `dsa_cache_seqlens_int32`。
+   - [current_dsa/__init__.py](../hcu_sglang/layers/attention/current_dsa/__init__.py)：补充 `vp_size(args) == 1` 门控，防止提前初始化阶段漏判 VP 大小。
+   - [current_dsa/indexer.py](../hcu_sglang/layers/attention/current_dsa/indexer.py)：补充 `_lightop_ragged_mqa_key` 处理 `LIGHTOP_MQA_LOGITS_BETA=1` 下的 `(T, 1, D)` key squeeze。
+   - [disaggregation_glm5.py](../hcu_sglang/disaggregation_glm5.py)：补充 `dst_index` 与 `state_dim_per_tensor` / `dst_state_dim_per_tensor` 越界及 `None` 检查。
+3. **多模态 `glm5next` P1 修复与策略清理**
+   - [glm5_next_policy.py](../hcu_sglang/glm5_next_policy.py)：移除 `is_glm5_next_hcu` 内重复局部导入 `is_hcu`。
+   - [image_processing_glm5next.py](../hcu_sglang/multimodal/glm5next/image_processing_glm5next.py)：Fast 处理器补 `patch_expand_factor = None`；慢速 `_preprocess`/`preprocess`/`get_number_of_image_patches` 补齐 `patch_expand_factor` 透传、逐图尺寸读取、`images_kwargs=None` 防护与局部 `min_image_tokens`/`max_image_tokens` 使用。
+   - [video_processing_glm5next.py](../hcu_sglang/multimodal/glm5next/video_processing_glm5next.py)：修复 `sample_frames` 的 `fps<=0`/`total_frames<=0`/`target_fps`/`max_frames`/`temporal_patch_size`/空列表边界，修复时间补帧重复次数公式为 `temporal_patch_size - (patches.shape[1] % temporal_patch_size)`。
+   - [processing_glm5next.py](../hcu_sglang/multimodal/glm5next/processing_glm5next.py)：补全 `Glm5nextImagesKwargs` 字段，防护 `video_metadata` / `timestamps` / `text=None` 与 `_get_num_multimodal_tokens` 共享默认字典就地修改及 `merge_size` 未初始化问题。
+4. **明确暂缓项（不硬写进插件）**
+   - `SGLANG_HCU_SPEC_ASYNC_SCHEDULING`（依赖 fork 内部 `FutureMap.resolve_seq_lens_cpu` 与 `Scheduler.run_batch` 帧中插桩，当前 `0.5.22` 保持 `needs_cpu_seq_lens=False`）；
+   - `SGLANG_USE_HICACHE_OPTIMIZATION_KERNEL`（依赖 `adapter-das` `sgl_kernel.kvcacheio` 导出 `*_mla_lf_lf_*_hcu`）；
+   - `SGLANG_DSA_KPOOL_LIGHTOP_TOPK` 独立 Hook 与 `SGLANG_ENCODER_GLM_VIDEO_DECODE_WORKERS` / `SGLANG_VLM_MAX_*_PER_VIT`（待对应官方 `0.5.22` 容器内宿主演进对齐后再核对签名启用）。
+
+本次本地离线验证完成 `ci/l0_gate.py`、`git diff --check`、`py_compile` 与定向离线单测（含 `test_generated_source_comments.py`、`test_glm53_flash_fp8_kpool_prefill.py`、`test_glm5next_processor_compat.py` 等）；真实 HCU GPU 端到端推理与多模态视频处理待在 `0.5.22` 容器实机复验。
+## 2026-12-10 Kimi-K3 W4A8 适配 SGLang 0.5.22
+
+- **MoE 与 JIT**。DeepEP 的 masked 和 contiguous HIPC 路径分别调用 LightOp 的 SiTU 激活量化接口，传入检查点配置的 alpha 和截断值。SiLU 继续使用原有实现。HCU 编译 SiTU 时使用插件已提供的头文件。
+- **权重加载**。当量化配置仅跳过融合 Q/K/V/G 投影中的 G 时，Q/K/V 按注意力 TP 分片加载 INT8 权重及逐通道尺度，G 保留浮点权重。前向按原投影顺序拼接结果。
+- **KDA 与 DSPARK**。Kimi-K3 传入 beta logits。普通 prefill 中，满足 FlashKDA 条件时传原始 logits，回退到 chunk KDA 时传 sigmoid 后的 beta。Triton verify 按 token 维推进四维门控张量。HCU MLA 从投机解码运行时配置读取草稿 token 数。
+
+服务验证使用 Kimi-K3-Channel-W4A8-INT4-W8A8-INT8、DSPARK、四节点共 16 张 HCU，以及 adapter `060260a` 和以 plugin `e0847c1` 为基线的工作树。关闭 thinking 后，开放式和限定两句话的中文公司介绍均返回完整正文，结束原因为 `stop`。四维门控和展平门控的 8-token verify 对照中，最大绝对误差由 0.15283203125 降为 0。变基后的整模型复测、HumanEval、GSM8K、MATH-500 及与 0.5.18 的精度对齐仍待验证。
+## 2026-12-03：Flash SlimQuant INT4 独立增量
+
+本候选基于 [FP8 公共基础 PR #138](https://github.com/HYGON-AI/sglang-plugin-das/pull/138) 的 `3d402a64ae16d865f1971e147cbd128747a9f69e`，从 shared 的 `db9e1c3` 提取 INT4 量化、KPool 与 NextN 接线。先以该公共基础分支为评审目标；待基础合入官方 `release/sglang_v0.5.22` 后再更新候选并调整目标。未重复引入 FP8 多模态、MHC、KDA、tokenizer 并发、Transformers 或导览工具修改；也未包含独立 MegaMoE 和 W4A8 eager prefill 优化。
+
+运行时增量包括 SlimQuant 混合量化 metadata、权重转换及在线更新拒绝、Encode/NextN 转换前筛选、DeepEP HIPC 和 NextN W8A8 权重准备、gfx936 压缩 KPool INT8 读写与层归属，以及逻辑页、物理索引页和容量的一致计算。INT4 权重量化仍可使用 FP8 KV 缓存；共享 `deepep_fp8.py` 入口中的新增逻辑只负责识别 SlimQuant HIPC 方法，不改变 FP8 GEMM 路径。
+
+新版 #138 的 FP8 RAGGED prefill 与 INT4 稀疏路由在同一 backend 中整合，保留既有 FP8 门控、metadata 和索引对齐；INT4 稀疏 guard 放行仅限匹配的 prefill/FlashMLA 路径，其余委托有效原实现。KPool writer/indexer 按实际池格式分派，普通池与分层池使用同一格式判定。
+
+本轮 Python 3.12.15 的 18 项 CPU 回归通过：6 项权重筛选、5 项页策略、7 项路由和池格式选择，覆盖原有 FP8 路由及非 INT4 回退。实际源码中的 INT4 prefill guard 在 decode 和其他后端上仍会委托原 guard。L0（801 份 Python 文件、8 项 Skill）、差异空白和导览快照检查通过。FP8 metadata、top-k 与 prefill 选择、索引 padding 的四个实际方法相对 #138 保持 AST 一致。未修改工具，未重跑先前未通过的 Windows 全量测试套件。
+
+本机缺少 Torch 等配套依赖，连接 bw47 的 SSH 被远端关闭，本轮未重跑需要真实 Torch/SGLang 的 SlimQuant metadata/review 与 FP8 Prefill 完整 CPU 用例。新分支 GPU、Graph、服务、精度和性能均待复验，历史 shared 启动结果不作为本候选验收。浏览器导览渲染、交互与窄屏布局也未验收；CLI 检查不能替代该项。
+
+
+## 2026-12-10 GLM-5.3 Flash INT4 增量同步官方 FP8 基线
+
+以已合入 #138、#237 的官方 `release/sglang_v0.5.22`（`d2f1eda`）为新基线，仅迁移原 INT4 独立提交 `4c8c1d0`。范围为 SlimQuant 混合量化 metadata 与权重转换、Encode/NextN 权重筛选、DeepEP HIPC 与 NextN W8A8 准备、gfx936 KPool INT8 读写和页容量策略。FP8 多模态、MHC、KDA 与 Transformers 文档常量兼容修复已由 #138 提供，本增量不重复提交；#237 的 LightOp、PD/CP/LayerSplit 和 TopK 等改动保留在基线，本增量不额外引入后续性能优化。
+
+同步时保留官方 NUMA、DSPARK VP、draft prefill plan 与 GLM53 prefill CP 注册，增加 SlimQuant 注册完成标记；Hook 契约清单保留官方新增目标并补充 INT4 目标。导览快照沿用当前官方基线，候选文档的临时导览单独重建和检查。
+
+本轮 Windows / Python 3.12.15 执行 GLM5Next 回归 78 项，其中 20 项通过、58 项因缺少真实 Transformers/torchvision 依赖跳过；通过项含 18 项 INT4 权重筛选、页策略、KPool 路由及非 INT4 回退回归，以及两项 Transformers 文档常量兼容用例。L0 结构门禁通过（1,039 份 Python 文件、8 项 Skill）。本地没有 Torch 与 HCU 运行环境，依赖真实 Torch/SGLang 的 SlimQuant metadata/review 和 FP8 prefill 用例、新基线 GPU/Graph/EPD/精度/性能未复验，历史测试不作为本次验收。
+
+全库 unittest 在候选分支运行 440 项，有 5 项失败、45 项错误和 109 项跳过，新增 18 项 INT4 回归全部通过。官方基线对照跳过了先前长时间停滞的 `GenerationValidationTests.test_cli_preserves_raw_response_and_reports_its_hash` 工具用例，该用例在候选分支通过；其余失败与错误标识另行对照记录。新基线新增的 Mooncake `_has_external_kv_failure` 用例错误在原样官方源码中也能复现。本环境全库测试未通过。临时导览重建及快照检查通过，浏览器渲染、交互和窄屏布局未验收。
+
+### PR #242：同步 #241、#240 后解决 KPool 对齐冲突
+
+将 INT4 候选变基至官方 `f1f5c06`，保留 #241 的 KPool 64/128 对齐选择、FP8 prefill 门控、draft extend 对齐和 sorted-topk 限制，以及 #240 的 Kimi 改动。冲突位于 `current_dsa/backend.py` 的稀疏 FlashMLA 索引补齐段；删除 INT4 已被上游覆盖的补齐参数和调用参数，复用当前官方统一实现，保留 INT4 prefill 路由和缓存格式选择。`_forward_flashmla_sparse` 方法与此官方基线 AST 一致。重新运行 GLM5Next 回归 78 项，20 项通过、58 项因缺少真实依赖跳过；本次未重跑全库及 GPU/Graph/EPD 验证，前述全库数字仅对应上一轮基线。
+
+### PR #242：修复 SlimQuant CPU 脚本依赖并补充独立执行证据
+
+维护者指出 `slimquant_metadata_cpu.py` 抽取 `around_get_all_weights` 时遗漏同一全局命名空间中的 `_select_glm5next_weights`。`slimquant_review_cpu.py` 开头通过 `runpy` 执行 metadata 脚本，因此也在此前置步骤失败。本次在抽取 converter 前，将真实 helper 抽入同一 namespace，不使用空实现替代权重筛选；源码读取显式采用 UTF-8。
+
+Windows / Python 3.12.15 / CPU Torch `2.6.0+cpu`，配合已有 SGLang 0.5.22 源码快照独立执行两脚本。旧版先复现 `_select_glm5next_weights` 的 `NameError`（退出码 1）；修复后 metadata 和 review 均退出 0。metadata 覆盖混合量化 metadata、名称 mapper、原生 INT8 构造、ignore 规则、MTP/HIPC 选择与加载转换；review 覆盖旧权重修复后输出从 4 变为 1、权重/scale 两种顺序、专家保留、缺失配对拒绝、实际源码 Hook 接线与在线更新修改前拒绝。这里使用真实 CPU Torch 运算，并从 SGLang 源码抽取方法、装配受控 stub；没有运行整套 SGLang 服务或 GPU 算子。
+
+新增 `tests/test_slimquant_cpu_entrypoints.py`，使两个脚本的独立执行进入 unittest discovery；缺少 Torch 或 `SGLANG_SOURCE_ROOT` 时明确跳过。先前全库 440/422 统计未包含这两个 runtime 脚本；两项 Transformers 文档常量兼容用例是另外两项测试，不替代 SlimQuant 验证。复现命令如下，源码路径由执行环境指定：
+
+```bash
+export SGLANG_SOURCE_ROOT=/path/to/sglang-0.5.22
+python tests/runtime/slimquant_metadata_cpu.py
+python tests/runtime/slimquant_review_cpu.py
+python -m unittest discover -s tests -p test_slimquant_cpu_entrypoints.py -v
+```
+
+本次未重新运行全库测试或 GPU/Graph/EPD/精度/性能验收，前述历史全库数字保持原有基线边界。
+
+新增两个入口用例在上述真实 CPU Torch 环境均通过；无 Torch 的解释器中两项均明确跳过。GLM5Next 回归 78 项仍为 20 项通过、58 项跳过，L0 通过（1,042 份 Python 文件、8 项 Skill），差异空白检查通过。
+## 2026-12-10 gfx938 64 CU Prefill MoE 局部 Graph
+
+TP8/CP8/EP8、DeepEP Normal、DeepGEMM W4A8 HIPC 支持 384 或 448 个物理专家槽位的计算 Graph。gfx938 的捕获范围为两个 grouped GEMM 和中间 SwiGLU 量化，专家路由、派发、scatter/gather 和 combine 使用原有路径。录制时比对有效专家行与 eager 输出，首次比对不一致或后续输入超出该层捕获容量时使用 eager。
+
+纯文本请求复用 MoE 的视觉路由判定。实际使用视觉路由或在线调整专家映射的请求保留 eager。
+
+P 端沿用 `SGLANG_HCU_DSV41_UNIFIED_PREFILL=1` 和 DeepEP Normal 参数。整段 Prefill Graph 可以保持关闭。gfx936 继续使用原有完整 MoE Graph 和 NVL 接收块配置。
+
+完整 MoE Graph 在 gfx938 上能捕获和回放，但 3 条 32K → 1 请求中有 2 条首 token 与 eager 不同。计算 Graph 版在 8 个 rank 的 40 个层上全部通过有效行的逐位验证。同样 3 条无缓存请求的首 token 与 logprob 均与 eager 相同。
+
+TP4 三个 32768-token 稳态 step 记录到 120 次 `hipGraphLaunch`，240 个 W4A8 grouped GEMM 通过 correlation ID 与 Graph 回放关联。TP4 step 中位数在同一节点的此次采样中为 678.65 ms（eager）和 678.25 ms（计算 Graph）。这组 trace 用于验证捕获范围，未验证吞吐提升或数据集得分。
+
+容器内 8 项专项回归及本机 L0 检查通过。启动日志、同输入输出对照、八个 rank 的 trace 和部署前源码备份保留在启动脚本旁的 `moe_compute_graph_gfx938_20261210/`。
+
+## 2026-12-10 对照 BW1000 的 Prefill Normal MoE Graph
+
+对照用户提供的 `Deepseek-V4.1_prefill_deepgemm.trace.json.gz`。两份 trace 都取 CP4/TP4/EP4 的单请求 EXTEND，每步处理 32,768 个新 token。BW1000 为 80 CU，NMZ2 为 64 CU。GPU 时间按同一步的关联事件计算所有 stream 的包络，空泡为该包络中无 GPU 活动的区间。
+
+| TP4 指标 | BW1000 | NMZ2 计算 Graph |
+| --- | ---: | ---: |
+| CPU EXTEND step 中位数 | 399.26 ms | 678.25 ms |
+| GPU 活动包络中位数 | 613.11 ms | 677.89 ms |
+| GPU 空泡中位数 | 13.54 ms | 129.75 ms |
+| 每步 Graph 回放 | 21 次完整 Normal MoE | 40 次 grouped GEMM 与 SwiGLU |
+| 每步尾层路径 | 19 层 Low Latency | 19 层 Normal 加计算 Graph |
+
+BW1000 的 Normal Graph 包含固定容量派发和合并，晚层的 Low Latency 由 CPU 提交。NMZ2 的计算 Graph 保留 Normal 派发的接收行数等待。在代表步，40 次 `intranode_dispatch` 的 CPU 区间合计 278.74 ms，其中约 3.86 ms 与 GPU 空泡直接重叠。长度至少 100 µs 的空泡共 100.01 ms，其中约 94.17 ms 发生于下一次 GPU 操作尚未提交时。统计 CPU 迟发时间使用下一条 GPU 事件关联的 HIP 提交时间。
+
+gfx938 的优化针对前 21 层，使用 `dispatch_scatter` 固定接收容量。保留正常路径的专家 256 行对齐、默认 HIPC GEMM、加权 gather 和 Normal combine。首次录制将候选的全层输出与普通 eager 输出逐位对比，各 rank 一致才保留 Graph。其余情况下保留已验证的计算 Graph 路径。
+
+## 2026-12-10 对齐 BW1000 的全层 MoE Graph
+
+新参考 trace `1795610998.1745725-TP-4-EP-4.trace.json.gz` 采集 BW1000 的 rank 4，跨 5 个单请求 32,768-token EXTEND step。通过 GPU 事件的 correlation ID 关联 CPU HIP 提交点，确认每步 40 次 `hipGraphLaunch`。原始文件 SHA-256 为 `73dec5a3c9b4f5af79dd14d1d3348e1b0ddb4724a74dbd2c999e0c69841acab2`。
+
+| 每步观察项 | BW1000 新参考 | NMZ2 计算 Graph 基线 |
+| --- | ---: | ---: |
+| 前 21 层的 Graph | 21 个 Normal MoE Graph | 21 个专家计算 Graph |
+| 尾 19 层的 Graph | 19 个 Low Latency MoE Graph | 19 个专家计算 Graph |
+| 图内前段 DeepEP dispatch / combine kernel | 21 / 63 | 0 / 0 |
+| 图内尾段 DeepEP dispatch / combine kernel | 38 / 38 | 0 / 0 |
+| 含 Attention 和 MoE 的尾 19 层 GPU 包络中位数 | 24.96 ms | 168.75 ms |
+| 尾 19 层 GPU 空闲时间中位数 | 0.81 ms | 118.65 ms |
+| CPU step 中位数 | 359.28 ms | 678.25 ms |
+| GPU 活动包络中位数 | 446.74 ms | 677.89 ms |
+| GPU 空闲时间中位数 | 2.02 ms | 129.75 ms |
+
+前段的 63 个 combine kernel 由每层各一个 send、barrier 和 reduce 组成。尾段的每层 dispatch 和 combine 各有两个 kernel。BW1000 每步在切入尾段时单独提交一次 `clean_low_latency_buffer`，RCCL collective 同样由 CPU 单独提交。此前的 `Deepseek-V4.1_prefill_deepgemm.trace.json.gz` 每步仅有 21 次回放，属于另一份运行记录。
+
+gfx938 的固定容量 Normal Graph 在通信流依赖事件之前重置索引。尾段接收上限为每 rank 128 行，设备端的专家计数转为 LightOp scatter 所需的 `int32`。请求边界满足 16 行 bounded replay 时，尾层先尝试 Low Latency MoE Graph，并将首次回放结果与普通 Normal eager 逐位对比。不一致的层尝试固定容量 Normal Graph，最终保留现有计算 Graph 回退。形状 `(M,K,N)=(4096,1280,32768)` 的 gfx938 `wq_b` 另接入 LightOp 通道缩放 GEMM，单算子中位耗时 2.139 ms 降至 0.978 ms，BF16 输出逐位相同。
+
+NMZ2 启动期间有其他任务占用 GPU 0、1，模型构建因设备显存耗尽退出。本次实机验证移至空闲的 NMZ4，沿用 CP8、EP8、64 冗余专家、相同模型及 DeepEP 扩展。NMZ4 仍为 gfx938/64 CU。P 端通过 Prefill 单端入口接收无缓存的 32K → 1 请求，8 条固定 seed 请求的首 token ID 及对应 logprob 均与 NMZ2 基线逐项相同。容器专项测试 14 项通过，仓库 L0 通过。
+
+八个 rank 的前 21 层和尾 19 层均通过固定容量 Normal Graph 首次对拍。尾段 Low Latency Graph 与同路径的 eager 逐位一致，但与现用 Normal eager 的 BF16 输出不同，全部尾层退回已通过对拍的 Normal Graph。逐一核对八个 rank 的 5 个稳态 step。每个 rank 共 200 次 `hipGraphLaunch`，关联到 200 个 Normal DeepEP dispatch、200 个 combine 和 400 个 W4A8 GEMM。原始 trace `NMZ4_BW_ALIGN_32K-1796889735.0358915-TP-4-EP-4-EXTEND.trace.json.gz` 的 SHA-256 为 `482af12e89c5bef53a905cd306a3fc586d445c4f2e4a8859c42bebb2c3e7011f`。
+
+| rank 4 GPU 中位数 | BW1000 参考 | NMZ2 基线 | NMZ4 优化版 |
+| --- | ---: | ---: | ---: |
+| 全 step 活动包络 | 446.74 ms | 677.89 ms | 547.96 ms |
+| 全 step 空闲 | 2.02 ms | 129.75 ms | 8.52 ms |
+| 前 21 层活动包络 | 413.00 ms | 493.87 ms | 499.83 ms |
+| 尾 19 层活动包络 | 24.96 ms | 168.75 ms | 34.86 ms |
+
+前 21 层的设备时间仍比 BW1000 多约 86.83 ms。其中按 kernel 累计的 Normal dispatch 约 60.87 ms，对照 26.80 ms，W4A8 grouped GEMM 约 80.91 ms，对照 68.20 ms。这些累计值存在跨流重叠。NMZ4 和 NMZ2 数据来自不同节点。此次覆盖 CPU/GPU trace 和 8 条请求的输出对拍，PD 端到端性能与数据集得分仍待验证。
+
+评审后补齐两处行为。尾层固定容量 Normal Graph 在分配工作区前检查 DeepEP 的设备计数接口和可用的 LightOp scatter 或设备索引构建接口。条件缺失时沿用计算 Graph 回退，避免录图进入包含 `.item()` 的动态索引构建。普通 eager 在上行 GEMM 后释放分组输入和 scale，在量化后释放 gate-up，再按需分配 down 输出。
+
+在 NMZ4 同一容器的独立目录中，两条针对性回归在修复前分别复现了尾层错误准入和提前分配 down。修复后 16 项 Prefill Graph 专项测试全部通过。前述整模 trace 和 8 条请求对拍来自评审修复前的运行。
+
+重放到 release `1124190` 时，Kimi K3 的 SiTU 量化与 DSV4.1 的 Graph 改动在连续 HIPC MoE 路径上重叠。合并后共用量化入口，保留 SiTU 的 alpha 和 clamp 参数、SiLU 的 Graph 回放条件以及 eager 的中间张量释放顺序。NMZ4 容器内 DSV4.1 的 16 项专项测试和 Kimi K3 的 SiLU/SiTU 分发测试通过。扩展测试中的 4 项 SlimQuant 权重加载错误在同环境的原 release 基线上也能复现。
+
+同步 `sglang_v0.5.22_bug` 并沿用 DSPARK、Mooncake 和 CP LayerSplit 启动时，部分 CP rank 报 `DeepSeek-V4.1 DSpark PD requires target and draft SWA state`。release 的 LayerSplit 改动将 draft cache 注册限定到最后一个 CP rank，V4.1 DSPARK 的握手则要求各 CP rank 提供 target 和 draft SWA state。修复让该模型在受支持的 PP 阶段恢复各 CP rank 的 draft state 注册，保留其他模型的 LayerSplit 注册规则。
+
+非末位 CP rank 的 DSV4.1 DSPARK 回归用例在修复前失败，修复后 3 项 CP transfer 测试通过。NMZ2 用原 DSPARK + Mooncake P 端脚本启动并返回 HTTP 200。无缓存 32K → 1 单端采集覆盖八个 rank 和五个稳态 step，均包含 CPU 调用栈。每 rank 每 step 有 40 次 Graph 回放，关联 40 个 DeepEP dispatch、40 个 combine 和 80 个 W4A8 GEMM。TP4 的 GPU 包络中位数为 548.174 ms，全流空闲时间中位数为 9.367 ms。
+
+本版本的 8 条请求重复执行时，首 token ID 和 logprob 全部逐项一致。对比旧 release 的记录，6 条首 token ID 一致，8 条 logprob 存在差异。此次测试覆盖 P 端的启动、首 token 和设备回放，跨版本差异的原因及真实 P/D KV 传输仍待复验。
+
+### 2026-12-10 Mooncake 状态传输与 GSM8K 验证
+
+P/D 服务通过健康检查后，首条跨节点请求在 P 端的 `around_send_extra` 报 `unexpected keyword argument 'dsa_chunk'`。Mooncake worker 调用状态传输时会传入该参数，GLM CP 注册的 Hook 也会收到其他模型的调用。修复在透传路径转发关键字参数，同时保留 GLM CP 对非首 rank 的 DSA 转发限制。针对性用例在修改前复现报错。修复后四项 CP transfer 测试通过，包含非 GLM 透传、GLM 首 rank 和非首 rank 的 LayerSplit 分支测试。源文件已同步到评测 checkout。
+
+NMZ2 Prefill、NMZ8 Decode 使用同一份 W4A8 模型和原服务参数，按 `/home/Deepseek_V4.1/test/jsm8k.sh` 完成 1000 题评测。全部请求返回 HTTP 200，EvalScope 退出码为 0。GSM8K 准确率为 96.8%（968/1000），同评测配置的历史成绩为 96.9%（969/1000）。该轮耗时 6 分 11 秒，Decode 日志包含 1049 条启用 CUDA Graph 的 batch 记录，接受率中位数为 0.65。报告位于测试脚本输出目录的 `20261210-1820/eval_1210182032/20261210_182058/reports/`。
+
+### 2026-12-10 W4A8 Prefill MoE Graph 支持多请求合批
+
+NMZ2 的 64K → 1、并发 32、前缀命中约 90% 的 TP4 trace 中，三个 Prefill step 的请求数为 5、6、6，均处理 32768 个新 token。每个 step 进入 40 次 `maybe_forward`，随后执行 40 次 eager W4A8 MoE，Graph launch 计数为 0。原准入只接受一条 32768-token 请求，导致合批占满 chunk 时也回退。
+
+gfx938 路径按合批的 extend token 总数及实际 CP 本地行数准入。完整块复用 4096 行 Normal Graph，多请求 bounded-replay 尾部使用独立的 128 行容量，单请求仍可使用 16 行路径。Normal Graph 按容量缓存，重放时更新设备有效行计数。首次捕获和首次遇到新的实际行数或单请求／多请求模式时，都用同一份输入与 eager 逐位对拍。任一 rank 不一致时，该容量退回 eager 结果。gfx936 保持单请求准入。
+
+NMZ2 沿用原 `p.sh` 和 `common.sh` 重启，Decode 和 Router 继续运行。16 项 Graph 专项测试通过。实机八个 rank 各捕获 21 层完整块和 19 层尾部，尾部从 80 行切到 96 行时，逐层同输入重放与 eager 均逐位一致。最终 trace 包含三个完整 32768-token step，每 rank 每 step 有 40 次 `hipGraphLaunch`，关联 40 个 DeepEP dispatch、40 个 combine 和 80 个 W4A8 GEMM。另有一个 6656-token 的前置 step 走原回退路径。
+
+定向复验的三轮各完成 32 条 PD 请求。修复前后跨进程随机长输入对拍的首 token 有 30/32 一致，剩余两条差异尚未归因。
+
+沿用相同权重、`humaneval.sh` 和评测参数，各完成 164 条请求。两轮 HumanEval Pass@1 分别为 95.73%（157/164）和 95.12%（156/164），历史对照为 96.95%（159/164）。两轮共同新增失败题为 `HumanEval/103` 和 `HumanEval/106`，第二轮另有 `HumanEval/113` 语法错误。两个评测窗口的 Prefill 单步最多处理 1077 和 679 个新 token，均低于 MoE Graph 的 32768-token 准入条件。
+
+无 profiler 的整轮压测使用 `run/test/bench_prefill_out1.sh` 的负载矩阵，覆盖 4K、50K、64K、128K 输入，输出 1 token，并发 1、2、4、8、16、32。24 组共完成 2016 条请求，长度和缓存校验全部通过。脚本副本省去本容器不支持的 `--stream-interval 5`，汇总副本按每档并发的 8 倍请求量、90% 预热前缀和 256-token 缓存页校验。原始结果和汇总保存在 `run/test/results/prefill_out1_nmz2_graphfix_20261210_200257/`。
+
+| 输入 | 并发 32 缓存命中 | 未缓存输入 tok/s | 平均 TTFT（s） | P99 TTFT（s） |
+| --- | ---: | ---: | ---: | ---: |
+| 4K | 0.00% | 51879 | 2.49 | 3.69 |
+| 50K | 90.00% | 53151 | 2.97 | 4.22 |
+| 64K | 89.84% | 53053 | 3.83 | 5.48 |
+| 128K | 89.84% | 51523 | 7.78 | 9.14 |
+
+### 2026-12-10 gfx936 W4A8 Prefill MoE Graph 支持多请求合批
+
+在 `SGLANG_HCU_DSV41_UNIFIED_PREFILL=1`、gfx936/80 CU、CP8/EP8 下，合批总计 32768 个新 token 时，4096 行的 CP 本地块复用 Normal Graph。第 21–39 层的合批尾块使用每 rank 128 行的 Normal arena，沿用 `dispatch_scatter`、DeepGEMM 和 `combine_gather`。短于 128 行时使用批次的设备端有效行计数屏蔽补齐行。单请求尾层仍走 16 行 Low Latency Graph。
+
+首次捕获和首次遇到新合批行数时，用同一输入在所有 rank 对比 Graph 与 eager。任一 rank 不一致时，当前执行返回 eager 输出，后续跳过该合批形状。单请求和其他已通过对拍的形状可继续回放。尾块预留额外占用约 138 MiB/rank，不含 Graph 捕获池。
+
+本地以 CPU 替身执行两项回归，验证合批入口、尾块边界、补齐和计数更新、形状级回退，以及单请求和 gfx938 路由。两项均在修改前复现缺失行为，修改后通过。L0 和 diff 检查通过。Windows 全量测试受 Torch 缺失和沙箱权限等问题影响，未全部通过。gfx936 实机捕获与回放、整模精度和吞吐仍待验证。
+
+### 2026-12-11 对齐 HCU DSA `page_size` 与 `index_kpool` 覆盖规则
+
+`hcu_sglang/server_args_hooks.py` 中的 `after_deepseek_family_overrides` 原先仅对命中 `uses_glm5_flash_fp8_kpool` 或 `uses_glm5_flash_int4_kpool` 的窄白名单设置 `page_size=256`，其余 DSA 配置统一设为 `64`。未命中白名单的 `index_kpool > 1` 场景（如非 `gfx936` INT4、BF16/非 FP8 KV 或开启 `attn_cp_size > 1` 等）会拿到 `page_size=64`，并在 `current_dsa/backend.py` 中因 `physical_page_size = model_runner.page_size // dsa_index_kpool = 16 != 64` 触发断言失败。
+
+本次将 `after_deepseek_family_overrides` 改为与 SGLang v0.5.22 上游一致的 `64 * get_dsa_index_kpool(text_config)`（同时支持嵌套 `text_config` 与平铺 `hf_config`），并回退原 PR 在 `current_dsa/backend.py`、`current_dsa/dsa_backend_mtp_precompute.py` 与 `current_dsa/dsa_metadata_manager.py` 中拆分 `pooled_page_size` 的错误改动，保持 `physical_page_size = 64` 语义。`kpool=1` 与非 DSA 模型保持原有逻辑不变。
+
+在隔离检出目录使用 Python 3.12.16（`glm53-ci-venv-20261112`）验证：更新后的 `tests/test_glm5next_int4_page_policy.py` 5 项 CPU 桩测试全部通过（覆盖 `kpool=4` 跨量化/架构/非 GLM DSA、`text_config` 嵌套、`kpool=1` 与非 HCU/非 DSA 边界），`tests/test_glm5next_int4_kpool_routing.py` 与 `tests/test_glm5next_weight_selection.py` 共 13 项通过，`ci/l0_gate.py` 通过（1,086 份 Python 文件、8 项 Skill、0 错误），`py_compile` 与 `git diff --check` 通过。本机无 HCU GPU 与完整 SGLang 运行环境，未覆盖白名单外 `kpool=4` 组合的实机启动与端到端推理验证。
+## SGLang 0.5.22 MiniMax-H3 gfx936 回移
+
+SGLang 负责全局、组件和角色的 attention 后端选择。Adapter 按请求保留 FA 或 FA2 标识。单独 RoPE 使用 SGLang 通用路径，DiT QK Norm + RoPE、Q/K RMSNorm 和 AdaLN 按上游融合条件运行。
+
+MiniMax-H3 INT8 的额外优化通过下列环境变量选择，默认关闭。
+
+| 环境变量 | 改动 |
+| --- | --- |
+| `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM` | 选择 Lightop INT8 GEMM |
+| `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM_WHOLE` | 为符合条件的投影返回整块输出 |
+| `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_AFFINE_QUANT_FUSION` | 融合 AdaLN 与符合条件的 fc1 或 dense QKV 量化 |
+| `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_SWIGLU_QUANT_FUSION` | 融合 SwiGLU 与 fc2 INT8 量化 |
+| `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_DIT_QKNORM_ROPE_4HEADS` | 选择 gfx936 DiT 四头 QK Norm + RoPE 路径 |
+
+视频请求可传递 `enable_spectrum` 和 `spectrum_params`。采样参数继续使用 SGLang 的默认值。
+
+### 2026-12-11 组合验证
+
+SGLang 源码基线为 `baa9befa381511cd4d56f83980951e5a45fffc6d`。测试镜像
+`local/minimax-h3-int8-sglang0522:gfx936-backport`（`sha256:1dcf1c570f70040e51258fe2a333d9efb0cbf8857eb568624116b84acdd64975`）
+使用 DTK 26.10、gfx936、Adapter 运行时 `aedb509` 和 Plugin 运行时
+`09a511c`。Plugin 负责 INT8 模型路径和 Spectrum 请求扩展，Adapter
+负责已有 SGLang 后端与算子在 HCU 上的适配。关闭可选融合时回到当前
+SGLang/Adapter 路径。省略 Spectrum 字段时保持上游默认。
+
+安装态检查通过真实 diffusion registry 注册与参数透传。专项基本测试 17 项通过，
+4 项 gfx936 eager 算子测试通过，覆盖 Lightop、AdaLN 和 SwiGLU。标准
+T2VA、FL2VA、REF2VA 在 normal / compressed 权重上各做 11 步预热和
+49 步正式生成。Spectrum 关闭和开启各六用例，共 12 个输出通过音视频解码。
+关闭时，服务端 E2E 相对 1130 为 −0.34% 至 +0.55%。开启时，相对同版本关闭
+Spectrum 为 −46.1% 至 −47.6%，该变化反映本组请求使用上游预测路径。
+
+成片的 T2VA 与对应基线逐像素一致。FL2VA、REF2VA 的条件生成存在像素和音频差异，
+人工对比确认输入条件与主体动作一致。单次 T2VA 正式请求 VAE Decode 比
+1130 慢 2.04–2.61 秒，归因待复验。组合结果适用于本镜像的单卡服务，
+尚未覆盖多卡模型生成、完整 Graph 矩阵或更大生成规格。
+
+
+## 2026-12-11 LTX PR 1 发布分支提交同步
+
+创建 Draft PR 前同步 `release/sglang_v0.5.22` 的 `9367472b7d80`，合并配置文档
+与目标清单的双方新增项，保留上游注册入口的 platform/idempotency wrapper。
+LTX 的六个实现/配置文件与 GPU 实测源码 SHA256 完全相同；聚合入口保留 LTX
+注册项并接入较新的上游包装。GPU 性能仍归属 12 月 10 日的固定环境与指纹，
+不把本地同步后的整树记作新的 HCU 实测通过；后续本地检查结果写入 PR 描述。
+
+本地同步后在 Python 3.11.9 / Torch 2.2.2 环境运行 LTX 专项 21 项全部通过、无跳过，
+L0 通过（1105 Python / 8 Skill），对目标发布分支的 PR diff 检查通过。
+同步带入的注册测试调整为 50 次调用，并断言同一 LTX connector 的 BEFORE/AFTER
+顺序；该完整依赖测试未在本机执行。首次误用不含 Torch 的默认解释器仅通过
+5 项、跳过 16 项，不作为张量通过记录。整树同步后的 HCU/完整框架注册仍未复跑。

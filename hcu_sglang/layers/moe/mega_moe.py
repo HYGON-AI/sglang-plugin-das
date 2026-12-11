@@ -499,7 +499,25 @@ def is_mega_moe_experts_ready(experts) -> bool:
     return _device_sm // 10 == 10
 
 
-def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
+def _dispatch_num_tokens(
+    num_tokens: int, forward_batch: Optional[ForwardBatch] = None
+) -> int:
+    prefill_plan = getattr(
+        getattr(forward_batch, "spec_info", None), "prefill_plan", None
+    )
+    if prefill_plan is not None:
+        return prefill_plan.max_rank_rows
+    global_num_tokens = get_dp_global_num_tokens()
+    if global_num_tokens and not is_dsa_enable_prefill_cp():
+        return max(global_num_tokens)
+    return num_tokens
+
+
+def should_use_mega_moe(
+    moe: DeepseekV2MoE,
+    hidden_states: torch.Tensor,
+    forward_batch: Optional[ForwardBatch] = None,
+) -> bool:
     if _use_amd_flydsl_mega_moe():
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             should_use_mega_moe as should_use_flydsl_mega_moe,
@@ -532,11 +550,7 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
         # during capture rather than falling back to the generic MoE runner.
         return True
 
-    global_num_tokens = get_dp_global_num_tokens()
-    if global_num_tokens and not is_dsa_enable_prefill_cp():
-        max_tokens_per_rank = max(global_num_tokens)
-    else:
-        max_tokens_per_rank = hidden_states.shape[0]
+    max_tokens_per_rank = _dispatch_num_tokens(hidden_states.shape[0], forward_batch)
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     if _is_hcu and max_tokens_per_rank > cap:
         # Prepared Mega weights cannot be consumed by the generic fallback.
@@ -581,6 +595,7 @@ def forward_mega_moe(
     is_w4a8 = getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False)
     eager_w4a8_overlap = (
         is_w4a8
+        and num_tokens > 0
         and _is_hcu
         and hidden_states.is_cuda
         and os.getenv("SGLANG_HCU_W4A8_SHARED_OVERLAP", "0") == "1"
@@ -619,7 +634,11 @@ def forward_mega_moe(
     else:
         mega_stream_ctx = nullcontext()
 
-    shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
+    shared_output = (
+        None
+        if (fused_shared or num_tokens <= 0)
+        else moe._forward_shared_experts(hidden_states)
+    )
 
     with mega_stream_ctx:
         y = _run_mega_routed(
@@ -657,21 +676,9 @@ def _run_mega_routed(
             None if getattr(moe.experts, "_skip_expert_location", False)
             else ExpertLocationDispatchInfo.init_new(layer_id=moe.layer_id)
         )
-        use_vision_topk = (
-            not moe.is_hash
-            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
-        )
-        if use_vision_topk and _is_hcu and forward_batch is not None:
-            if (
-                forward_batch.forward_mode.is_extend_without_speculative()
-                and get_parallel().attn_dp_size == 1
-                and not get_is_capture_mode()
-                and forward_batch.input_embeds is None
-                and forward_batch.mm_input_embeds is None
-                and not forward_batch.contains_mm_inputs()
-            ):
-                use_vision_topk = False
-        if use_vision_topk:
+        from hcu_sglang.multimodal.dsv41.vl_routing import batch_uses_vl_routing
+
+        if not moe.is_hash and batch_uses_vl_routing(moe.gate, forward_batch):
             from hcu_sglang.multimodal.dsv41.vl_routing import vision_topk
 
             topk_output = vision_topk(
@@ -729,6 +736,7 @@ def _run_mega_routed(
         ),
         shared_l1_weights=getattr(moe, "mega_shared_l1_weights", None),
         shared_l2_weights=getattr(moe, "mega_shared_l2_weights", None),
+        forward_batch=forward_batch,
     )
 
 
@@ -747,6 +755,7 @@ def run_mega_routed_experts(
     num_shared_experts: int = 0,
     shared_l1_weights=None,
     shared_l2_weights=None,
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
 
@@ -767,12 +776,7 @@ def run_mega_routed_experts(
         # The a2a is sized by the widest rank, not by our own row count. CP has
         # already split the padded prefill batch across attention ranks, so the
         # DP-global count would size the dispatch as if each rank held it all.
-        global_num_tokens = get_dp_global_num_tokens()
-        dispatch_num_tokens = (
-            max(global_num_tokens)
-            if global_num_tokens and not is_dsa_enable_prefill_cp()
-            else num_tokens
-        )
+        dispatch_num_tokens = _dispatch_num_tokens(num_tokens, forward_batch)
         assert dispatch_num_tokens <= num_max_tokens_per_rank, (
             f"mega MoE: max_tokens_per_rank={dispatch_num_tokens} exceeds cap "
             f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="

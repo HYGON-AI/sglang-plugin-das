@@ -396,6 +396,30 @@
         "1080p baseline repeatability and candidate variance attribution",
         "1080p spatial/temporal video quality"
       ]
+    },
+    "pr_integration": {
+      "target": "HYGON-AI/sglang-plugin-das:release/sglang_v0.5.22",
+      "upstream_sync_sha": "9367472b7d801a670952db7a7d2c12f1075ff1b6",
+      "measured_candidate_commit": "cc374020b4a3b7637d1747be3eba9d0775c9028e",
+      "unchanged_measured_runtime_files": 6,
+      "integration_only_runtime_difference": "multimodal_gen/__init__.py retains the newer upstream DiffusionRegistry platform/idempotency wrapper; the LTX registration entry and six implementation/config files are preserved.",
+      "post_sync_hcu_validation": "not rerun; all GPU results remain attributed to the 2026-12-09/10 pinned environment and runtime fingerprints.",
+      "post_sync_local": {
+        "l0": {
+          "status": "passed",
+          "python_files": 1105,
+          "skills": 8
+        },
+        "targeted_ltx_tests": {
+          "passed": 21,
+          "skipped": 0,
+          "python": "3.11.9",
+          "torch": "2.2.2",
+          "compiler": "CPU stub; not HIP compilation"
+        },
+        "full_framework_registration_suite": "Expected call count updated for common BEFORE hook and paired BEFORE/AFTER asserted; full SGLang dependency suite not run locally.",
+        "diff_check": "passed against synchronized release target; inherited upstream architecture.html CRLF changes are outside the PR diff."
+      }
     }
   },
   "host_baseline": {

@@ -1,4 +1,5 @@
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -210,8 +211,28 @@ class SlimQuantW4A8Int8Config(QuantizationConfig):
     - Activation: dynamic, per-token, symmetric
     """
 
-    def __init__(self):
-        pass
+    def __init__(self, config=None):
+        super().__init__()
+        config = {} if config is None else dict(config)
+        self._hcu_mixed_quantization = any(
+            name in config for name in ("w4_dir", "moe_int8_layers", "ignore")
+        )
+        self.quant_description = config
+        self.ignore = list(config.get("ignore") or [])
+        self.packed_modules_mapping = dict(config.get("packed_modules_mapping") or {})
+        self.moe_int8_layers = set(config.get("moe_int8_layers") or [])
+        self.moe_int8_prefixes = [
+            f"model.layers.{index}.mlp.experts"
+            for index in sorted(self.moe_int8_layers)
+        ]
+        self.w4_dir = config.get("w4_dir", False)
+        if self._hcu_mixed_quantization:
+            if config.get("weight_bits", 4) != 4:
+                raise ValueError("SlimQuant W4A8 requires weight_bits=4")
+            if config.get("group_size", -1) != -1 or config.get("sym", True) is not True:
+                raise ValueError("SlimQuant W4A8 requires symmetric per-channel weights")
+            if not isinstance(self.w4_dir, bool):
+                raise ValueError("SlimQuant w4_dir must be a boolean")
 
     @classmethod
     def get_supported_act_dtypes(cls) -> List[torch.dtype]:
@@ -231,7 +252,12 @@ class SlimQuantW4A8Int8Config(QuantizationConfig):
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "SlimQuantW4A8Int8Config":
-        return cls()
+        return cls(config)
+
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper):
+        if self._hcu_mixed_quantization:
+            self.ignore = list(dict.fromkeys(hf_to_sglang_mapper.apply_list(self.ignore)))
+            self.moe_int8_prefixes = hf_to_sglang_mapper.apply_list(self.moe_int8_prefixes)
 
     def get_quant_method(
         self,
@@ -241,13 +267,109 @@ class SlimQuantW4A8Int8Config(QuantizationConfig):
         from sglang.srt.layers.moe.fused_moe_triton import (
             FusedMoE,
         )
-        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.layers.quantization.unquant import (
+            UnquantizedFusedMoEMethod,
+            UnquantizedLinearMethod,
+        )
 
+        if not isinstance(layer, (LinearBase, FusedMoE)):
+            return None
+        if self._hcu_mixed_quantization:
+            from sglang.srt.layers.quantization.compressed_tensors.utils import (
+                should_ignore_layer,
+            )
+
+            ignore_visual = any(
+                root in ("visual", "model.visual")
+                and (prefix == root or prefix.startswith(root + "."))
+                for root in self.ignore
+            )
+            if ignore_visual or should_ignore_layer(
+                prefix, self.ignore, self.packed_modules_mapping
+            ):
+                if isinstance(layer, FusedMoE):
+                    return UnquantizedFusedMoEMethod()
+                return UnquantizedLinearMethod()
+            if isinstance(layer, LinearBase):
+                return SlimQuantW4A8Int8LinearMethod(self)
+            if (
+                prefix in self.moe_int8_prefixes
+                or getattr(layer, "layer_id", None) in self.moe_int8_layers
+            ):
+                from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8MoEMethod
+
+                return W8A8Int8MoEMethod(self)
         if isinstance(layer, LinearBase):
             return UnquantizedLinearMethod()
         elif isinstance(layer, FusedMoE):
-            return SlimQuantW4A8Int8MoEMethod(self)
+            return self.get_int4_moe_method()
         return None
+
+    def get_int4_moe_method(self):
+        if self._hcu_mixed_quantization:
+            from hcu_sglang.utils.detection import is_hcu
+            from sglang.srt.layers.moe import get_moe_a2a_backend
+
+            if (
+                is_hcu()
+                and get_bool_env_var("SGLANG_USE_DEEPGEMM_MOE")
+                and get_moe_a2a_backend().is_deepep()
+            ):
+                from hcu_sglang.layers.quantization.slimquant_deepep import (
+                    SlimQuantDeepEPHIPCMethod,
+                )
+
+                return SlimQuantDeepEPHIPCMethod(self)
+        return SlimQuantW4A8Int8MoEMethod(self)
+
+    def convert_weights(self, weights):
+        if not self._hcu_mixed_quantization:
+            yield from self._convert_legacy_weights(weights)
+            return
+        if not self.w4_dir:
+            yield from weights
+            return
+        for name, tensor in weights:
+            if name.endswith(".qweight"):
+                if tensor.dtype != torch.uint8 or tensor.ndim != 2:
+                    raise ValueError(f"Expected uint8 [N, K/2] SlimQuant qweight: {name}")
+                packed = ((tensor & 15) << 4) | (tensor >> 4)
+                yield name.removesuffix(".qweight") + ".weight", packed.view(torch.int8)
+            elif name.endswith(".scales"):
+                if (
+                    tensor.ndim != 2
+                    or tensor.shape[1] != 1
+                    or not tensor.is_floating_point()
+                ):
+                    raise ValueError(f"Expected floating [N, 1] SlimQuant scales: {name}")
+                yield name.removesuffix(".scales") + ".weight_scale", tensor.float() / 16
+            else:
+                yield name, tensor
+
+    def _convert_legacy_weights(self, weights):
+        pending_weights = {}
+        pending_scales = {}
+        for name, tensor in weights:
+            base = name.removesuffix("_scale") if name.endswith(".weight_scale") else name
+            if re.search(r"\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.weight$", base):
+                yield name, tensor
+                continue
+            if name.endswith(".weight_scale"):
+                pending_scales[base] = tensor
+            elif name.endswith(".weight") and tensor.dtype == torch.int8:
+                pending_weights[name] = tensor
+            else:
+                yield name, tensor
+                continue
+            if base in pending_weights and base in pending_scales:
+                weight = pending_weights.pop(base)
+                scale = pending_scales.pop(base)
+                if scale.shape not in ((weight.shape[0], 1), ()):
+                    raise ValueError(f"Invalid legacy SlimQuant scale shape: {base}")
+                yield base, (weight.float() * scale.float()).to(torch.bfloat16)
+        if pending_weights or pending_scales:
+            unresolved = sorted(set(pending_weights) | set(pending_scales))
+            raise ValueError(f"Unpaired legacy SlimQuant weight/scale: {unresolved[:8]}")
 
     def get_scaled_act_names(self) -> List[str]:
         return []
@@ -261,6 +383,16 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
         self.quantization_config = quantization_config
         self.tritonsingleton = W8a8GetCacheJSON()
         self.w8a8_strategy = int(os.getenv("W8A8_SUPPORT_METHODS", "1"))
+
+    def supports_lightop_int8_input_quant(self, layer: torch.nn.Module) -> bool:
+        return (
+            isinstance(layer, LinearBase)
+            and layer.quant_method is self
+            and getattr(layer, "input_scale", None) is None
+            and getattr(getattr(layer, "weight", None), "dtype", None) == torch.int8
+            and getattr(getattr(layer, "weight_scale", None), "dtype", None)
+            == torch.float32
+        )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         n = layer.weight.shape[0]
@@ -331,14 +463,16 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.dtype],
         bias: Optional[torch.Tensor] = None,
         input_quant_args: Optional[list[torch.Tensor]] = None,
         silu_quant_args: Optional[list[torch.Tensor]] = None,
     ):
 
         # Explicit q/scale must not depend on an unrelated global RMS switch.
-        if input_quant_args is not None:
+        if isinstance(x, tuple) and len(x) == 3:
+            x_q, x_scale, _out_dtype = x
+        elif input_quant_args is not None:
             x_q, x_scale = input_quant_args
             if (x_q.dtype, x_scale.dtype) != (torch.int8, torch.float32):
                 raise ValueError("Expected INT8 input and FP32 per-token scale")
@@ -346,10 +480,13 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 raise ValueError("Invalid prequantized INT8 input/scale shape")
             if x_q.device != x.device or x_scale.device != x.device:
                 raise ValueError("Prequantized input/scale must share the input device")
+            _out_dtype = x.dtype
         elif _use_fused_silu_mul_quant and silu_quant_args is not None:
             x_q, x_scale = silu_quant_args
+            _out_dtype = x.dtype
         else:
             x_q, x_scale = per_token_quant_int8(x)
+            _out_dtype = x.dtype
 
         if self.w8a8_strategy == 1:
             m = x_q.shape[0]
@@ -396,7 +533,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
                 best_config=best_config,
             )
@@ -407,7 +544,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
             )
         elif self.w8a8_strategy == 3:
@@ -416,7 +553,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=None,
             )
         else:
@@ -425,7 +562,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=_out_dtype,
                 bias=bias,
             )
 

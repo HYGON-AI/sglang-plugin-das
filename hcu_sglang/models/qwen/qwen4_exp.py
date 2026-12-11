@@ -14,6 +14,7 @@ from sglang.srt.layers import dp_attention as DP
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutputChecker
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from hcu_sglang.layers.moe import qwen4_verify
 from hcu_sglang.models.qwen.prefill_policy import compact_prefill_counts, pure_prefill_modes
 from hcu_sglang.utils.detection import is_hcu
 
@@ -68,10 +69,12 @@ def around_ffn(original, layer, hidden_states, forward_batch):
     active = (getattr(forward_batch, "qwen4_compact_prefill", False)
               and envs.SGLANG_QWEN4_LOCAL_ROUTING.get())
     wire_int8 = envs.SGLANG_ENABLE_DP_GATHER_INT8.get()
-    if not active and not wire_int8:
+    verify_route = not active and not wire_int8 and qwen4_verify.use_for_batch(forward_batch)
+    if not active and not wire_int8 and not verify_route:
         return original(layer, hidden_states, forward_batch)
     state = {"mlp": layer.mlp, "local": active, "batch": forward_batch,
-             "prequant": None, "topk": None, "consumed": False}
+             "prequant": None, "topk": None, "consumed": False,
+             "verify_route": verify_route}
     token = _ffn.set(state)
     try:
         result = original(layer, hidden_states, forward_batch)
@@ -94,7 +97,8 @@ def _dequant(q, scale, output, HIDDEN: tl.constexpr, BLOCK: tl.constexpr):
 
 def around_dp_gather(original, hidden_states, forward_batch, cp_shard_counts=None):
     state = _ffn.get()
-    if state is None or state["batch"] is not forward_batch or forward_batch.dp_padding_mode.is_max_len():
+    if (state is None or state.get("verify_route", False)
+            or state["batch"] is not forward_batch or forward_batch.dp_padding_mode.is_max_len()):
         return original(hidden_states, forward_batch, cp_shard_counts)
     sizes = DP.get_dp_global_num_tokens()
     mlp = state["mlp"]
@@ -140,7 +144,13 @@ def around_dp_gather(original, hidden_states, forward_batch, cp_shard_counts=Non
 
 def around_router(original, mlp, hidden_states, *, defer_finalize=False):
     state = _ffn.get()
-    if state is None or state["mlp"] is not mlp or state["topk"] is None:
+    if state is None or state["mlp"] is not mlp:
+        return original(mlp, hidden_states, defer_finalize=defer_finalize)
+    if state["topk"] is None:
+        if state.get("verify_route", False) and not defer_finalize:
+            output = qwen4_verify.try_route(mlp, hidden_states, state["batch"])
+            if output is not None:
+                return output
         return original(mlp, hidden_states, defer_finalize=defer_finalize)
     if defer_finalize:
         raise RuntimeError("Qwen4 INT8 routing cannot defer finalize")
@@ -229,7 +239,14 @@ def around_model_forward(original, model, input_ids, positions, forward_batch, *
     state = {"mixer": model.hyper_connection_mixer, "snapshot": None}
     token = _hc_snapshot.set(state)
     try:
-        result = original(model, input_ids, positions, forward_batch, *args, **kwargs)
+        if (getattr(model, "_hcu_qwen4_verify_share_pages", False)
+                and forward_batch.forward_mode.is_target_verify()):
+            from hcu_sglang.models.qwen.qwen4_verify_attention import verify_page_scope
+
+            with verify_page_scope():
+                result = original(model, input_ids, positions, forward_batch, *args, **kwargs)
+        else:
+            result = original(model, input_ids, positions, forward_batch, *args, **kwargs)
         if state["snapshot"] is None:
             return result
         return result[0], state["snapshot"]
@@ -290,7 +307,8 @@ def consume_prefetched(layer, forward_batch):
     if layer._prefetch_state is None:
         raise RuntimeError("PLE prefetch state is missing")
     embeddings, semantic_tokens, physical_tokens = layer._prefetch_state
-    torch.cuda.current_stream().wait_stream(layer._prefetch_stream)
+    if not getattr(layer, "_hcu_qwen4_35b_single_stream", False):
+        torch.cuda.current_stream().wait_stream(layer._prefetch_stream)
     embeddings = layer.ple_embedding.ngram_embedding.reduce(embeddings)
     if not layer.ple_embedding._uses_per_row_scale():
         embeddings = layer.ple_embedding._scale_ple_embeddings(embeddings, embeddings.new_empty(0, dtype=torch.long))
@@ -329,8 +347,12 @@ def register_hooks():
     from hcu_sglang.models.qwen import ple, qsa, qsa_kv, qsa_prefill, qsa_select, qsa_tuning, qsa_tp_rows, qwen4_exp_mtp, fla_prefill, hc_mix, state_scatter
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from hcu_sglang.models.qwen import ple_activation, qsa_mtp_ring, qwen4_kv_fp4
+    from hcu_sglang.models.qwen import qwen4_verify_attention
+    from hcu_sglang.models.qwen import qwen4_single_stream
+    qwen4_single_stream.register_hooks()
     qsa_mtp_ring.register_hooks()
     qwen4_kv_fp4.register_hooks()
+    qwen4_verify_attention.register_hooks()
     def register(target, fn, kind=HookType.AROUND):
         HookRegistry.register(target, fn, kind)
     register("sglang.srt.layers.hyperconnection.fused_hc_mix", hc_mix.around_fused_hc_mix)
@@ -353,6 +375,10 @@ def register_hooks():
     for name in ("_init_pre_fc_norms", "_init_linear_projections", "_fuse_residual_linear_shared"):
         register("sglang.srt.models.qwen4_exp_mtp.Qwen4ExpForCausalLMMTP."+name, getattr(qwen4_exp_mtp, name), HookType.REPLACE)
     register("sglang.srt.models.qwen4_exp.Qwen4ExpLayerExtensionMixin._run_ffn_stage", around_ffn)
+    register(
+        "sglang.srt.model_executor.runner_backend.full_cuda_graph_backend.FullCudaGraphBackend.capture_one",
+        qwen4_verify.around_capture_one,
+    )
     register("sglang.srt.layers.layer_boundary.ops.dp_gather", around_dp_gather)
     register("sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock._forward_router_experts", around_router)
     register("sglang.srt.layers.moe.fused_moe_triton.layer.FusedMoE.run_moe_core", around_moe_core)
