@@ -14,7 +14,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 class FlashMlaCurrentTests(unittest.TestCase):
     def test_scheduler_object_from_live_metadata_reaches_attention(self):
         backend=object.__new__(B.DeepseekSparseAttnBackend)
-        backend.flashmla_kv_num_q_heads=64;backend.dsa_index_topk=2;backend.physical_page_size=64;backend.kv_cache_dim=4;backend.dsa_kv_cache_store_fp8=True;backend._hcu_flashmla_decode_h16_enabled=False
+        backend.flashmla_kv_num_q_heads=64;backend.dsa_index_topk=2;backend.physical_page_size=64;backend.kv_cache_dim=4;backend.dsa_kv_cache_store_fp8=True;backend._hcu_flashmla_decode_h16_enabled=False;backend._hcu_kpool_decode_gather=None
         made=[];calls=[]
         def metadata(**kwargs):
             obj=SimpleNamespace(num_splits=torch.tensor([len(made)]));made.append((obj,kwargs));return obj,None
