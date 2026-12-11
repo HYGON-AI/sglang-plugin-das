@@ -27,7 +27,7 @@ def register() -> None:
     from importlib import import_module
 
     for name in (
-        "wan_sla", "loader.integration", "platform", "config_compat",
+        "wan_sla", "loader.integration", "loader.flux2_weights", "platform", "config_compat",
         "profiling", "attention", "minimax_h3", "qknorm_rope", "runtime.layers.quantization.fp8",
         "runtime.layers.attention.local_attention",
     ):
@@ -44,7 +44,7 @@ def register_legacy():
 
     if find_spec("sglang.multimodal_gen.runtime.platforms.plugins") is None:
         for name in (
-            "wan_sla", "loader.integration", "platform", "config_compat",
+            "wan_sla", "loader.integration", "loader.flux2_weights", "platform", "config_compat",
             "profiling", "attention", "minimax_h3", "qknorm_rope",
         ):
             import_module(f"hcu_sglang.multimodal_gen.{name}").register_hooks(None)
