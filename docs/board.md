@@ -61,3 +61,15 @@ ID：hcu-single-stream-kv-gdn；负责人：本次提交作者；状态：in-pro
 ## Qwen4-35B-A3B BF16 TP2 AR+HC（2026-12-07）
 
 状态为 in-progress，提交评审。范围为 gfx936/gfx938 Target Decode 和 Verify Graph。整模 token 差异待定位；运行范围和当前验证见[交付记录](delivery-validation.md#2026-12-07-qwen4-35b-a3b-bf16-tp2-arhc)。
+
+
+## LTX-2.3 PR 1 1080p TP2（2026-12-10）
+
+ID：ltx23-transformer-v0522；状态：in-progress（本地候选，待评审）。
+目标为 release/sglang_v0.5.22，分支 `codex/ltx-transformer-v0522`，
+基底 `7e51babc`，实测源码指纹已记录；只修改 plugin 仓库。
+本轮补齐 1080p B1 预热 A-B-A：每侧 4 条正式请求，均值耗时下降
+23.27%，11 条含预热视频完整解码。先行基线 OOM、统一 allocator
+配置和未覆盖范围均保留在[交付记录](delivery-validation.md#2026-12-10-ltx-pr-1-1080p-tp2-预热性能)及
+[开发记录](hcu-sglang-development.md#2026-12-10-ltx-pr-1-1080p-tp2-预热性能)。
+下一步为人工评审候选及证据附件，后续单独同步 main；不把本次结果记作 main 通过。

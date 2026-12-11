@@ -37,6 +37,14 @@ def patch_ltx_seed_metadata() -> None:
         seed_field.metadata = MappingProxyType(metadata)
 
 
+def before_ltx_text_connector(stage, batch, server_args):
+    def normalize(mask):
+        return mask.squeeze(1) if mask is not None and mask.ndim == 3 and mask.shape[1] == 1 else mask
+
+    mask = batch.negative_attention_mask
+    batch.negative_attention_mask = [normalize(item) for item in mask] if isinstance(mask, list) else normalize(mask)
+
+
 def around_ltx_attention_forward(original, attention, *args, **kwargs):
     attention_impl = attention.attn
     original_forward = attention_impl.forward
@@ -74,6 +82,12 @@ def register_hooks(registry=None) -> None:
         "sglang.multimodal_gen.runtime.models.dits.ltx_2.LTX2Attention.forward",
         around_ltx_attention_forward,
         HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages."
+        "model_specific_stages.ltx_2.text_connector.LTX2TextConnectorStage.forward",
+        before_ltx_text_connector,
+        HookType.BEFORE,
     )
     for class_name in (
         "WanI2V480PConfig",

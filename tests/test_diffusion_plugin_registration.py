@@ -50,7 +50,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
     def test_diffusion_callback_uses_only_its_owned_registry(self):
         multimodal_gen.register()
         self.assertEqual(self.srt_calls, [])
-        self.assertEqual(len(self.diffusion_calls), 49)
+        self.assertEqual(len(self.diffusion_calls), 50)
         targets = {call[0] for call in self.diffusion_calls}
         self.assertEqual(targets, {
             'sglang.kernels.ops.diffusion.rope.qknorm_rope_jit.can_use_fused_inplace_qknorm_rope',
@@ -104,6 +104,13 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.srt.layers.quantization.fp8_utils._apply_fallback_scaled_mm',
         })
         self.assertTrue(all(callable(call[1]) for call in self.diffusion_calls))
+        target = ('sglang.multimodal_gen.runtime.pipelines_core.stages.'
+                  'model_specific_stages.ltx_2.text_connector.LTX2TextConnectorStage.forward')
+        entries = self.diffusion.HookRegistry._hooks[target]
+        self.assertEqual([entry[0] for entry in entries],
+                         [self.srt.HookType.BEFORE, self.srt.HookType.AFTER])
+        self.assertIs(entries[0][1], config_compat.before_ltx_text_connector)
+
 
     def test_h3_spectrum_hook_adds_video_request_fields(self):
         multimodal_gen.register()
@@ -216,7 +223,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         self.diffusion.HookRegistry._hooks.clear()
         self.diffusion_calls.clear()
         multimodal_gen.register()
-        self.assertEqual(len(self.diffusion_calls), 49)
+        self.assertEqual(len(self.diffusion_calls), 50)
 
     def test_foreign_hooks_on_the_same_target_are_preserved(self):
         target = 'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm'

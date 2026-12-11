@@ -462,6 +462,33 @@ residual。显式选择 LightOp、启用 AITER AllReduce + RMSNorm、遇到未�
 每个参与的 rank 在加载模型时分配一组双缓冲，
 默认最多处理 8192 行，暂存区合计占用 160 MiB，所有目标层共用。
 
+
+
+## LTX-2.3 局部融合与 AdaLN 投影后压缩
+
+以下为插件自有布尔配置，默认 `0`，在 worker 启动前设置，修改后重启。
+
+| 配置 | 行为 |
+|---|---|
+| `HCU_PLUGIN_LTX_POINTWISE` | 启用六类 BF16 逐元素 Inductor 融合，首次签名逐元素比对，失败签名回退 |
+| `HCU_PLUGIN_LTX_ADALN_POST_PROJECTION` | 对已证明均匀的双阶段 T2V，完整投影后 clone 每样本首行；SP>1、图像/mask/clean latent 或 memory prefix 保留基线 |
+
+启动普通 TP2 命令时，前置
+`HCU_PLUGIN_LTX_POINTWISE=1 HCU_PLUGIN_LTX_ADALN_POST_PROJECTION=1`。
+插件不更改权重、采样步数、scheduler timestep、Cache-DiT 或 VAE 配置。
+逐叶子设置 BF16 中间舍入与关闭 Inductor cudagraph，不覆盖进程全局编译选项。
+CPU、autograd、外层 compile 和 CUDA Graph capture 保留当前有效基线。
+实现边界与验证见 [LTX 迁移记录](hcu-sglang-development.md#2026-12-09-ltx-0522-transformer-优化)。
+
+本轮 12 月 6 日镜像的组合验证另设置 `HCU_ADAPTER_HOST=sglang`、
+`SGLANG_PLUGINS=hcu` 和 `SGLANG_DIFFUSION_PLATFORM_OVERRIDE=rocm`；后者用于
+绕过该镜像未通过的自动平台选择，不是新融合算法的独立开关。LTX-2.3 使用原生
+materializer 的组件配置；显式覆盖为旧 LTX-2 VAE 会丢失 variant 标记，改变模型语义。
+本轮小尺寸预热有性能回退；1080p TP2 B1 预热 A-B-A 中，每侧 4 条正式请求，
+均值耗时 186.555→143.148 秒，下降 23.27%。两组统一
+`PYTORCH_ALLOC_CONF=expandable_segments:True`；限定配置、先行 OOM 与未覆盖范围见
+[性能记录](hcu-sglang-development.md#2026-12-10-ltx-pr-1-1080p-tp2-预热性能)。
+
 ## MiniMax acceptance diagnostics
 
 `SGLANG_MINIMAX_ACCEPT_TRACE_DIR` is an opt-in, Graph-off diagnostic path. When set, the
