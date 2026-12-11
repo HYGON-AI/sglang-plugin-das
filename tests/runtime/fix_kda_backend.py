@@ -77,7 +77,7 @@ class KdaConsumerTests(unittest.TestCase):
         runner,backend,layer=fixture('cuda',dim=16)
         torch.manual_seed(4);x=torch.randn(2,96,device='cuda',dtype=torch.bfloat16)*.2
         a=torch.zeros(2,32,device='cuda');b=torch.zeros(2,2,device='cuda')
-        batch=NS(mamba_track_mask=None,forward_mode=ForwardMode.DECODE)
+        batch=NS(mamba_track_mask=None,forward_mode=ForwardMode.DECODE,batch_size=2)
         expected=[]
         for row in range(2):expected.append(recurrence(x[row:row+1],torch.zeros(2,16,16,device='cuda'),16,1))
         out=backend.forward_decode(layer,batch,x,a,b)
@@ -92,7 +92,7 @@ class KdaConsumerTests(unittest.TestCase):
         backend.forward_metadata.query_start_loc=torch.tensor([0,2],device='cuda',dtype=torch.int32)
         backend.forward_metadata.mamba_cache_indices=torch.tensor([1],device='cuda',dtype=torch.int32)
         torch.manual_seed(12);x=torch.randn(4,96,device='cuda',dtype=torch.bfloat16)*.2
-        batch=NS(forward_mode=ForwardMode.EXTEND,extend_seq_lens_cpu=[2],extend_num_tokens=2,extend_prefix_lens=torch.zeros(1,device='cuda',dtype=torch.int32),mamba_track_mask=None)
+        batch=NS(forward_mode=ForwardMode.EXTEND,batch_size=1,extend_seq_lens_cpu=[2],extend_num_tokens=2,extend_prefix_lens=torch.zeros(1,device='cuda',dtype=torch.int32),mamba_track_mask=None)
         out=backend.forward_extend(layer,batch,x,torch.zeros(4,32,device='cuda'),torch.zeros(4,2,device='cuda'))
         expected,states=recurrence(x[:2],torch.zeros(2,16,16,device='cuda'),16,2)
         self.assertEqual(tuple(out.shape),(1,4,2,16));self.assertEqual(out[:,2:].count_nonzero().item(),0)
@@ -109,7 +109,7 @@ class KdaConsumerTests(unittest.TestCase):
         pool.req_index_to_mamba_index_mapping[:2]=torch.tensor([1,2],device='cuda')
         backend.forward_metadata.query_start_loc=torch.tensor([0,2,4],device='cuda',dtype=torch.int32)
         torch.manual_seed(9);x=torch.randn(4,96,device='cuda',dtype=torch.bfloat16)*.2
-        batch=NS(forward_mode=ForwardMode.TARGET_VERIFY,spec_info=NS(draft_token_num=2),extend_seq_lens_cpu=None,extend_num_tokens=4,mamba_track_mask=None,mamba_track_indices=None,req_pool_indices=torch.tensor([0,1],device='cuda'),seq_lens=torch.tensor([1,1],device='cuda'))
+        batch=NS(forward_mode=ForwardMode.TARGET_VERIFY,batch_size=2,spec_info=NS(draft_token_num=2),extend_seq_lens_cpu=None,extend_num_tokens=4,mamba_track_mask=None,mamba_track_indices=None,req_pool_indices=torch.tensor([0,1],device='cuda'),seq_lens=torch.tensor([1,1],device='cuda'))
         out=backend.forward_extend(layer,batch,x,torch.zeros(4,32,device='cuda'),torch.zeros(4,2,device='cuda'))
         self.assertEqual(tuple(out.shape),(1,4,2,16))
         checkpoint=state.temporal.clone()
