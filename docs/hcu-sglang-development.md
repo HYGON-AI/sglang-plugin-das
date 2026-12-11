@@ -6,6 +6,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 ## 时间索引
 
+- [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
 - [2026-12-07 EPD Encoder 异常响应](#2026-12-07-epd-encoder-异常响应)
 - [2026-12-06 DSV4.1 Prefill SWA checkpoint](#2026-12-06-dsv41-prefill-swa-checkpoint)
 - [2026-12-02：核实并复用 LightOp 基线，DeepEP copy5 源码追溯](#2026-12-02-核实并复用-lightop-基线deepep-copy5-源码追溯)
@@ -74,6 +75,14 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-11 BF16 NN 权重预排布作用范围修复
+
+Adapter nightly 的 SGLang L2 在 BW1100 上使用官方 SGLang 0.5.22，并加载了 HCU Plugin。Qwen3-32B 以 TP1、无投机解码启动，加载权重占用 120.22 GB，剩余 19.20 GB，KV Cache 因静态显存预算不足而初始化失败。[失败作业](https://github.com/HYGON-AI/adapter-das/actions/runs/48477814152/job/148917688886)
+
+移除 Plugin #228 引入的通用 `UnquantizedLinearMethod.process_weights_after_loading` 后置 Hook。它会在符合条件的 BF16 线性层上同时保留原始权重和连续转置权重。DeepSeek V4 模型族继续在模型自己的加载和 IPC attach 入口准备 NN 权重，沿用原有开关和 daemon 跳过条件。通用 forward 消费逻辑只读取已有缓存。L2 继续使用原显存比例和判定门槛。[Plugin #228](https://github.com/HYGON-AI/sglang-plugin-das/pull/228)
+
+L0 结构检查通过。两项定向回归通过，其中通用注册检查在修复前失败。全量 unittest 与原分支对比，失败项均为同一批本机依赖和平台相关项。BW1100 的 Qwen3-32B 显存及四项 L2 门禁仍需使用更新后的 Plugin 产物复验。
 
 ## 2026-12-10 PD prefill deferred-replay 官方宿主兼容
 
