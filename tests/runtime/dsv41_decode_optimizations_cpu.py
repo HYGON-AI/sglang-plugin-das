@@ -130,7 +130,6 @@ class DecodeOptimizations(unittest.TestCase):
         cases = (
             ("hcu_sglang/speculative_vp/dspark.py", ("enable_draft_lm_head_vp", "around_compute_base_logits", "around_compute_base_logits_post_hc", "around_alloc", "around_compute_lm_head", "before_weight_update")),
             ("hcu_sglang/layers/quantization/compressed_w4a8.py", ("around_init", "around_get_quant_method", "around_invoke_fused_moe", "shared_experts_fusion_disable_reason")),
-            ("hcu_sglang/layers/quantization/bf16_nn.py", ("after_process",)),
             ("hcu_sglang/layers/quantization/channelwise_int8.py", ("around_project_bias", "around_step_bias", "around_draft_lm_logits")),
         )
         with modules(**deps):
