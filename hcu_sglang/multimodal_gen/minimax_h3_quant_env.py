@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
 _DEFAULTS = {
     "SGLANG_MINIMAX_H3_QUANT_OPTIMIZE": "true",
     "SGLANG_MINIMAX_H3_INT8_ENABLE": "true",

@@ -8160,3 +8160,24 @@ MiniMax-H3 INT8 的额外优化通过下列环境变量选择，默认关闭。
 | `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_DIT_QKNORM_ROPE_4HEADS` | 选择 gfx936 DiT 四头 QK Norm + RoPE 路径 |
 
 视频请求可传递 `enable_spectrum` 和 `spectrum_params`。采样参数继续使用 SGLang 的默认值。
+
+### 2026-12-11 组合验证
+
+SGLang 源码基线为 `baa9befa381511cd4d56f83980951e5a45fffc6d`。测试镜像
+`local/minimax-h3-int8-sglang0522:gfx936-backport`（`sha256:1dcf1c570f70040e51258fe2a333d9efb0cbf8857eb568624116b84acdd64975`）
+使用 DTK 26.10、gfx936、Adapter 运行时 `aedb509` 和 Plugin 运行时
+`09a511c`。Plugin 负责 INT8 模型路径和 Spectrum 请求扩展，Adapter
+负责已有 SGLang 后端与算子在 HCU 上的适配。关闭可选融合时回到当前
+SGLang/Adapter 路径。省略 Spectrum 字段时保持上游默认。
+
+安装态检查通过真实 diffusion registry 注册与参数透传。专项基本测试 17 项通过，
+4 项 gfx936 eager 算子测试通过，覆盖 Lightop、AdaLN 和 SwiGLU。标准
+T2VA、FL2VA、REF2VA 在 normal / compressed 权重上各做 11 步预热和
+49 步正式生成。Spectrum 关闭和开启各六用例，共 12 个输出通过音视频解码。
+关闭时，服务端 E2E 相对 1130 为 −0.34% 至 +0.55%。开启时，相对同版本关闭
+Spectrum 为 −46.1% 至 −47.6%，该变化反映本组请求使用上游预测路径。
+
+成片的 T2VA 与对应基线逐像素一致。FL2VA、REF2VA 的条件生成存在像素和音频差异，
+人工对比确认输入条件与主体动作一致。单次 T2VA 正式请求 VAE Decode 比
+1130 慢 2.04–2.61 秒，归因待复验。组合结果适用于本镜像的单卡服务，
+尚未覆盖多卡模型生成、完整 Graph 矩阵或更大生成规格。
