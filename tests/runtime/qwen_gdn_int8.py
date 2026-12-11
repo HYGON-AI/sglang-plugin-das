@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 import torch
 
+from hcu_sglang.environ import register_envs
+register_envs()
 from hcu_sglang.layers.quantization import compressed_int8
 from hcu_sglang.models.qwen import gdn_int8, qwen3_5
 from hcu_sglang.models.qwen.gdn_int8 import GdnGatedInt8Input, _supports_fusion
