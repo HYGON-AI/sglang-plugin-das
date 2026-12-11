@@ -398,7 +398,10 @@ class FlashFP8KPoolPrefillTests(unittest.TestCase):
         is_cp_active = load_function(
             "cp_runtime.py",
             "is_cp_active",
-            C=SimpleNamespace(get_cp_strategy=lambda: strategy),
+            C=SimpleNamespace(
+                get_cp_strategy=lambda: strategy,
+                get_parallel=lambda: SimpleNamespace(attn_cp_size=8),
+            ),
             enable_cp_v2=enable_cp_v2,
         )
         runtime = SimpleNamespace(
