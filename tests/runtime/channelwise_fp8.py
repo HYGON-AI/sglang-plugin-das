@@ -97,7 +97,14 @@ class TestChannelwiseRuntime(unittest.TestCase):
             torch.testing.assert_close(s[:, :, 0], torch.arange(6).reshape(2, 3))
             return torch.matmul(a, w.transpose(-1, -2))
 
-        with patch.object(runtime, "linear", side_effect=project):
+        # x is a CPU tensor: with the quantize-before-transpose branch on (the
+        # default) grouped() feeds it to the device-only per-token FP8 quant
+        # kernel and the process dies on a GPU VMFault. This case is about the
+        # scale grouping of the plain path.
+        with (
+            patch.dict(os.environ, {"SGLANG_DSV41_WO_A_QUANT_BEFORE_TRANSPOSE": "0"}),
+            patch.object(runtime, "linear", side_effect=project),
+        ):
             actual = runtime.grouped(x, layer, 2, 3)
         expected = torch.einsum("tgd,grd->tgr", x, layer.weight.reshape(2, 3, 8))
         torch.testing.assert_close(actual, expected)
