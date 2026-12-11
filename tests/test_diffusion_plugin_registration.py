@@ -2,12 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections import defaultdict
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from pytest import MonkeyPatch
+from sglang.multimodal_gen.runtime import platforms
+from sglang.multimodal_gen.runtime.platforms import plugins as diffusion_plugins
+from sglang.srt.plugins import hook_registry
+
 from hcu_sglang import multimodal_gen
-from hcu_sglang.multimodal_gen import minimax_h3, qknorm_rope
+from hcu_sglang.multimodal_gen import config_compat, minimax_h3, qknorm_rope
 
 
 class DiffusionPluginRegistrationTests(unittest.TestCase):
@@ -32,25 +37,20 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
                 diffusion_calls.append(args)
                 DiffusionRegistry._hooks[args[0]].append((args[2], args[1], None))
 
-        self.srt = ModuleType('sglang.srt.plugins.hook_registry')
-        self.srt.HookRegistry = SrtRegistry
-        self.srt.HookType = type('HookType', (), {'AROUND': object(), 'AFTER': object(), 'REPLACE': object()})
-        self.diffusion = ModuleType('sglang.multimodal_gen.runtime.platforms.plugins')
-        self.diffusion.HookRegistry = DiffusionRegistry
-        self.platforms = ModuleType('sglang.multimodal_gen.runtime.platforms')
-        self.platforms.current_platform = SimpleNamespace(is_rocm=lambda: True)
-        self.modules = patch.dict('sys.modules', {
-            self.srt.__name__: self.srt,
-            self.diffusion.__name__: self.diffusion,
-            self.platforms.__name__: self.platforms,
-        })
-        self.modules.start()
-        self.addCleanup(self.modules.stop)
+        self.srt = hook_registry
+        self.diffusion = diffusion_plugins
+        self.platforms = platforms
+        patches = MonkeyPatch()
+        self.addCleanup(patches.undo)
+        patches.setattr(self.srt, "HookRegistry", SrtRegistry)
+        patches.setattr(self.diffusion, "HookRegistry", DiffusionRegistry)
+        patches.setattr(self.platforms, "current_platform", SimpleNamespace(is_rocm=lambda: True))
+        patches.setattr(config_compat, "patch_ltx_seed_metadata", lambda: None)
 
     def test_diffusion_callback_uses_only_its_owned_registry(self):
         multimodal_gen.register()
         self.assertEqual(self.srt_calls, [])
-        self.assertEqual(len(self.diffusion_calls), 47)
+        self.assertEqual(len(self.diffusion_calls), 49)
         targets = {call[0] for call in self.diffusion_calls}
         self.assertEqual(targets, {
             'sglang.kernels.ops.diffusion.rope.qknorm_rope_jit.can_use_fused_inplace_qknorm_rope',
@@ -73,6 +73,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.__init__',
             'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward',
             'sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.apply',
+            'sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.process_weights_after_loading',
             'sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader.TransformerLoader.load_state_dict_model',
             'sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader.inspect_minimax_h3_safetensors',
             'sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader.resolve_transformer_quant_load_spec',
@@ -100,6 +101,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.platforms.cuda.CudaPlatformBase.get_attn_backend_cls_str',
             'sglang.multimodal_gen.runtime.platforms.rocm.RocmPlatform.get_attn_backend_cls_str',
             'sglang.multimodal_gen.runtime.platforms.rocm_platform_plugin',
+            'sglang.srt.layers.quantization.fp8_utils._apply_fallback_scaled_mm',
         })
         self.assertTrue(all(callable(call[1]) for call in self.diffusion_calls))
 
@@ -184,7 +186,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
                 multimodal_gen.register()
         self.assertEqual(self.srt_calls, [])
 
-    def test_two_entry_point_aliases_do_not_wrap_targets_twice(self):
+    def test_repeated_registration_does_not_wrap_targets_twice(self):
         multimodal_gen.register()
         first = list(self.diffusion_calls)
         multimodal_gen.register()
@@ -206,7 +208,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward',
             targets,
         )
-        self.assertEqual(len(targets), 45)  # the 47 targets minus the two ROCm-only ones
+        self.assertEqual(len(targets), 47)  # the 49 release targets minus the two ROCm-only ones
         self.assertEqual(self.srt_calls, [])
 
     def test_registry_reset_allows_registration_again(self):
@@ -214,7 +216,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         self.diffusion.HookRegistry._hooks.clear()
         self.diffusion_calls.clear()
         multimodal_gen.register()
-        self.assertEqual(len(self.diffusion_calls), 47)
+        self.assertEqual(len(self.diffusion_calls), 49)
 
     def test_foreign_hooks_on_the_same_target_are_preserved(self):
         target = 'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm'
