@@ -22,8 +22,10 @@ class BlockFp8GpuTests(unittest.TestCase):
         self.method.use_marlin=False;self.method.block_fp8_as_mxfp8=False;self.method.use_mxfp8=False
         self.method.convert_mxfp8_to_block=False;self.method.weight_block_size=[128,128]
         self.method.block_quant=True;self.method.quant_config=SimpleNamespace(weight_block_size=[128,128])
-        self.method.w8a8_block_fp8_linear=C.N._dispatch_auto_backend()
-        self.assertIs(self.method.w8a8_block_fp8_linear,C.hipblaslt_w8a8_block_fp8_linear)
+        # The cases below target the hipBLASLt vendor GEMM (the reference
+        # mirrors its quantization), so bind it directly. _dispatch_auto_backend()
+        # returns DeepGEMM first whenever DeepGEMM is enabled on the image.
+        self.method.w8a8_block_fp8_linear=C.hipblaslt_w8a8_block_fp8_linear
         self.weight=(torch.randn(256,512,device='cuda')*.25).to(torch.float8_e4m3fn)
         self.scales=torch.tensor([[.25,.5,.75,1.],[1.,.75,.5,.25]],device='cuda')
         self.layer=torch.nn.Module()
