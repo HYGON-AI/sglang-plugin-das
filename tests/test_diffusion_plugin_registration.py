@@ -13,7 +13,12 @@ from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
 from sglang.srt.plugins import hook_registry
 
 from hcu_sglang import multimodal_gen
-from hcu_sglang.multimodal_gen import config_compat, minimax_h3, qknorm_rope
+from hcu_sglang.multimodal_gen import (
+    config_compat,
+    minimax_h3,
+    minimax_h3_teacache,
+    qknorm_rope,
+)
 
 
 class DiffusionPluginRegistrationTests(unittest.TestCase):
@@ -56,7 +61,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
     def test_diffusion_callback_uses_only_its_owned_registry(self):
         multimodal_gen.register()
         self.assertEqual(self.srt_calls, [])
-        self.assertEqual(len(self.diffusion_calls), 51)
+        self.assertEqual(len(self.diffusion_calls), 58)
         targets = {call[0] for call in self.diffusion_calls}
         self.assertEqual(targets, {
             'sglang.kernels.ops.diffusion.rope.qknorm_rope_jit.can_use_fused_inplace_qknorm_rope',
@@ -65,6 +70,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.configs.pipeline_configs.wan.Wan2_2_T2V_A14B_Config.__post_init__',
             'sglang.multimodal_gen.configs.pipeline_configs.wan.Wan2_2_TI2V_5B_Config.__post_init__',
             'sglang.multimodal_gen.configs.pipeline_configs.wan.WanI2V480PConfig.__post_init__',
+            'sglang.multimodal_gen.configs.sample.minimax_h3.MiniMaxH3SamplingParams._validate',
             'sglang.multimodal_gen.configs.sample.minimax_h3.MiniMaxH3SamplingParams.video_request_extra_fields',
             'sglang.multimodal_gen.configs.sample.sampling_params.SamplingParams.add_cli_args',
             'sglang.multimodal_gen.configs.sample.sampling_params.SamplingParams.from_pretrained',
@@ -91,6 +97,11 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3Attention._attend',
             'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTBlock.__init__',
             'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTBlock.forward',
+            'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel._embed',
+            'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel._h3_spectrum_predict_targets',
+            'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel._h3_spectrum_record_targets',
+            'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel._h3_spectrum_requested',
+            'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel.begin_spectrum_step',
             'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel.post_load_weights',
             'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3FinalLayer.__init__',
             'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3FinalLayer.forward',
@@ -105,6 +116,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.processor.VAEProcessor.convert_numpy_to_tensor',
             'sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor.PipelineExecutor.profile_execution',
             'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.text_connector.LTX2TextConnectorStage.forward',
+            'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop.MiniMaxH3DenoiseBranch.forward_kwargs',
             'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._run_full_loop',
             'sglang.multimodal_gen.runtime.platforms.cuda.CudaPlatformBase.get_attn_backend_cls_str',
             'sglang.multimodal_gen.runtime.platforms.rocm.RocmPlatform.get_attn_backend_cls_str',
@@ -113,7 +125,17 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         })
         self.assertTrue(all(callable(call[1]) for call in self.diffusion_calls))
 
-    def test_h3_spectrum_hook_adds_video_request_fields(self):
+        self.assertIn(
+            (
+                "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
+                "MiniMaxH3DiTModel.begin_spectrum_step",
+                minimax_h3_teacache.around_begin_step,
+                self.srt.HookType.AROUND,
+            ),
+            self.diffusion_calls,
+        )
+
+    def test_h3_cache_hook_adds_video_request_fields(self):
         multimodal_gen.register()
         target = (
             "sglang.multimodal_gen.configs.sample.minimax_h3."
@@ -124,7 +146,9 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         original = frozenset({"quality", "conditions"})
         self.assertEqual(
             hook(original, type),
-            frozenset({"quality", "conditions", "enable_spectrum", "spectrum_params"}),
+            frozenset(
+                {"quality", "conditions", "enable_spectrum", "spectrum_params", "teacache_params"}
+            ),
         )
 
     def test_h3_qknorm_probe_is_scoped_to_gfx936_constructor(self):
@@ -216,7 +240,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward',
             targets,
         )
-        self.assertEqual(len(targets), 49)  # the 51 release targets minus the two ROCm-only ones
+        self.assertEqual(len(targets), 56)  # the 58 targets minus the two ROCm-only ones
         self.assertEqual(self.srt_calls, [])
 
     def test_registry_reset_allows_registration_again(self):
@@ -224,7 +248,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         self.diffusion.HookRegistry._hooks.clear()
         self.diffusion_calls.clear()
         multimodal_gen.register()
-        self.assertEqual(len(self.diffusion_calls), 51)
+        self.assertEqual(len(self.diffusion_calls), 58)
 
     def test_foreign_hooks_on_the_same_target_are_preserved(self):
         target = 'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm'

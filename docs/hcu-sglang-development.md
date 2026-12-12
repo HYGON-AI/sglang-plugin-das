@@ -7,6 +7,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 ## 时间索引
 
 - [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
+- [2026-12-12 MiniMax-H3 多卡 TeaCache](#2026-12-12-minimax-h3-多卡-teacache)
 - [2026-12-07 EPD Encoder 异常响应](#2026-12-07-epd-encoder-异常响应)
 - [2026-12-06 DSV4.1 Prefill SWA checkpoint](#2026-12-06-dsv41-prefill-swa-checkpoint)
 - [2026-12-02：核实并复用 LightOp 基线，DeepEP copy5 源码追溯](#2026-12-02-核实并复用-lightop-基线deepep-copy5-源码追溯)
@@ -8224,3 +8225,56 @@ SGLang 加 adapter 与 Plugin 完成 FLUX.2 Klein 9B FP8 的
 FFmpeg 完整解码全部 17 帧。模型结束后仍记录了既有的 worker 强制清理
 与 semaphore 退出警告。L0、导览构建和快照检查通过。
 量化多卡与 FSDP 的完整模型加载仍待单独验证。
+
+## SGLang 0.5.22 MiniMax-H3 TeaCache 回移
+
+在 `release/sglang_v0.5.22` 的 MiniMax-H3 INT8 和 Spectrum 支持之上，
+回移 Plugin 提交 `a772f88f97ddd4cc17085f3f301e53c47d685c02` 的 TeaCache
+实现和 `0209f04975ac0bba3e4487e1e7968b79d2eb5ac8` 的默认参数。
+通过 release 的 diffusion registry 注册 MiniMax-H3 的采样校验及 DiT Hook。
+请求状态随去噪调用建立和释放，release 原有的 VAE 与去噪缓冲区清理路径继续生效。
+
+TeaCache 默认关闭。视频请求以 `enable_teacache=true` 开启，可以通过
+`teacache_params` 逐项覆盖参数。默认阈值为 `0.10`，`start_skipping=5`，
+`end_skipping=-1`，系数为 `[1.0, 0.0]`，即开头 5 步和末尾 1 步完整计算。
+数值来自 Sana 提交 `b4f23614124de8333141ca08ecf847b81db8dd5b` 中
+`models/minimax_h3/RTX5090/README.md` 及其引用的
+`config/minimax_h3/rtx5090_fullopt.toml`。实际步数取当前请求的 sigma schedule。
+Sol-Attn 首个稀疏步也完整计算。阈值为 0 时按全算路径执行。
+
+首层 AdaLN 调制后分别采样视频与音频目标 token，取较大的相对 L1 变化累积到
+阈值判断中。命中缓存时复用上一个完整步的目标残差，保留本步的输出头和
+音视频调度。功能限于原生 MiniMax-H3 基础采样器、单卡 eager、常驻 DiT blocks
+和 AdaLN，接受 Sol-Attn、FA、AITER 和 Torch SDPA。开启 TeaCache 代表接受近似
+计算，`quality=lossless` 选择底层算子配置。开启时关闭 Spectrum、Cache-DiT
+和 rollout。
+
+当前变更包含默认窗口、请求参数、残差复用、异常清理和 release 注册表的测试。
+原功能分支已有单卡 INT8 T2VA 普通及压缩权重的 4 步冒烟记录。此次回移先做静态
+检查，容器内验证及默认参数的 49 步生成、画质和性能待验证。
+
+## 2026-12-12 MiniMax-H3 多卡 TeaCache
+
+在 `feat/minimax-h3-teacache-0522` 的 `43f0760` 上接入 SGLang 0.5.22
+MiniMax-H3 的多卡 DiT。继续通过视频请求的 `enable_teacache=true` 显式开启。
+单卡沿用原来的采样、阈值和残差路径。常驻 eager DiT、常驻 AdaLN、基础
+MiniMax-H3 采样器及缓存互斥条件继续适用。
+
+SP 以 denoise branch 的 `local_row_slice` 将全局视频和音频抽样点映射到本
+rank。每个候选步对两种模态的绝对差和前一步绝对值求和，经 SP 组汇总后
+用全局样本数归一化，再取两种模态中较大的相对 L1。没有本地样本的 rank
+以零计入汇总。TP 组通过广播统一相对 L1，所有参与 rank 据此执行同一批
+完整计算步。各 rank 只保存和恢复本地目标行的残差，输出头和调度仍由
+SGLang 执行。Sol-Attn 首个稀疏步仍完整计算。
+
+本次增加的测试覆盖全局抽样点分片、本地目标行恢复、空 shard 的 SP 汇总
+以及 TP 跳步决定同步。容器内 TeaCache 单元测试 10 项通过，代码及文档
+L0 门禁通过。
+
+在 gfx936 四卡、TP1/SP4/Ulysses4/Ring1、Sol-Attn、INT8 AdaLN 压缩
+权重上，T2VA 768 短边、5 秒、13 步请求通过。关闭缓存执行 13 步，
+默认参数跳过 3 步（索引 5、7、9），阈值 100、起点 1 的冒烟参数跳过
+10 步。两个开启用例的四个 rank 跳步记录一致，首个稀疏步与最后一步都
+完整执行。三个生成文件均通过视频和音频解码。该轮包含冷启动 JIT，
+本次结果用于功能验证。TP、多卡 Ring、49 步、其他生成场景及画质未做
+模型层面验证。
