@@ -1,7 +1,12 @@
 import os
 import unittest
 
-import torch
+try:
+    import torch
+except ModuleNotFoundError as exc:
+    if exc.name != "torch":
+        raise
+    raise unittest.SkipTest("FP8 verification groups require PyTorch") from exc
 
 
 class TestHiSparseVerifyGroups(unittest.TestCase):
