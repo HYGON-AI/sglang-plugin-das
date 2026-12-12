@@ -8,6 +8,8 @@ import inspect,unittest
 import torch
 from hcu_sglang.compat.aiter import bootstrap_aiter_compat
 bootstrap_aiter_compat()
+from hcu_sglang.environ import register_envs
+register_envs()
 from sglang.srt.models import deepseek_nextn as S
 from sglang.srt.plugins.hook_registry import HookRegistry
 from hcu_sglang.models.deepseek.deepseek_nextn.hooks import model as hooks
