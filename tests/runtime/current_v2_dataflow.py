@@ -8,6 +8,8 @@ import unittest
 import torch
 from hcu_sglang.compat.aiter import bootstrap_aiter_compat
 bootstrap_aiter_compat()
+from hcu_sglang.environ import register_envs
+register_envs()
 from hcu_sglang.layers.quantization import slimquant_w4a8 as Q
 from hcu_sglang.models.deepseek.deepseek_v2.methods import attention as A, moe_graph as G
 

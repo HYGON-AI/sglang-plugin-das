@@ -407,6 +407,7 @@ class DeepEPContiguousWidthTests(unittest.TestCase):
         ):
             layer.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
         method = object.__new__(quant.SlimQuantW4A8Int8MarlinMoEMethod)
+        method.quant_config = SimpleNamespace(normalize_checkpoint_weights=lambda layer: None)
         method.use_deepep = True
         seen = []
 
@@ -497,14 +498,16 @@ class DeepEPContiguousWidthTests(unittest.TestCase):
             out.fill_(float("nan"))
             out[..., :1280 if out.shape[-1] == 1536 else 64].fill_(2)
 
-        def quantize(gateup, mask):
+        def quantize(gateup, tokens_per_expert, expect_m):
             self.assertEqual(gateup.shape, (2, 4, 1280))
             self.assertTrue(gateup.is_contiguous())
             self.assertTrue(torch.isfinite(gateup).all())
             return torch.ones(2, 4, 640, dtype=torch.int8), torch.ones(2, 4, 1)
 
+        layer.dispatcher = SimpleNamespace(overlap_args=None)
         with (
             patch.object(deepgemm, "m_grouped_w4a8_gemm_nt_masked_hipc", side_effect=gemm),
+            patch.object(hooks.D, "record_combine_input_ready_event"),
             patch("lightop.activation.fuse_silu_mul_quant_ep", side_effect=quantize),
         ):
             output = deepep_w4a8.run_masked_moe_core(layer, dispatch)

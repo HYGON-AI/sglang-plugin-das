@@ -11,6 +11,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 
+from hcu_sglang.environ import register_envs
+register_envs()
+
 def initializer():
     source = Path(os.environ['SGLANG_SOURCE_ROOT']) / 'sglang/srt'
     worker = ast.parse((source / 'speculative/eagle_worker_v2.py').read_text())
