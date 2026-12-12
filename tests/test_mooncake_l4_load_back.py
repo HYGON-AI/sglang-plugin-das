@@ -64,36 +64,96 @@ class TestMooncakeLoadBack(unittest.TestCase):
 
 
 class TestMooncakeEarlySend(unittest.TestCase):
-    def test_prefill_waits_for_private_load_with_staging_boundary_frozen(self):
+    @staticmethod
+    def _load_early_send():
         source = Path(__file__).resolve().parents[1] / "hcu_sglang" / "disagg" / "prefill.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
                       and node.name == "maybe_send_cached_prefix_chunk")
-        sent = []
+        # The method is compiled on its own: the module-level external-KV guard
+        # it consults becomes a lookup on the request.
         state = SimpleNamespace(
             Scheduler=object,
             Req=object,
             envs=SimpleNamespace(SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX=
                                  SimpleNamespace(get=lambda: True)),
+            _has_external_kv_failure=lambda req: getattr(req, "external_kv_failed", False),
         )
         namespace = vars(state)
         exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
-        send = namespace[method.name]
+        return namespace[method.name]
+
+    @staticmethod
+    def _request(**overrides):
         req = SimpleNamespace(rid="r", prefix_len=16, host_hit_length=8, early_send_prefix_end=None,
                               pending_bootstrap=False, start_send_idx=0)
-        linker = SimpleNamespace(private_load_indices={"r": [8]})
+        for name, value in overrides.items():
+            setattr(req, name, value)
+        return req
+
+    @staticmethod
+    def _scheduler(sent, protected_end=None, **overrides):
         scheduler = SimpleNamespace(
-            enable_staging=True, enable_overlap=False, tree_cache=SimpleNamespace(linker=linker),
+            enable_staging=True, enable_overlap=False,
+            tree_cache=SimpleNamespace(linker=SimpleNamespace(private_load_indices={})),
             token_to_kv_pool_allocator=SimpleNamespace(page_size=8),
+            # None: nothing of the prefix is DSA-protected, the early send is uncapped
+            _dsa_protected_page_end=lambda req, end: protected_end,
             send_kv_chunk=lambda *args, **kwargs: sent.append(kwargs),
         )
+        for name, value in overrides.items():
+            setattr(scheduler, name, value)
+        return scheduler
+
+    def test_prefill_waits_for_private_load_with_staging_boundary_frozen(self):
+        send = self._load_early_send()
+        sent = []
+        req = self._request()
+        scheduler = self._scheduler(sent)
+        scheduler.tree_cache.linker.private_load_indices["r"] = [8]
         send(scheduler, req)
         self.assertEqual(sent, [])
         self.assertEqual(req.early_send_prefix_end, 8)
-        linker.private_load_indices.clear()
+        scheduler.tree_cache.linker.private_load_indices.clear()
         req.prefix_len = 24
         send(scheduler, req)
         self.assertEqual(sent, [{"last_chunk": False, "end_idx": 8}])
+
+    def test_early_send_waits_while_an_external_kv_load_has_failed(self):
+        send = self._load_early_send()
+        sent = []
+        req = self._request(external_kv_failed=True)
+        scheduler = self._scheduler(sent)
+        send(scheduler, req)
+        self.assertEqual(sent, [])
+        # the at-rest boundary is still snapshotted on the first batch
+        self.assertEqual(req.early_send_prefix_end, 8)
+        req.external_kv_failed = False
+        req.prefix_len = 24
+        send(scheduler, req)
+        self.assertEqual(sent, [{"last_chunk": False, "end_idx": 8}])
+
+    def test_early_send_waits_for_the_deferred_chunk_request(self):
+        send = self._load_early_send()
+        sent = []
+        scheduler = self._scheduler(sent, _pd_prefill_deferred_chunk_rid="r")
+        send(scheduler, self._request())
+        self.assertEqual(sent, [])
+        scheduler._pd_prefill_deferred_chunk_rid = "other"
+        send(scheduler, self._request())
+        self.assertEqual(sent, [{"last_chunk": False, "end_idx": 8}])
+
+    def test_dsa_protected_pages_cap_the_early_send(self):
+        send = self._load_early_send()
+        sent = []
+        # at-rest boundary is 16; pages up to 8 are DSA-protected
+        scheduler = self._scheduler(sent, protected_end=8)
+        send(scheduler, self._request(prefix_len=24))
+        self.assertEqual(sent, [{"last_chunk": False, "end_idx": 8}])
+        sent.clear()
+        scheduler._dsa_protected_page_end = lambda req, end: 0
+        send(scheduler, self._request(prefix_len=24))
+        self.assertEqual(sent, [])
 
 
 if __name__ == "__main__":

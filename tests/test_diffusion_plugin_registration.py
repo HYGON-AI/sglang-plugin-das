@@ -9,6 +9,7 @@ from unittest.mock import patch
 from pytest import MonkeyPatch
 from sglang.multimodal_gen.runtime import platforms
 from sglang.multimodal_gen.runtime.platforms import plugins as diffusion_plugins
+from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
 from sglang.srt.plugins import hook_registry
 
 from hcu_sglang import multimodal_gen
@@ -44,13 +45,18 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         self.addCleanup(patches.undo)
         patches.setattr(self.srt, "HookRegistry", SrtRegistry)
         patches.setattr(self.diffusion, "HookRegistry", DiffusionRegistry)
-        patches.setattr(self.platforms, "current_platform", SimpleNamespace(is_rocm=lambda: True))
+        # A real platform, not a namespace stub: register() imports upstream
+        # modules that ask the platform questions while they are being imported
+        # (layers.linear, layers.quantization.fp8, layers.vocab_parallel_embedding,
+        # ...), and a stub would have to list every one of them. The instance is
+        # fresh per test, so a test that flips is_rocm on it touches nothing shared.
+        patches.setattr(self.platforms, "current_platform", RocmPlatform())
         patches.setattr(config_compat, "patch_ltx_seed_metadata", lambda: None)
 
     def test_diffusion_callback_uses_only_its_owned_registry(self):
         multimodal_gen.register()
         self.assertEqual(self.srt_calls, [])
-        self.assertEqual(len(self.diffusion_calls), 49)
+        self.assertEqual(len(self.diffusion_calls), 51)
         targets = {call[0] for call in self.diffusion_calls}
         self.assertEqual(targets, {
             'sglang.kernels.ops.diffusion.rope.qknorm_rope_jit.can_use_fused_inplace_qknorm_rope',
@@ -74,10 +80,12 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward',
             'sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.apply',
             'sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.process_weights_after_loading',
+            'sglang.multimodal_gen.runtime.layers.quantization.fp8.requantize_with_max_scale',
             'sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader.TransformerLoader.load_state_dict_model',
             'sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader.inspect_minimax_h3_safetensors',
             'sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader.resolve_transformer_quant_load_spec',
             'sglang.multimodal_gen.runtime.loader.fsdp_load.load_model_from_full_model_state_dict',
+            'sglang.multimodal_gen.runtime.loader.transformer_load_utils.resolve_transformer_quant_load_spec',
             'sglang.multimodal_gen.runtime.models.dits.ltx_2.LTX2Attention.forward',
             'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3Attention.__init__',
             'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3Attention._attend',
@@ -208,7 +216,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward',
             targets,
         )
-        self.assertEqual(len(targets), 47)  # the 49 release targets minus the two ROCm-only ones
+        self.assertEqual(len(targets), 49)  # the 51 release targets minus the two ROCm-only ones
         self.assertEqual(self.srt_calls, [])
 
     def test_registry_reset_allows_registration_again(self):
@@ -216,7 +224,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         self.diffusion.HookRegistry._hooks.clear()
         self.diffusion_calls.clear()
         multimodal_gen.register()
-        self.assertEqual(len(self.diffusion_calls), 49)
+        self.assertEqual(len(self.diffusion_calls), 51)
 
     def test_foreign_hooks_on_the_same_target_are_preserved(self):
         target = 'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm'
