@@ -166,6 +166,7 @@ def _expand_indices(
     Device,
     HotForSelection,
     Indices,
+    VerifyCount,
     B: tl.constexpr,
     REQ_SLOTS: tl.constexpr,
     HOST_STRIDE: tl.constexpr,
@@ -181,6 +182,7 @@ def _expand_indices(
     COUNT: tl.constexpr,
     SELECTION_TILE: tl.constexpr,
     DIRECT_VERIFY_INDICES: tl.constexpr,
+    HEADWISE: tl.constexpr,
 ):
     row = tl.program_id(1)
     selection = tl.program_id(0) * SELECTION_TILE + tl.arange(0, SELECTION_TILE)
@@ -217,7 +219,12 @@ def _expand_indices(
     physical = hot[:, None] * PAGE + offset[None, :]
     if DIRECT_VERIFY_INDICES:
         # The current verify tokens already live in per-request scratch.
-        physical = tl.where(position < prefix, physical, scratch)
+        if HEADWISE:
+            physical = tl.where(position < prefix, physical, scratch)
+        else:
+            group_aligned = prefix % 32 == 0
+            physical = tl.where(group_aligned & (position >= prefix), scratch, physical)
+            tl.store(VerifyCount + row, 0, mask=(tl.program_id(0) == 0) & group_aligned)
     tl.store(Indices + indices, tl.where(valid, physical, -1))
 
 
@@ -352,9 +359,11 @@ def pack_verify_plan(
         device,
         hot,
         indices,
+        verify_count,
         *shape,
         selection_tile,
         direct_verify_indices,
+        headwise,
         num_warps=4,
     )
     return PackedPlan(

@@ -402,7 +402,7 @@ class MiniMaxHiSparseVerify:
             )
         k = c.mem_pool_device.get_key_buffer(layer_id)
         v = c.mem_pool_device.get_value_buffer(layer_id)
-        if not self.direct_verify_indices:
+        if not self.headwise:
             copy_cache_planned_mha(
                 plan.verify_src,
                 plan.verify_dst,
