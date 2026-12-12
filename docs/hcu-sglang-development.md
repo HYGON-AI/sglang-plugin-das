@@ -13,6 +13,7 @@
 - [2026-10-30：后端与模型路径同步](#20-2026-10-30-dsa-indexer-当前-hcu-producerconsumer-同步)
 - [2026-11-01：分支迁移与八卡验证](#35-2026-11-01-rmsnormgemma-hcu-分支继续迁移)
 - [2026-11-02：DAS 分支逻辑对齐](#das-分支逻辑对齐2026-11-02)
+- [2026-12-11 MiniMax 多 tokenizer worker 初始化插件](#2026-12-11-minimax-多-tokenizer-worker-初始化插件)
 - [2026-12-12 MiniMax HiSparse 的 FP8 验证尾部寻址](#2026-12-12-minimax-hisparse-的-fp8-验证尾部寻址)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -2674,6 +2675,29 @@ BF16 专家结果。固定归约布局后，使用实际权重与已采集输入
 插件缺省为 `0`。启动注册回归覆盖缺省、显式 `1` 和显式 `0` 分别搭配原 GEMV 开关的六种
 组合，逐项检查注册目标和绑定参数。[配置说明](configuration.md#minimax-moe-路由精度回放)
 
+## 2026-12-11 MiniMax 多 tokenizer worker 初始化插件
+
+以插件 `e0f6cb2`、归档镜像中的 SGLang 0.5.23、adapter `82b433e` 和真实
+Mooncake 1P1D 为基线。将 `--tokenizer-worker-num` 设为 4 后，Uvicorn
+子进程重新导入 HTTP 应用并创建 ModelConfig。该进程缺少 MiniMax 量化 Hook，
+`slimquant_w4a8` 与 `slimquant_w4a8_marlin` 的兼容校验因此失败。
+
+MiniMax 注册入口在 `SGLANG_HTTP_SERVER_APP_PATH` 未设置时提供插件的应用入口。
+新入口在子进程中调用 SGLang 的 `load_plugins()`，并复用原 HTTP 应用。
+显式设置的应用路径优先。单 worker 由 SGLang 直接传入应用，P/D 使用相同模型与
+量化参数。修复覆盖已启用 `hcu_minimax_m31` 的独立入口。
+
+CPU 契约回归检查默认路径、显式覆盖、注册门控、子进程 Hook 加载以及原 HTTP
+应用的复用。两项针对性测试与 L0 通过。Windows 全量检查与上游基线的
+79 项失败、40 项错误和 16 项跳过相同。
+
+在 nmz16 CP8EP8 Prefill 和 nmz18 DP8EP8 Decode（各 8 张 96 GiB DCU）的
+固定 Mooncake 1P1D 中，两端加载插件提交 `b97a6d8` 后各有 4 个 tokenizer
+worker 完成 HTTP 应用启动并通过存活检查。Router 的 128 输入、16 输出
+冒烟请求完整结束。该镜像加载子进程较慢，复测用
+`SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT=90`，并在两端子进程到齐后发压。
+长输入及性能以当轮压测结果为准。
+
 ## 2026-12-12 MiniMax HiSparse 的 FP8 验证尾部寻址
 
 真实 Mooncake PD 的 DP8EP8 Decode 在启用 `M31_HISPARSE_DIRECT_VERIFY_INDICES=1`
@@ -2735,3 +2759,7 @@ Mooncake KV。切换按头换入可以减少一次缺页时无关头的数据搬
 运行 `tests/test_minimax_hisparse_headwise_tail.py`，按宽度验证跨页、非连续选择、未使用行、同图回放以及命中和淘汰。短窗口还需核对实机回归、模型对该宽度的支持、已接受长度及端到端 SLA，不能用窗口大小推断实际收益。
 
 本轮先在旧代码复现短窗口接口缺失，再用 Triton 解释器检查四种宽度的尾部数据。gfx938 上的 6 项测试均通过，包括按头分页、查询尾部、缓存命中与淘汰和图回放。L0 通过，Windows 全量单元测试与原版有相同的 83 项失败和 28 项错误。该验证只覆盖组件，完整服务和基准结果按运行批次单独归档。
+
+在真实 Mooncake 链路上，固定模型、缓存条件和请求序列，分别验证默认窗口与短窗口。
+两组均完成确定性回复回归和定长请求。短窗口下每轮接受的 token 减少，逐请求生成速度下降，
+因此默认保留原验证宽度。其他可选宽度只完成组件回归。合并后的完整插件还需全量精度评估。
