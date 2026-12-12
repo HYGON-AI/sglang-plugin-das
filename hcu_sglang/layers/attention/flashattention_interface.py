@@ -46,6 +46,21 @@ def is_native_fp8(dtype: torch.dtype) -> bool:
     )
 
 
+# MiniMax-M3 on gfx938 is the one FP8 KV model whose varlen call has to carry
+# calibrated K/V descales: flashattention_backend.around_init enables this
+# once its backend is built, and around_forward_extend folds the K scale into
+# softmax_scale and the V scale into the output around that call. Every other
+# FP8 KV model reaches the same entry with descales=None (upstream only makes
+# them when the layer carries a kv scale) and the wheel takes unscaled FP8
+# as-is, so nothing may be demanded from or synthesized for it here.
+_calibrated_fp8_kv = False
+
+
+def enable_calibrated_fp8_kv() -> None:
+    global _calibrated_fp8_kv
+    _calibrated_fp8_kv = True
+
+
 def _apply_out(result, out, return_softmax_lse):
     if out is None:
         return result
@@ -131,7 +146,11 @@ def flash_attn_with_kvcache(
     # kernel then faults). The varlen entry takes the pool plus
     # block_table directly and handles both page layouts (pa_layout).
     if cu_seqlens_q is not None:
-        if is_native_fp8(k_cache.dtype) and q_descale is None:
+        if (
+            _calibrated_fp8_kv
+            and is_native_fp8(k_cache.dtype)
+            and q_descale is None
+        ):
             if k_descale is None or v_descale is None:
                 raise RuntimeError(
                     "HCU FP8 varlen prefix attention requires calibrated K/V descales"
