@@ -34,11 +34,18 @@ def _validate(original, server_args):
         and not cfg.disaggregation_decode_enable_radix_cache
         and cfg.disaggregation_decode_host_receive_threshold == 1
         and cfg.speculative_algorithm == "DSPARK"
-        and cfg.speculative_num_draft_tokens == 8
+        and (
+            cfg.speculative_num_draft_tokens == 8
+            or (
+                cfg.speculative_num_draft_tokens in (4, 6, 7)
+                and os.getenv("M31_HISPARSE_REAL_HEADWISE") == "1"
+                and os.getenv("M31_HISPARSE_SHORT_VERIFY") == "1"
+            )
+        )
         and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
         and cfg.page_size == 128
     ):
-        raise ValueError("MiniMax HiSparse requires HIP FlashMLA PD Decode, static DSpark verify8, page size 128 and PP/CP/DCP=1")
+        raise ValueError("MiniMax HiSparse requires HIP FlashMLA PD Decode, static DSpark verify8 or opt-in verify4/6/7, page size 128 and PP/CP/DCP=1")
     config = json.loads(cfg.hisparse_config or "{}")
     size = config.get("device_buffer_size", 2 * config.get("top_k", 2048))
     ratio = config.get("host_to_device_ratio", 2)

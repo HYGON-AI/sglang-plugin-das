@@ -1,4 +1,4 @@
-"""Fixed-shape GPU page planning for MiniMax native MSA128 verify8."""
+"""Fixed-shape GPU page planning for MiniMax native MSA128 verification."""
 
 from functools import lru_cache
 import os
@@ -233,24 +233,26 @@ def _stage_headwise_tail(
     Reqs, Real, TopK, Ends, Device, Indices, K, V,
     REQ_SLOTS: tl.constexpr, DEVICE_STRIDE: tl.constexpr, BUFFER_SIZE: tl.constexpr,
     TOP_HEAD_STRIDE: tl.constexpr, TOP_QUERY_STRIDE: tl.constexpr, TOP_CHOICE_STRIDE: tl.constexpr,
+    WIDTH: tl.constexpr,
 ):
     row = tl.program_id(0)
     head = tl.program_id(1)
     step = tl.program_id(2)
     req = tl.load(Reqs + row)
-    prefix = tl.load(Ends + row * 8 + 7) - 8
+    prefix = tl.load(Ends + row * WIDTH + WIDTH - 1) - WIDTH
     active = (row < tl.load(Real)) & (req >= 0) & (req < REQ_SLOTS) & (prefix % 32 != 0)
     if active:
         pos = prefix + step
         x = tl.arange(0, 128)
-        query = row * 8 + x // 16
+        query = row * WIDTH + x // 16
         choice = x % 16
         logical = tl.load(
-            TopK + head * TOP_HEAD_STRIDE + query * TOP_QUERY_STRIDE + choice * TOP_CHOICE_STRIDE
+            TopK + head * TOP_HEAD_STRIDE + query * TOP_QUERY_STRIDE + choice * TOP_CHOICE_STRIDE,
+            mask=x < WIDTH * 16, other=-1,
         )
         loc = tl.load(
             Indices + (query * 4 + head) * 2048 + choice * 128 + pos % 128,
-            mask=logical == pos // 128, other=-1,
+            mask=(x < WIDTH * 16) & (logical == pos // 128), other=-1,
         )
         dst = tl.max(loc, axis=0)
         src = tl.load(Device + req * DEVICE_STRIDE + BUFFER_SIZE + step)
@@ -261,29 +263,34 @@ def _stage_headwise_tail(
             tl.store(V + b, tl.load(V + a))
 
 
-def stage_headwise_tail(reqs, real, topk, ends, device, budget, indices, k, v):
+def stage_headwise_tail(reqs, real, topk, ends, device, budget, indices, k, v, *, width=8):
+    if width not in (4, 6, 7, 8) or topk.shape != (4, reqs.numel() * width, 16) or ends.numel() != reqs.numel() * width:
+        raise ValueError("Head-wise tail shape does not match verify width")
+    if indices.shape != (reqs.numel(), width, 4, 2048) or not indices.is_contiguous():
+        raise ValueError("Invalid head-wise tail index layout")
     if k.element_size() != 1 or v.element_size() != 1:
         raise ValueError("Real head-wise HiSparse requires byte-sized KV elements")
-    _stage_headwise_tail[(reqs.numel(), 4, 8)](
+    _stage_headwise_tail[(reqs.numel(), 4, width)](
         reqs, real, topk, ends.contiguous(), device, indices,
         k.view(torch.uint8), v.view(torch.uint8), device.size(0), device.stride(0),
-        budget, *topk.stride(), num_warps=1,
+        budget, *topk.stride(), width, num_warps=1,
     )
 
-def _hip_stable_plan(*args, headwise=False, wide=False):
+def _hip_stable_plan(*args, headwise=False, wide=False, width=8):
     from .minimax_hisparse_jit import load_jit
 
-    return _hip_module(load_jit, headwise, wide).plan(*args)
+    return _hip_module(load_jit, headwise, wide, width).plan(*args)
 
 
-@lru_cache(maxsize=3)
-def _hip_module(load_jit, headwise=False, wide=False):
+@lru_cache(maxsize=9)
+def _hip_module(load_jit, headwise=False, wide=False, width=8):
     return load_jit(
         "minimax_verify_owner_plan",
         headwise,
         wide,
+        width,
         cuda_files=["kvcacheio/minimax_verify_plan.cuh"],
-        cuda_wrappers=[("plan", f"minimax_verify::plan<{str(headwise).lower()}, {str(wide).lower()}>")],
+        cuda_wrappers=[("plan", f"minimax_verify::plan<{str(headwise).lower()}, {str(wide).lower()}, {width}>")],
     )
 
 
@@ -301,9 +308,14 @@ def pack_verify_plan(
     indices_output=None,
     direct_verify_indices=False,
     headwise=False,
+    width=8,
 ):
     batch = reqs.numel()
-    width, heads, top, page = 8, 4, 16, 128
+    if width != 8 and not (headwise and width in (4, 6, 7) and os.environ.get("M31_HISPARSE_REAL_HEADWISE") == "1"):
+        raise ValueError("Short verify requires the real head-wise HIP planner")
+    if topk.shape != (4, batch * width, 16) or ends.numel() != batch * width:
+        raise ValueError("MiniMax TopK or ends do not match verify width")
+    heads, top, page = 4, 16, 128
     count = width * heads * top
     opts = {"device": reqs.device}
     hot = torch.empty((batch, count), dtype=torch.int32, **opts)
@@ -381,6 +393,7 @@ def pack_verify_plan(
             verify_count,
             headwise=headwise,
             wide=wide,
+            width=width,
         )
     else:
         _pack_plan[(batch,)](
