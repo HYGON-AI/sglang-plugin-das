@@ -44,6 +44,7 @@ class EplbHookDispatchTests(unittest.TestCase):
         self.assertEqual(hits, ["hook_dispatch"])
 
     def test_chain_runs_placement_outer_and_integration_inner(self):
+        from hcu_sglang import eplb
         from hcu_sglang.eplb import hook_dispatch
 
         calls = []
@@ -58,12 +59,20 @@ class EplbHookDispatchTests(unittest.TestCase):
         fake_integration.around_dispatch_validation = integration_arm
         fake_placement = types.ModuleType("hcu_sglang.eplb.placement")
         fake_placement.around_validation = placement_arm
-        with patch.dict(
-            sys.modules,
-            {
-                "hcu_sglang.eplb.integration": fake_integration,
-                "hcu_sglang.eplb.placement": fake_placement,
-            },
+        # The hook reads both arms with "from hcu_sglang.eplb import ...". Once
+        # the plugins have been loaded in this process they are bound on the
+        # package, so the package attributes have to be replaced as well; a
+        # sys.modules entry alone only holds before that.
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "hcu_sglang.eplb.integration": fake_integration,
+                    "hcu_sglang.eplb.placement": fake_placement,
+                },
+            ),
+            patch.object(eplb, "integration", fake_integration, create=True),
+            patch.object(eplb, "placement", fake_placement, create=True),
         ):
             hook_dispatch.around_handle_eplb_and_dispatch(original, "args")
         # Registration order used to make placement the outer hook.
