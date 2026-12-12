@@ -228,6 +228,48 @@ def _expand_indices(
     tl.store(Indices + indices, tl.where(valid, physical, -1))
 
 
+@triton.jit
+def _stage_headwise_tail(
+    Reqs, Real, TopK, Ends, Device, Indices, K, V,
+    REQ_SLOTS: tl.constexpr, DEVICE_STRIDE: tl.constexpr, BUFFER_SIZE: tl.constexpr,
+    TOP_HEAD_STRIDE: tl.constexpr, TOP_QUERY_STRIDE: tl.constexpr, TOP_CHOICE_STRIDE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    head = tl.program_id(1)
+    step = tl.program_id(2)
+    req = tl.load(Reqs + row)
+    prefix = tl.load(Ends + row * 8 + 7) - 8
+    active = (row < tl.load(Real)) & (req >= 0) & (req < REQ_SLOTS) & (prefix % 32 != 0)
+    if active:
+        pos = prefix + step
+        x = tl.arange(0, 128)
+        query = row * 8 + x // 16
+        choice = x % 16
+        logical = tl.load(
+            TopK + head * TOP_HEAD_STRIDE + query * TOP_QUERY_STRIDE + choice * TOP_CHOICE_STRIDE
+        )
+        loc = tl.load(
+            Indices + (query * 4 + head) * 2048 + choice * 128 + pos % 128,
+            mask=logical == pos // 128, other=-1,
+        )
+        dst = tl.max(loc, axis=0)
+        src = tl.load(Device + req * DEVICE_STRIDE + BUFFER_SIZE + step)
+        if (dst > 0) & (src > 0):
+            a = src * 512 + head * 128 + x
+            b = dst * 512 + head * 128 + x
+            tl.store(K + b, tl.load(K + a))
+            tl.store(V + b, tl.load(V + a))
+
+
+def stage_headwise_tail(reqs, real, topk, ends, device, budget, indices, k, v):
+    if k.element_size() != 1 or v.element_size() != 1:
+        raise ValueError("Real head-wise HiSparse requires byte-sized KV elements")
+    _stage_headwise_tail[(reqs.numel(), 4, 8)](
+        reqs, real, topk, ends.contiguous(), device, indices,
+        k.view(torch.uint8), v.view(torch.uint8), device.size(0), device.stride(0),
+        budget, *topk.stride(), num_warps=1,
+    )
+
 def _hip_stable_plan(*args, headwise=False):
     from .minimax_hisparse_jit import load_jit
 
@@ -363,7 +405,7 @@ def pack_verify_plan(
         *shape,
         selection_tile,
         direct_verify_indices,
-        headwise,
+        headwise and os.environ.get("M31_HISPARSE_REAL_HEADWISE") != "1",
         num_warps=4,
     )
     return PackedPlan(

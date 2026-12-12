@@ -1,0 +1,109 @@
+import os
+import unittest
+
+import torch
+
+
+class TestHeadwiseTail(unittest.TestCase):
+    def test_unequal_heads_partial_pages_and_padding(self):
+        interpreter = os.getenv("TRITON_INTERPRET") == "1"
+        if not interpreter and not (torch.version.hip and torch.cuda.is_available()):
+            self.skipTest("Requires HIP or TRITON_INTERPRET=1")
+        from hcu_sglang.layers.attention.minimax_hisparse_plan import stage_headwise_tail
+
+        dev = "cpu" if interpreter else "cuda"
+        budget = 32768
+        prefixes = [31, 32, 124, 127, 128, 129, 110003, 200001, 67]
+        n = len(prefixes)
+        batch = torch.arange(1, n + 1, device=dev)
+        batch[-1] = 1
+        real = torch.tensor([n - 1], device=dev, dtype=torch.int32)
+        ends = torch.tensor(prefixes, dtype=torch.int32)[:, None] + torch.arange(1, 9, dtype=torch.int32)
+        device = torch.zeros((n + 1, budget + 128), dtype=torch.int64)
+        top = torch.full((n * 8, 4, 16), -1, dtype=torch.int32)
+        indices = torch.full((n, 8, 4, 2048), -1, dtype=torch.int32)
+        k = torch.full((n * 1024, 4, 128), 11, dtype=torch.uint8)
+        v = torch.full_like(k, 21)
+        for row in range(n - 1):
+            src = row * 1024 + 896
+            device[row + 1, budget:budget+8] = torch.arange(src, src + 8)
+            for step in range(8):
+                for h in range(4):
+                    k[src+step, h] = row * 19 + h + step
+                    v[src+step, h] = 249 - row * 19 - h - step
+        expected_k, expected_v = k.clone(), v.clone()
+        for row, prefix in enumerate(prefixes):
+            for step in range(8):
+                pos = prefix + step
+                for h in range(4):
+                    dst = row * 1024 + (1 + h + pos // 128 - prefix // 128) * 128 + pos % 128
+                    for q in range(step, 8):
+                        ix = (q + h + pos // 128) % 16
+                        top[row*8+q, h, ix] = pos // 128
+                        indices[row, q, h, ix * 128 + pos % 128] = dst
+                    if row < n - 1 and prefix % 32:
+                        source = device[row+1, budget+step]
+                        expected_k[dst, h] = k[source, h]
+                        expected_v[dst, h] = v[source, h]
+        k, v = k.to(dev), v.to(dev)
+        args = (batch, real, top.to(dev).permute(1, 0, 2), ends.to(dev).flatten(),
+                device.to(dev), budget, indices.to(dev), k, v)
+        stage_headwise_tail(*args)
+        if not interpreter:
+            k.copy_(torch.full_like(k, 3))
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    stage_headwise_tail(*args)
+                k.fill_(11)
+                for row in range(n - 1):
+                    src = row * 1024 + 896
+                    k[src:src+8].copy_(expected_k[src:src+8])
+                graph.replay()
+            torch.cuda.current_stream().wait_stream(stream)
+        self.assertTrue(torch.equal(k.cpu(), expected_k))
+        self.assertTrue(torch.equal(v.cpu(), expected_v))
+
+    @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), "Requires gfx938")
+    def test_headwise_plan_respects_group_boundaries(self):
+        from unittest.mock import patch
+        from hcu_sglang.layers.attention.minimax_hisparse_plan import pack_verify_plan, stage_headwise_tail
+
+        budget, stride = 32768, 32768 + 128
+        reqs = torch.tensor([1, 2, 3, 1], device="cuda")
+        real = torch.tensor([3], device="cuda", dtype=torch.int32)
+        host = torch.arange(4 * 204800, device="cuda").view(4, -1) + 128
+        slots = torch.arange(4 * stride, device="cuda").view(4, -1) + 128
+        tags = torch.full((4, 1024), -1, dtype=torch.int64, device="cuda")
+        pages = torch.full((16, 1600), -1, dtype=torch.int32, device="cuda")
+        prefix = torch.tensor([200000, 110003, 199805, 78], dtype=torch.int32, device="cuda")
+        ends = (prefix[:, None] + torch.arange(1, 9, dtype=torch.int32, device="cuda")).flatten()
+        ids = torch.full((32, 4, 16), -1, device="cuda", dtype=torch.int32)
+        ids[:, :, 0] = ((ends - 1) // 128)[:, None]
+        ids[:, :, 1] = (prefix.repeat_interleave(8) // 128)[:, None]
+        ids[:, :, 2:6] = torch.arange(16, device="cuda").view(4, 4)
+        top = ids.permute(1, 0, 2)
+        k = torch.randint(0, 256, (4 * stride + 128, 4, 128), device="cuda", dtype=torch.uint8)
+        v = torch.randint_like(k, high=256)
+        with patch.dict(os.environ, {"M31_HISPARSE_HIP_STABLE_PLAN": "1", "M31_HISPARSE_REAL_HEADWISE": "1"}):
+            plan = pack_verify_plan(reqs, real, top, ends, host, slots, tags, budget, pages,
+                                    direct_verify_indices=True, headwise=True)
+            stage_headwise_tail(reqs, real, top, ends, slots, budget, plan.indices, k, v)
+        groups = plan.indices.view(-1, 32)
+        self.assertTrue(torch.all((groups == -1) | (groups == groups[:, :1] + torch.arange(32, device="cuda"))))
+        self.assertTrue(torch.all(plan.indices[-1] == -1))
+        for i in range(3):
+            for step in range(8):
+                src = slots[reqs[i], budget + step]
+                off = (int(prefix[i]) + step) % 128
+                dst = plan.indices[i, step, :, off].long()
+                self.assertTrue(torch.all(dst > 0))
+                self.assertTrue(torch.all((dst == src) == (int(prefix[i]) % 32 == 0)))
+                for buf in (k, v):
+                    self.assertTrue(torch.equal(buf[dst, torch.arange(4, device="cuda")], buf[src]))
+
+
+if __name__ == "__main__":
+    unittest.main()

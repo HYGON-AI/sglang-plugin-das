@@ -402,7 +402,14 @@ class MiniMaxHiSparseVerify:
             )
         k = c.mem_pool_device.get_key_buffer(layer_id)
         v = c.mem_pool_device.get_value_buffer(layer_id)
-        if not self.headwise:
+        if self.headwise and os.environ.get("M31_HISPARSE_REAL_HEADWISE") == "1":
+            from .minimax_hisparse_plan import stage_headwise_tail
+
+            stage_headwise_tail(
+                reqs, c.num_real_reqs, topk_idx, seq_lens, c.req_to_device_buffer,
+                self.buffer_size, plan.indices, k, v,
+            )
+        elif not self.headwise:
             copy_cache_planned_mha(
                 plan.verify_src,
                 plan.verify_dst,

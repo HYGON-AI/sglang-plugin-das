@@ -47,13 +47,22 @@ def _validate(original, server_args):
     headwise = os.getenv("M31_HISPARSE_HEADWISE_SWAP") == "1"
     if query not in (4, 8) or (query != 8 and not compact):
         raise ValueError("Split-query MiniMax HiSparse requires fake PD compact staging")
+    live = os.getenv("M31_HISPARSE_REAL_HEADWISE") == "1"
+    if live and not (
+        cfg.disaggregation_transfer_backend == "mooncake"
+        and headwise and size == 32768
+        and os.getenv("M31_HISPARSE_FAKE_VALIDATE") != "1"
+        and os.getenv("M31_HISPARSE_AB_COMPACT_HOT") != "1"
+        and os.getenv("M31_HISPARSE_TILED_SWAP") in ("256,4", "256,8", "128,4")
+    ):
+        raise ValueError("Real head-wise staging requires Mooncake, 32768 slots and a head-wise tiled swap")
     if headwise and not (
-        compact and query == 8 and all(os.getenv(name) == "1" for name in (
+        (compact or live) and query == 8 and all(os.getenv(name) == "1" for name in (
             "M31_HISPARSE_STABLE_SLOTS", "M31_HISPARSE_HIP_STABLE_PLAN",
             "M31_HISPARSE_FAST_PLAN", "M31_HISPARSE_DIRECT_VERIFY_INDICES",
         ))
     ):
-        raise ValueError("Head-wise MiniMax HiSparse requires fake PD compact staging and direct HIP stable slots")
+        raise ValueError("Head-wise MiniMax HiSparse requires compact fake or real Mooncake staging and direct HIP stable slots")
     min_size = query * 16 * 128 if headwise else (query * 4 * 15 + 2) * 128 if compact else 65536
     if (
         type(size) is not int or size < min_size or size % 128
