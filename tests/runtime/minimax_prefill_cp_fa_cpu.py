@@ -56,6 +56,9 @@ class MiniMaxPrefillCpFlashAttentionCpuTests(unittest.TestCase):
         self.assertEqual(kwargs["layout"], "bshd")
 
     def test_fp8_varlen_route_supplies_independent_unit_q_descale(self):
+        # the unit q_descale belongs to the MiniMax-M3 calibrated contract
+        interface.enable_calibrated_fp8_kv()
+        self.addCleanup(setattr, interface, "_calibrated_fp8_kv", False)
         q = torch.empty((4, 64, 128), dtype=torch.float8_e4m3fn)
         k = torch.empty((2, 128, 4, 128), dtype=torch.float8_e4m3fn)
         k_descale = torch.full((1, 4), 0.75, dtype=torch.float32)
@@ -141,6 +144,9 @@ class MiniMaxPrefillCpFlashAttentionGpuTests(unittest.TestCase):
             / v_scale
         ).to(torch.float8_e4m3fn).view(16, 128, 4, 128)
         descale_shape = (1, 4)
+        # around_init enables the calibrated contract for an M3 backend
+        interface.enable_calibrated_fp8_kv()
+        self.addCleanup(setattr, interface, "_calibrated_fp8_kv", False)
         with patch.object(interface, "_layout_enabled", return_value=False):
             actual = interface.flash_attn_with_kvcache(
                 q=q,
