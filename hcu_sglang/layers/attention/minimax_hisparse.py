@@ -164,7 +164,10 @@ class MiniMaxHiSparseVerify:
             if self.swap_launch not in supported_launches:
                 raise ValueError("Invalid MiniMax HiSparse tiled swap launch")
         if self.headwise and (
-            not self.width * self.topk <= self.buffer_size // self.page_size <= 256
+            not (
+                self.width * self.topk <= self.buffer_size // self.page_size <= 256
+                or (self.buffer_size == 384 * self.page_size and os.environ.get("M31_HISPARSE_REAL_HEADWISE") == "1")
+            )
             or self.query_chunk_size != self.width
             or not self.direct_verify_indices
             or not self.tiled_swap

@@ -270,19 +270,20 @@ def stage_headwise_tail(reqs, real, topk, ends, device, budget, indices, k, v):
         budget, *topk.stride(), num_warps=1,
     )
 
-def _hip_stable_plan(*args, headwise=False):
+def _hip_stable_plan(*args, headwise=False, wide=False):
     from .minimax_hisparse_jit import load_jit
 
-    return _hip_module(load_jit, headwise).plan(*args)
+    return _hip_module(load_jit, headwise, wide).plan(*args)
 
 
-@lru_cache(maxsize=1)
-def _hip_module(load_jit, headwise=False):
+@lru_cache(maxsize=3)
+def _hip_module(load_jit, headwise=False, wide=False):
     return load_jit(
         "minimax_verify_owner_plan",
         headwise,
+        wide,
         cuda_files=["kvcacheio/minimax_verify_plan.cuh"],
-        cuda_wrappers=[("plan", f"minimax_verify::plan<{str(headwise).lower()}>")],
+        cuda_wrappers=[("plan", f"minimax_verify::plan<{str(headwise).lower()}, {str(wide).lower()}>")],
     )
 
 
@@ -339,9 +340,20 @@ def pack_verify_plan(
         count,
     )
     ends = ends.contiguous()
+    wide = (
+        headwise
+        and buffer_size == 384 * page
+        and os.environ.get("M31_HISPARSE_REAL_HEADWISE") == "1"
+    )
+    if headwise and (
+        device.size(1) != buffer_size + page
+        or buffer_size % page
+        or tags.size(1) != heads * (buffer_size // page)
+    ):
+        raise ValueError("Head-wise staging requires one scratch page and a label per head and slot")
     use_hip = (
         page_slots is not None
-        and (plan_width * page <= buffer_size <= 256 * page if headwise else buffer_size == count * page)
+        and ((wide or plan_width * page <= buffer_size <= 256 * page) if headwise else buffer_size == count * page)
         and os.environ.get("M31_HISPARSE_HIP_STABLE_PLAN") == "1"
         and reqs.dtype == host.dtype == device.dtype == tags.dtype == torch.int64
         and topk.dtype == ends.dtype == torch.int32
@@ -368,6 +380,7 @@ def pack_verify_plan(
             verify_dst,
             verify_count,
             headwise=headwise,
+            wide=wide,
         )
     else:
         _pack_plan[(batch,)](

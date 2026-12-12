@@ -12,7 +12,7 @@ constexpr int Width = 8;
 constexpr int Heads = 4;
 constexpr int Top = 16;
 
-template <bool Headwise>
+template <bool Headwise, bool Wide>
 __global__ void plan_kernel(
     const int64_t* reqs, const int* real, const int* topk, const int* ends,
     const int64_t* host, const int64_t* device, int64_t* tags, int* hot,
@@ -25,7 +25,7 @@ __global__ void plan_kernel(
   constexpr int Count = Width * HeadsPerRow * Top;
   constexpr int Threads = Headwise ? 128 : 256;
   constexpr int Items = Count / Threads;
-  constexpr int MaxCacheSlots = Headwise ? 256 : Count;
+  constexpr int MaxCacheSlots = Headwise ? (Wide ? 384 : 256) : Count;
   constexpr int CacheItems = MaxCacheSlots / Threads;
   const int cache_slots = buffer_size / Page;
   using Scan = hipcub::BlockScan<int, Threads>;
@@ -187,7 +187,7 @@ __global__ void plan_kernel(
   }
 }
 
-template <bool Headwise = false>
+template <bool Headwise = false, bool Wide = false>
 inline void plan(
     tvm::ffi::TensorView reqs, tvm::ffi::TensorView real, tvm::ffi::TensorView topk,
     tvm::ffi::TensorView ends, tvm::ffi::TensorView host_locs, tvm::ffi::TensorView device,
@@ -199,7 +199,7 @@ inline void plan(
   constexpr int PlansPerRequest = Headwise ? Heads : 1;
   constexpr int Threads = Headwise ? 128 : 256;
   host::LaunchKernel(reqs.size(0) * PlansPerRequest, Threads, gpu, 2 * map_stride * sizeof(int))(
-      plan_kernel<Headwise>, static_cast<const int64_t*>(reqs.data_ptr()),
+      plan_kernel<Headwise, Wide>, static_cast<const int64_t*>(reqs.data_ptr()),
       static_cast<const int*>(real.data_ptr()), static_cast<const int*>(topk.data_ptr()),
       static_cast<const int*>(ends.data_ptr()), static_cast<const int64_t*>(host_locs.data_ptr()),
       static_cast<const int64_t*>(device.data_ptr()), static_cast<int64_t*>(tags.data_ptr()),

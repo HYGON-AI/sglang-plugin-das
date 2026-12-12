@@ -50,12 +50,12 @@ def _validate(original, server_args):
     live = os.getenv("M31_HISPARSE_REAL_HEADWISE") == "1"
     if live and not (
         cfg.disaggregation_transfer_backend == "mooncake"
-        and headwise and size == 32768
+        and headwise and size in (32768, 49152)
         and os.getenv("M31_HISPARSE_FAKE_VALIDATE") != "1"
         and os.getenv("M31_HISPARSE_AB_COMPACT_HOT") != "1"
         and os.getenv("M31_HISPARSE_TILED_SWAP") in ("256,4", "256,8", "128,4")
     ):
-        raise ValueError("Real head-wise staging requires Mooncake, 32768 slots and a head-wise tiled swap")
+        raise ValueError("Real head-wise staging requires Mooncake, 32768 or 49152 slots and a head-wise tiled swap")
     if headwise and not (
         (compact or live) and query == 8 and all(os.getenv(name) == "1" for name in (
             "M31_HISPARSE_STABLE_SLOTS", "M31_HISPARSE_HIP_STABLE_PLAN",
@@ -66,7 +66,7 @@ def _validate(original, server_args):
     min_size = query * 16 * 128 if headwise else (query * 4 * 15 + 2) * 128 if compact else 65536
     if (
         type(size) is not int or size < min_size or size % 128
-        or (headwise and size > 256 * 128)
+        or (headwise and size > 256 * 128 and not (live and size == 384 * 128))
         or type(ratio) not in (int, float) or not math.isfinite(ratio) or ratio < 1
     ):
         raise ValueError(f"MiniMax HiSparse requires a page-aligned device buffer >= {min_size} and host ratio >= 1")
