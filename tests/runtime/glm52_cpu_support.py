@@ -48,6 +48,19 @@ def isolated_runtime():
     cp = module('hcu_sglang.models.deepseek.current_v4.hcu_backend.hcu_cp_utils')
     cp.mla_use_prefill_cp = lambda _: False
     module('hcu_sglang.models.deepseek.deepseek_nextn.methods')
+    # The nextn model and the gate import plugin modules this isolated
+    # namespace does not have, each added after #89: draft_prefill_plan (#237)
+    # and methods/index_share (#137) are loaded from their files below; the
+    # newer detection / rotary / policy names are stubbed like the model's
+    # own. The two policy answers keep the tests on the GLM-5.2 paths they
+    # assert.
+    module('sglang.srt.environ').envs = types.SimpleNamespace()
+    module('sglang.srt.utils.common').is_pin_memory_available = lambda *_: False
+    module('hcu_sglang.utils.detection').is_hcu_native_fp8_supported = lambda: False
+    policy = module('hcu_sglang.glm5_next_policy')
+    policy.is_glm5_next_hcu = lambda *_: False
+    policy.is_glm5_flash_channel_fp8 = lambda *_: False
+    module('hcu_sglang.layers.rotary')._glm53_fp8_model = lambda *_: False
     module('hcu_sglang.layers.moe')
     class Gate(torch.nn.Module):
         pass
@@ -70,6 +83,8 @@ def isolated_runtime():
     previous = {name: sys.modules.get(name) for name in modules}
     sys.modules.update(modules)
     try:
+        load('hcu_sglang.draft_prefill_plan', root / 'hcu_sglang/draft_prefill_plan.py')
+        load('hcu_sglang.models.deepseek.deepseek_nextn.methods.index_share', root / 'hcu_sglang/models/deepseek/deepseek_nextn/methods/index_share.py')
         nextn = load('hcu_sglang.models.deepseek.deepseek_nextn.methods.model', root / 'hcu_sglang/models/deepseek/deepseek_nextn/methods/model.py')
         gate = load('hcu_sglang.layers.moe.deepseek_gate', root / 'hcu_sglang/layers/moe/deepseek_gate.py')
         Gate.__init__ = gate.__init__
