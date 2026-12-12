@@ -81,7 +81,9 @@ def around_validate(original, params):
 class _RequestState(TeaCacheMixin):
     prefix = "minimax_h3"
 
-    def __init__(self, batch, params, coefficients, num_steps, dense_steps):
+    def __init__(
+        self, batch, params, coefficients, num_steps, dense_steps, *, sp_group=None, tp_group=None,
+    ):
         self._init_teacache_state()
         self.batch = batch
         self.params = params
@@ -89,9 +91,12 @@ class _RequestState(TeaCacheMixin):
         self.num_steps = num_steps
         self.skip_start, self.skip_end = params.get_skip_step_range(num_steps)
         self.dense_steps = dense_steps
+        self.sp_group = sp_group
+        self.tp_group = tp_group
         self.target_rows = None
         self.probe_rows = None
         self.video_probe_count = 0
+        self.global_probe_counts = None
         self.combined_indices = None
         self.step = 0
         self.embed = None
@@ -100,8 +105,8 @@ class _RequestState(TeaCacheMixin):
         self.completed_steps = []
         self.skipped_steps = []
 
-    def set_target_rows(self, video_rows, audio_rows):
-        self.target_rows = torch.cat((video_rows, audio_rows))
+    def set_target_rows(self, video_rows, audio_rows, row_slice=None):
+        targets = torch.cat((video_rows, audio_rows))
         probe_rows = []
         for rows in (video_rows, audio_rows):
             offsets = torch.linspace(
@@ -109,6 +114,12 @@ class _RequestState(TeaCacheMixin):
                 device=rows.device, dtype=torch.long,
             )
             probe_rows.append(rows.index_select(0, offsets))
+        self.global_probe_counts = tuple(rows.numel() for rows in probe_rows)
+        if row_slice is not None:
+            start, stop = row_slice.start, row_slice.stop
+            targets = targets[(targets >= start) & (targets < stop)] - start
+            probe_rows = [rows[(rows >= start) & (rows < stop)] - start for rows in probe_rows]
+        self.target_rows = targets
         self.video_probe_count = probe_rows[0].numel()
         self.probe_rows = torch.cat(probe_rows)
 
@@ -119,10 +130,21 @@ class _RequestState(TeaCacheMixin):
         diff = (modulated_inp - previous).abs()
         previous = previous.abs()
         parts = (slice(0, self.video_probe_count), slice(self.video_probe_count, None))
-        rel_l1 = torch.stack([
-            diff[part].mean() / previous[part].mean().clamp_min(1e-6)
-            for part in parts
-        ]).amax().item()
+        if self.sp_group is None:
+            distances = torch.stack([
+                diff[part].mean() / previous[part].mean().clamp_min(1e-6)
+                for part in parts
+            ])
+        else:
+            stats = torch.stack([value[part].sum() for value in (diff, previous) for part in parts])
+            stats = self.sp_group.all_reduce(stats).view(2, 2)
+            counts = stats.new_tensor(self.global_probe_counts) * modulated_inp.shape[-1]
+            means = stats / counts
+            distances = means[0] / means[1].clamp_min(1e-6)
+        rel_l1 = distances.amax()
+        if self.tp_group is not None:
+            rel_l1 = self.tp_group.broadcast(rel_l1)
+        rel_l1 = rel_l1.item()
         if not math.isfinite(rel_l1):
             return 0.0, True
         rescaled = 0.0
@@ -173,13 +195,12 @@ def request_scope(batch, server_args):
         yield
         return
     if (
-        server_args.num_gpus != 1
-        or server_args.enable_breakable_cuda_graph
+        server_args.enable_breakable_cuda_graph
         or server_args.enable_torch_compile
         or server_args.dit_layerwise_offload
         or server_args.use_fsdp_inference
     ):
-        raise ValueError("MiniMax H3 TeaCache requires single-GPU eager DiT execution with resident blocks")
+        raise ValueError("MiniMax H3 TeaCache requires eager DiT execution with resident blocks")
     if server_args.minimax_h3_adaln_online or server_args.minimax_h3_adaln_cache_path:
         raise ValueError("MiniMax H3 TeaCache requires resident AdaLN projections")
 
@@ -189,8 +210,22 @@ def request_scope(batch, server_args):
 
     num_steps = len(batch.extra[MINIMAX_H3_SIGMAS_EXTRA_KEY]["video"]) - 1
     attention_config = server_args.attention_backend_config or {}
+    sp_group = tp_group = None
+    if server_args.num_gpus > 1:
+        from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+            get_sp_group,
+            get_sp_world_size,
+            get_tp_group,
+            get_tp_world_size,
+        )
+
+        if get_sp_world_size() > 1:
+            sp_group = get_sp_group()
+        if get_tp_world_size() > 1:
+            tp_group = get_tp_group()
     state = _RequestState(
         batch, params, coefficients, num_steps, int(attention_config.get("dense_steps", 10)),
+        sp_group=sp_group, tp_group=tp_group,
     )
     token = _REQUEST.set(state)
     try:
@@ -208,7 +243,8 @@ def after_forward_kwargs(result, branch, **kwargs):
     state = _REQUEST.get()
     if state is not None:
         if state.target_rows is None:
-            state.set_target_rows(branch.img_target_seq_idx, branch.audio_target_seq_idx)
+            row_slice = branch.local_row_slice if state.sp_group is not None else None
+            state.set_target_rows(branch.img_target_seq_idx, branch.audio_target_seq_idx, row_slice)
         state.combined_indices = result["block_combined_indices"]
 
 
@@ -228,8 +264,8 @@ def around_spectrum_requested(original, model, *, sp_ws):
     context = get_forward_context()
     if context.forward_batch is not state.batch:
         return original(model, sp_ws=sp_ws)
-    if sp_ws != 1 or getattr(model.final_layer, "_pdd_heads", None) is not None:
-        raise ValueError("MiniMax H3 TeaCache is incompatible with sequence parallelism and PDD heads")
+    if getattr(model.final_layer, "_pdd_heads", None) is not None:
+        raise ValueError("MiniMax H3 TeaCache is incompatible with PDD heads")
     backend = model._resolved_attention_backend
     if backend.name not in {"AITER", "FA", "SOL_ATTN", "TORCH_SDPA"}:
         raise ValueError(f"MiniMax H3 TeaCache does not support the {backend.name} attention backend")
@@ -253,11 +289,14 @@ def around_begin_step(original, model):
     if model.adaln_t_table is None:
         adaln_input = torch.nn.functional.silu(t_emb).to(torch.bfloat16)
     shift, scale, *_ = block.adaln_proj(adaln_input)
-    indices = state.combined_indices.index_select(0, state.probe_rows)
-    probe = _modulate_rmsnorm_scale_shift(
-        hidden.index_select(0, state.probe_rows),
-        block.norm1, shift, scale, indices, dtype=hidden.dtype,
-    ).float()
+    if state.probe_rows.numel() == 0:
+        probe = hidden.new_empty((0, hidden.shape[-1]), dtype=torch.float32)
+    else:
+        indices = state.combined_indices.index_select(0, state.probe_rows)
+        probe = _modulate_rmsnorm_scale_shift(
+            hidden.index_select(0, state.probe_rows),
+            block.norm1, shift, scale, indices, dtype=hidden.dtype,
+        ).float()
     backend = model._resolved_attention_backend.name
     force = backend == "SOL_ATTN" and state.step == state.dense_steps
     return state.begin_step(hidden, probe, force=force)

@@ -3,7 +3,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -81,6 +81,59 @@ class MiniMaxH3TeaCacheTests(unittest.TestCase):
         state.step = 1
         probe[0, 0] = float("nan")
         self.assertTrue(state.begin_step(hidden, probe))
+
+    def test_sp_selects_global_probes_and_restores_only_local_targets(self):
+        state = self.make_state()
+        video = torch.arange(0, 128, 2)
+        audio = torch.arange(80, 84)
+        state.set_target_rows(video, audio, slice(32, 48))
+        global_samples = video[torch.linspace(0, 63, 32, dtype=torch.long)]
+        expected = global_samples[(global_samples >= 32) & (global_samples < 48)] - 32
+        torch.testing.assert_close(state.probe_rows, expected)
+        self.assertEqual(state.global_probe_counts, (32, 4))
+        self.assertEqual(state.video_probe_count, expected.numel())
+
+        hidden = torch.zeros(16, 2)
+        self.assertTrue(state.begin_step(hidden, torch.ones(expected.numel(), 2)))
+        state.record(hidden + 3)
+        restored = hidden.clone()
+        restored[::2] += 3
+        torch.testing.assert_close(state.restore(hidden), restored)
+
+    def test_sp_empty_shard_participates_in_global_audio_and_video_decision(self):
+        state = self.make_state()
+        state.sp_group = Mock()
+        state.set_target_rows(torch.tensor([0, 1, 2, 3]), torch.tensor([4, 5]), slice(6, 8))
+        hidden = torch.zeros(2, 2)
+        probe = torch.empty(0, 2)
+        self.assertTrue(state.begin_step(hidden, probe))
+        state.record(hidden)
+        torch.testing.assert_close(state.restore(hidden), hidden)
+
+        state.step = 1
+        state.sp_group.all_reduce.return_value = torch.tensor([0.4, 0.0, 8.0, 4.0])
+        self.assertFalse(state.begin_step(hidden, probe))
+        torch.testing.assert_close(
+            state.sp_group.all_reduce.call_args.args[0], torch.zeros(4)
+        )
+
+        state.step = 2
+        state.sp_group.all_reduce.return_value = torch.tensor([0.0, 0.24, 8.0, 4.0])
+        self.assertTrue(state.begin_step(hidden, probe))
+        self.assertEqual(state.skipped_steps, [1])
+
+    def test_tp_uses_the_same_distance_when_local_probe_would_skip(self):
+        state = self.make_state()
+        state.tp_group = Mock()
+        state.tp_group.broadcast.return_value = torch.tensor(0.2)
+        hidden = torch.zeros(5, 2)
+        probe = torch.ones(3, 2)
+        self.assertTrue(state.begin_step(hidden, probe))
+        state.record(hidden)
+
+        state.step = 1
+        self.assertTrue(state.begin_step(hidden, probe))
+        torch.testing.assert_close(state.tp_group.broadcast.call_args.args[0], torch.tensor(0.0))
 
     def test_original_sampling_validation_and_opt_in(self):
         original_validate = MiniMaxH3SamplingParams._validate
