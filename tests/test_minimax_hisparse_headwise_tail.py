@@ -109,6 +109,51 @@ class TestHeadwiseTail(unittest.TestCase):
                 for buf in (k, v):
                     self.assertTrue(torch.equal(buf[dst, torch.arange(4, device="cuda")], buf[src]))
 
+    @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), "Requires gfx938")
+    def test_wide_stable_slots_and_replay(self):
+        from unittest.mock import patch
+        from hcu_sglang.layers.attention.minimax_hisparse_plan import pack_verify_plan
+
+        budget = 384 * 128
+        stride = budget + 128
+        reqs = torch.tensor([1, 1], device="cuda")
+        real = torch.tensor([1], dtype=torch.int32, device="cuda")
+        host = torch.arange(2 * 131072, device="cuda").view(2, -1) + 128
+        device = torch.arange(2 * stride, device="cuda").view(2, -1) + 128
+        tags = torch.full((2, 4 * 384), -1, dtype=torch.int64, device="cuda")
+        pages = torch.full((8, 1024), -1, dtype=torch.int32, device="cuda")
+        ends = torch.arange(1, 17, device="cuda", dtype=torch.int32) + 110000
+        choices = torch.arange(4 * 16 * 16, dtype=torch.int32, device="cuda").view(4, 16, 16)
+        ids = choices.clone()
+
+        def plan():
+            return pack_verify_plan(reqs, real, ids, ends, host, device, tags,
+                                    budget, pages, direct_verify_indices=True, headwise=True)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with patch.dict(os.environ, {"M31_HISPARSE_HIP_STABLE_PLAN": "1", "M31_HISPARSE_REAL_HEADWISE": "1"}):
+            with torch.cuda.stream(stream):
+                ids.copy_(choices % 128)
+                plan()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    out = plan()
+                for logical, expected in ((128, 128), (256, 128), (0, 0), (256, 0), (384, 128)):
+                    ids.copy_(choices % 128 + logical)
+                    graph.replay()
+                    self.assertEqual(out.miss_count.cpu().tolist(), [expected] * 4 + [0] * 4)
+                    self.assertTrue(torch.all(out.indices[1] == -1))
+                    for head in range(4):
+                        indices = out.indices[0, :, head, ::128].flatten().long()
+                        self.assertTrue(torch.all(indices >= device[1, 0]))
+                        self.assertTrue(torch.all(indices < device[1, budget]))
+                        hot = (indices - device[1, 0]) // 128
+                        self.assertTrue(torch.equal(tags[1].view(4, -1)[head, hot], ids[head, :8].flatten().long()))
+                    if logical == 256:
+                        self.assertTrue(torch.all(hot >= 256))
+        torch.cuda.current_stream().wait_stream(stream)
+
 
 if __name__ == "__main__":
     unittest.main()
