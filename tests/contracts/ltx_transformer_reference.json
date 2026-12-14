@@ -407,7 +407,55 @@
         "l0": "passed"
       },
       "registration": "Keep the FLUX.2 loader and LTX transformer registrations. The common connector BEFORE hook shares the existing AFTER target.",
-      "performance_scope": "The December 10 A-B-A samples and their source hashes are preserved separately under performance.strict_warm_1080p_ab."
+      "performance_scope": "The December 10 A-B-A samples and their source hashes are preserved separately under performance.strict_warm_1080p_ab.",
+      "hcu": {
+        "tested_on": "2026-12-14",
+        "environment": "Same image and adapter as validation.environment, BW1101, TP2/DP1/SP1/CFG1, Torch 2.13.0, Triton 3.7.0.",
+        "runtime_files_checked_before_and_after_each_run": 7,
+        "matching_model_and_config_sha256_vs_performance_run": 50,
+        "ltx_and_diffusion_registration_tests_passed": 30,
+        "ltx_hook_targets_applied": 8,
+        "tp2": {
+          "test": "tests/runtime/ltx_transformer_tp2.py",
+          "ranks": 2,
+          "bitwise_cases_per_rank": 14,
+          "batches": [
+            1,
+            2
+          ],
+          "tp_norm_bitwise_equal": true,
+          "all_reduce_calls_per_rank": {
+            "native": 1,
+            "plugin": 1
+          },
+          "fallbacks": 0,
+          "unsupported": 0
+        },
+        "service": {
+          "scope": "One first request per mode, same prompt and seed 1999. Functional smoke only, excluded from warm timings.",
+          "configuration": "LTX-2.3 two-stage T2V, 30+3 steps, B1, torch_sdpa, expandable segments, Cache-DiT off",
+          "decoded_per_mode": "121 frames, 1920x1088 at 24 fps, finite 48 kHz stereo audio",
+          "enabled": {
+            "first_request_inference_s": 262.262,
+            "pointwise_signatures": 88,
+            "adaln_ready": 4,
+            "fallbacks": 0,
+            "decoded_rgb_sha256": "3f31f4cb37fed15d20a5b15d02269c23e76a39aa006b9a37f819d0f60ad59f19"
+          },
+          "disabled": {
+            "first_request_inference_s": 206.034,
+            "pointwise_signatures": 0,
+            "adaln_ready": 0,
+            "fallbacks": 0,
+            "decoded_rgb_sha256": "1ee32ad751c33ddad9ed678e7d50ab485ed96423b021384248b9b6c905bcee72"
+          },
+          "rgb24_comparison": {
+            "global_psnr_db": 37.172,
+            "mean_absolute_error_0_255": 2.117,
+            "limit": "Single pair of decoded videos. No full-model bitwise or perceptual equivalence claim."
+          }
+        }
+      }
     }
   },
   "host_baseline": {
