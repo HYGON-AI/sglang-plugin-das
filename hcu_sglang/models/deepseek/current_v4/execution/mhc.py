@@ -48,6 +48,9 @@ _is_hcu = is_hcu()
 _use_lightop = get_bool_env_var("SGLANG_USE_LIGHTOP")
 _hc_mix_stats_opt = envs.SGLANG_HCU_HC_MIX_STATS_OPT.get()
 _use_hcu_hc_mix_stats = _is_hcu and _use_lightop and _hc_mix_stats_opt
+_use_hc_parts_project = _use_hcu_hc_mix_stats and get_bool_env_var(
+    "SGLANG_HCU_MHC_PREFILL_PROJECT", default="true"
+)
 _use_aiter_tilelang_mhc = get_bool_env_var(
     "SGLANG_ROCM_USE_AITER_TILELANG_MHC", default="false"
 )
@@ -362,6 +365,22 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         use_bf16x3 = (
             envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.get() <= x_flat.shape[0] <= 65536
         )
+        if use_bf16x3 and bf16_parts is not None and _use_hc_parts_project:
+            from hcu_sglang.kernels.hc_parts_project import (
+                hc_parts_project,
+                supports_hc_parts_project,
+            )
+
+            if supports_hc_parts_project(x_flat, bf16_parts, cfg.mult):
+                return hc_parts_project(
+                    x_flat,
+                    bf16_parts,
+                    hc.scale,
+                    hc.base,
+                    cfg.sinkhorn_iters,
+                    cfg.rms_eps,
+                    cfg.eps,
+                )
         if parts is not None and (not use_bf16x3 or bf16_parts is not None):
             from lightop import (
                 hc_mix_stats_sinkhorn_bf16x3,

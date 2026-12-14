@@ -69,6 +69,7 @@
 - [2026-12-09 PD prefill 传输轮询与 bootstrap 微合批](#2026-12-09-pd-prefill-传输轮询与-bootstrap-微合批)
 - [2026-12-10 Qwen4-35B VERIFY MoE 路由五合一](#2026-12-10-qwen4-35b-verify-moe-路由五合一)
 - [2026-12-10 PD prefill deferred-replay 官方宿主兼容](#2026-12-10-pd-prefill-deferred-replay-官方宿主兼容)
+- [2026-12-14：DeepSeek-V4.1 mHC prefill 整 K 投影](#2026-12-14-deepseek-v41-mhc-prefill-整-k-投影)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -6663,3 +6664,29 @@ SGLang 加 adapter 与 Plugin 完成 FLUX.2 Klein 9B FP8 的
 FFmpeg 完整解码全部 17 帧。模型结束后仍记录了既有的 worker 强制清理
 与 semaphore 退出警告。L0、导览构建和快照检查通过。
 量化多卡与 FSDP 的完整模型加载仍待单独验证。
+
+## 2026-12-14 DeepSeek-V4.1 mHC prefill 整 K 投影
+
+V4.1 的 mHC mix stats 在 HCU 上由 `_mix_stats_impl` 分派到
+`lightop.hc_mix_stats_sinkhorn_bf16x3`。该实现把 K 切成 80 段补偿切片，每段写一次
+fp32 partial 再做归约，`[4096, 20480]` 的实测 prefill 块在这条路径上约 1.0 ms。
+
+本仓新增 `hcu_sglang/kernels/hc_parts_project.py`：一个 K 循环只读一次 X，用三次
+`tl.dot` 在同一份 operand tile 上累加三份 bf16 权重，行平方和挂在同一次 load 上，
+sinkhorn 在单个 `[M, 24]` mix 上另起一个小 kernel。tile 取
+`BM=64, BK=128, BN=32, 4 warps, 2 stages`；`BN` 为 32 是因为 mfma tile 是 16 而
+mix 宽度是 24。
+
+`_mix_stats_impl` 的 HCU 分支在 `4096 <= rows <= 65536`、三份 `[24, K]` bf16 权重、
+`hc_mult == 4` 与连续布局都满足时改走该 kernel，否则原样落回 lightop 的 bf16x3
+路径。开关 `SGLANG_HCU_MHC_PREFILL_PROJECT` 缺省为 true，关闭后分派与改动前一致。
+
+BW1100 / gfx938 单卡实测（M=4096、K=20480）：整 K 投影 0.362 ms，含 sinkhorn
+0.411 ms，对照切片路径约 1.0 ms；同一输入上 pre/post/comb 与独立交付文件的最大
+绝对差为 0。split-K（S=2/4/8 分别为 0.374/0.381/0.392 ms）、权重预 padding
+（0.371 ms）与 epilogue 融合（sinkhorn 仅占 27 µs）三项分别实测为中性或更慢，
+因此保持单 pass，不做切分。
+
+本机只有 dpsk 0.5.18 镜像：插件 CPU 定向测试与 L0 门禁未在该镜像基线执行，
+整模型服务的 TTFT/TPOT 也未在本仓环境重跑。既有端到端 A/B 结论产生于 0.5.18
+dpsk 镜像，不作为本仓 0.5.22 基线的性能承诺。
