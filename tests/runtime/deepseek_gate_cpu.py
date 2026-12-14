@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+from contextlib import nullcontext
 from types import SimpleNamespace as S
 import unittest
 from unittest.mock import patch
@@ -21,7 +22,7 @@ class DeepseekGateCpuTests(unittest.TestCase):
         dtype=torch.get_default_dtype()
         try:
             torch.set_default_dtype(torch.bfloat16)
-            with patch.object(N,'tiny_router_gemm_max_tokens',return_value=0),patch.object(N._hip_moe,'router_max_tokens',return_value=-1):
+            with patch.object(N,'tiny_router_gemm_max_tokens',return_value=0),(patch.object(N._hip_moe,'router_max_tokens',return_value=-1) if N._hip_moe is not None else nullcontext()):
                 gate=N.MoEGate(config,None,is_hash_moe=True,is_deepseek_v4=is_v4)
                 with torch.no_grad():gate.weight.fill_(.125)
                 return gate

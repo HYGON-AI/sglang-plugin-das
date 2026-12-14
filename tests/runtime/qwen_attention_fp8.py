@@ -14,6 +14,7 @@ from hcu_sglang.environ import register_envs
 
 register_envs()
 
+import deepgemm
 from compressed_tensors.quantization import QuantizationArgs
 from sglang.srt.layers import linear
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
@@ -164,7 +165,8 @@ class QwenAttentionFp8Tests(TestCase):
                     (compressed_fp8.Q, "apply_fp8_linear", fp8_linear.apply_fp8_linear),
                     (compressed_fp8.Q.CompressedTensorsW8A8Fp8, "apply_weights", compressed_fp8.apply_weights),
                     (fp8_linear, "_is_hcu", True),
-                    (fp8_linear.deepgemm, "fp8_gemm", gemm),
+                    (deepgemm, "op", None),
+                    (deepgemm, "fp8_gemm", gemm),
                     (fp8_linear.N, "scaled_fp8_quant", Mock(side_effect=AssertionError("requantization"))),
                 )
                 for obj, name, value in replacements:

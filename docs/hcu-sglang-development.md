@@ -6,6 +6,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 ## 时间索引
 
+- [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
 - [2026-12-07 EPD Encoder 异常响应](#2026-12-07-epd-encoder-异常响应)
 - [2026-12-06 DSV4.1 Prefill SWA checkpoint](#2026-12-06-dsv41-prefill-swa-checkpoint)
 - [2026-12-02：核实并复用 LightOp 基线，DeepEP copy5 源码追溯](#2026-12-02-核实并复用-lightop-基线deepep-copy5-源码追溯)
@@ -74,6 +75,14 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-11 BF16 NN 权重预排布作用范围修复
+
+Adapter nightly 的 SGLang L2 在 BW1100 上使用官方 SGLang 0.5.22，并加载了 HCU Plugin。Qwen3-32B 以 TP1、无投机解码启动，加载权重占用 120.22 GB，剩余 19.20 GB，KV Cache 因静态显存预算不足而初始化失败。[失败作业](https://github.com/HYGON-AI/adapter-das/actions/runs/48477814152/job/148917688886)
+
+移除 Plugin #228 引入的通用 `UnquantizedLinearMethod.process_weights_after_loading` 后置 Hook。它会在符合条件的 BF16 线性层上同时保留原始权重和连续转置权重。DeepSeek V4 模型族继续在模型自己的加载和 IPC attach 入口准备 NN 权重，沿用原有开关和 daemon 跳过条件。通用 forward 消费逻辑只读取已有缓存。L2 继续使用原显存比例和判定门槛。[Plugin #228](https://github.com/HYGON-AI/sglang-plugin-das/pull/228)
+
+L0 结构检查通过。两项定向回归通过，其中通用注册检查在修复前失败。全量 unittest 与原分支对比，失败项均为同一批本机依赖和平台相关项。BW1100 的 Qwen3-32B 显存及四项 L2 门禁仍需使用更新后的 Plugin 产物复验。
 
 ## 2026-12-10 PD prefill deferred-replay 官方宿主兼容
 
@@ -7077,12 +7086,11 @@ rank 和预分配输出，跳过进程组和整模加载。每个 BF16 分片形
 
 ### 基线与范围
 
-用户已选择以 0.5.22 HCU 发版线优先交付，之后再同步 main。
-Plugin 基线 `7e51babc0ef6`，目标 `release/sglang_v0.5.22`。
+目标为 `release/sglang_v0.5.22`，main 需单独验证。
 实际服务组合使用验证镜像内的 adapter `72d250`；另行检查的 adapter release
 `060260abc6b0` 未作为通过的运行组合。
-来源为用户指定的最后实测优化容器；2026-12-09 已只读复核身份、镜像、入口、
-模型与视频哈希。来源 SGLang 0.5.22、Cache-DiT 1.5.1，身份、版本和 24 项未改
+来源为已实测的优化容器；2026-12-09 已只读复核身份、镜像、入口、
+模型与视频哈希。来源 SGLang 0.5.22、Cache-DiT 1.5.1，身份、版本和 24 项
 计算/门控定义指纹见 [来源合同](../tests/contracts/ltx_transformer_reference.json)。
 历史运行证据不替代当前容器验证。保留的 v1.0.0 工作分支不属于本 release PR。
 
@@ -7247,7 +7255,7 @@ B2 首轮服务端批次时间为基线 18.538 秒、优化版 130.918 秒，后
 在 release/sglang_v0.5.22 的同一候选中，仅切换
 `HCU_PLUGIN_LTX_POINTWISE` 与 `HCU_PLUGIN_LTX_ADALN_POST_PROJECTION`，
 关闭为有效基线、开启为 PR 1；两组共用 B2 mask 兼容修复，verify 关闭。
-基底 `7e51babc0ef6c8fc483e3c15df190c3af98a56bb`；未提交候选以 7 个运行时文件
+性能测试使用 7 个运行时文件的
 SHA256 标识，各阶段前后均一致；原生 LTX 模型 SHA256 为 `a16dfaa7d052`。
 
 镜像 `094394255c4d`，SGLang 0.5.22、Torch `2.13.0+dtk2610.2612041716.g00a6d0`、
@@ -7280,7 +7288,7 @@ A1/A2 基线均值漂移 +0.35%。客户端提交至完成的
 没有正式计时，失败记录保留；两组统一 allocator 后以新 run-id 从头测量。
 本次有效证据包标识为 `run_20261210_1080p_aba_expandable`，包含完整启动 argv/
 受控环境、模型/源码指纹、逐请求结果、编译命中、遥测、解码结果及原始日志。
-权重、视频和大日志不入 Git，PR 提交时需附评审者可访问的固定证据附件。
+[来源合同](../tests/contracts/ltx_transformer_reference.json)记录全部正式计时、源码指纹和证据包摘要。权重、视频和原始日志不入 Git。
 
 结论仅覆盖该镜像、两卡、单 prompt、4 个配对 seed、B1 与 1080p 对齐尺寸。
 不外推 1080p B2、SP>1、Graph、main/v1.0.0 或所有提示词；小尺寸回退和此前
@@ -8397,33 +8405,50 @@ Spectrum 为 −46.1% 至 −47.6%，该变化反映本组请求使用上游预�
 尚未覆盖多卡模型生成、完整 Graph 矩阵或更大生成规格。
 
 
-## 2026-12-11 LTX PR 1 发布分支提交同步
+## 2026-12-14 LTX-2.3 发布分支集成与回归
 
-创建 Draft PR 前同步 `release/sglang_v0.5.22` 的 `9367472b7d80`，合并配置文档
-与目标清单的双方新增项，保留上游注册入口的 platform/idempotency wrapper。
-LTX 的六个实现/配置文件与 GPU 实测源码 SHA256 完全相同；聚合入口保留 LTX
-注册项并接入较新的上游包装。GPU 性能仍归属 12 月 10 日的固定环境与指纹，
-不把本地同步后的整树记作新的 HCU 实测通过；后续本地检查结果写入 PR 描述。
+保留 FLUX.2 的 packed FP8 加载入口和 LTX Transformer 注册。
+默认关闭两项融合时，LTX connector 在已有 AFTER 目标上增加 BEFORE，
+共 51 个目标、52 次注册。注册测试同时核对顺序、回调身份及重置后的调用数。
 
-本地同步后在 Python 3.11.9 / Torch 2.2.2 环境运行 LTX 专项 21 项全部通过、无跳过，
-L0 通过（1105 Python / 8 Skill），对目标发布分支的 PR diff 检查通过。
-同步带入的注册测试调整为 50 次调用，并断言同一 LTX connector 的 BEFORE/AFTER
-顺序；该完整依赖测试未在本机执行。首次误用不含 Torch 的默认解释器仅通过
-5 项、跳过 16 项，不作为张量通过记录。整树同步后的 HCU/完整框架注册仍未复跑。
+AdaLN 投影相等性与存储释放由 CPU 和 TP2 测试检查，服务不再扫描完整投影。
+保留首行 clone、资格判断、异常恢复及逐元素融合的首次签名检查。
+[来源合同](../tests/contracts/ltx_transformer_reference.json)区分 22 项未改定义、
+2 项删去诊断的定义和本次 7 个运行时文件的指纹。12 月 10 日的性能记录保留独立指纹。
 
+本地 Torch 2.2.2 下 LTX 专项 21 项全部通过，无跳过。L0 和发布分支差异检查通过。
 
-## 2026-12-11 LTX 移除 AdaLN 辅助检查开关
+## 2026-12-11 FLUX.2 packed FP8 加载迁入 Plugin
 
-按用户要求删除 `HCU_PLUGIN_LTX_ADALN_VERIFY` 的配置读取、scope 诊断字段、
-投影全张量相等扫描与错误分支；当前仅保留逐元素融合和 AdaLN 压缩两个独立开关。
-AdaLN 完整投影后首行 clone、资格判断、异常恢复和 pointwise 的首次签名校验不变。
-CPU/TP2 测试继续独立比较广播还原结果与完整投影，并核对存储释放；移除运行时
-诊断异常测试，改为非均匀数据在无资格或有 memory prefix 时保留原存储的回归。
-来源合同将 Scope/compact_projected 两项从原样指纹改列为有意修改，保留原始哈希；
-另外 22 项定义仍原样。历史 1080p 计时及诊断记录保留，性能测量时该辅助检查原本
-关闭；本次删除后未重跑 HCU/整模性能，不将旧结果改记作新版本实测。
+在官方 SGLang 0.5.22 的 `baa9befa38` 和 HCU adapter `9d3fcee` 上，
+Plugin 以已安装镜像的源码版本 `8aa0453` 为基线，新增
+`multimodal_gen/loader/flux2_weights.py`。量化配置解析通过
+`resolve_transformer_quant_load_spec` 的 AROUND hook 接入。原有
+`TransformerLoader.load_state_dict_model` hook 为识别到的 FLUX.2 packed
+FP8 export 传入权重转换 iterator，普通加载和已有 TP/SP streaming 的
+上下文生命周期沿用原入口。社区 SGLang 工作树相对该上游提交零差异。
 
-本次 LTX 专项在 Torch 2.2.2 下 21/21 通过、无跳过，L0 通过（1105 Python / 8 Skill），
-`git diff --check` 通过。对配置、AdaLN helper 与 Transformer 包装三个完整模块做
-AST 删除变换对照，均只匹配预期的诊断配置/状态/分支及无用参数移除；计算和资格
-代码保持。当前指纹与本次验证单独记录在来源合同，历史 GPU 指纹不覆盖为新值。
+导出格式规则集中在 Plugin 的模型专属文件中。模型 config 提供 hidden
+size 和 MLP 宽度，checkpoint metadata 提供 FP8 格式与 activation scheme。
+QKV 拆分、scale 分发和 AdaLN 分片顺序按对应导出约定转换。已提供外部
+iterator 的调用保留其 iterator。量化 metadata 与显式量化参数冲突时，
+沿用官方 resolver 的拒绝行为。
+
+等 scale 的 FP8 权重后处理也迁入 Plugin，包装 Diffusion 模块导入的
+`requantize_with_max_scale`。各逻辑分片的 scale 相等时直接保留 FP8 字节，
+scale 不同时调用当前有效实现。注册目标同步记录在
+`tests/contracts/hcu_source_alignment_targets.json`。
+
+本次定向回归 96 passed、40 subtests passed。新增注册及缓存别名、metadata
+传递、外部 iterator 保留、scale 分派测试与 streaming loader 回归合计
+21 passed、12 subtests passed。官方完整 checkpoint 转换后的 521 个张量，
+与此前框架内转换结果的名称、shape、dtype 和全部字节一致。
+
+nmz15 的 BW1100/gfx938、PyTorch 2.13.0、HIP 7.2.26365 上，纯上游
+SGLang 加 adapter 与 Plugin 完成 FLUX.2 Klein 9B FP8 的
+1024×1024、4 步生成，JPEG 文件与迁移前字节一致。该请求关闭 FSDP。
+同配置 FLUX.2 BF16 的 JPEG 也与迁移前字节一致。四卡 Wan2.2 T2V
+使用原 streaming state-dict 路径，完成 1280×720、17 帧、8 步生成，
+FFmpeg 完整解码全部 17 帧。模型结束后仍记录了既有的 worker 强制清理
+与 semaphore 退出警告。L0、导览构建和快照检查通过。
+量化多卡与 FSDP 的完整模型加载仍待单独验证。

@@ -132,7 +132,7 @@
     "Use plugin-owned startup flags and per-model-forward ContextVars instead of external control files and per-stage JSONL writers.",
     "Only the verified post-projection AdaLN mode is migrated; the input-compaction experiment is excluded.",
     "Copy only the verified Attention/Block forward methods into plugin-owned donors; retain current class/constructor and outer hooks, reject unknown native methods by AST fingerprint; bind a private namespace without source eval or framework file changes.",
-    "Remove HCU_PLUGIN_LTX_ADALN_VERIFY, optional serving-time projection equality checks and diagnostic state at user request; retain independent CPU/TP2 equality assertions and both optimization switches."
+    "Keep projection equality and storage checks in CPU/TP2 tests only. Serving retains the two independent optimization switches and first-signature pointwise checks."
   ],
   "validation": {
     "cpu": {
@@ -388,70 +388,26 @@
         "1080p spatial/temporal video quality"
       ]
     },
-    "pr_integration": {
-      "target": "HYGON-AI/sglang-plugin-das:release/sglang_v0.5.22",
-      "upstream_sync_sha": "9367472b7d801a670952db7a7d2c12f1075ff1b6",
-      "measured_candidate_commit": "cc374020b4a3b7637d1747be3eba9d0775c9028e",
-      "unchanged_measured_runtime_files": 6,
-      "integration_only_runtime_difference": "multimodal_gen/__init__.py retains the newer upstream DiffusionRegistry platform/idempotency wrapper; the LTX registration entry and six implementation/config files are preserved.",
-      "post_sync_hcu_validation": "not rerun; all GPU results remain attributed to the 2026-12-09/10 pinned environment and runtime fingerprints.",
-      "post_sync_local": {
-        "l0": {
-          "status": "passed",
-          "python_files": 1105,
-          "skills": 8
-        },
-        "targeted_ltx_tests": {
-          "passed": 21,
-          "skipped": 0,
-          "python": "3.11.9",
-          "torch": "2.2.2",
-          "compiler": "CPU stub; not HIP compilation"
-        },
-        "full_framework_registration_suite": "Expected call count updated for common BEFORE hook and paired BEFORE/AFTER asserted; full SGLang dependency suite not run locally.",
-        "diff_check": "passed against synchronized release target; inherited upstream architecture.html CRLF changes are outside the PR diff."
-      },
-      "recorded_for_commit": "16e48620eff039af751e45b5b67cfc49db6d8d61"
-    },
-    "auxiliary_check_removal": {
-      "requested_on": "2026-12-11",
-      "previous_head": "16e48620eff039af751e45b5b67cfc49db6d8d61",
-      "remaining_environment_options": [
-        "HCU_PLUGIN_LTX_POINTWISE",
-        "HCU_PLUGIN_LTX_ADALN_POST_PROJECTION"
-      ],
-      "numerical_change": "No change to compaction selection, cloning, inference/eligibility guards, pointwise leaf validation or TP reduction.",
-      "historical_gpu_evidence": "All previous GPU/1080p timing and diagnostic observations retain their pinned source hashes; the removed AdaLN diagnostic was disabled in the performance run.",
-      "current_hcu_rerun": "not run",
-      "current_local_checks": {
-        "ltx_tests": {
-          "passed": 21,
-          "skipped": 0,
-          "torch": "2.2.2",
-          "compiler": "CPU stub"
-        },
-        "l0": {
-          "status": "passed",
-          "python_files": 1105,
-          "skills": 8
-        },
-        "diff_check": "passed",
-        "ast_deletion_equivalence": {
-          "status": "passed",
-          "reference_commit": "16e48620eff039af751e45b5b67cfc49db6d8d61",
-          "modules": 3,
-          "meaning": "Entire ASTs of config, AdaLN helper and transformer wrappers match the explicit deletion of the diagnostic option/state/branch and unused diagnostic arguments; computation and eligibility code is retained."
-        }
-      },
-      "current_runtime_source_sha256": {
+    "release_validation": {
+      "target": "release/sglang_v0.5.22",
+      "runtime_source_sha256": {
         "hcu_sglang/config.py": "be3a3df0c5929adc5f5664dae61ba140491ba4038b8597c92b5c8c07cb4e874b",
-        "hcu_sglang/multimodal_gen/__init__.py": "1936b0cc9516ed781b16fa6dc0520b6cbcfd76b12789d2987afbb672582335cc",
+        "hcu_sglang/multimodal_gen/__init__.py": "d0d3fcc44c15c2d0904ea755d742a2e5c086f527085efdd0f19e30f9ec76c0e0",
         "hcu_sglang/multimodal_gen/config_compat.py": "f447f0d497a8acdfe3610d91c938af585ceaaed287ddc8b0f9958b410fcd4d1f",
         "hcu_sglang/multimodal_gen/ltx_pointwise.py": "3496972de7c7f233265b2e64d1bf41a66e2f089bd3c268232477deb02b88bba9",
         "hcu_sglang/multimodal_gen/ltx_adaln.py": "704eeb7ffad97a0d103fd78346a5ee46416d55aba1e77a61e312751fa801a4ed",
         "hcu_sglang/multimodal_gen/ltx_methods.py": "2a4abf21cdf2952a650bff86ac94af7df20b7f11c383820391c6dda198fae4bb",
         "hcu_sglang/multimodal_gen/ltx_transformer.py": "f9e36aa61d41fef99593ededd8ea9d64495ba7c6ba5cc7f29a9e6146fe2a169d"
-      }
+      },
+      "local": {
+        "ltx_tests_passed": 21,
+        "skipped": 0,
+        "torch": "2.2.2",
+        "compiler": "CPU stub",
+        "l0": "passed"
+      },
+      "registration": "Keep the FLUX.2 loader and LTX transformer registrations. The common connector BEFORE hook shares the existing AFTER target.",
+      "performance_scope": "The December 10 A-B-A samples and their source hashes are preserved separately under performance.strict_warm_1080p_ab."
     }
   },
   "host_baseline": {

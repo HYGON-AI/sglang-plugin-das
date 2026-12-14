@@ -7,7 +7,8 @@ from importlib.util import find_spec
 
 def _register(registry=None):
     for name in (
-        "wan_sla", "loader.integration", "platform", "config_compat", "ltx_transformer",
+        "wan_sla", "loader.integration", "loader.flux2_weights", "platform", "config_compat",
+        "ltx_transformer",
         "profiling", "attention", "minimax_h3", "qknorm_rope", "runtime.layers.quantization.fp8",
         "runtime.layers.attention.local_attention",
     ):

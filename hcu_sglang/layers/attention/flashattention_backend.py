@@ -56,6 +56,7 @@ def around_init(original_fn, backend, *args, **kwargs):
         return original_fn(backend, *args, **kwargs)
 
     from hcu_sglang.layers.attention.flashattention_interface import (
+        enable_calibrated_fp8_kv,
         flash_attn_varlen_func,
         flash_attn_with_kvcache,
     )
@@ -112,6 +113,8 @@ def around_init(original_fn, backend, *args, **kwargs):
         and getattr(backend, "kv_cache_dtype_str", None) == "fp8_e4m3"
         and not getattr(backend, "use_mla", False)
     )
+    if backend._hcu_m3_calibrated_fp8_kv:
+        enable_calibrated_fp8_kv()
     return result
 
 
