@@ -8740,3 +8740,19 @@ torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24
 性能数据仅覆盖单提示词、两个种子的 B1 请求。未验证 B2 端到端并发、Graph、
 与 LTX Transformer 优化叠加、其他拓扑、长时间稳定性及主观画质。
 其他模型未接入或进行 HCU 验收。
+
+## HCU SpargeAttention
+
+在 0.5.22 宿主安装匹配 Torch、DTK 和 Python 的 HCU 版 `spas_sage_attn`。
+其 `spas_sage2_attn_meansim_topk_cuda` 需支持 `output_dtype`、
+`cu_seqlens_q` 和 `cu_seqlens_k`。启用 HCU 插件后指定
+`--component-attention-backends transformer=sparge_attn --attention-backend-config '{"topk":0.5}'`。
+已有 CUDA 和 ROCm 选择钩子仅对 HCU 的显式选择返回专用子类。定长复用宿主校验
+和短序列 SDPA 回退，显式保持输出 dtype。变长传入两组 int32 边界，只有调用方
+声明尾部补齐时才裁剪单条有效前缀并把尾部恢复为零。删除该组件配置即可恢复原选择。
+
+基于 `b9e98b8` 的适配在 BW151（gfx936）和 BW1100（gfx938）单卡通过原生算子
+10 项回归，以及选择器、FP16/BF16、头维 64/128、双文档、空段和补齐隔离检查。
+BW1100 另通过安装后的插件 wheel 和 MiniMax-H3 注意力核心的合成输入验证。
+移至 `92ca9a1` 后，`attention.py` 与 `sparge_attn.py` 和实测版本逐字节一致。
+新基线未重跑实卡，未测 BW1000、整模生成、Graph 和性能。该算子不提供 Ring 所需的 LSE。
