@@ -8401,3 +8401,32 @@ TeaCache 全算 16 步、跳过 33 步，跳步集合与单卡一致；mp4 音�
 本轮验证范围为单卡和 4 卡 SP 的 eager BF16 T2VA。8 卡 TP=1/SP=8 仍受每个 rank
 约 62.6 GB 主机权重副本限制，TP>1 的 NaN 是独立问题；FL2VA 生成、编译和 Graph
 路径待单独验证。
+## GLM5.3 INT8 DeepEP 对齐与 Mori 类型兼容修复（2026-12-14）
+
+INT8 DeepEP normal 分派未显式要求 256 行专家对齐，而索引构造按每专家
+256 行分段，导致 MTP warmup 出现 384 行输入对应 768 个索引，新的
+DeepGEMM pair32 入口报 `scale/index dimensions do not match input`。
+在 INT8 dispatcher 配置中增加 `normal_expert_alignment=256`，统一数据
+分配与索引分段，保留新版 DeepGEMM 接口及权重打包行为。
+
+INT8 权重后处理同时引用了不存在的 `MoriDasDispatcher`。改为判断现有的
+low-latency、high-throughput 基类与 auto dispatcher，非 Mori 分支继续先
+执行原始后处理再准备 DeepGEMM 权重，Mori 分支保持原布局。
+
+回归覆盖 Mori 类型分支与调用顺序、INT8 配置传递、非 INT8 配置不变和
+384/768 行不匹配的反例。运行时代码仅涉及 `deepep_fp8.py` 和
+`w8a8_lightop.py`，不修改 adapter、DeepGEMM 或 TileLang。
+
+现场验证使用 8aa0453 基线叠加相同两项修复：gfx936、DTK2610 12/09 镜像、
+DeepGEMM `2.1.0+dtk2610.torch2130.2612091525.g9091fc`。五组真实本地 MoE
+链路的有效 GEMM 行与参考逐位一致；改变 padding 后最终有效 token 输出
+逐位不变，combine 与高精度参考的差异不超过一个 BF16 ULP。同一节点顺序
+验证 P、D，均完成 warmup 和三次健康检查，D 完成 target verify、draft
+decode、draft extend Graph 捕获；保留已有 Mori 修复和隔离的 TileLang
+gfx936 BF16 修复。完整 P/D 联合请求、模型精度与性能尚未验收。
+
+本提交整理至 release 基线 e356931；该新基线未另行重跑完整服务，现场
+结果仅代表上述固定验证组合，不能视为最新 release 所有变更的 GPU 验收。
+本分支 L0 结构检查通过；两个新增测试文件共 5 项回归在上述镜像的 CPU
+环境通过，执行时屏蔽 GPU，未加载模型。本机 Python 缺少 Torch，未将
+本机依赖导入失败记为测试通过。

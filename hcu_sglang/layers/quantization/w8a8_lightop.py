@@ -66,7 +66,11 @@ def around_process_weights_int8(original, quant_method, layer):
     if not _requested_lightop() and getattr(layer, "use_int8_w8a8_deepgemm", False):
         from hcu_sglang.layers.moe import mori_das
 
-        if not isinstance(getattr(layer, "dispatcher", None), mori_das.MoriDasDispatcher):
+        if not isinstance(getattr(layer, "dispatcher", None), (
+            mori_das.MoriDasLowLatencyDispatcher,
+            mori_das._MoriDasHighThroughputDispatcherBase,
+            mori_das.MoriDasAutoDispatcher,
+        )):
             result = original(quant_method, layer)
             from hcu_sglang.layers.quantization.hcu_deepgemm_w8a8_utils import (
                 prepare_w8a8_int8_deepgemm_weights,
