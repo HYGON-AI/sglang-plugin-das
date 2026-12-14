@@ -152,6 +152,8 @@ MiniMax-M3 Channel-FP8、EAGLE3 和长 prefill 专项路径。除注明默认开
 | `SGLANG_MINIMAX_GQA16_VERIFY_TARGET_PROGRAMS` | int / 128 | GQA16 grouped verify每批目标stage-1 program预算 |
 | `SGLANG_MINIMAX_GQA16_VERIFY_MAX_SPLITS_MIN_BS` | int / 0 | 大于0时，batch达到该阈值使用最大split数；0保持按program预算自适应 |
 | `SGLANG_OPT_USE_MINIMAX_STACK1_FP8_ACTIVATION` | bool / false | 仅诊断用A/B；默认使用保留MiniMax alpha/clamp合同的producer |
+| `SGLANG_HCU_DEEPEP_DECODE_RAILS` | str / 空 | 双机各 8 卡的 EP16 Decode 可指定 8 个逗号分隔的本机 RDMA 端口，仅用于全程分层低延迟 DeepEP。要求 ROCSHMEM 支持 GDA 同轨连接。重启生效。 |
+| `SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT` | bool / false | 仅用于 EP16 同轨 Decode 的 DSV4.1 Channel FP8 DSpark，将 draft 的物理专家映射到 target 的通信布局。需在两个 Decode 节点同时启用并重启。 |
 | `SGLANG_MINIMAX_LEGACY_CHANNEL_FP8_DEEPEP` | bool / true | Channel-FP8 DeepEP默认保留plugin legacy grouped-GEMM；设为false时使用official 0.5.22现代MoeRunner。当前D配方显式选择legacy；modern仅用于显式A/B。最新性能及外部调优依赖见开发记录，修改后需重启worker并重新capture Graph |
 | `SGLANG_ENABLE_M3_TRITON_FP8_ATTN_GEMM` | bool / false | gfx938、FP8 KV的MiniMax主attention Triton GEMM |
 | `SGLANG_M3_TRITON_FP8_P_SCALE` | float / 448.0 | FP8 attention概率量化scale |
