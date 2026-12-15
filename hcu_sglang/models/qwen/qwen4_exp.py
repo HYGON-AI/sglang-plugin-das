@@ -361,6 +361,11 @@ def register_hooks():
         register("sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head", around_compute_lm_head)
     if envs.SGLANG_QWEN4_BLAS_HC_MIX.get():
         register("sglang.srt.layers.hyperconnection.GatedResidual.__init__", hc_mix.after_init, HookType.AFTER)
+    if envs.SGLANG_QWEN4_ALIGN_GDN_IN_PROJ.get():
+        from hcu_sglang.models.qwen import gdn_alignment
+
+        register("sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.finalize_fused_in_proj", gdn_alignment.finalize)
+        register("sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_input_proj", gdn_alignment.project)
     register("sglang.srt.layers.hyperconnection.fused_hc_mix", hc_mix.around_fused_hc_mix)
     register("sglang.srt.layers.attention.hybrid_linear_attn_backend.fused_mamba_state_scatter_with_mask", state_scatter.around_state_scatter)
     register("sglang.srt.models.qwen4_exp.Qwen4ExpPinnedHostEmbedding", ple.Qwen4ExpPinnedHostEmbedding, HookType.REPLACE)
