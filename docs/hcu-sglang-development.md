@@ -6,6 +6,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 ## 时间索引
 
+- [2026-12-15 Qwen4 HC Mix 四路归约](#2026-12-15-qwen4-hc-mix-四路归约)
 - [2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载](#2026-12-13-minimax-h3-teacache-兼容-dit-逐层卸载)
 - [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
 - [2026-12-12 MiniMax-H3 多卡 TeaCache](#2026-12-12-minimax-h3-多卡-teacache)
@@ -77,6 +78,14 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-15 Qwen4 HC Mix 四路归约
+
+在插件注册前设置 `SGLANG_QWEN4_BLAS_HC_MIX=1` 启用，默认关闭。小批量沿用 `hyperconnection.fused_hc_mix` 的包装入口，较大批量在 `GatedResidual` 初始化后包装实例的 `_mix_compute`。矩阵投影使用两次 BLAS，缩放与 SiLU、Sigmoid 门控与四路均值归约分别由两个 Triton 内核完成。
+
+仅在 gfx938 上对连续 BF16 输入及同设备、同类型的连续权重生效。输入形状为 `[M, 8192]`，M 为 1 至 128，下投影和上投影权重分别为 `[256, 8192]`、`[8192, 256]`，四路隐藏维度均为 2048。确定性推理及未命中条件的调用继续使用已有路径。
+
+在 gfx938、DTK 26.04、SGLang 0.5.22 和 adapter 组合环境运行 `HCU_PLUGIN_RUN_GPU_TESTS=1 python -m pytest -v tests/runtime/qwen4_blas_hc_mix.py tests/runtime/qwen4_split_hc_mix.py`。15 项通过，3 项 gfx936 专属测试跳过。M 为 1、3、8、16、17、48、128 时，通过公开 mix 入口验证变输入、变权重的 Graph Replay 和残差引用。未验证 gfx936 真卡、完整模型生成质量或服务吞吐。
 
 ## 2026-12-11 BF16 NN 权重预排布作用范围修复
 

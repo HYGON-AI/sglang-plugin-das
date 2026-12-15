@@ -355,6 +355,8 @@ def register_hooks():
     qwen4_verify_attention.register_hooks()
     def register(target, fn, kind=HookType.AROUND):
         HookRegistry.register(target, fn, kind)
+    if envs.SGLANG_QWEN4_BLAS_HC_MIX.get():
+        register("sglang.srt.layers.hyperconnection.GatedResidual.__init__", hc_mix.after_init, HookType.AFTER)
     register("sglang.srt.layers.hyperconnection.fused_hc_mix", hc_mix.around_fused_hc_mix)
     register("sglang.srt.layers.attention.hybrid_linear_attn_backend.fused_mamba_state_scatter_with_mask", state_scatter.around_state_scatter)
     register("sglang.srt.models.qwen4_exp.Qwen4ExpPinnedHostEmbedding", ple.Qwen4ExpPinnedHostEmbedding, HookType.REPLACE)
