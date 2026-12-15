@@ -11,6 +11,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 - [2026-12-17 DSV41 Decode GEMM](#2026-12-17-dsv41-decode-gemm)
 - [2026-12-14 GLM 0.5.22 启动兼容修复（LightOp RoPE、BMM 融合保护与 SlimQuant W4A8 共享专家分离）](#2026-12-14-glm-0522-启动兼容修复lightop-ropebmm-融合保护与-slimquant-w4a8-共享专家分离)
 - [2026-12-15 LTX-2.3 VAE 空间分块并行解码](#2026-12-15-ltx-23-vae-空间分块并行解码)
+- [2026-12-15 Qwen4 HC Mix 四路归约](#2026-12-15-qwen4-hc-mix-四路归约)
 - [2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载](#2026-12-13-minimax-h3-teacache-兼容-dit-逐层卸载)
 - [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
 - [2026-12-12 MiniMax-H3 多卡 TeaCache](#2026-12-12-minimax-h3-多卡-teacache)
@@ -107,6 +108,13 @@ SGLang `0.5.22` 2026-12-13 镜像对比测试中，GLM 系列模型暴露三处�
 3. `hcu_sglang/layers/quantization/compressed_w4a8.py` 的 `shared_experts_fusion_disable_reason` 此前仅针对 `compressed_tensors` 关闭共享专家融合；而实测核对（集群节点 `/public/opendas/DL_DATA/llm-models/GLM-5-Channel-INT4-w4a8`、`GLM-5.1-Channel-INT4-w4a8`、`GLM-5.2-Channel-INT4-w4a8`）确认 `slimquant_w4a8` 检查点同样将路由专家存为打包 INT4（`I8 [2048, 3072]` / `[6144, 1024]`），将 `shared_experts` 存为 W8A8 INT8（`I8 [2048, 6144]` / `[6144, 2048]`）。TP8 `ep_size=1` 下若开启融合，会把 W8A8 共享专家塞入 INT4 `FusedMoE`（`3072` / `128`），在权重加载阶段即触发 `3072 vs 6144`、`128 vs 256` 维度不匹配。现扩展 `shared_experts_fusion_disable_reason` 对 HCU 上 `slimquant_w4a8` / `slimquant_w4a8_marlin` 同样禁用共享专家融合。
 
 修改范围：`hcu_sglang/layers/rotary.py`、`hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py`、`hcu_sglang/layers/quantization/compressed_w4a8.py`、`docs/hcu-sglang-development.md` 及同步生成的导览快照。本地运行 `ci/l0_gate.py`、`tools/build_guide.py --check`、`py_compile`、`ruff check`、`git diff --check`。真实 HCU 节点起服与 nightly 冒烟验证待合入后上卡复验。
+## 2026-12-15 Qwen4 HC Mix 四路归约
+
+在插件注册前设置 `SGLANG_QWEN4_BLAS_HC_MIX=1` 启用，默认关闭。小批量沿用 `hyperconnection.fused_hc_mix` 的包装入口，较大批量在 `GatedResidual` 初始化后包装实例的 `_mix_compute`。矩阵投影使用两次 BLAS，缩放与 SiLU、Sigmoid 门控与四路均值归约分别由两个 Triton 内核完成。
+
+仅在 gfx938 上对连续 BF16 输入及同设备、同类型的连续权重生效。输入形状为 `[M, 8192]`，M 为 1 至 128，下投影和上投影权重分别为 `[256, 8192]`、`[8192, 256]`，四路隐藏维度均为 2048。确定性推理及未命中条件的调用继续使用已有路径。
+
+在 gfx938、DTK 26.04、SGLang 0.5.22 和 adapter 组合环境运行 `HCU_PLUGIN_RUN_GPU_TESTS=1 python -m pytest -v tests/runtime/qwen4_blas_hc_mix.py tests/runtime/qwen4_split_hc_mix.py`。15 项通过，3 项 gfx936 专属测试跳过。M 为 1、3、8、16、17、48、128 时，通过公开 mix 入口验证变输入、变权重的 Graph Replay 和残差引用。未验证 gfx936 真卡、完整模型生成质量或服务吞吐。
 
 ## 2026-12-11 BF16 NN 权重预排布作用范围修复
 
