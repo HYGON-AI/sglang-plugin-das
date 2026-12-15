@@ -9,6 +9,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 - [2026-12-17 DSV41 Decode GEMM](#2026-12-17-dsv41-decode-gemm)
 - [2026-12-14 GLM 0.5.22 启动兼容修复（LightOp RoPE、BMM 融合保护与 SlimQuant W4A8 共享专家分离）](#2026-12-14-glm-0522-启动兼容修复lightop-ropebmm-融合保护与-slimquant-w4a8-共享专家分离)
 - [2026-12-15 LTX-2.3 VAE 空间分块并行解码](#2026-12-15-ltx-23-vae-空间分块并行解码)
+- [2026-12-15 Qwen4 LM Head 小矩阵补齐](#2026-12-15-qwen4-lm-head-小矩阵补齐)
 - [2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载](#2026-12-13-minimax-h3-teacache-兼容-dit-逐层卸载)
 - [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
 - [2026-12-12 MiniMax-H3 多卡 TeaCache](#2026-12-12-minimax-h3-多卡-teacache)
@@ -90,6 +91,15 @@ SGLang `0.5.22` 2026-12-13 镜像对比测试中，GLM 系列模型暴露三处�
 3. `hcu_sglang/layers/quantization/compressed_w4a8.py` 的 `shared_experts_fusion_disable_reason` 此前仅针对 `compressed_tensors` 关闭共享专家融合；而实测核对（集群节点 `/public/opendas/DL_DATA/llm-models/GLM-5-Channel-INT4-w4a8`、`GLM-5.1-Channel-INT4-w4a8`、`GLM-5.2-Channel-INT4-w4a8`）确认 `slimquant_w4a8` 检查点同样将路由专家存为打包 INT4（`I8 [2048, 3072]` / `[6144, 1024]`），将 `shared_experts` 存为 W8A8 INT8（`I8 [2048, 6144]` / `[6144, 2048]`）。TP8 `ep_size=1` 下若开启融合，会把 W8A8 共享专家塞入 INT4 `FusedMoE`（`3072` / `128`），在权重加载阶段即触发 `3072 vs 6144`、`128 vs 256` 维度不匹配。现扩展 `shared_experts_fusion_disable_reason` 对 HCU 上 `slimquant_w4a8` / `slimquant_w4a8_marlin` 同样禁用共享专家融合。
 
 修改范围：`hcu_sglang/layers/rotary.py`、`hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py`、`hcu_sglang/layers/quantization/compressed_w4a8.py`、`docs/hcu-sglang-development.md` 及同步生成的导览快照。本地运行 `ci/l0_gate.py`、`tools/build_guide.py --check`、`py_compile`、`ruff check`、`git diff --check`。真实 HCU 节点起服与 nightly 冒烟验证待合入后上卡复验。
+## 2026-12-15 Qwen4 LM Head 小矩阵补齐
+
+在插件注册前设置 `SGLANG_QWEN4_PAD_LM_HEAD=1`，通过 `qwen4_exp.register_hooks` 包装 `LogitsProcessor._compute_lm_head`。默认关闭。目标是 Qwen4-35B-A3B-FP8 单卡推理中的 BF16 输出投影。开关按进程生效，运行时按设备、张量和计算路径筛选，不检查模型名称。
+
+gfx938 上，输入为 1 或 2 行、宽度为 2048 且连续权重形状为 `[248320, 2048]` 时，将输入补零到 4 行，调用原路径后裁剪有效 logits。输入与权重须同设备且均为 BF16。带偏置、LoRA、专用量化路径、FP32 输出和 RL 目标沿用原调用。FP16 预实验未见收益，保留原路径。
+
+在 gfx938、DTK 26.04、SGLang 0.5.22 和 adapter 组合环境运行 `python -m pytest -v tests/runtime/qwen4_lm_head.py`。用例覆盖开关注册、回退、M=1 至 4 的输出及 M=1/2 的变输入 Graph Replay。BF16 的 GEMM 归约顺序可能变化，补齐前后不保证逐位相同。两条路径分别与 FP32 参考值比较，重放结果与同输入补齐路径的即时执行结果逐位比较。未验证完整模型生成质量、服务吞吐或 gfx936 真卡。
+
+7 项专项测试通过。随机权重微基准每条路径预热 10 次，交替测量 7 组，每组 20 次，按组均值取中位数。BF16 的 M=1 从 8.384 ms 降至 0.644 ms，M=2 从 9.272 ms 降至 0.645 ms。
 
 ## 2026-12-11 BF16 NN 权重预排布作用范围修复
 
