@@ -447,6 +447,7 @@
     "sglang.srt.layers.attention.qsa.qsa_indexer._qsa_prefill_row_chunk_size",
     "sglang.srt.layers.attention.qsa.qsa_indexer.qsa_mqa_prefill",
     "sglang.srt.layers.attention.qsa.sparse_attn.pack_qsa_prefill_kv",
+    "sglang.srt.layers.attention.qsa.sparse_attn.qwen_sparse_kv_extraction_compact_triton",
     "sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._forward_paged_attention",
     "sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._metadata_from_forward_batch",
     "sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._require_chain_speculation",

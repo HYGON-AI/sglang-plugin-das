@@ -74,6 +74,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 - [2026-12-10 GLM-5.3 W4A8 21 笔全链路优化与 PD/CP 修复同步](#2026-12-10-glm-53-w4a8-21-笔全链路优化与-pdcp-修复同步)
 - [2026-12-10 GLM-5.3 Flash FP8 线性变基同步与 Prefill 超时日志修复](#2026-12-10-glm-53-flash-fp8-线性变基同步与-prefill-超时日志修复)
 - [2026-12-10 GLM-5.3 Flash FP8 0.5.18 对齐与评审缺陷修复](#2026-12-10-glm-53-flash-fp8-0518-对齐与评审缺陷修复)
+- [2026-12-15 QSA Compact KV 提前退出](#2026-12-15-qsa-compact-kv-提前退出)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -1914,6 +1915,12 @@ Object V5 可执行，V6 无法解析 kernel 符号。该版本组合的 DeepEP 
 
 - 原样 Plugin `1947346`、Adapter `7ea3a71`、宿主 `baa9bef` 在八卡 IFB 启动时将逻辑页设为 64。八个 rank 开始捕获 Target Verify Graph，rank 2 在 `_forward_cuda_target_verify` 因缺少 KPool 写计划退出。
 - 对 CP1、DCP1 的 Flash Channel FP8 IFB 复用已接入的 256 逻辑页、64 索引页和 528 字节 KV 的 FlashMLA gather。使用原有 Channel FP8 权重、动态 per-token FP8 激活以及 FP8 KV 读写。调用、同址换输入重放、性能与端到端精度分别复验。
+
+## 2026-12-15 QSA Compact KV 提前退出
+
+在 `qwen4_exp.register_hooks` 接入 `qwen_sparse_kv_extraction_compact_triton`。普通三维 KV 用 `unsqueeze(2)` 构造单槽页视图，复用 `qsa_kv.py` 中的 HCU FA 紧凑收集内核。该内核先从 `cu_k` 读取行数，整块超出范围时提前退出，部分有效的尾块仍使用掩码。设置 `zero_fill_cols` 时交回宿主写零。
+
+在 gfx938 上执行 `python -m pytest tests/runtime/qwen4_qsa_kv.py -k compact_kv_block_boundaries`。紧凑与补零两组 FP8 到 BF16 用例均通过，覆盖空行、16 列边界和 TopK=33。未测整模或性能。
 
 ## 附录：布局、操作方式与汇总
 

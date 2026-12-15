@@ -254,12 +254,15 @@ def _compact_kv_hcu_fa(
     under SGLANG_KV_LAYOUT_HCU_FA. This does not change the pool layout.
     """
     batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
+    pack_start = tl.load(cu_k + batch)
+    valid_count = tl.load(cu_k + batch + 1) - pack_start
+    col_start = block * BLOCK_TOPK
+    if col_start >= valid_count:
+        return
+    cols = col_start + tl.arange(0, BLOCK_TOPK)
     dims = tl.arange(0, BLOCK_D)
     length = tl.load(seq_lens + batch)
     req = tl.load(req_indices + batch)
-    pack_start = tl.load(cu_k + batch)
-    valid_count = tl.load(cu_k + batch + 1) - pack_start
     positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
     valid = (cols < valid_count) & (positions >= 0) & (positions < length)
     slots = tl.load(
@@ -355,4 +358,19 @@ def qwen_sparse_kv_extraction_compact_hcu_fa_triton(
         BLOCK_D=triton.next_power_of_2(dim),
         DEQUANTIZE_FP8=dequantize_fp8,
         num_warps=8,
+    )
+
+
+def around_compact_kv(
+    original, k, v, req_to_token, req_indices, indices, seq_lens, cu_k,
+    out_k, out_v, batch, topk, zero_fill_cols=0,
+):
+    if zero_fill_cols or k.ndim != 3 or v.ndim != 3:
+        return original(
+            k, v, req_to_token, req_indices, indices, seq_lens, cu_k,
+            out_k, out_v, batch, topk, zero_fill_cols,
+        )
+    return qwen_sparse_kv_extraction_compact_hcu_fa_triton(
+        k.unsqueeze(2), v.unsqueeze(2), req_to_token, req_indices, indices,
+        seq_lens, cu_k, out_k, out_v, batch, topk, page_size=1,
     )
