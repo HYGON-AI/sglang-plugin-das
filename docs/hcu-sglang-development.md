@@ -982,6 +982,17 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 
 本阶段77项仓库unittest、L0、执行台账快照、Skill校验及实际宽/窄屏检索/阅读/导航检查通过。GPU证据与源码快照按版本分开，未推送远程。
 
+## 2026-12-07 移植 DAS ec3a793 的 Mooncake Session 刷新
+
+从远端 `das` 仓库 `ec3a793560dbe89974fb19caa9725f621792be23`（`[Cache] Refresh reused Mooncake sessions before load admission`）移植 Mooncake 外部缓存 load admission 的 session refresh 行为。插件通过 `hcu_sglang/mem_cache/mooncake_session_refresh.py` 注册 Hook，避免直接修改官方 `sglang` 源码：
+
+- 对 direct linker 的 `revalidate_load` 异常采用 fail-closed，避免异常状态继续进入 load admission；
+- 对已经准备的 load session，在复用已有 session 时执行 `batch_get_session_refresh`，刷新失败则终止 prepared load；
+- 保留当前插件的 HCU Hook、普通 Mooncake fallback 和 DFS prefetch 兼容路径；
+- 来源提交中的官方源码单元测试未原样复制，当前验证使用插件已有 Mooncake 定向测试。
+
+实际修改范围：`hcu_sglang/mem_cache/mooncake_session_refresh.py`、`hcu_sglang/__init__.py` 和开发迁移记录。Python 编译、`git diff --check` 通过；Mooncake 定向测试 27 项通过。HCU/原生 Mooncake 运行时和完整 PD 服务尚未执行。
+
 ## 2026-12-07 移植 DAS bc9c5b3 的 Mooncake DFS 预取隔离
 
 从远端 `das` 仓库 `bc9c5b37a888b31c0b9a8d053ee56f65c0d1162f`（`fix(mooncake): isolate DFS prefetch execution paths`）向当前插件分支移植与插件架构等价的行为：

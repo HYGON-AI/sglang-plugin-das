@@ -216,6 +216,7 @@ def register() -> None:
         mooncake_metrics,
         mooncake_prefetch,
         mooncake_reads,
+        mooncake_session_refresh,
         qwen_direct_linker,
     )
 
@@ -223,6 +224,7 @@ def register() -> None:
     mooncake_load_back.register_hooks()
     qwen_direct_linker.register_hooks()
     mooncake_reads.register_hooks()
+    mooncake_session_refresh.register_hooks()
     mooncake_prefetch.register_hooks()
     mooncake_metrics.register_hooks()
     mla.register_hooks()
