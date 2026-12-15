@@ -28,6 +28,9 @@ def around_init(original, linker, server_args, params, **kwargs):
     linker._hcu_mooncake_read_options = (
         page_wise, threshold, read_plan, reuse, supports_feature(store, "read_layout")
     )
+    linker._hcu_waiting_queue_prefetch_enabled = bool(
+        getattr(server_args, "_hcu_mooncake_enable_waiting_queue_dfs_prefetch", False)
+    )
     from hcu_sglang.mem_cache.mooncake_prefetch import initialize
     from hcu_sglang.mem_cache.mooncake_metrics import MooncakeLoadMetrics
 
@@ -180,10 +183,13 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
     store = linker.storage.store
     batches = _batches(linker, request_transfers)
     prefetch = getattr(linker, "_hcu_waiting_queue", None)
+    prefetch_enabled = getattr(
+        linker, "_hcu_waiting_queue_prefetch_enabled", prefetch is not None
+    )
     if read_plan:
         acquired = ()
         try:
-            if prefetch is not None:
+            if prefetch_enabled and prefetch is not None:
                 acquired, _ = prefetch.acquire(
                     key for keys, _ in batches.values() for key in keys
                 )
@@ -204,7 +210,7 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
     last = linker.num_layers - 1
     try:
         for keys, _ in batches.values():
-            if prefetch is not None:
+            if prefetch_enabled and prefetch is not None:
                 acquired, _ = prefetch.acquire(keys)
                 started.append(acquired)
                 continue
@@ -234,7 +240,7 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
     finally:
         for keys in started:
             try:
-                if prefetch is None:
+                if not prefetch_enabled or prefetch is None:
                     store.batch_get_session_end(keys)
                 else:
                     prefetch.release(keys)

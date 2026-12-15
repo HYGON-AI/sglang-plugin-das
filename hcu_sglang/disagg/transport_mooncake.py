@@ -80,6 +80,7 @@ class MooncakeKVManagerMethods:
             envs.SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES.get()
         )
         self.enable_trace = get_observability().enable_trace
+        self._final_poll_enabled = False
         # Set by teardown() to make worker threads exit (P<->D role switch).
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
@@ -98,7 +99,14 @@ class MooncakeKVManagerMethods:
             self._staging_outstanding = defaultdict(int)
             self._source_drain = SourceDrainTracker()
             self.session_lock = threading.Lock()
-            self._transfer_completion_condition = threading.Condition()
+            try:
+                self._final_poll_enabled = (
+                    envs.SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS.get() > 0
+                )
+            except Exception:
+                self._final_poll_enabled = False
+            if self._final_poll_enabled:
+                self._transfer_completion_condition = threading.Condition()
             self.pd_hidden_events.init_prefill_state()
             # Determine the number of threads to use for kv sender
             cpu_count = os.cpu_count()
@@ -371,6 +379,8 @@ class MooncakeKVManagerMethods:
         )
 
     def _notify_transfer_waiters(self) -> None:
+        if not self._final_poll_enabled:
+            return
         condition = getattr(self, "_transfer_completion_condition", None)
         if condition is not None:
             with condition:
@@ -378,14 +388,14 @@ class MooncakeKVManagerMethods:
 
     def update_status(self, bootstrap_room: int, status: KVPoll):
         super(N.MooncakeKVManager, self).update_status(bootstrap_room, status)
-        if status in (KVPoll.Success, KVPoll.Failed):
+        if self._final_poll_enabled and status in (KVPoll.Success, KVPoll.Failed):
             self._notify_transfer_waiters()
 
     def wait_for_transfer_rooms(
         self, bootstrap_rooms: Set[int], timeout_s: float
     ) -> bool:
         """Wait briefly for final rooms so the scheduler can poll before forward."""
-        if not bootstrap_rooms or timeout_s <= 0:
+        if not self._final_poll_enabled or not bootstrap_rooms or timeout_s <= 0:
             return False
 
         def all_terminal() -> bool:

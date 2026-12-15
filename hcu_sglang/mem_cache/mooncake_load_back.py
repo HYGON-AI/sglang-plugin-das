@@ -40,6 +40,11 @@ def around_load_back(original, self, req):
     linker = self.cache_linker
     if not isinstance(linker, MooncakeDirectLinker):
         return original(self, req)
+    # Waiting-queue DFS prefetch changes the load-back admission contract:
+    # prefetched sessions are retained and must be claimed collectively. When
+    # it is disabled, preserve the ordinary rank-local construction path.
+    if not getattr(linker, "_hcu_waiting_queue_prefetch_enabled", True):
+        return original(self, req)
 
     hit = self.hit_markers.pop(req.rid, None)
     if hit is None:

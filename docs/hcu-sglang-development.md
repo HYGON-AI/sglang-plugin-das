@@ -982,6 +982,19 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 
 本阶段77项仓库unittest、L0、执行台账快照、Skill校验及实际宽/窄屏检索/阅读/导航检查通过。GPU证据与源码快照按版本分开，未推送远程。
 
+## 2026-12-07 移植 DAS bc9c5b3 的 Mooncake DFS 预取隔离
+
+从远端 `das` 仓库 `bc9c5b37a888b31c0b9a8d053ee56f65c0d1162f`（`fix(mooncake): isolate DFS prefetch execution paths`）向当前插件分支移植与插件架构等价的行为：
+
+- DFS 等待队列预取开关关闭时，跳过预取专用调度迭代、后台会话和预取 load-back 路径，保留普通 Mooncake session/read 路径；
+- final-chunk bounded poll 仅在超时开关启用时创建 condition、通知等待者并执行补充轮询；
+- 记录 prefetch 状态的插件 linker 读取路径按已解析开关区分普通 session cleanup 与预取 session；
+- 通过 HCU Hook 接入点实现，不直接修改社区 `sglang` 源码；远端提交中仅属于官方源码的 22 个文件变更未原样复制到插件仓；
+- 远端提交移除的 estimated prefetch byte budget 不在插件层复现，当前插件本身没有该字段。
+
+实际修改范围：`hcu_sglang/disagg/prefill.py`、`hcu_sglang/disagg/scheduler.py`、`hcu_sglang/disagg/transport_mooncake.py`、`hcu_sglang/disagg/worker.py`、`hcu_sglang/mem_cache/cpu_cache_methods.py`、`hcu_sglang/mem_cache/mooncake_load_back.py`、`hcu_sglang/mem_cache/mooncake_reads.py`。Python 编译、`git diff --check` 通过；Mooncake 定向测试 27 项通过。HCU/原生 Mooncake 运行时和完整 PD 服务尚未执行。
+
+
 ## 45. 2026-11-01 channel-FP8 fallback 来源路径同步
 
 从本地 `9976f34` 继续M1。旧FP8包装器在HCU上固定调用LightOp channelwise GEMM，未覆盖当前DAS的torch._scaled_mm探测、逐形状BLASLt失败缓存与选择性Triton分支。本阶段迁入完整 `_apply_fallback_scaled_mm`：仅RuntimeError且文本包含blaslt才记录失败形状；其他异常保留原对象抛出。key包含device type/index、M/N/K、输入/输出dtype，成功probe不污染cache。

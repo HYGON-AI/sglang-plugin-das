@@ -93,6 +93,13 @@ def init_disaggregation(self):
                 timeout_s,
             )
 
+    self.enable_waiting_queue_dfs_prefetch = bool(
+        getattr(
+            self.server_args,
+            "_hcu_mooncake_enable_waiting_queue_dfs_prefetch",
+            False,
+        )
+    )
     self._init_waiting_queue_prefetch_runtime()
 
     # The external-KV abort/cleanup bookkeeping is initialised by the Hygon

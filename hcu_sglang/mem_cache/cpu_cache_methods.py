@@ -1033,6 +1033,18 @@ class UnifiedCacheLinkerWrapper:
         )
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
+        try:
+            from sglang.srt.runtime_context import get_server_args
+            server_args = get_server_args()
+        except (ImportError, ValueError):
+            server_args = None
+        self._waiting_queue_prefetch_enabled = bool(
+            getattr(
+                server_args,
+                "_hcu_mooncake_enable_waiting_queue_dfs_prefetch",
+                False,
+            )
+        )
         self.host_prefetch_hits: dict[str, ExternalCacheHitMarker] = {}
         self.pending_host_prefetch_submissions: dict[
             str, tuple[PreparedHostPrefetch, ExternalCacheHitMarker]
