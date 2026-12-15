@@ -74,6 +74,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 - [2026-12-10 GLM-5.3 W4A8 21 笔全链路优化与 PD/CP 修复同步](#2026-12-10-glm-53-w4a8-21-笔全链路优化与-pdcp-修复同步)
 - [2026-12-10 GLM-5.3 Flash FP8 线性变基同步与 Prefill 超时日志修复](#2026-12-10-glm-53-flash-fp8-线性变基同步与-prefill-超时日志修复)
 - [2026-12-10 GLM-5.3 Flash FP8 0.5.18 对齐与评审缺陷修复](#2026-12-10-glm-53-flash-fp8-0518-对齐与评审缺陷修复)
+- [2026-12-15 Qwen4 GDN 输入投影权重对齐](#2026-12-15-qwen4-gdn-输入投影权重对齐)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -1914,6 +1915,12 @@ Object V5 可执行，V6 无法解析 kernel 符号。该版本组合的 DeepEP 
 
 - 原样 Plugin `1947346`、Adapter `7ea3a71`、宿主 `baa9bef` 在八卡 IFB 启动时将逻辑页设为 64。八个 rank 开始捕获 Target Verify Graph，rank 2 在 `_forward_cuda_target_verify` 因缺少 KPool 写计划退出。
 - 对 CP1、DCP1 的 Flash Channel FP8 IFB 复用已接入的 256 逻辑页、64 索引页和 528 字节 KV 的 FlashMLA gather。使用原有 Channel FP8 权重、动态 per-token FP8 激活以及 FP8 KV 读写。调用、同址换输入重放、性能与端到端精度分别复验。
+
+## 2026-12-15 Qwen4 GDN 输入投影权重对齐
+
+启动前设置 `SGLANG_QWEN4_ALIGN_GDN_IN_PROJ=1`，默认关闭。仅在 gfx938、`qwen4_exp_text`、注意力 TP1 且宿主已合并无缩放的 BF16 权重时生效。QKVZ 占 12288 行，BA 占 64 行，输入宽度为 2048。加载时将 12352 行补零至 12800 行，每层增加 1.75 MiB。两个参数仍指向有效行，前向保留宿主的分派逻辑，只裁剪补齐的 BA 输出。
+
+`tests/test_qwen4_gdn_alignment.py` 覆盖回退和裁剪。gfx938 上运行 `HCU_PLUGIN_RUN_GPU_TESTS=1 python -m pytest tests/runtime/qwen4_gdn_alignment.py`，检查权重共享、重复初始化、FP32 参考精度和更新输入后的 Graph 回放。矩阵形状变化可能改变累加顺序，不保证与原路径逐位相同。
 
 ## 附录：布局、操作方式与汇总
 
