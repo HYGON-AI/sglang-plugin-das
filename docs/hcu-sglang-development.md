@@ -6,6 +6,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 ## 时间索引
 
+- [2026-12-15 Qwen4 LM Head 小矩阵补齐](#2026-12-15-qwen4-lm-head-小矩阵补齐)
 - [2026-12-14 GLM 0.5.22 启动兼容修复（LightOp RoPE、BMM 融合保护与 SlimQuant W4A8 共享专家分离）](#2026-12-14-glm-0522-启动兼容修复lightop-ropebmm-融合保护与-slimquant-w4a8-共享专家分离)
 - [2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载](#2026-12-13-minimax-h3-teacache-兼容-dit-逐层卸载)
 - [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
@@ -79,6 +80,15 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
 
+## 2026-12-15 Qwen4 LM Head 小矩阵补齐
+
+在插件注册前设置 `SGLANG_QWEN4_PAD_LM_HEAD=1`，通过 `qwen4_exp.register_hooks` 包装 `LogitsProcessor._compute_lm_head`。默认关闭。目标是 Qwen4-35B-A3B-FP8 单卡推理中的 BF16 输出投影。开关按进程生效，运行时按设备、张量和计算路径筛选，不检查模型名称。
+
+gfx938 上，输入为 1 或 2 行、宽度为 2048 且连续权重形状为 `[248320, 2048]` 时，将输入补零到 4 行，调用原路径后裁剪有效 logits。输入与权重须同设备且均为 BF16。带偏置、LoRA、专用量化路径、FP32 输出和 RL 目标沿用原调用。FP16 预实验未见收益，保留原路径。
+
+在 gfx938、DTK 26.04、SGLang 0.5.22 和 adapter 组合环境运行 `python -m pytest -v tests/runtime/qwen4_lm_head.py`。用例覆盖开关注册、回退、M=1 至 4 的输出及 M=1/2 的变输入 Graph Replay。BF16 的 GEMM 归约顺序可能变化，补齐前后不保证逐位相同。两条路径分别与 FP32 参考值比较，重放结果与同输入补齐路径的即时执行结果逐位比较。未验证完整模型生成质量、服务吞吐或 gfx936 真卡。
+
+7 项专项测试通过。随机权重微基准每条路径预热 10 次，交替测量 7 组，每组 20 次，按组均值取中位数。BF16 的 M=1 从 8.384 ms 降至 0.644 ms，M=2 从 9.272 ms 降至 0.645 ms。
 ## 2026-12-14 GLM 0.5.22 启动兼容修复（LightOp RoPE、BMM 融合保护与 SlimQuant W4A8 共享专家分离）
 
 SGLang `0.5.22` 2026-12-13 镜像对比测试中，GLM 系列模型暴露三处可复用的插件启动兼容问题：
