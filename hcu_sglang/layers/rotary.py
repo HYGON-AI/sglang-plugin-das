@@ -220,12 +220,25 @@ class HcuRotaryFallback:
 
 
 def configure_glm_rope_cache(layer, config):
-    layer.cos_sin_cache = layer.cos_sin_cache.to(dtype=layer.dtype)
     if (
-        _glm53_fp8_model(config)
+        is_hcu()
         and layer.dtype == torch.bfloat16
         and getattr(layer, "_hcu_lightop_rope", None) is None
+        and not (
+            envs.SGLANG_HCU_USE_LIGHTOP_ROPE.is_set()
+            and not envs.SGLANG_HCU_USE_LIGHTOP_ROPE.get()
+        )
     ):
+        from lightop import rotary_embedding_fuse
+
+        layer._hcu_lightop_rope = HcuRotaryFallback(
+            rotary_embedding_fuse, split_heads=False
+        )
+    if getattr(layer, "_hcu_lightop_rope", None) is not None:
+        layer.cos_sin_cache = layer.cos_sin_cache.to(dtype=layer.dtype)
+        return
+    if _glm53_fp8_model(config) and layer.dtype == torch.bfloat16:
+        layer.cos_sin_cache = layer.cos_sin_cache.to(dtype=layer.dtype)
         layer._hcu_glm53_fp8_aot_fallback = HcuRotaryFallback(_glm53_aot_rotary())
 
 
