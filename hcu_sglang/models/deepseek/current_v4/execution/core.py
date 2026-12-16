@@ -1835,13 +1835,15 @@ def _should_disable_v41_vision_for_hcu(config: DeepSeekV4Config) -> bool:
         return False
 
     parallel = get_parallel()
+    mode = get_disagg().disaggregation_mode
     return (
-        get_disagg().disaggregation_mode in ("prefill", "decode")
-        or parallel.attn_cp_size != 1
+        mode == "decode"
+        or (parallel.attn_cp_size != 1 and mode != "prefill")
         or parallel.pp_group.world_size != 1
         or not (
             get_moe_a2a_backend().is_none()
             or get_moe_a2a_backend().is_deepep()
+            or (mode == "prefill" and get_moe_a2a_backend().is_megamoe())
         )
     )
 
@@ -1898,8 +1900,8 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         if not (self.encoder_only or self.language_only) and _should_disable_v41_vision_for_hcu(config):
             logger.info(
                 "Disabling the DeepSeek-V4.1 vision tower for this HCU text "
-                "serving topology; the V4.1 vision path does not support PD, "
-                "CP, PP or MoE A2A."
+                "serving topology; local vision supports PD prefill with CP "
+                "and none/DeepEP/MegaMoE, but not decode or PP."
             )
             config.vision_n_layers = 0
 
@@ -1919,18 +1921,19 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
             and not self.language_only
             and not getattr(config, "language_model_only", False)
         ):
+            is_pd_prefill = _is_hcu and get_disagg().disaggregation_mode == "prefill"
             if (
-                get_parallel().attn_cp_size != 1
+                (get_parallel().attn_cp_size != 1 and not is_pd_prefill)
                 or get_parallel().pp_group.world_size != 1
                 or not (
                     get_moe_a2a_backend().is_none()
                     or get_moe_a2a_backend().is_deepep()
-                    or (_is_cuda and get_moe_a2a_backend().is_megamoe())
+                    or ((_is_cuda or is_pd_prefill) and get_moe_a2a_backend().is_megamoe())
                 )
             ):
                 raise ValueError(
-                    "V4.1 vision supports TP/EP/DP without CP or PP; "
-                    "MoE A2A requires DeepEP or CUDA MegaMoE"
+                    "V4.1 vision requires PP1; CP and HCU MegaMoE require "
+                    "PD prefill; other MoE A2A requires DeepEP or CUDA MegaMoE"
                 )
 
             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
