@@ -10,6 +10,12 @@ def register() -> None:
     selected = {name.strip() for name in os.getenv("SGLANG_PLUGINS", "").split(",")}
     if ENTRY_POINT not in selected or "hcu" in selected:
         return
+
+    os.environ.setdefault(
+        "SGLANG_HTTP_SERVER_APP_PATH",
+        "hcu_sglang.tokenizer_worker_app:app",
+    )
+
     if os.getenv("HCU_PLUGIN_MINIMAX_M31_QUANT", "1") == "1":
         from sglang.srt.arg_groups.choices import (
             QUANTIZATION_CHOICES,
