@@ -6,7 +6,10 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 ## 时间索引
 
+- [2026-12-14 GLM 0.5.22 启动兼容修复（LightOp RoPE、BMM 融合保护与 SlimQuant W4A8 共享专家分离）](#2026-12-14-glm-0522-启动兼容修复lightop-ropebmm-融合保护与-slimquant-w4a8-共享专家分离)
+- [2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载](#2026-12-13-minimax-h3-teacache-兼容-dit-逐层卸载)
 - [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
+- [2026-12-12 MiniMax-H3 多卡 TeaCache](#2026-12-12-minimax-h3-多卡-teacache)
 - [2026-12-07 EPD Encoder 异常响应](#2026-12-07-epd-encoder-异常响应)
 - [2026-12-06 DSV4.1 Prefill SWA checkpoint](#2026-12-06-dsv41-prefill-swa-checkpoint)
 - [2026-12-02：核实并复用 LightOp 基线，DeepEP copy5 源码追溯](#2026-12-02-核实并复用-lightop-基线deepep-copy5-源码追溯)
@@ -75,6 +78,16 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-14 GLM 0.5.22 启动兼容修复（LightOp RoPE、BMM 融合保护与 SlimQuant W4A8 共享专家分离）
+
+SGLang `0.5.22` 2026-12-13 镜像对比测试中，GLM 系列模型暴露三处可复用的插件启动兼容问题：
+
+1. `hcu_sglang/layers/rotary.py` 的 `configure_glm_rope_cache` 此前无条件将 GLM `cos_sin_cache` 转为 `bfloat16`；当启动命令未显式设置 `SGLANG_HCU_USE_LIGHTOP_ROPE=1` 时会回退到仅接受 `float32` 缓存的宿主 TVM JIT `rope.cuh`，在 GLM-5 / 5.1 / 5.2 FP8/INT8 捕获阶段触发 `Dtype value [bfloat16] not in the allowed options: [float32]`。现改为在 HCU 上对 BF16 GLM DSA（`DeepseekV2AttentionMLA` 与 `Indexer`）默认挂载 `lightop.rotary_embedding_fuse`（除非用户显式设置 `SGLANG_HCU_USE_LIGHTOP_ROPE=0`），并仅在启用 LightOp RoPE 或 `_hcu_glm53_fp8_aot_fallback` 时才将 `cos_sin_cache` 转为 `layer.dtype`，保留显式关闭时回退宿主 FP32 RoPE 的安全性。
+2. `hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py` 的 `forward_absorb_prepare` 在判断是否进入 `fuse_bmm_attention` 融合分支时未检查宿主实例是否具备 `_eager_bmm_attention`（SGLang `0.5.22` 底座无此方法），导致未禁用 prefill CUDA Graph 的 GLM-5.3 W4A8 在捕获阶段报 `AttributeError: 'DeepseekV2AttentionMLA' object has no attribute '_eager_bmm_attention'`（DASHub Bug `#230`）。现于 `fuse_bmm_attention` 条件中补齐 `hasattr(self, "_eager_bmm_attention")` 保护，覆盖所有 MLA 架构 GLM 模型（GLM-5 / 5.1 / 5.2 / 5.3）及 DeepSeek V3/V3.2。
+3. `hcu_sglang/layers/quantization/compressed_w4a8.py` 的 `shared_experts_fusion_disable_reason` 此前仅针对 `compressed_tensors` 关闭共享专家融合；而实测核对（集群节点 `/public/opendas/DL_DATA/llm-models/GLM-5-Channel-INT4-w4a8`、`GLM-5.1-Channel-INT4-w4a8`、`GLM-5.2-Channel-INT4-w4a8`）确认 `slimquant_w4a8` 检查点同样将路由专家存为打包 INT4（`I8 [2048, 3072]` / `[6144, 1024]`），将 `shared_experts` 存为 W8A8 INT8（`I8 [2048, 6144]` / `[6144, 2048]`）。TP8 `ep_size=1` 下若开启融合，会把 W8A8 共享专家塞入 INT4 `FusedMoE`（`3072` / `128`），在权重加载阶段即触发 `3072 vs 6144`、`128 vs 256` 维度不匹配。现扩展 `shared_experts_fusion_disable_reason` 对 HCU 上 `slimquant_w4a8` / `slimquant_w4a8_marlin` 同样禁用共享专家融合。
+
+修改范围：`hcu_sglang/layers/rotary.py`、`hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py`、`hcu_sglang/layers/quantization/compressed_w4a8.py`、`docs/hcu-sglang-development.md` 及同步生成的导览快照。本地运行 `ci/l0_gate.py`、`tools/build_guide.py --check`、`py_compile`、`ruff check`、`git diff --check`。真实 HCU 节点起服与 nightly 冒烟验证待合入后上卡复验。
 
 ## 2026-12-11 BF16 NN 权重预排布作用范围修复
 
@@ -8224,3 +8237,167 @@ SGLang 加 adapter 与 Plugin 完成 FLUX.2 Klein 9B FP8 的
 FFmpeg 完整解码全部 17 帧。模型结束后仍记录了既有的 worker 强制清理
 与 semaphore 退出警告。L0、导览构建和快照检查通过。
 量化多卡与 FSDP 的完整模型加载仍待单独验证。
+
+## EP16 Decode 分层通信
+
+`SGLANG_HCU_DEEPEP_DECODE_RAILS` 默认空。仅供双机各 8 卡、每卡配备独立 RDMA 端口、同序号端口跨机直通的 EP16 DeepEP Decode 使用。要求两端的卡序和网络拓扑一致，所用 DeepEP 与 ROCSHMEM 支持 layered opt、GDA rail-only 和本机 IPC。所有 rank 需配置相同的分层模式，先核对每台机器的物理端口与 GID。容器能看到 ACTIVE 端口不代表跨机可达。
+
+在现有 `DeepEPBuffer.get_deepep_buffer` 创建进程内共享 Buffer 时，指定逗号分隔的 8 个活动端口名称，临时设置 ROCSHMEM 设备范围与同轨连接。库按本机拓扑选卡，列表不是强制的逐 rank 映射。原有控制、权重加载、RCCL 和 Mooncake 接口保持不变。初始化后恢复环境变量，已建的跨机连接随 Buffer 保留。target 与 draft 继续共享一个 Buffer。保留布局切换清理、已有 dispatch 共享专家重叠及 FP8 down-GEMM 的同步保护。
+
+仅允许低延迟模式，AUTO 实际切到 normal 时拒绝执行。不得用于含普通跨轨通信的混合负载。该配置显式覆盖初始化期间的 ROCSHMEM_ALLOWED_IBV_DEVICES，无需全局配置 GDA rail-only。关闭时取消该变量并在双端重启服务，不能热切换。
+
+## DSpark 共享 DeepEP 低延迟布局
+
+`SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT` 默认关闭。两个 Decode 节点同时启用并重启后，target 和 draft 复用同一低延迟布局，避免两者切换时反复清理缓冲区。要求 EP16 同轨传输、隐藏维 5120、各层每 rank 通信容量相同，且 draft 走 Channel FP8 掩码计算。布局不兼容时初始化报错。关闭并重启可恢复独立布局。
+
+target 使用 416 个物理专家和 top-6。draft 在 EPLB 后将 128 或 160 个物理专家按原 rank 和本地槽号映射到每 rank 26 槽，top-3 补三个编号为 -1、权重为 0 的路由。统计和计算只访问有效槽。down 投影写入完整输出的有效前缀，combine 沿用 dispatch 的扩展路由和 handle。真实布局切换的清理逻辑保持不变。
+
+## 2026-12-10 DeepSeek V4.1 Flash 普通 PD 本地视觉准入
+
+以下 2026-12-10 至 2026-12-11 的记录保留来源分支 `fe53800` 的历史验证。0.5.22 发布分支的移植与复验见后续独立条目。
+
+- 输入与范围：plugin 基线 `d39d9e3`，用户要求在普通 PD 分离中启用视觉，P 为 CP8/EP8/MegaMoE、D 为 attention-DP8/EP8。修改前工作区只有未跟踪的 `hcu_sglang.zip`，本轮保留原文件，不执行尚未确定目标的 rebase。主要使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md)；本轮只修改 plugin、相关 CPU 回归及本记录，不修改 adapter、官方源码或用户的两份外部启动脚本。
+- 实现步骤：[模型构造](../hcu_sglang/models/deepseek/current_v4/execution/core.py) 不再因为 HCU prefill 角色或该角色的 CP/MegaMoE 清零视觉层，并同步放开构造器的第二层准入。P 保留本地 ViT/Aligner、图像边界参数、VL bias 与 Engram image token；图像仍沿既有 processor、完整 span、embedding scatter 和 CP 切分入口处理。D 沿用不构造视觉塔的路径，消费 P 产生的 KV/辅助状态；PP、未知 MoE backend 及非 PD 的 CP 限制保留。EPD 的 encoder-only/language-only 角色保持独立，不新增 Hook、环境开关或远端 E 依赖。
+- 使用与回退：普通 PD 使用包含视觉权重且 `vision_n_layers > 0` 的 `deepseek_v41` 检查点，P/D 保持普通 `--disaggregation-mode prefill/decode`，P 无需添加 `--language-only` 或 `--encoder-urls`。更新 plugin 并重启 P 后，应确认 P 不再打印关闭视觉塔或跳过 vision/VL 权重的旧提示，再先验证一条带图请求。原 EPD 配方仍可通过 P 的 `--language-only` 与已配置 E 服务运行；显式纯语言检查点/配置继续不构造视觉塔。停用 plugin 时保留 adapter 已提供的有效基线，不保证官方自身支持 HCU CP8 视觉。
+- 反例和本次验证：Windows/Python 3.12、Torch `2.15.0+cpu`、固定官方 0.5.22 源码快照。[EPD/PD CPU 回归](../tests/runtime/dsv41_epd_cpu.py) 在修改前的真实 CausalLM 构造中复现 6 组 P 端无视觉塔，另有 1 组 CP8/MegaMoE 策略断言失败；修改后全套 22/22 通过。新增原始双图 processor→完整 span→scheduler hash padding→本地视觉 embedding→CP8 的用例，执行官方 split/scatter、CP 上下文与 interleave 切分方法，覆盖混合文本、完整/跨图分块、末尾无图 chunk 和空 rank，并检查图像模型 ID、位置和 batch 恢复；ViT 计算使用确定性 CPU 替身，8 个 rank 在单进程枚举，不算实际集合通信。既有测试替身增加官方 overlap 过滤，避免对不相交图片做负切片；未修改运行时切块逻辑。Decode CPU 24/24、Encoder CPU 13/13 通过。
+- 验证边界：用户原日志没有保存 HTTP 400 的响应体，尚未证实具体 ValueError；本轮移除已确认的 P 端视觉门控，不宣称已经消除该次 400 或完成 MMMU 验收。本机无 HCU/RDMA，未执行完整 official+adapter+plugin 加载、真实视觉权重/厂商算子、CP8/EP8/DSPARK 图像生成、P→D 传输、Graph、准确率、显存和吞吐验证；P 新增常驻视觉权重与视觉计算，需在原 `mem-fraction-static=0.80` 配方实测显存。实际日志保存于 ignored `artifacts/pd-vision-*-20261210.log`；未提交、推送或部署。
+- 仓库检查：L0 通过（755 个 Python 文件、8 个 Skill），轻量启动/命名空间/spawn 6/6 通过；导览已重建并通过 `--check`，本节链接、Markdown fence、Python AST 与来源注释保留检查通过。Computer Use 浏览器 inventory 本次返回 `The browser access host is unavailable`，实际导览截图、交互和窄屏检查未完成，不以结构检查代替视觉验收。
+
+### 普通 PD 视觉的 DeepGEMM 运行时覆盖
+
+- 用户追加要求 DeepGEMM 同样支持。配置保持 `--moe-a2a-backend megamoe`，通过 `SGLANG_HCU_MEGA_MOE_RUNTIME=deep_gemm` 选择 DeepGEMM；`SGLANG_HCU_MEGA_MOE_RUNTIME=megamoe` 选择独立 MegaMoE。二者共用前述视觉拓扑准入和 VL top-k，`deep_gemm` 是计算运行时选择，不新增同名 A2A backend。现有 [MegaMoE 执行链](../hcu_sglang/layers/moe/mega_moe.py) 已将 DeepGEMM 的 FP8/W4A8 路径接到 `deepgemm.mega`，本轮无需额外修改运行时代码或用户脚本。
+- 本次改动：[PD 构造回归](../tests/runtime/dsv41_epd_cpu.py) 显式覆盖两种运行时的 CP1/CP8、none/DeepEP/MegaMoE 组合；[视觉路由回归](../tests/runtime/dsv41_decode_cpu.py) 原来只观察最终 dispatch 替身，现在继续执行实际 `run_mega_routed_experts`、运行时选择器和 DeepGEMM FP8/W4A8 helper，到 provider 调用才替换昂贵计算。验证 EP8 的非恒等逻辑→物理专家映射、VL bias、共享专家 slot/权重、padding、activation clamp、对称 buffer 运行时/量化类型，以及空 rank 跳过 preprocess 但仍调用 fused operator。provider 数学和跨 rank barrier 未执行，不能记作 DeepGEMM 设备数值通过。
+- 本次检查：Windows CPU Torch 下 Decode 24/24、PD/EPD 22/22、DeepGEMM 启动准入 1/1 通过；没有重复上一轮已通过且本轮未修改的 Encoder 专项。L0、导览重建/快照与变更空白检查另行执行。HCU 实机、FP8/W4A8 真权重、CP8/EP8/DSPARK 视觉请求、跨节点传输及 MMMU 重测继续 pending；沿用本会话浏览器接口不可用的限制，实际导览截图/交互/窄屏未复验。本轮证据为 ignored `artifacts/pd-vision-deepgemm-*-20261210.log`。
+
+### 普通 PD 视觉的多 CP 验证
+
+- 用户追加要求多 CP。沿用本节 P 端通用 CP 准入，没有写死 CP8，也没有增加开关或重复切分入口。[构造回归](../tests/runtime/dsv41_epd_cpu.py) 扩展为 CP1/2/4/8 × none/DeepEP/MegaMoE × DeepGEMM/独立 MegaMoE；原始双图 processor 与完整 span 夹具提取为共享函数，保留原单进程 CP8 回归。
+- 新增 PD 多 CP CPU 专项 `tests/runtime/dsv41_pd_cp_cpu.py`，执行真实 `DeepseekV4ForCausalLM.forward`/`prepare_language_model_inputs`、模型 `_forward_impl` 和 HCU legacy interleave split/gather；CP-v2 执行真实插件 CP runner、`cp_runtime.cp_shard_model_inputs`、HCU `InterleaveCPStrategy` 与官方 padding/gather 分发。底层集合通信使用实际 Gloo 进程组，ViT、mHC broadcast/head、decoder 层及 logits 数学使用小型确定性 CPU 替身；CP 最小序列门槛在夹具设为 0。模型输入与 gather 结果逐值对照独立的全序列参考，不能解释为 HCU 内核或完整宿主注册加载测试。
+- 每个 rank 覆盖 legacy/CP-v2 × none/DeepEP/MegaMoE × 四种图像分块，共 24 次 forward。检查混合文本与双图、跨图 chunk、末尾无图 chunk、scheduler hash 到视觉模型 ID、位置、物理 padding、短序列不走 CP、两层 packed PD 辅助状态及 pre-HC 输出顺序；单独覆盖部分 rank 空行、全部空行、spec hidden 分片，以及 body/gather 异常后原有或不存在的 `input_ids_global`、scheduler IDs 和 spec hidden 恢复。DeepGEMM/独立 MegaMoE 的计算运行时与 provider 边界仍由上一节构造/路由专项验证，本专项不调用厂商 MoE 算子。
+- 本次结果：CP2、CP4 的 Gloo 多进程用例通过，CP8 八进程尝试在启动过程中执行会话中断，随后 PowerShell 报 .NET 初始化错误，没有完整结果，不能记作 CP8 集合通信通过。默认仅运行 CP2/4；资源充足的主机可设置 `SGLANG_PD_CP8_CPU_TEST=1` 显式执行八进程用例。CP8 构造和八 rank 的单进程图像切分已覆盖，原 CP8/EP8/HCU/RDMA/Graph/MMMU 服务验收继续 pending，不从 CPU 用例外推。
+- 复现：设置 `SGLANG_EPD_OFFICIAL_ROOT` 指向固定官方 0.5.22 根目录，在包含 CPU Torch、Gloo 及 EPD 专项依赖的 Python 环境执行 `python tests/runtime/dsv41_pd_cp_cpu.py -v`。新增 padding 和 aux 源码 SHA256 校验；来源路径使用环境变量，不改官方快照、外部脚本或 ignored 原始日志。证据在 ignored `artifacts/pd-vision-multicp-*-20261210.log`；改动仍留在工作树，未提交、推送或部署。
+- 最终检查：多 CP 专项 3 项中 CP2/CP4 通过、CP8 显式跳过；PD/EPD 22/22、Decode 24/24、DeepGEMM 启动准入 1/1、轻量运行时/namespace/spawn 6/6 通过。L0 通过（756 个 Python、8 个 Skill）；未修改工具，不重复全仓工具 unittest。导览重建/快照、相对链接、Markdown fence 与差异空白检查通过。沿用本会话浏览器接口不可用的限制，本轮未重试 UI，实际截图、交互与窄屏验收未完成。
+
+## 2026-12-11 PD Decode W4A8 HIPC 启动配置修复
+
+- 输入和定位：用户提供 D 端 11:16:44 的 traceback，首次失败为 `HCUW4A8Int8DeepEPMoEMethod.process_weights_after_loading` 拒绝带 `swiglu_limit` 的 Marlin normal 路径。后续提供的实际命令只有 `SGLANG_USE_W4A8_MASKED_HIPC=1`，没有 `--deepep-mode` 或 contiguous HIPC 设置。固定官方 0.5.22 的参数默认是 `auto`，因此权重后处理需要同时准备 normal 和 low-latency；normal 未启用 HIPC 时选中 Marlin，触发原有正确性保护。子进程退出、SIGQUIT 和脚本 `Killed` 是后续清理，不能据此判为视觉塔错误或 OOM。
+- 配置修复：[decode 脚本](../examples/deepseek_v41_epd/decode.sh) 增加 `SGLANG_USE_W4A8_CONTIGUOUS_HIPC=1`，保留 masked HIPC 与原来的 `--deepep-mode low_latency`；用户的自定义命令可同时设置两个 HIPC 环境变量并显式传 `--deepep-mode low_latency`，合法取值使用下划线。当前 CT W4A8 后处理按 mode 过滤启用项，固定 low-latency 不会因 contiguous 变量而强制开启 normal；切回 auto 时两条路径均使用 HIPC。未修改量化内核、权重布局算法或 `swiglu_limit`，也未让 D 构造视觉塔；普通 PD 仍由 P 处理图像并向 D 传递 KV/辅助状态。
+- 回归边界：[脚本专项](../tests/runtime/dsv41_decode_optimizations_cpu.py) 在修改前复现默认未导出 contiguous HIPC 的失败，修改后通过；[Decode CPU 专项](../tests/runtime/dsv41_decode_cpu.py) 新增真实 CT W4A8 创建参数、MoE runner 配置、权重后处理、HIPC 准入与 dispatcher quant config 的 normal/auto/low-latency 矩阵。仅替换最终 DeepGEMM pack/provider，检查缺 contiguous 时 normal/auto 保留原报错、low-latency 仅 masked 可用、两个变量同时设置时三种 mode 的实际 flag、INT8 dispatch、权重转换、scale/16 与 intermediate padding。设备 GEMM、通信和完整 HCU 加载尚未执行，不能据此宣称原服务 ready。
+- 评测配置：用户命令还设置 `SGLANG_SIMULATE_ACC_LEN=4` 和 `SGLANG_SIMULATE_ACC_METHOD=match-expected`，会模拟 DSPARK 接受长度；MMMU 准确率验收须取消该模拟或将长度设为 0。这不是本次启动异常的触发条件；没有将该用户自定义设置写入共享脚本。
+- 本次修改范围仅为示例脚本、相关 CPU 回归和本记录，保留上一轮普通 PD 视觉工作树、未跟踪 ZIP 及外部部署文件。证据位于 ignored `artifacts/pd-decode-hipc-*-20261211.log`；未提交、推送或远程重启服务。完整 HCU/EP8、DSPARK Graph、P→D 图像请求和 MMMU 重测保持 pending。
+- 本次检查：Decode CPU 25/25、优化 CPU 13/13（包括真实双 rank VP Gloo 与脚本 dry-run）通过，L0 通过（756 个 Python、8 个 Skill），Bash 语法和差异空白检查通过；导览重建、快照、UTF-8 段落与相对链接/fence 检查通过。未修改工具，不扩大到全仓工具 unittest。沿用本会话浏览器接口不可用的限制，未重试 UI，实际导览截图、交互和窄屏检查未完成。
+
+## 2026-12-11 Mooncake PD 失败通知接口修复
+
+- 输入和首个失败：用户提供 P 端 12:17:39 日志，CP0–7 向同一个 D session 提交 KV 传输时，Mooncake 返回 `InvalidArgument: No matching buffer for target offset in multi-protocol segment 3`，每批 4–5 个请求、253440/478080/702720 字节。随后插件失败分支调用不存在的 `sync_status_to_decode_endpoint`，抛出 AttributeError。用户补充的 D 日志显示同一 bootstrap room 在 12:22:39 才由 `WaitingForInput` 超时 300 秒返回 HTTP 500，之后 deferred release 再等待 30 秒；health 200 不能证明该 room 的 PD 传输正常。此前 W4A8 加载错误与本次传输错误分属不同阶段。
+- 已确认缺口：固定官方 0.5.22 的 `CommonKVManager` 使用 `conclude_failure` → `conclude_transfer` → `send_kv_status_message`，不再提供旧同步方法。[hidden 失败处理](../hcu_sglang/disagg/transport_hidden_events.py) 和 [传输 worker](../hcu_sglang/disagg/worker.py) 的三处旧调用均改走当前官方 conclude API；worker 意外异常同样发送失败状态。保留 session 失败标记、首条失败原因、隐藏 ACK waiter 唤醒、原生 prefill rank 编码和非 dummy 目标去重广播；已清理的 room 不重新创建。沿用 Mooncake 默认三帧状态协议，不自行修改 wire ABI，具体原因在 P 本地保留，支持 reason 的宿主协议仍可携带原因。
+- 资源与诊断：[worker](../hcu_sglang/disagg/worker.py) 在 KV/state/aux 发送返回失败时标记 source drain 不确定，避免移除旧接口异常后把一个未证明已结束的提交误当作可回收；意外异常继续隔离源资源，不伪造 drain ack。[字节传输入口](../hcu_sglang/disagg/mooncake.py) 在引擎返回失败时记录 session、state、entry 的源/目标基址与 item bytes、块数、总字节和前八个实际传输块，成功路径不新增日志。没有截断传输、放大 buffer、修改等待超时或吞掉原 Mooncake 错误。
+- 回归与边界：新增 Mooncake 失败 CPU 专项 `tests/runtime/pd_mooncake_failure_cpu.py`，SHA256 固定官方 common conn 源码，执行真实 worker、hidden manager、source-drain tracker、descriptor 地址计划和官方 conclude/编码/解析/decode 状态应用方法，最终 socket 和引擎提交使用替身。修复前复现缺失方法及五种分支无失败通知；修复后覆盖注册缺失/布局拒绝、页数不匹配、KV/state/aux 返回失败和引擎异常，D 的 CPU 状态由 WaitingForInput 变为 Failed，下一 room 继续成功；检查首条原因、重复/虚拟 peer、已清理 room、ACK waiter、未确定传输的源资源保留，以及失败地址诊断日志。不将此 CPU 状态回归记作真实网络、RDMA 或完整服务通过。
+- 尚未定位的原始问题：日志只证明 Mooncake 在目标注册区中未找到匹配的写入范围，不能确定是旧 session/地址、注册范围、buffer 生命周期、跨版本或 CP→DP 的地址/跨度布局。D 日志没有补充 Mooncake buffer 注册细节，用户尚未确认 P/D 代码版本和重启顺序；不能称为视觉模块或 MegaMoE 根因，也不能宣称原始传输错误已修复。后续需对齐 P/D 实际代码与启动信息，复测同一图像请求并收集新增 `Mooncake transfer rejected` 和 D 注册/引擎日志。本次未操作远程服务或修改原始附件，保留此前工作树与 ZIP；新证据位于 ignored `artifacts/pd-mooncake-*-20261211.log`，未提交、推送或部署。
+- 最终检查：Mooncake 失败 CPU 专项 4/4、既有 PD/EPD 22/22、轻量运行时/namespace/spawn 6/6 通过；L0 通过（757 个 Python、8 个 Skill）。未修改工具，未重跑全仓工具 unittest；导览已重建并检查快照，本条 UTF-8、相对文件链接、Markdown fence 和差异空白检查通过。沿用本会话浏览器接口不可用的限制，实际导览截图、交互及窄屏未复验；完整 official+adapter+plugin 注册、Mooncake 引擎、RDMA 和服务复验均未执行。
+
+## 2026-12-14 DeepSeek V4.1 PD ????? 0.5.22
+
+- ?? `sglang_v0.5.22` ? `708a332` rebase ??????? `b9e98b8`????? `fe538004de35087df98014eb7d3392da517b06e5`????????????EPD Decode ???Mooncake ???????????CPU ???????????????????????
+- ?? HCU PD Prefill ?????? PP1 ??? none?DeepEP ? MegaMoE?? CP ??????? round-robin ???Mooncake worker ??????? DSA ?? state ????? aux ??????? `conclude_failure` ?? Decode?KV?state ? aux ????????????????Decode ?????? masked ? contiguous HIPC ???
+- Windows/Python 3.12 ? L0 ????? 1104 ? Python ??? 8 ? Skill????? SGLang 0.5.22 ??? EPD CPU ?? 20/20 ???????????????? Mooncake ?? CPU ?? 4/4 ???Bash ?????? HIPC ???? dry-run ???Decode ?????? 12 ???????? `compressed_tensors` ???????????????
+- ??? Git ???????????`--check` ???? Chromium ??????????????????? 390 ??????????????????HCU ????? adapter ?????Graph ???? Mooncake/RDMA ??????
+## SGLang 0.5.22 MiniMax-H3 TeaCache 回移
+
+在 `release/sglang_v0.5.22` 的 MiniMax-H3 INT8 和 Spectrum 支持之上，
+回移 Plugin 提交 `a772f88f97ddd4cc17085f3f301e53c47d685c02` 的 TeaCache
+实现和 `0209f04975ac0bba3e4487e1e7968b79d2eb5ac8` 的默认参数。
+通过 release 的 diffusion registry 注册 MiniMax-H3 的采样校验及 DiT Hook。
+请求状态随去噪调用建立和释放，release 原有的 VAE 与去噪缓冲区清理路径继续生效。
+
+TeaCache 默认关闭。视频请求以 `enable_teacache=true` 开启，可以通过
+`teacache_params` 逐项覆盖参数。默认阈值为 `0.10`，`start_skipping=5`，
+`end_skipping=-1`，系数为 `[1.0, 0.0]`，即开头 5 步和末尾 1 步完整计算。
+数值来自 Sana 提交 `b4f23614124de8333141ca08ecf847b81db8dd5b` 中
+`models/minimax_h3/RTX5090/README.md` 及其引用的
+`config/minimax_h3/rtx5090_fullopt.toml`。实际步数取当前请求的 sigma schedule。
+Sol-Attn 首个稀疏步也完整计算。阈值为 0 时按全算路径执行。
+
+首层 AdaLN 调制后分别采样视频与音频目标 token，取较大的相对 L1 变化累积到
+阈值判断中。命中缓存时复用上一个完整步的目标残差，保留本步的输出头和
+音视频调度。功能限于原生 MiniMax-H3 基础采样器、单卡 eager、常驻 DiT blocks
+和 AdaLN，接受 Sol-Attn、FA、AITER 和 Torch SDPA。开启 TeaCache 代表接受近似
+计算，`quality=lossless` 选择底层算子配置。开启时关闭 Spectrum、Cache-DiT
+和 rollout。
+
+当前变更包含默认窗口、请求参数、残差复用、异常清理和 release 注册表的测试。
+原功能分支已有单卡 INT8 T2VA 普通及压缩权重的 4 步冒烟记录。此次回移先做静态
+检查，容器内验证及默认参数的 49 步生成、画质和性能待验证。
+
+## 2026-12-12 MiniMax-H3 多卡 TeaCache
+
+在 `feat/minimax-h3-teacache-0522` 的 `43f0760` 上接入 SGLang 0.5.22
+MiniMax-H3 的多卡 DiT。继续通过视频请求的 `enable_teacache=true` 显式开启。
+单卡沿用原来的采样、阈值和残差路径。常驻 eager DiT、常驻 AdaLN、基础
+MiniMax-H3 采样器及缓存互斥条件继续适用。
+
+SP 以 denoise branch 的 `local_row_slice` 将全局视频和音频抽样点映射到本
+rank。每个候选步对两种模态的绝对差和前一步绝对值求和，经 SP 组汇总后
+用全局样本数归一化，再取两种模态中较大的相对 L1。没有本地样本的 rank
+以零计入汇总。TP 组通过广播统一相对 L1，所有参与 rank 据此执行同一批
+完整计算步。各 rank 只保存和恢复本地目标行的残差，输出头和调度仍由
+SGLang 执行。Sol-Attn 首个稀疏步仍完整计算。
+
+本次增加的测试覆盖全局抽样点分片、本地目标行恢复、空 shard 的 SP 汇总
+以及 TP 跳步决定同步。容器内 TeaCache 单元测试 10 项通过，代码及文档
+L0 门禁通过。
+
+在 gfx936 四卡、TP1/SP4/Ulysses4/Ring1、Sol-Attn、INT8 AdaLN 压缩
+权重上，T2VA 768 短边、5 秒、13 步请求通过。关闭缓存执行 13 步，
+默认参数跳过 3 步（索引 5、7、9），阈值 100、起点 1 的冒烟参数跳过
+10 步。两个开启用例的四个 rank 跳步记录一致，首个稀疏步与最后一步都
+完整执行。三个生成文件均通过视频和音频解码。该轮包含冷启动 JIT，
+本次结果用于功能验证。TP、多卡 Ring、49 步、其他生成场景及画质未做
+模型层面验证。
+
+## 2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载
+
+补丁合入分支的基线为 Plugin `1262cb0`。单卡实机验证使用基于 `278fcc7` 的工作树和节点 `scnet_a12r2n20` 的 SGLang 0.5.22 容器
+`lyl_sglang_0522_release_teacache`。Sana RTX5090 的 TeaCache 在 DiT block 循环前读取第 0 层
+的 AdaLN 和 RMSNorm。HCU 插件采用同样的探针权重，且其调用位于 block 的前向 hook 之外。
+逐层卸载会用占位张量替换尚未换入的参数，因此探针需要在读取之前单独确保第 0 层就绪。
+
+[插件改动](../hcu_sglang/multimodal_gen/minimax_h3_teacache.py)在现有 TeaCache hook 中用
+DiT 主 block 栈的卸载 manager 换入第 0 层，并等待该层已有的异步拷贝事件。完整步继续由
+现有 block hook 换入其余层，跳步复用残差。多卡 eager 与逐层卸载的组合已开放：每个 rank 在探针前换入并等待自己的第 0 层，探针统计仍经 SP 组归约、TP 组广播后统一决策。CUDA Graph、编译、FSDP 和 AdaLN cache 的准入沿用原有约束。
+容器通过 `PYTHONPATH` 从隔离工作树加载变更。
+
+[回归用例](../tests/test_minimax_h3_teacache.py)覆盖单卡探针换入、4 卡 SP 的空 shard、每个 rank 的第 0 层预取和多卡逐层卸载准入。
+目标分支运行 12 项 TeaCache 回归，包含 TP、SP 归约和多卡准入，全部通过。同一镜像内全量 `python3 -m unittest discover -s tests -v` 运行 564 项，OK（16 项跳过）。Python 3.12 下的 `ci/l0_gate.py` 通过。
+
+```bash
+python3 -m unittest discover -s tests -p test_minimax_h3_teacache.py -v
+```
+
+服务验证使用 `perf_common/start_bf16_server.sh mini bf16.release.0522.teacache.opt t2va`，
+单卡配置为 DiT 36 层常驻、2 层预取、原生 BF16 权重和 Sol-Attn。启动脚本通过临时索引引用
+原始分片，并按 Diffusers 配置补入 SGLang 需要的 `rope.inv_freq` 缓冲区。缓冲区 16 个
+FP32 数值与同版 FL2VA checkpoint 逐位相同。
+
+T2VA 请求为短边 384、4 秒、8 步。跳步回归将阈值设为 10.0、开始跳步设为第 2 步。
+输出是 672×384 的音视频，日志记录 3 个完整步、5 个跳步，PyTorch 进程峰值保留显存
+60,354 MiB。采样覆盖音视频解码阶段，设备显存最高读数为 8,374 MiB。测试日志在
+`perf_common/logs/bf16/t2va-smoke.20261213_114101.SuWAlkz8`。
+
+以独立优化配置的默认阈值 0.10 和从第 5 步开始跳步复测，完整计算 7 步，跳过第 5 步。服务内耗时 51.85 秒，客户端完成耗时 56 秒，峰值保留显存 60,354 MiB。输出视频和音频均经 ffprobe 验证。日志在 `perf_common/logs/bf16/t2va-smoke.20261213_114527.5lEaIjfA`。
+
+多卡复测：在 `scnet_a12r2n20` 的 `lyl_sglang_0522_bf16_teacache` 容器中，把工作树的
+`minimax_h3_teacache.py` 直接装入 site-packages，以 `ulysses4`
+（TP1/SP4/Ulysses4、36/50 常驻、预取 2）跑 T2VA 11 步预热和 49 步正式请求。
+正式请求服务端 76.319 秒、去噪 65.176 秒、VAE 解码 10.534 秒、客户端 81 秒；
+TeaCache 全算 16 步、跳过 33 步，跳步集合与单卡一致；mp4 音视频解码通过，
+峰值显存 63,070–63,654 MiB，主机 `MemAvailable` 最低 78.2 GiB，`summary.md` 验收 PASS。
+运行中出现一次 device 2 的分配器 OOM 告警（空闲 413 MiB，申请 1.29 GiB），请求继续完成。
+轮次退出码 1 仅因收尾 `docker restart` 超时
+（`tried to kill container, but did not receive an exit event`），容器随后以 Exited(137)
+停止，显存和主机内存均已释放。产物在
+`bf16_sglang0522_release_teacache/runs/20261213_164324-t2va-ulysses4-teacache/`。
+
+本轮验证范围为单卡和 4 卡 SP 的 eager BF16 T2VA。8 卡 TP=1/SP=8 仍受每个 rank
+约 62.6 GB 主机权重副本限制，TP>1 的 NaN 是独立问题；FL2VA 生成、编译和 Graph
+路径待单独验证。
