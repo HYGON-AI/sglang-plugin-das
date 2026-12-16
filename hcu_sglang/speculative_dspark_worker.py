@@ -1503,7 +1503,12 @@ class _WorkerMethods:
             if _is_hcu and self._draft_is_moe:
                 self._init_pp_context_feature_indices()
 
-        if getattr(self.model_runner.hisparse_coordinator, "is_dsv41", False):
+        if getattr(self.model_runner.hisparse_coordinator, "is_dsv41", False) or (
+            _is_hcu
+            and self._draft_is_moe
+            and disaggregation_mode == "decode"
+            and envs.SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT.get()
+        ):
             from hcu_sglang.layers.moe.deepep_current import DeepEPBuffer
             DeepEPBuffer.prepare_for_models(self.target_worker.model_runner.model, self.draft_model)
 

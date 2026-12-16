@@ -1880,7 +1880,7 @@ def _supports_v41_vision_topology() -> bool:
         if mode == "decode":
             return False
         if mode == "prefill":
-            return backend.is_deepep() and (
+            return (backend.is_none() or backend.is_deepep() or backend.is_megamoe()) and (
                 parallel.attn_cp_size == 1 or is_dsa_prefill_cp_round_robin_split()
             )
     return (

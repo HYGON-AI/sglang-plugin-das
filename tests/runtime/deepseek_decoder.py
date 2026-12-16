@@ -141,10 +141,19 @@ class DecoderTests(unittest.TestCase):
         self.assertIsNone(indices)
         self.assertEqual(events,['attn.prepare','attn.finish','ffn.prepare','ffn.finish'])
 
-    def test_upstream_owned_methods_are_not_replaced(self):
-        self.assertIs(S.DeepseekV2DecoderLayer.__init__,self.original_init)
+    def test_decoder_init_hook_calls_through_and_forward_is_untouched(self):
+        from hcu_sglang.layers import glm53_decode
+
+        # model.register_hooks() wraps __init__ with an AROUND hook; the
+        # upstream constructor must still run through it, exactly once.
+        marked=[]
+        with patch.object(glm53_decode,'mark_decoder',side_effect=lambda layer:marked.append(layer)):
+            layer,builds,_=self.make()
+        self.assertIsNot(S.DeepseekV2DecoderLayer.__init__,self.original_init)
+        self.assertEqual(marked,[layer])
+        self.assertTrue(builds)
         self.assertIs(S.DeepseekV2DecoderLayer.forward,self.original_forward)
-        self.assertFalse(any(name.startswith('sglang.srt.models.deepseek_v2.DeepseekV2DecoderLayer.') for name in HookRegistry._hooks))
+        self.assertFalse(any(name.startswith('sglang.srt.models.deepseek_v2.DeepseekV2DecoderLayer.forward') for name in HookRegistry._hooks))
 
 
 if __name__=='__main__':
