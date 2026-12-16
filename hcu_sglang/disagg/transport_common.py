@@ -479,6 +479,8 @@ class CommonKVSenderMethods:
             )
             self._owns_bootstrap_room = False
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+        if hasattr(self.kv_mgr, "prefill_drained_abort_rooms"):
+            self.kv_mgr.prefill_drained_abort_rooms.discard(self.bootstrap_room)
         self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
         if hasattr(self.kv_mgr, "req_to_pd_hidden_meta"):
             self.kv_mgr.req_to_pd_hidden_meta.pop(self.bootstrap_room, None)

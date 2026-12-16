@@ -2479,6 +2479,9 @@ class SchedulerDisaggregationPrefillMixin:
             external_abort_pending = req.rid in self._external_kv_abort_rids
 
             if external_abort_pending:
+                sender = req.disagg_kv_sender
+                if hasattr(sender, "notify_drained_abort"):
+                    sender.notify_drained_abort()
                 reason = req.to_finish or req.finished_reason
                 cleanup_done = self.abort_external_kv_request(
                     req,
