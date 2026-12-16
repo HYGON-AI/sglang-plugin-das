@@ -19,10 +19,10 @@
 3. **对账**：`git cherry origin/main origin/release/<上一条线>` 列出上一条线上
    还没进 main 的修复提交，由 owner 决定挑哪些；挑完再拉线。
 4. **拉线**：从 main 的头拉出 `release/sglang_v<tag>`，同笔提交线卡
-   `ci/line_card.json`，`pyproject.toml` 的 sglang 依赖钉改为目标版本。
-   adapter-das 同一时点从它的 main 拉同名线。
-5. **main 切环境**：main 的依赖钉和线卡改为目标版本；之后 main 只追最新的
-   正式 tag。
+   `ci/line_card.json`，`pyproject.toml` 的 sglang 依赖钉改为目标版本，包 `version`
+   也改为目标版本（如 `1.0.0`）。adapter-das 同一时点从它的 main 拉同名线。
+5. **main 切环境**：main 的依赖钉和线卡改为目标版本，包 `version` 改为
+   `<目标版本>.dev0`；之后 main 只追最新的正式 tag。
 
 ## 线卡
 

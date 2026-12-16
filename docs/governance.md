@@ -111,8 +111,8 @@ adapter-das `docs/governance.md` 的同名一节是姊妹仓视角，两处同�
 
 | 分支 | 收什么 | 合入门 | 出包 |
 |---|---|---|---|
-| `main` | 唯一开发入口：优化点、新模型、对新上游 tag 的适配 | 每笔 MR：L0、组织门禁、1 个批准；合入后由夜间回归兜底 | 不出包 |
-| `release/sglang_v<tag>` | 对上游 `<tag>` 的名义支持；拉出后只收 bug 修复和不改产品行为的改动 | 现阶段同 main；CoverageModel 引擎接入后加 coverage 门，L1 改为线上的夜间回归 | nightly wheel，构建戳带 sglang 版本 |
+| `main` | 唯一开发入口：优化点、新模型、对新上游 tag 的适配 | 每笔 MR：L0、组织门禁、1 个批准；合入后由夜间回归兜底 | nightly wheel，`<sglang>.dev0` 开发版本 |
+| `release/sglang_v<tag>` | 对上游 `<tag>` 的名义支持；拉出后只收 bug 修复和不改产品行为的改动 | 现阶段同 main；CoverageModel 引擎接入后加 coverage 门，L1 改为线上的夜间回归 | nightly wheel，包 `version` 与 sglang 版本对齐 |
 | `proj/<项目>` | 项目分支，一部分在同事的私有仓 | 项目自定 | 按需 |
 
 **拉线**（上游出新 tag 时，两仓同一时点各拉同名线）：
@@ -150,6 +150,9 @@ CI、杂项放行；新能力、性能优化、重构、默认值或依赖的变
 验证环境与正式镜像不同（例如用 0.5.22 的镜像换 1.0.0 的代码）时，正式镜像出来后
 重跑一轮并更新线卡。名义支持能承诺到哪一层，以线卡为准。
 
-**依赖与出包**：`pyproject.toml` 的 sglang 依赖钉随线走，main 在拉线后切到最新版本。
-`packaging/build.sh` 的构建戳形如 `<时间>.g<提交6>.sglang<版本>`，版本取自依赖钉；
-仓库里有线卡时两者必须一致，否则构建失败。
+**依赖与出包**：`pyproject.toml` 的 sglang 依赖钉和包 `version` 随线走。发版线的包
+`version` 等于目标 sglang 版本（如 `release/sglang_v1.0.0` 为 `1.0.0`）；main 使用
+目标 sglang 版本的开发号（如 `1.0.0.dev0`），依赖钉跟随当前官方最新 sglang 版本。
+`packaging/build.sh` 的构建戳形如 `<时间>.g<提交6>.sglang<版本>`，版本取自依赖钉。
+仓库里有线卡时，release 线的包 `version` 必须等于依赖钉，main 的包 `version` 必须
+等于依赖钉或以 `<依赖钉>.dev` 开头；线卡、依赖钉和包版本不一致时构建失败。
