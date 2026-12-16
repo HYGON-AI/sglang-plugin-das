@@ -1,6 +1,26 @@
 """HCU adaptations for SGLang multimodal generation."""
 
 
+from importlib import import_module
+from importlib.util import find_spec
+
+_REGISTER = (
+    "wan_sla", "loader.integration", "platform", "config_compat",
+    "profiling", "attention", "minimax_h3", "qknorm_rope", "runtime.layers.quantization.fp8",
+    "runtime.layers.attention.local_attention", "ltx_vae",
+    "flux2_fusion_hooks", "flux2_vae_fusion_hooks",
+)
+_LEGACY = (
+    "wan_sla", "loader.integration", "platform", "config_compat",
+    "profiling", "attention", "minimax_h3", "qknorm_rope",
+)
+
+
+def _register(registry, names=_REGISTER):
+    for name in names:
+        import_module(f"hcu_sglang.multimodal_gen.{name}").register_hooks(registry)
+
+
 # anchor-baseline(②): main@5792cf6e loads diffusion hooks from a separate process-local registry.
 def register() -> None:
     from hcu_sglang.compat.aiter import bootstrap_aiter_compat
@@ -24,27 +44,11 @@ def register() -> None:
                 return
             HookRegistry.register(target, hook, hook_type)
 
-    from importlib import import_module
-
-    for name in (
-        "wan_sla", "loader.integration", "platform", "config_compat",
-        "profiling", "attention", "minimax_h3", "qknorm_rope", "runtime.layers.quantization.fp8",
-        "runtime.layers.attention.local_attention", "flux2_fusion_hooks", "flux2_vae_fusion_hooks",
-    ):
-        import_module(f"hcu_sglang.multimodal_gen.{name}").register_hooks(
-            DiffusionRegistry
-        )
+    _register(DiffusionRegistry)
 
 
 def register_legacy():
     # Hosts without the diffusion plugins module (older trees) still get
     # every module registered against the process-global SRT registry.
-    from importlib import import_module
-    from importlib.util import find_spec
-
     if find_spec("sglang.multimodal_gen.runtime.platforms.plugins") is None:
-        for name in (
-            "wan_sla", "loader.integration", "platform", "config_compat",
-            "profiling", "attention", "minimax_h3", "qknorm_rope",
-        ):
-            import_module(f"hcu_sglang.multimodal_gen.{name}").register_hooks(None)
+        _register(None, _LEGACY)

@@ -19,6 +19,29 @@ def diffusion_fp8_weight_scale():
     return "per_channel" if value == "auto" else value
 
 
+LTX_VAE_TILE_PARALLEL_ENV = "HCU_PLUGIN_LTX_VAE_TILE_PARALLEL"
+LTX_VAE_TILE_SIZE_ENV = "HCU_PLUGIN_LTX_VAE_TILE_SIZE"
+LTX_VAE_TILE_STRIDE_ENV = "HCU_PLUGIN_LTX_VAE_TILE_STRIDE"
+
+
+def ltx_vae_tiles():
+    enabled = os.environ.get(LTX_VAE_TILE_PARALLEL_ENV, "0").strip().lower()
+    if enabled in {"0", "false", "no", "off"}:
+        return None
+    if enabled not in {"1", "true", "yes", "on"}:
+        raise ValueError(f"{LTX_VAE_TILE_PARALLEL_ENV}: invalid boolean {enabled!r}")
+    values = []
+    for key, default in ((LTX_VAE_TILE_SIZE_ENV, "384"), (LTX_VAE_TILE_STRIDE_ENV, "320")):
+        raw = os.environ.get(key, default).strip()
+        if not raw.isdecimal() or int(raw) <= 0 or int(raw) % 32:
+            raise ValueError(f"{key} must be a positive multiple of 32, got {raw!r}")
+        values.append(int(raw))
+    tile, stride = values
+    if stride >= tile:
+        raise ValueError(f"{LTX_VAE_TILE_STRIDE_ENV} must be smaller than {LTX_VAE_TILE_SIZE_ENV}")
+    return tile, stride
+
+
 MINIMAX_OPT_ENV = "HCU_PLUGIN_MINIMAX_OPT"
 
 
