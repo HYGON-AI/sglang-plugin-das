@@ -218,6 +218,9 @@ def register() -> None:
     from hcu_sglang import http_worker
 
     http_worker.register_hooks()
+    from hcu_sglang import serving_tokenize
+
+    serving_tokenize.register_hooks()
     quantization.register_hooks()
     norm_activation.register_hooks()
     linear_fusion.register_hooks()

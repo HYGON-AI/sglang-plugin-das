@@ -70,6 +70,7 @@
 - [2026-12-10 Qwen4-35B VERIFY MoE 路由五合一](#2026-12-10-qwen4-35b-verify-moe-路由五合一)
 - [2026-12-10 PD prefill deferred-replay 官方宿主兼容](#2026-12-10-pd-prefill-deferred-replay-官方宿主兼容)
 - [2026-12-14：DeepSeek-V4.1 mHC prefill 整 K 投影](#2026-12-14-deepseek-v41-mhc-prefill-整-k-投影)
+- [2026-12-16 Kimi-K3 FP8 SiTU 激活与 /tokenize max_model_len](#2026-12-16-kimi-k3-fp8-situ-激活与-tokenize-max_model_len)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -6690,3 +6691,25 @@ BW1100 / gfx938 单卡实测（M=4096、K=20480）：整 K 投影 0.362 ms，含
 本机只有 dpsk 0.5.18 镜像：插件 CPU 定向测试与 L0 门禁未在该镜像基线执行，
 整模型服务的 TTFT/TPOT 也未在本仓环境重跑。既有端到端 A/B 结论产生于 0.5.18
 dpsk 镜像，不作为本仓 0.5.22 基线的性能承诺。
+## 2026-12-16 Kimi-K3 FP8 SiTU 激活与 /tokenize max_model_len
+
+Kimi-K3 的 FP8 W8A8（compressed-tensors channel）专家使用 SiTU 激活
+（`activation="situ"`，betas 在 runner config 的 `gemm1_alpha` /
+`gemm1_clamp_limit`）。HCU DeepEP channel-FP8 路径原先要求
+`activation == "silu"` 且两个 betas 为空，Kimi-K3 因此无法命中该路径。
+
+- `hcu_sglang/layers/moe/deepep_fp8.py`：`_use_hcu_legacy_channel_fp8_deepep`
+  接受带两个 betas 的 `situ` 配置；contiguous / masked 分支调用
+  `lightop.activation.fuse_situ_mul_fp8_quant(_ep)`，透传
+  `situ_beta` / `situ_linear_beta`，EP masked 路径透传 `expect_m`。
+  lightop 缺少这两个算子时抛出明确 RuntimeError（对应 lightop PR #250）。
+- `hcu_sglang/serving_tokenize.py`：AROUND hook
+  `OpenAIServingTokenize.__init__`，把 HF 哨兵 `model_max_length`（如
+  `1e30`）钳制为 `model_config.context_len`，修复 `/tokenize` 500
+  `Integer exceeds 64-bit range`；`hcu_sglang/__init__.py` 注册该 hook。
+- `tests/test_kimi_k3_situ_fp8.py`：钳制逻辑、SiTU 路径判定与 betas 校验的
+  CPU 单测。
+
+未验证：未在 HCU 机器上重跑 Kimi-K3 FP8 服务与 CI 全量；前置 lightop
+PR #250 未合入前，插件侧的 situ 算子导入会失败并报错。`/tokenize` 修复
+属于上游通用缺陷，后续应按协作规范另提 sgl-project/sglang MR，合入后从插件移除。

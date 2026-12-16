@@ -35,6 +35,11 @@ except ImportError:
 from sglang.srt.layers.moe.moe_runner.deep_gemm import copy_list_to_gpu_no_ce
 from lightop import moe as lightop_op
 from lightop.activation import fuse_silu_mul_fp8_quant, fuse_silu_mul_fp8_quant_ep
+try:
+    from lightop.activation import fuse_situ_mul_fp8_quant, fuse_situ_mul_fp8_quant_ep
+except ImportError:
+    fuse_situ_mul_fp8_quant = None
+    fuse_situ_mul_fp8_quant_ep = None
 from deepgemm import m_grouped_fp8_gemm_nt_contiguous
 from compressed_tensors.quantization import QuantizationStrategy
 
@@ -105,9 +110,23 @@ def _use_hcu_legacy_channel_fp8_deepep(layer) -> bool:
     fused SiLU(+swiglu_limit)/FP8 quant) is the validated DSV4.1 MoE path.
     MoeRunner(DEEP_GEMM) stays for what only it implements: the swiglu_oai
     activation (gemm1_alpha / gemm1_clamp_limit) and the local shared group.
+    Kimi-K3 SiTU experts use the same kernels with the lightop SiTU+FP8 ops
+    and require both SiTU betas on the runner config.
     """
     scheme = getattr(layer, "scheme", None)
     config = getattr(layer, "moe_runner_config", None)
+    plain_silu = (
+        config is not None
+        and config.activation == "silu"
+        and config.gemm1_alpha is None
+        and config.gemm1_clamp_limit is None
+    )
+    k3_situ = (
+        config is not None
+        and config.activation == "situ"
+        and config.gemm1_alpha is not None
+        and config.gemm1_clamp_limit is not None
+    )
     return (
         _is_hcu
         and _use_deepgemm_moe
@@ -115,12 +134,29 @@ def _use_hcu_legacy_channel_fp8_deepep(layer) -> bool:
         and type(scheme).__name__ == "CompressedTensorsW8A8Fp8MoE"
         and getattr(getattr(scheme, "weight_quant", None), "strategy", None)
         == QuantizationStrategy.CHANNEL
-        and config is not None
-        and config.activation == "silu"
-        and config.gemm1_alpha is None
-        and config.gemm1_clamp_limit is None
+        and (plain_silu or k3_situ)
         and not getattr(config, "local_shared_experts_without_dispatch", False)
     )
+
+
+def _situ_beta_pair(layer):
+    config = layer.moe_runner_config
+    beta = getattr(config, "gemm1_alpha", None)
+    linear_beta = getattr(config, "gemm1_clamp_limit", None)
+    if beta is None or linear_beta is None:
+        raise RuntimeError(
+            "SiTU FP8 DeepGEMM requires gemm1_alpha and gemm1_clamp_limit "
+            "on the MoE runner config"
+        )
+    return float(beta), float(linear_beta)
+
+
+def _require_situ_fp8_ops():
+    if fuse_situ_mul_fp8_quant is None or fuse_situ_mul_fp8_quant_ep is None:
+        raise RuntimeError(
+            "SiTU FP8 DeepGEMM requires lightop providing "
+            "fuse_situ_mul_fp8_quant and fuse_situ_mul_fp8_quant_ep"
+        )
 
 
 def _can_use_lightop_ep_scatter(
@@ -391,7 +427,8 @@ def forward_groupgemm_w8a8_fp8_contiguous(
         num_recv_tokens_per_expert,
     ) = dispatch_output
     assert self.quant_method is not None
-    assert self.moe_runner_config.activation == "silu"
+    activation = self.moe_runner_config.activation
+    assert activation in ("silu", "situ"), activation
     if num_recv_tokens_per_expert is None:
         return hidden_states.bfloat16()
 
@@ -501,7 +538,17 @@ def forward_groupgemm_w8a8_fp8_contiguous(
         del input_tensor
 
     swiglu_limit = self.moe_runner_config.swiglu_limit
-    if swiglu_limit is None:
+    if activation == "situ":
+        _require_situ_fp8_ops()
+        situ_beta, situ_linear_beta = _situ_beta_pair(self)
+        q_a2_all, q_a2_scale = fuse_situ_mul_fp8_quant(
+            gateup_output,
+            fp8type=0,
+            limit=swiglu_limit,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+        )
+    elif swiglu_limit is None:
         inverse_result = None
         if envs.SGLANG_HCU_GLM53_FP8_EXPERT_INVERSE.get():
             from hcu_sglang.layers.moe.glm53_fp8_prefill_ops import try_expert_activation_inverse
@@ -565,7 +612,8 @@ def forward_groupgemm_w8a8_fp8_masked(
         self, "down_gemm_overlap_args", None
     )
     meta_overlap_args: Optional[dict] = getattr(self, "meta_overlap_args", None)
-    assert self.moe_runner_config.activation == "silu"
+    activation = self.moe_runner_config.activation
+    assert activation in ("silu", "situ"), activation
     # base shapes
     num_groups, m, k = hidden_states.size()
     expected_m = min(m, expected_m)
@@ -593,10 +641,23 @@ def forward_groupgemm_w8a8_fp8_masked(
         expected_m,
     )
 
-    q_a2_all, q_a2_scale = fuse_silu_mul_fp8_quant_ep(
-        input=gateup_output, fp8type=0, tokens_per_expert=masked_m,
-        limit=self.moe_runner_config.swiglu_limit,
-    )
+    if activation == "situ":
+        _require_situ_fp8_ops()
+        situ_beta, situ_linear_beta = _situ_beta_pair(self)
+        q_a2_all, q_a2_scale = fuse_situ_mul_fp8_quant_ep(
+            input=gateup_output,
+            fp8type=0,
+            tokens_per_expert=masked_m,
+            limit=self.moe_runner_config.swiglu_limit,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            expect_m=expected_m,
+        )
+    else:
+        q_a2_all, q_a2_scale = fuse_silu_mul_fp8_quant_ep(
+            input=gateup_output, fp8type=0, tokens_per_expert=masked_m,
+            limit=self.moe_runner_config.swiglu_limit,
+        )
     # The first-stage BF16 activation is no longer needed after quantization.
     # Releasing it here lowers peak memory during low-latency graph capture.
     del gateup_output
