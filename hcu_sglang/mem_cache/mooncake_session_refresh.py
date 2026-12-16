@@ -77,7 +77,27 @@ def around_prepare_expanded_load(original, linker, rid, transfers):
 def around_revalidate_load(original, linker, transfers):
     """Fail closed if load revalidation raises unexpectedly."""
     try:
-        return bool(original(linker, transfers))
+        valid = bool(original(linker, transfers))
+    except BaseException:
+        logger.exception("Mooncake direct linker load revalidation error")
+        return False
+    if not valid:
+        return False
+    storage = getattr(linker, "storage", None)
+    try:
+        pool_group = linker.pool_group.resolve_transfers(
+            transfers, allow_partial=True, allow_missing_kv=True
+        )
+        keys = []
+        for transfer in pool_group:
+            component_keys, _ = storage._get_hybrid_page_component_keys(
+                list(transfer.keys), transfer
+            )
+            keys.extend(storage._tag_keys(component_keys))
+        if not keys:
+            return True
+        states = list(storage._batch_exist(keys))
+        return len(states) == len(keys) and all(state == 1 for state in states)
     except BaseException:
         logger.exception("Mooncake direct linker load revalidation error")
         return False
