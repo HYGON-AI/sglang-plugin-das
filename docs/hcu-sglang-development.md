@@ -8401,3 +8401,19 @@ TeaCache 全算 16 步、跳过 33 步，跳步集合与单卡一致；mp4 音�
 本轮验证范围为单卡和 4 卡 SP 的 eager BF16 T2VA。8 卡 TP=1/SP=8 仍受每个 rank
 约 62.6 GB 主机权重副本限制，TP>1 的 NaN 是独立问题；FL2VA 生成、编译和 Graph
 路径待单独验证。
+
+## HCU SpargeAttention
+
+在 0.5.22 宿主安装匹配 Torch、DTK 和 Python 的 HCU 版 `spas_sage_attn`。
+其 `spas_sage2_attn_meansim_topk_cuda` 需支持 `output_dtype`、
+`cu_seqlens_q` 和 `cu_seqlens_k`。启用 HCU 插件后指定
+`--component-attention-backends transformer=sparge_attn --attention-backend-config '{"topk":0.5}'`。
+已有 CUDA 和 ROCm 选择钩子仅对 HCU 的显式选择返回专用子类。定长复用宿主校验
+和短序列 SDPA 回退，显式保持输出 dtype。变长传入两组 int32 边界，只有调用方
+声明尾部补齐时才裁剪单条有效前缀并把尾部恢复为零。删除该组件配置即可恢复原选择。
+
+基于 `b9e98b8` 的适配在 BW151（gfx936）和 BW1100（gfx938）单卡通过原生算子
+10 项回归，以及选择器、FP16/BF16、头维 64/128、双文档、空段和补齐隔离检查。
+BW1100 另通过安装后的插件 wheel 和 MiniMax-H3 注意力核心的合成输入验证。
+移至 `92ca9a1` 后，`attention.py` 与 `sparge_attn.py` 和实测版本逐字节一致。
+新基线未重跑实卡，未测 BW1000、整模生成、Graph 和性能。该算子不提供 Ring 所需的 LSE。
