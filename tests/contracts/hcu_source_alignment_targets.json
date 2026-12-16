@@ -901,6 +901,7 @@
     "sglang.srt.models.qwen3_5.Qwen3_5ForCausalLM.get_hidden_dim",
     "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.__init__",
     "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_input_proj",
+    "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.finalize_fused_in_proj",
     "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward",
     "sglang.srt.models.qwen3_5.Qwen3_5LinearDecoderLayer.forward",
     "sglang.srt.models.qwen3_5._layer_fusions",
