@@ -400,6 +400,7 @@ def register_hooks():
     register("sglang.srt.layers.attention.qsa.metadata.QSAIndexerMetadata.get_prefill_mqa_inputs", qsa.around_prefill_inputs)
     register("sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._forward_paged_attention", qsa_kv.around_paged_attention)
     register("sglang.srt.layers.attention.qsa.sparse_attn.pack_qsa_prefill_kv", qsa_kv.around_pack_prefill)
+    register("sglang.srt.layers.attention.qsa.sparse_attn.qwen_sparse_kv_extraction_compact_triton", qsa_kv.around_compact_kv)
     register("sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend.init_forward_metadata", fla_prefill.after_gdn_metadata, HookType.AFTER)
     register("sglang.kernels.ops.attention.fla.index.prepare_chunk_indices", fla_prefill.around_indices)
     register("sglang.kernels.ops.attention.fla.index.prepare_chunk_offsets", fla_prefill.around_offsets)
