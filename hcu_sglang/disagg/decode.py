@@ -4599,6 +4599,8 @@ _METHODS["DecodeTransferQueue.abort_matching"] = DecodeTransferQueue.abort_match
 _METHODS["DecodeTransferQueue._release_pd_hidden_rows"] = DecodeTransferQueue._release_pd_hidden_rows
 _METHODS["DecodeTransferQueue._consume_pd_hidden_acked_chunks"] = DecodeTransferQueue._consume_pd_hidden_acked_chunks
 _METHODS["DecodeTransferQueue._commit_transfer_to_req"] = DecodeTransferQueue._commit_transfer_to_req
+_METHODS["DecodeTransferQueue._poll_with_metadata_gate"] = DecodeTransferQueue._poll_with_metadata_gate
+_METHODS["DecodeTransferQueue._poll_with_staging"] = DecodeTransferQueue._poll_with_staging
 _METHODS["DecodeTransferQueue._drain_pd_hidden_ready_chunks"] = DecodeTransferQueue._drain_pd_hidden_ready_chunks
 _METHODS["DecodeTransferQueue._inject_full_pd_hidden"] = DecodeTransferQueue._inject_full_pd_hidden
 _METHODS["DecodeTransferQueue.pop_transferred"] = DecodeTransferQueue.pop_transferred
@@ -4646,6 +4648,8 @@ def register_hooks():
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodePreallocQueue._pre_alloc", _METHODS["DecodePreallocQueue._pre_alloc"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue.__init__", _METHODS["DecodeTransferQueue.__init__"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue._commit_transfer_to_req", _METHODS["DecodeTransferQueue._commit_transfer_to_req"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue._poll_with_metadata_gate", _METHODS["DecodeTransferQueue._poll_with_metadata_gate"], HookType.REPLACE)
+    HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue._poll_with_staging", _METHODS["DecodeTransferQueue._poll_with_staging"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue.pop_transferred", _METHODS["DecodeTransferQueue.pop_transferred"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.DecodeTransferQueue.release_memory_occupation", _METHODS["DecodeTransferQueue.release_memory_occupation"], HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.event_loop_normal_disagg_decode", _METHODS["SchedulerDisaggregationDecodeMixin.event_loop_normal_disagg_decode"], HookType.REPLACE)

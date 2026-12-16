@@ -1,0 +1,170 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+import __future__
+import ast
+from collections import OrderedDict, defaultdict
+from pathlib import Path
+from threading import Lock
+import time
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock
+
+from hcu_sglang.disagg.drained_abort import DRAINED_ABORT_MARKER
+
+
+DISAGG = Path(__file__).resolve().parents[1] / "hcu_sglang/disagg"
+POLL = NS(Failed=0, WaitingForInput=2, Transferring=3, Success=4)
+
+
+def load_function(module, name, **globals_):
+    path = DISAGG / f"{module}.py"
+    source = ast.parse(path.read_text(encoding="utf-8"))
+    function = next(
+        node for node in ast.walk(source)
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+    code = compile(
+        ast.Module(body=[function], type_ignores=[]),
+        str(path),
+        "exec",
+        flags=__future__.annotations.compiler_flag,
+    )
+    env = dict(KVPoll=POLL, DRAINED_ABORT_MARKER=DRAINED_ABORT_MARKER, **globals_)
+    exec(code, env)
+    return env[name]
+
+
+class TestDrainedAbort(unittest.TestCase):
+    def test_decode_combines_abort_and_success_in_either_order(self):
+        handle = load_function("transport_mooncake", "_handle_prefill_status_message")
+        for order in ((0, 1), (1, 0)):
+            with self.subTest(order=order):
+                mgr = NS(
+                    _prefill_status_lock=Lock(),
+                    request_status={7: POLL.Transferring},
+                    prefill_drained_abort_rooms=set(),
+                    prefill_response_tracker=defaultdict(set),
+                    required_prefill_response_num_table={7: 2},
+                    record_failure=Mock(),
+                )
+                mgr.update_status = mgr.request_status.__setitem__
+
+                def apply_normal_status(*, bootstrap_room, status, prefill_rank, failure_reason):
+                    ranks = mgr.prefill_response_tracker[bootstrap_room]
+                    ranks.add(prefill_rank)
+                    if len(ranks) == 2:
+                        mgr.update_status(bootstrap_room, status)
+
+                mgr.apply_prefill_status = Mock(side_effect=apply_normal_status)
+                statuses = ((7, POLL.Failed, 0, DRAINED_ABORT_MARKER), (7, POLL.Success, 1, None))
+                handle(mgr, *statuses[order[0]])
+                self.assertEqual(mgr.request_status[7], POLL.Transferring)
+                handle(mgr, *statuses[order[1]])
+                self.assertEqual(mgr.request_status[7], POLL.Failed)
+                mgr.record_failure.assert_called_once()
+
+    def test_decode_reduction_waits_only_for_drained_abort(self):
+        reduce = load_function(
+            "utils", "_all_reduce_decode_polls",
+            _all_reduce_polls=lambda polls, peer: [min(polls[0], peer)],
+        )
+        is_ready = Mock(return_value=True)
+        requests = [NS(kv_receiver=NS(is_drained_abort_ready=is_ready))]
+        self.assertEqual(reduce([POLL.Failed], requests, POLL.Transferring), [POLL.Transferring])
+        self.assertEqual(reduce([POLL.Failed], requests, POLL.Success + 1), [POLL.Failed])
+        self.assertEqual(reduce([POLL.Failed], requests, POLL.Transferring, {0}), [POLL.Failed])
+        is_ready.return_value = False
+        self.assertEqual(reduce([POLL.Failed], requests, POLL.Transferring), [POLL.Failed])
+
+    def test_decode_clear_removes_drained_abort_state_before_room_reuse(self):
+        class BaseReceiver:
+            def _clear(self):
+                self.kv_mgr.request_status.pop(self.bootstrap_room)
+
+        class Receiver(BaseReceiver):
+            pass
+
+        clear = load_function("transport_mooncake", "_clear", N=NS(MooncakeKVReceiver=Receiver))
+        receiver = Receiver()
+        receiver.bootstrap_room = 7
+        receiver._owns_bootstrap_room = True
+        receiver.kv_mgr = NS(
+            _prefill_status_lock=Lock(),
+            request_status={7: POLL.Failed},
+            prefill_drained_abort_rooms={7},
+        )
+        clear(receiver)
+        self.assertNotIn(7, receiver.kv_mgr.prefill_drained_abort_rooms)
+        self.assertNotIn(7, receiver.kv_mgr.request_status)
+
+    def test_prefill_notifies_late_destination_without_reopening_room(self):
+        notify = load_function(
+            "transport_mooncake", "notify_drained_abort",
+            time=time, _MAX_DRAINED_ABORT_ROOMS=4096,
+        )
+        register = load_function("transport_mooncake", "_register_bootstrap_transfer", time=time)
+        mgr = NS(
+            _source_drain=NS(lock=Lock()),
+            _drained_abort_rooms=OrderedDict(),
+            _drained_abort_timeout=60,
+            _room_notify_targets=Mock(return_value=[]),
+            _prefill_unique_rank=lambda: 3,
+            request_status={},
+            transfer_infos={},
+            sync_status_to_decode_endpoint=Mock(),
+        )
+        sender = NS(
+            kv_mgr=mgr,
+            bootstrap_room=7,
+            conclude_state=POLL.Failed,
+            is_transfer_drained=lambda: True,
+            _drained_abort_targets=set(),
+            _drained_abort_notified_targets=set(),
+        )
+        notify(sender)
+        late = NS(endpoint="decode", dst_port=1234, is_dummy=False)
+        register(mgr, 7, "session", late, 1)
+        mgr.sync_status_to_decode_endpoint.assert_called_once_with(
+            "decode", 1234, 7, POLL.Failed, 3, is_drained_abort=True
+        )
+        self.assertNotIn(7, mgr.transfer_infos)
+
+    def test_notification_waits_for_cleanup_gates_and_retries(self):
+        cleanup = load_function(
+            "prefill", "abort_external_kv_request", CleanupOutcomeUnknown=ValueError,
+            logger=Mock(),
+        )
+        sender = NS(abort=Mock(), notify_drained_abort=Mock(side_effect=[RuntimeError, None]))
+        req = NS(
+            rid="abort",
+            disagg_kv_sender=sender,
+            external_kv_abort_requested=True,
+            external_kv_cleanup_done=False,
+            external_kv_pending_chunk_cleared=True,
+            external_kv_linker_released=True,
+            external_kv_sender_abort_requested=False,
+            external_kv_finish_state_applied=True,
+            external_kv_metadata_released=True,
+            external_kv_cache_released=True,
+        )
+        scheduler = NS(
+            prefill_abort_sender_terminal=Mock(return_value=False),
+            _external_kv_abort_rids={req.rid},
+            _external_kv_cleanup_rids=set(),
+        )
+        self.assertFalse(cleanup(scheduler, req, forward_drained=False, sender_terminal=True))
+        self.assertFalse(cleanup(scheduler, req, forward_drained=True, sender_terminal=True))
+        sender.notify_drained_abort.assert_not_called()
+        scheduler.prefill_abort_sender_terminal.return_value = True
+        self.assertFalse(cleanup(scheduler, req, forward_drained=True, sender_terminal=True))
+        self.assertTrue(cleanup(scheduler, req, forward_drained=True, sender_terminal=True))
+        self.assertEqual(sender.notify_drained_abort.call_count, 2)
+        sender.abort.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

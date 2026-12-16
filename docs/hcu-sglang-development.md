@@ -994,6 +994,12 @@ GPU首轮的投影夹具错放为连续[K,N]，不符合真实INT8 GEMM post-loa
 
 修改范围：`hcu_sglang/disagg/transport_mooncake.py`、`hcu_sglang/disagg/transport_common.py`、`hcu_sglang/disagg/prefill.py`、`hcu_sglang/disagg/drained_abort.py`。Python 编译、`git diff --check` 和 27 项 Mooncake 定向测试通过；真实多 rank P/D、staging、PD hidden state 和 native Mooncake 验证尚未执行。
 
+### 2026-12-16 补齐 drained external-KV abort
+
+对照 DAS `53c80cc` 修复插件提交 `6090f9f1` 的接入和状态处理。Mooncake 在统一的 Prefill 清理入口等 forward 和 source transfer 排空后发送通知，迟到的 bootstrap 目标由 Prefill 近期失败 room 记录覆盖。Decode 在同一路径汇总普通终态和 drained abort，普通与 staging 轮询均等待同组 Decode rank 到达终态，receiver 清理时释放 room 标记。
+
+验证覆盖 5 项 drained-abort CPU 用例、10 项 Prefill 共识用例和 49 项 Mooncake 用例（42 项通过，7 项跳过）。PD trace tuning 的 4 个子用例因夹具缺少 `envs` 报错，在 `6090f9f1` 的 Prefill 源码上复现。真实 HCU 多 rank P/D、staging、PD hidden state 和原生 Mooncake 尚未验证。
+
 ## 2026-12-07 移植 DAS ec3a793 的 Mooncake Session 刷新
 
 从远端 `das` 仓库 `ec3a793560dbe89974fb19caa9725f621792be23`（`[Cache] Refresh reused Mooncake sessions before load admission`）移植 Mooncake 外部缓存 load admission 的 session refresh 行为。插件通过 `hcu_sglang/mem_cache/mooncake_session_refresh.py` 注册 Hook，避免直接修改官方 `sglang` 源码：

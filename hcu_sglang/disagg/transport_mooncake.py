@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 
 from sglang.srt.disaggregation.mooncake import conn as N
 from hcu_sglang.disagg.common_utils import TransferKVChunk, FastQueue, pack_string_list, unpack_string_list
+from hcu_sglang.disagg.drained_abort import DRAINED_ABORT_MARKER
 from hcu_sglang.disagg.protocol import StateType, TransferInfo, KVArgsRegisterInfo, resolve_state_component_dst_index
 from hcu_sglang.disagg.transport_hidden_events import PDHiddenEventManager
 from hcu_sglang.disagg.transport_source_drain import SourceDrainTracker
@@ -51,6 +53,8 @@ from sglang.srt.disaggregation.mooncake.conn import (
     zmq,
 )
 from hcu_sglang.disagg.utils import build_transfer_entry_pairs
+
+_MAX_DRAINED_ABORT_ROOMS = 4096
 _is_hcu = is_hcu()
 # default mirrors hcu_sglang.environ (single source): official layout unless
 # the HCU FA perf-A/B path is explicitly requested.
@@ -84,7 +88,6 @@ class MooncakeKVManagerMethods:
         # Set by teardown() to make worker threads exit (P<->D role switch).
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
-        self.prefill_drained_abort_rooms = set()
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.session_failures = defaultdict(int)
             self.failed_sessions = set()
@@ -99,6 +102,10 @@ class MooncakeKVManagerMethods:
             # zero so a deferred chunk is not dropped by an early conclude.
             self._staging_outstanding = defaultdict(int)
             self._source_drain = SourceDrainTracker()
+            self._drained_abort_rooms = OrderedDict()
+            self._drained_abort_timeout = max(
+                self.bootstrap_timeout, envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
+            )
             self.session_lock = threading.Lock()
             try:
                 self._final_poll_enabled = (
@@ -177,6 +184,7 @@ class MooncakeKVManagerMethods:
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             self.pd_hidden_events.init_decode_state()
             self.prefill_drained_abort_rooms = set()
+            self._prefill_status_lock = threading.Lock()
             self._staging_ctx = DecodeStagingContext() if self.enable_staging else None
             if self.enable_staging:
                 self._init_staging_allocator()
@@ -401,11 +409,11 @@ class MooncakeKVManagerMethods:
         na = NetworkAddress(remote, dst_port)
         parts = [
             str(room).encode("ascii"),
-            str(status).encode("ascii"),
+            str(int(status)).encode("ascii"),
             str(prefill_rank).encode("ascii"),
         ]
         if is_drained_abort:
-            parts.append(b"DRAINED_ABORT")
+            parts.append(DRAINED_ABORT_MARKER.encode("ascii"))
         self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
 
     def update_status(self, bootstrap_room: int, status: KVPoll):
@@ -447,53 +455,44 @@ class MooncakeKVManagerMethods:
                 all_terminal, timeout=timeout_s
             )
 
-    def _handle_prefill_status_message(self, msg):
-        room = int(msg[0].decode("ascii"))
-        status = int(msg[1].decode("ascii"))
-        prefill_rank = int(msg[2].decode("ascii"))
-        is_drained_abort = (
-            status == KVPoll.Failed
-            and len(msg) == 4
-            and msg[3] == b"DRAINED_ABORT"
-        )
-        if room not in self.request_status:
-            return
-        current = self.request_status[room]
-        if current == KVPoll.Failed:
-            return
-        if is_drained_abort:
-            if current == KVPoll.Success:
+    def _handle_prefill_status_message(self, room, status, prefill_rank, reason):
+        with self._prefill_status_lock:
+            current = self.request_status.get(room)
+            if current is None or current == KVPoll.Failed:
                 return
-            self.prefill_drained_abort_rooms.add(room)
-            self.prefill_response_tracker[room].add(prefill_rank)
-            expected = self.required_prefill_response_num_table[room]
-            if len(self.prefill_response_tracker[room]) >= expected:
-                self.record_failure(
-                    room,
-                    "External KV load failed after prefill transfers drained",
-                )
-                self.update_status(room, KVPoll.Failed)
-            return
-        if status == KVPoll.Success:
-            self.prefill_response_tracker[room].add(prefill_rank)
-            expected = self.required_prefill_response_num_table[room]
-            if len(self.prefill_response_tracker[room]) >= expected:
-                if room in self.prefill_drained_abort_rooms:
-                    self.record_failure(
-                        room,
-                        "External KV load failed after prefill transfers drained",
-                    )
-                    self.update_status(room, KVPoll.Failed)
-                else:
-                    self.update_status(room, KVPoll.Success)
-            return
-        if status == KVPoll.Failed:
-            self.prefill_drained_abort_rooms.discard(room)
-            self.record_failure(
-                room,
-                "Failed to get kvcache from prefill instance, it might be dead",
+            is_drained_abort = (
+                status == KVPoll.Failed and reason == DRAINED_ABORT_MARKER
             )
-            self.update_status(room, KVPoll.Failed)
+            if current == KVPoll.Success and (
+                status == KVPoll.Success or is_drained_abort
+            ):
+                return
+            if is_drained_abort:
+                self.prefill_drained_abort_rooms.add(room)
+            elif status == KVPoll.Failed:
+                self.prefill_drained_abort_rooms.discard(room)
+
+            if room in self.prefill_drained_abort_rooms and (
+                is_drained_abort or status == KVPoll.Success
+            ):
+                expected = self.required_prefill_response_num_table.get(room)
+                if expected is not None:
+                    ranks = self.prefill_response_tracker[room]
+                    ranks.add(prefill_rank)
+                    if len(ranks) >= expected:
+                        self.record_failure(
+                            room,
+                            "External KV load failed after prefill transfers drained",
+                        )
+                        self.update_status(room, KVPoll.Failed)
+                return
+
+            self.apply_prefill_status(
+                bootstrap_room=room,
+                status=status,
+                prefill_rank=prefill_rank,
+                failure_reason=reason,
+            )
 
     def send_kvcache_slice(
         self,
@@ -827,6 +826,59 @@ class MooncakeKVManagerMethods:
         except Exception as exc:
             logger.debug("Failed to send ABORT_ACK for room %s: %s", room, exc)
 
+    def _register_bootstrap_transfer(
+        self, room, session_id, transfer_info, required_dst_info_num
+    ):
+        with self._source_drain.lock:
+            expires = self._drained_abort_rooms.get(room, 0)
+            if expires <= time.monotonic() or self.request_status.get(room) not in (
+                None,
+                KVPoll.Failed,
+            ):
+                self._drained_abort_rooms.pop(room, None)
+                infos = self.transfer_infos.setdefault(room, {})
+                infos[session_id] = transfer_info
+                if len(infos) == required_dst_info_num:
+                    self.resolve_kv_replica_factor(infos)
+                    self.req_to_decode_prefix_len[room] = next(
+                        (
+                            info.decode_prefix_len
+                            for info in infos.values()
+                            if info.decode_prefix_len is not None
+                        ),
+                        0,
+                    )
+                    pd_hidden_meta = next(
+                        (
+                            info.spec_metadata
+                            for info in infos.values()
+                            if info.spec_metadata and info.spec_metadata.get("pd_hidden")
+                        ),
+                        None,
+                    )
+                    if pd_hidden_meta:
+                        self.req_to_pd_hidden_meta[room] = pd_hidden_meta
+                    self.update_status(room, KVPoll.WaitingForInput)
+                return
+
+        if not transfer_info.is_dummy:
+            try:
+                self.sync_status_to_decode_endpoint(
+                    transfer_info.endpoint,
+                    transfer_info.dst_port,
+                    room,
+                    KVPoll.Failed,
+                    self._prefill_unique_rank(),
+                    is_drained_abort=True,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to notify late Decode endpoint %s:%s for room %s",
+                    transfer_info.endpoint,
+                    transfer_info.dst_port,
+                    room,
+                )
+
     def start_prefill_thread(self):
         recv = self._make_worker_recv(self.server_socket)
 
@@ -909,36 +961,12 @@ class MooncakeKVManagerMethods:
                             len(waiting_req_bytes),
                         )
                         continue
-                    required_dst_info_num = int(waiting_req_bytes[7].decode("ascii"))
-                    room = int(room)
-                    if room not in self.transfer_infos:
-                        self.transfer_infos[room] = {}
-
-                    transfer_info = TransferInfo.from_zmq(waiting_req_bytes)
-                    self.transfer_infos[room][mooncake_session_id] = transfer_info
-                    # NOTE: after bootstrapping we can mark the req as waiting for input
-                    if len(self.transfer_infos[room]) == required_dst_info_num:
-                        self.resolve_kv_replica_factor(self.transfer_infos[room])
-                        self.req_to_decode_prefix_len[room] = next(
-                            (
-                                info.decode_prefix_len
-                                for info in self.transfer_infos[room].values()
-                                if info.decode_prefix_len is not None
-                            ),
-                            0,
-                        )
-                        pd_hidden_meta = next(
-                            (
-                                info.spec_metadata
-                                for info in self.transfer_infos[room].values()
-                                if info.spec_metadata
-                                and info.spec_metadata.get("pd_hidden")
-                            ),
-                            None,
-                        )
-                        if pd_hidden_meta:
-                            self.req_to_pd_hidden_meta[room] = pd_hidden_meta
-                        self.update_status(room, KVPoll.WaitingForInput)
+                    self._register_bootstrap_transfer(
+                        int(room),
+                        mooncake_session_id,
+                        TransferInfo.from_zmq(waiting_req_bytes),
+                        int(waiting_req_bytes[7].decode("ascii")),
+                    )
 
         t = threading.Thread(target=bootstrap_thread, daemon=True)
         t.start()
@@ -1023,19 +1051,9 @@ class MooncakeKVManagerMethods:
                 if self.handle_abort_ack_message(msg):
                     continue
 
-                if len(msg) == 4 and msg[3] == b"DRAINED_ABORT":
-                    self._handle_prefill_status_message(msg)
-                    continue
                 parsed = self.parse_kv_status_message(msg)
-                if parsed is None:
-                    continue
-                room, status, prefill_rank, reason = parsed
-                self.apply_prefill_status(
-                    bootstrap_room=room,
-                    status=status,
-                    prefill_rank=prefill_rank,
-                    failure_reason=reason,
-                )
+                if parsed is not None:
+                    self._handle_prefill_status_message(*parsed)
 
         t = threading.Thread(target=decode_thread, daemon=True)
         t.start()
@@ -1248,22 +1266,29 @@ class MooncakeKVSenderMethods:
             )
         self._record_transfer_indices(kv_indices, state_indices)
 
-    def _current_drained_abort_targets(self):
-        infos = self.kv_mgr.transfer_infos.get(self.bootstrap_room, {})
-        return {
-            (info.endpoint, info.dst_port)
-            for info in infos.values()
-            if not info.is_dummy
-        }
-
     def notify_drained_abort(self):
         if self.conclude_state != KVPoll.Failed or not self.is_transfer_drained():
             return
-        targets = self._drained_abort_targets | self._current_drained_abort_targets()
-        rank = self.kv_mgr._prefill_unique_rank()
-        for remote, dst_port in targets - self._drained_abort_notified_targets:
-            self.kv_mgr.sync_status_to_decode_endpoint(
-                remote, dst_port, self.bootstrap_room, KVPoll.Failed, rank,
+        mgr = self.kv_mgr
+        room = self.bootstrap_room
+        with mgr._source_drain.lock:
+            self._drained_abort_targets.update(mgr._room_notify_targets(room))
+            rooms = mgr._drained_abort_rooms
+            rooms[room] = time.monotonic() + mgr._drained_abort_timeout
+            rooms.move_to_end(room)
+            if len(rooms) > _MAX_DRAINED_ABORT_ROOMS:
+                rooms.popitem(last=False)
+
+        rank = mgr._prefill_unique_rank()
+        for remote, dst_port in (
+            self._drained_abort_targets - self._drained_abort_notified_targets
+        ):
+            mgr.sync_status_to_decode_endpoint(
+                remote,
+                dst_port,
+                room,
+                KVPoll.Failed,
+                rank,
                 is_drained_abort=True,
             )
             self._drained_abort_notified_targets.add((remote, dst_port))
@@ -1275,7 +1300,7 @@ class MooncakeKVSenderMethods:
         # Serialize Failed publication against the final enqueue.
         with self.kv_mgr._source_drain.lock:
             self._drained_abort_targets.update(
-                self._current_drained_abort_targets()
+                self.kv_mgr._room_notify_targets(self.bootstrap_room)
             )
             super(N.MooncakeKVSender, self).abort()
         self.kv_mgr._wake_pd_hidden_ack_waiters(self.bootstrap_room)
@@ -1283,6 +1308,23 @@ class MooncakeKVSenderMethods:
         self.trace_ctx.trace_req_finish()
 
 class MooncakeKVReceiverMethods:
+    def _clear(self):
+        with self.kv_mgr._prefill_status_lock:
+            if self._owns_bootstrap_room:
+                self.kv_mgr.prefill_drained_abort_rooms.discard(self.bootstrap_room)
+            super(N.MooncakeKVReceiver, self)._clear()
+
+    def is_drained_abort_ready(self) -> bool:
+        room = self.bootstrap_room
+        mgr = self.kv_mgr
+        with mgr._prefill_status_lock:
+            if room not in mgr.prefill_drained_abort_rooms:
+                return False
+            expected = mgr.required_prefill_response_num_table.get(room)
+            return expected is not None and len(
+                mgr.prefill_response_tracker.get(room, ())
+            ) >= expected
+
     def send_metadata(
         self,
         kv_indices: npt.NDArray[np.int32],
@@ -1391,6 +1433,13 @@ def register_hooks():
     from hcu_sglang.disagg import mooncake_dcp_packing
 
     mooncake_dcp_packing.register_hooks()
+
+    N.MooncakeKVManager.sync_status_to_decode_endpoint = MooncakeKVManagerMethods.sync_status_to_decode_endpoint
+    N.MooncakeKVManager._handle_prefill_status_message = MooncakeKVManagerMethods._handle_prefill_status_message
+    N.MooncakeKVManager._register_bootstrap_transfer = MooncakeKVManagerMethods._register_bootstrap_transfer
+    N.MooncakeKVSender.notify_drained_abort = MooncakeKVSenderMethods.notify_drained_abort
+    N.MooncakeKVReceiver._clear = MooncakeKVReceiverMethods._clear
+    N.MooncakeKVReceiver.is_drained_abort_ready = MooncakeKVReceiverMethods.is_drained_abort_ready
 
     N.MooncakeKVManager.PD_HIDDEN_CHUNK_READY_HEADER = b"PD_HIDDEN_CHUNK_READY"
     N.MooncakeKVManager.PD_HIDDEN_CHUNK_ACK_HEADER = b"PD_HIDDEN_CHUNK_ACK"
