@@ -7,6 +7,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 ## 时间索引
 
 - [2026-12-15 Qwen4 HC Mix 四路归约](#2026-12-15-qwen4-hc-mix-四路归约)
+- [2026-12-14 GLM 0.5.22 启动兼容修复（LightOp RoPE、BMM 融合保护与 SlimQuant W4A8 共享专家分离）](#2026-12-14-glm-0522-启动兼容修复lightop-ropebmm-融合保护与-slimquant-w4a8-共享专家分离)
 - [2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载](#2026-12-13-minimax-h3-teacache-兼容-dit-逐层卸载)
 - [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
 - [2026-12-12 MiniMax-H3 多卡 TeaCache](#2026-12-12-minimax-h3-多卡-teacache)
@@ -86,6 +87,15 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 仅在 gfx938 上对连续 BF16 输入及同设备、同类型的连续权重生效。输入形状为 `[M, 8192]`，M 为 1 至 128，下投影和上投影权重分别为 `[256, 8192]`、`[8192, 256]`，四路隐藏维度均为 2048。确定性推理及未命中条件的调用继续使用已有路径。
 
 在 gfx938、DTK 26.04、SGLang 0.5.22 和 adapter 组合环境运行 `HCU_PLUGIN_RUN_GPU_TESTS=1 python -m pytest -v tests/runtime/qwen4_blas_hc_mix.py tests/runtime/qwen4_split_hc_mix.py`。15 项通过，3 项 gfx936 专属测试跳过。M 为 1、3、8、16、17、48、128 时，通过公开 mix 入口验证变输入、变权重的 Graph Replay 和残差引用。未验证 gfx936 真卡、完整模型生成质量或服务吞吐。
+## 2026-12-14 GLM 0.5.22 启动兼容修复（LightOp RoPE、BMM 融合保护与 SlimQuant W4A8 共享专家分离）
+
+SGLang `0.5.22` 2026-12-13 镜像对比测试中，GLM 系列模型暴露三处可复用的插件启动兼容问题：
+
+1. `hcu_sglang/layers/rotary.py` 的 `configure_glm_rope_cache` 此前无条件将 GLM `cos_sin_cache` 转为 `bfloat16`；当启动命令未显式设置 `SGLANG_HCU_USE_LIGHTOP_ROPE=1` 时会回退到仅接受 `float32` 缓存的宿主 TVM JIT `rope.cuh`，在 GLM-5 / 5.1 / 5.2 FP8/INT8 捕获阶段触发 `Dtype value [bfloat16] not in the allowed options: [float32]`。现改为在 HCU 上对 BF16 GLM DSA（`DeepseekV2AttentionMLA` 与 `Indexer`）默认挂载 `lightop.rotary_embedding_fuse`（除非用户显式设置 `SGLANG_HCU_USE_LIGHTOP_ROPE=0`），并仅在启用 LightOp RoPE 或 `_hcu_glm53_fp8_aot_fallback` 时才将 `cos_sin_cache` 转为 `layer.dtype`，保留显式关闭时回退宿主 FP32 RoPE 的安全性。
+2. `hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py` 的 `forward_absorb_prepare` 在判断是否进入 `fuse_bmm_attention` 融合分支时未检查宿主实例是否具备 `_eager_bmm_attention`（SGLang `0.5.22` 底座无此方法），导致未禁用 prefill CUDA Graph 的 GLM-5.3 W4A8 在捕获阶段报 `AttributeError: 'DeepseekV2AttentionMLA' object has no attribute '_eager_bmm_attention'`（DASHub Bug `#230`）。现于 `fuse_bmm_attention` 条件中补齐 `hasattr(self, "_eager_bmm_attention")` 保护，覆盖所有 MLA 架构 GLM 模型（GLM-5 / 5.1 / 5.2 / 5.3）及 DeepSeek V3/V3.2。
+3. `hcu_sglang/layers/quantization/compressed_w4a8.py` 的 `shared_experts_fusion_disable_reason` 此前仅针对 `compressed_tensors` 关闭共享专家融合；而实测核对（集群节点 `/public/opendas/DL_DATA/llm-models/GLM-5-Channel-INT4-w4a8`、`GLM-5.1-Channel-INT4-w4a8`、`GLM-5.2-Channel-INT4-w4a8`）确认 `slimquant_w4a8` 检查点同样将路由专家存为打包 INT4（`I8 [2048, 3072]` / `[6144, 1024]`），将 `shared_experts` 存为 W8A8 INT8（`I8 [2048, 6144]` / `[6144, 2048]`）。TP8 `ep_size=1` 下若开启融合，会把 W8A8 共享专家塞入 INT4 `FusedMoE`（`3072` / `128`），在权重加载阶段即触发 `3072 vs 6144`、`128 vs 256` 维度不匹配。现扩展 `shared_experts_fusion_disable_reason` 对 HCU 上 `slimquant_w4a8` / `slimquant_w4a8_marlin` 同样禁用共享专家融合。
+
+修改范围：`hcu_sglang/layers/rotary.py`、`hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py`、`hcu_sglang/layers/quantization/compressed_w4a8.py`、`docs/hcu-sglang-development.md` 及同步生成的导览快照。本地运行 `ci/l0_gate.py`、`tools/build_guide.py --check`、`py_compile`、`ruff check`、`git diff --check`。真实 HCU 节点起服与 nightly 冒烟验证待合入后上卡复验。
 
 ## 2026-12-11 BF16 NN 权重预排布作用范围修复
 
