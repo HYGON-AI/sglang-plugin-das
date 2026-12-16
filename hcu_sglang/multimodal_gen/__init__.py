@@ -10,7 +10,7 @@ def _register(registry=None):
         "wan_sla", "loader.integration", "loader.flux2_weights", "platform", "config_compat",
         "ltx_transformer",
         "profiling", "attention", "minimax_h3", "qknorm_rope", "runtime.layers.quantization.fp8",
-        "runtime.layers.attention.local_attention",
+        "runtime.layers.attention.local_attention", "ltx_vae",
     ):
         import_module(f"hcu_sglang.multimodal_gen.{name}").register_hooks(registry)
 

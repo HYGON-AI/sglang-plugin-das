@@ -510,3 +510,23 @@ identified and an independent reproducer is saved, remove the diagnostic Hook,
 both environment registrations and their tests in a separate change, then rerun
 CPU, combined-loader and changed-input Graph checks. See the
 development record in `docs/hcu-sglang-development.md`.
+
+## LTX-2.3 VAE 空间分块并行解码
+
+仅在启用空间分块的 LTX-2.3 视频 VAE 上使用。两个 HCU worker 启动前设置相同的
+`HCU_PLUGIN_LTX_VAE_TILE_PARALLEL=1` 即可使用默认尺寸。选项由 plugin 解析。
+
+| 环境变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `HCU_PLUGIN_LTX_VAE_TILE_PARALLEL` | `0` | 布尔开关。关闭时不注册解码 Hook，忽略以下尺寸设置 |
+| `HCU_PLUGIN_LTX_VAE_TILE_SIZE` | `384` | 正方形分块的边长，单位为输出像素 |
+| `HCU_PLUGIN_LTX_VAE_TILE_STRIDE` | `320` | 相邻分块起点间距，单位为输出像素 |
+
+边长和步长都必须为 32 的正整数倍，步长小于边长。仅在符合条件的解码调用内覆盖
+空间尺寸并启用按样本切片。编码与时间分块配置保持不变。日志中的
+`LTX VAE parallel decode` 表示实际完成了分块合并和广播。修改后重启 worker 生效。
+
+独立分块的卷积边界与原生跨卡卷积边界可能不同。仅在两卡解码组与 TP2 组一致、
+HIP 推理且输入超过单块时启用。CPU、梯度计算、图捕获、外层编译和带时间条件
+张量的多样本输入沿用原调用。关闭开关并重启即可恢复原解码路径。
+验证范围见[开发记录](hcu-sglang-development.md#2026-12-15-ltx-23-vae-空间分块并行解码)。
