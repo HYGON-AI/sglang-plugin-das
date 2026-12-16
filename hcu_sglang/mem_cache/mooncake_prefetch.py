@@ -177,7 +177,12 @@ def initialize(linker, server_args, params):
     maximum = server_args._hcu_mooncake_waiting_queue_dfs_prefetch_max_requests
     workers = server_args._hcu_mooncake_waiting_queue_dfs_prefetch_workers
     store = linker.storage.store
-    capable = params.pp_size == 1 and get_schedule().schedule_policy == "fcfs"
+    disagg_mode = getattr(params, "disaggregation_mode", None)
+    capable = (
+        params.pp_size == 1
+        and get_schedule().schedule_policy == "fcfs"
+        and disagg_mode in (None, "null", "prefill")
+    )
     capable = capable and supports_feature(store, "dfs_prefetch")
     try:
         capable = capable and bool(store.dfs_prefetch_arena_available())
