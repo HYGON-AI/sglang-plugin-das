@@ -187,3 +187,26 @@ def test_v1_mamba_checkpoint_uses_native_slots(monkeypatch):
         assert any(name.endswith("MambaComponent.prepare_for_caching_req")
                    for name in names) == (flag == "0")
         assert any(name.endswith("MultiModalStaticCache.set") for name in names)
+
+
+def test_v1_replayssm_commit_uses_verify_slots(monkeypatch):
+    import inspect
+    from hcu_sglang import speculative_compat, speculative_kda
+    from sglang.srt.plugins.hook_registry import HookRegistry
+
+    monkeypatch.setenv("SGLANG_HCU_QWEN4_W4A8", "1")
+    monkeypatch.setattr(speculative_kda, "is_hcu", lambda: True)
+    register = Mock()
+    monkeypatch.setattr(HookRegistry, "register", register)
+    speculative_kda.register_hooks()
+    register.assert_not_called()
+    assert "state_slots" in inspect.signature(
+        speculative_kda.N.commit_mamba_states_after_verify
+    ).parameters
+    commit = Mock()
+    worker = S(model_runner=S(attn_backend=S()))
+    slots = object()
+    speculative_compat.commit_mamba_states_after_verify(
+        commit, worker, None, None, None, 4, state_slots=slots
+    )
+    commit.assert_called_once_with(worker, None, None, None, 4, state_slots=slots)

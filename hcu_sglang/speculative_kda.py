@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import types
 from sglang.srt.speculative import spec_utils as N
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, use_qwen4_kv_storage
 
 def commit_mamba_states_after_verify(
     target_worker: TpModelWorker,
@@ -267,7 +267,7 @@ _HOOK = None
 
 def register_hooks():
     global _HOOK
-    if not is_hcu():
+    if not is_hcu() or use_qwen4_kv_storage():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     target = "sglang.srt.speculative.spec_utils.commit_mamba_states_after_verify"

@@ -6757,3 +6757,13 @@ fast top-k 的 512/2048 宽度、空行、显式及省略行起点、同分和�
 约 5600 token 的首句城市提取两轮均为 4/4。
 可选 SiLU 和 INT8 融合核以 BF16 宽度 1280 的 gate/up 输入对比 PyTorch，
 测 0、1、127、128、129、1024、1027 行，最大码差 1，scale 最大绝对差小于 4e-9。
+
+### DP 和 EP 分角色验证
+
+对照 plugin #68、#105、#175 和 #179，P 使用 attention DP2/EP2，D 使用
+attention DP4/EP4。对应的 `--tp-size` 分别为 2 和 4。两个服务内的 attention TP
+及 MoE TP 均为 1。P 开启 prefill delayer，不开投机。D 关闭 TP LM head all-to-all，
+开启 EAGLE 3/1/4 和 `--enable-linear-replayssm-spec`。D 预热发现旧的 speculative_kda
+提交会访问已移除的请求池方法。该配方改用 1.0.0 的 speculative commit，
+通过 layer_router 获取状态池，并原样传递 verify 保存的物理 state_slots。
+保留 speculative_compat 刷新当前草稿宽度的逻辑。
