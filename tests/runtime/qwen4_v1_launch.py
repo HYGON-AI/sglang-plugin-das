@@ -30,6 +30,8 @@ def test_v1_launch(mode):
     assert ("SGLANG_HCU_PD_BALANCE" in env) == (mode != "null")
     assert ("SGLANG_HCU_QWEN4_PD" in env) == (mode != "null")
     assert ("SGLANG_HCU_PREFILL_MIXED_TIMEOUT" in env) == (mode == "prefill")
+    assert ("SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING" in env) == (mode == "prefill")
+    assert env.get("SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS") == ("500" if mode == "prefill" else None)
     assert ("SGLANG_DISAGGREGATION_WAITING_TIMEOUT" in env) == (mode == "decode")
 
 
@@ -293,3 +295,53 @@ def test_watchdog_skips_decode_and_propagates_exit():
     with pytest.raises(SystemExit) as exc:
         asyncio.run(pd.around_sigterm_watchdog(done, S(bootstrap_server=None)))
     assert exc.value.code == 0
+
+
+@pytest.mark.parametrize("poll,shutdown", [(True, False), (False, False), (True, True)])
+def test_transfer_progress_before_prefill_copy(monkeypatch, poll, shutdown):
+    from collections import deque
+    monkeypatch.setattr(pd, "get_disagg", lambda: S(disaggregation_mode="prefill"))
+    monkeypatch.setenv("SGLANG_HCU_PD_PREFILL_DRAIN_MODE", "wait")
+    events = []
+    scheduler = Mock(enable_overlap=True, last_batch=True, gracefully_exit=shutdown,
+                     result_queue=deque([(1, 2)]), disagg_prefill_transfer_queue=[1])
+    scheduler._is_transfer_wait_polling_enabled.return_value = poll
+    scheduler.is_disagg_prefill_batch_result_ready.side_effect = [False, True]
+    scheduler.process_batch_result.side_effect = lambda *a: events.append("copy")
+    scheduler.process_disagg_prefill_transfer_queue.side_effect = lambda: events.append("transfer")
+    pd.before_prefill_admission(scheduler)
+    assert events == (["transfer"] if poll and not shutdown else []) + ["copy", "transfer"]
+    assert not scheduler.result_queue and scheduler.last_batch is None
+
+
+@pytest.mark.parametrize("tp,timeout,keep,polls", [
+    (1, "500", False, 1), (1, "0", True, 0), (1, "500", True, 2), (2, "500", True, 0),
+])
+def test_bounded_transfer_poll_before_forward(monkeypatch, tp, timeout, keep, polls):
+    monkeypatch.setattr(pd, "get_disagg", lambda: S(disaggregation_mode="prefill"))
+    monkeypatch.setattr(pd, "get_parallel", lambda: S(attn_cp_size=1, pp_size=1))
+    monkeypatch.setenv("SGLANG_HCU_PD_PREFILL_DRAIN_MODE", "wait")
+    monkeypatch.setenv("SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS", timeout)
+    monkeypatch.setattr(pd, "time", S(monotonic=Mock(side_effect=[0, 0, .1, .51, .52])))
+    pending = [S(bootstrap_room=42, pending_bootstrap=False)]
+    scheduler = Mock(disagg_prefill_transfer_queue=pending, _hcu_polled_rooms=set(),
+                     gracefully_exit=False, dp_tp_group=S(world_size=tp))
+    if not keep:
+        scheduler.process_disagg_prefill_transfer_queue.side_effect = pending.clear
+    pd.before_prefill_forward(scheduler, object())
+    pd.before_prefill_forward(scheduler, object())
+    assert scheduler.process_disagg_prefill_transfer_queue.call_count == polls
+    assert bool(pending) == keep
+
+
+@pytest.mark.parametrize("timeout,enabled", [("0", False), ("500", True)])
+def test_final_poll_hook_is_opt_in(monkeypatch, timeout, enabled):
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    monkeypatch.setenv("SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS", timeout)
+    register = Mock()
+    monkeypatch.setattr(HookRegistry, "register", register)
+    pd.register_hooks()
+    target = "sglang.srt.managers.scheduler.Scheduler.run_batch"
+    hooks = [call.args[1:] for call in register.call_args_list if call.args[0] == target]
+    assert hooks == ([(pd.before_prefill_forward, HookType.BEFORE)] if enabled else [])

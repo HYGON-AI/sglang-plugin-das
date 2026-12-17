@@ -39,13 +39,17 @@ _activated = False
 _prefill_activated = False
 
 
-def _is_hcu_gfx936(tensor) -> bool:
+def _qsa_arch(tensor) -> str:
     from hcu_sglang.utils.detection import get_gcn_arch, is_hcu
 
     if not is_hcu():
-        return False
+        return ""
     device_index = getattr(getattr(tensor, "device", None), "index", None)
-    return get_gcn_arch(device_index or 0).split(":", 1)[0] == "gfx936"
+    return get_gcn_arch(device_index or 0).split(":", 1)[0]
+
+
+def _supports_paged_qsa(tensor) -> bool:
+    return _qsa_arch(tensor) in ("gfx936", "gfx938")
 
 
 def eligible(indexer, q, compressed_cache, compressed_page_table,
@@ -80,7 +84,7 @@ def eligible(indexer, q, compressed_cache, compressed_page_table,
         return False
     if max_model_len < indexer.token_topk // indexer.compress_ratio:
         return False
-    return _is_hcu_gfx936(q)
+    return _supports_paged_qsa(q)
 
 
 def select(selector, indexer, q, compressed_cache, compressed_page_table,
@@ -211,8 +215,12 @@ def prefill_plan(meta, attention_meta, positions, lengths):
             or meta.compress_ratio != 4 or meta.block_topk != 512
             or getattr(pool, 'qsa_compressed_dtype', None) != torch.bfloat16
             or pool.qsa_compressed_page_size != 16 or pool.qsa_index_kv_heads != 1
-            or pool.qsa_index_head_dim != 128 or not _is_hcu_gfx936(positions)
+            or pool.qsa_index_head_dim != 128 or not _supports_paged_qsa(positions)
             or resolve_selector() is None):
+        return None
+    if (_qsa_arch(positions) == "gfx938" and max(lengths) // meta.compress_ratio >= 8192
+            and envs.SGLANG_HCU_QSA_PREFILL_KEY_SPAN.get()
+            and not envs.SGLANG_HCU_QSA_DETERMINISTIC.get()):
         return None
     return PagedPrefillPlan(sparse.page_table, meta.token_to_batch_idx.to(torch.int32).contiguous(),
                            meta.get_seqlens_int32().contiguous(), max(lengths),

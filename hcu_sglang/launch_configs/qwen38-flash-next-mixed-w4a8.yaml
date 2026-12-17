@@ -29,6 +29,12 @@ auto:
   SGLANG_HCU_PD_PREFILL_DRAIN_MODE:
     when: {disaggregation_mode: prefill}
     value: wait
+  SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING:
+    when: {disaggregation_mode: prefill, disaggregation_transfer_backend: mooncake}
+    value: "1"
+  SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS:
+    when: {disaggregation_mode: prefill, disaggregation_transfer_backend: mooncake}
+    value: "500"
   SGLANG_HCU_PREFILL_MIXED_TIMEOUT:
     when: {disaggregation_mode: prefill, enable_prefill_delayer: true, prefill_delayer_queue_min_ratio: 0}
     value: "1"

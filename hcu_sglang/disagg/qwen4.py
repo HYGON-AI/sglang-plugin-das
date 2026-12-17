@@ -8,7 +8,7 @@ import torch
 from sglang.srt.disaggregation import decode
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_disagg
+from sglang.srt.runtime_context import get_disagg, get_parallel
 
 from .common import prefill_bootstrap_timeout
 from .prefill_drain import drain_mode
@@ -124,16 +124,58 @@ def before_prefill_admission(scheduler, *args, **kwargs):
     mode = drain_mode()
     if mode == "off":
         return
-    if mode == "ready":
+    poll = (mode == "wait" and scheduler.disagg_prefill_transfer_queue
+            and scheduler._is_transfer_wait_polling_enabled())
+    if mode == "ready" or poll:
         if not hasattr(scheduler, "_hcu_completion_status"):
             scheduler._hcu_completion_status = torch.empty(1, dtype=torch.int32, device="cpu")
-        if not scheduler.is_disagg_prefill_batch_result_ready(
-            scheduler.result_queue[0][1], scheduler._hcu_completion_status
-        ):
-            return
+        result = scheduler.result_queue[0][1]
+        if mode == "ready":
+            if not scheduler.is_disagg_prefill_batch_result_ready(
+                result, scheduler._hcu_completion_status
+            ):
+                return
+        else:
+            while (scheduler.disagg_prefill_transfer_queue and not scheduler.gracefully_exit
+                   and not scheduler.is_disagg_prefill_batch_result_ready(
+                       result, scheduler._hcu_completion_status
+                   )):
+                scheduler.process_disagg_prefill_transfer_queue()
+                scheduler._yield_gil_if_needed()
     scheduler.process_batch_result(*scheduler.result_queue.popleft())
     scheduler.process_disagg_prefill_transfer_queue()
     scheduler.last_batch = None
+
+
+def before_prefill_forward(scheduler, *args, **kwargs):
+    if (get_disagg().disaggregation_mode != "prefill"
+            or not scheduler.disagg_prefill_transfer_queue
+            or scheduler.dp_tp_group.world_size != 1
+            or get_parallel().attn_cp_size != 1 or get_parallel().pp_size != 1
+            or drain_mode() != "wait"):
+        return
+    timeout_ms = envs.SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS.get()
+    if timeout_ms <= 0:
+        return
+    queue = scheduler.disagg_prefill_transfer_queue
+    rooms = {req.bootstrap_room for req in queue if not req.pending_bootstrap}
+    new_rooms = rooms - getattr(scheduler, "_hcu_polled_rooms", set())
+    scheduler._hcu_polled_rooms = rooms
+    if not new_rooms:
+        return
+    start = time.monotonic()
+    deadline = start + timeout_ms / 1000
+    pending = len(queue)
+    while not scheduler.gracefully_exit and time.monotonic() < deadline:
+        scheduler.process_disagg_prefill_transfer_queue()
+        if not any(req.bootstrap_room in new_rooms for req in queue):
+            break
+        scheduler._yield_gil_if_needed()
+    if not getattr(scheduler, "_hcu_final_poll_logged", False):
+        scheduler._hcu_final_poll_logged = True
+        logger.info("Prefill KV poll before forward: pending=%d remaining=%d elapsed_ms=%.2f",
+                    pending, len(scheduler.disagg_prefill_transfer_queue),
+                    (time.monotonic() - start) * 1000)
 
 
 def register_hooks():
@@ -156,4 +198,7 @@ def register_hooks():
     register(queue + "_resolve_pending_reqs", resolve_pending, HookType.AROUND)
     register("sglang.srt.managers.prefill_delayer.PrefillDelayer._negotiate_should_allow_prefill_pure",
              around_negotiate, HookType.AROUND)
+    if envs.SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS.get() > 0:
+        register("sglang.srt.managers.scheduler.Scheduler.run_batch",
+                 before_prefill_forward, HookType.BEFORE)
     register("sglang.srt.managers.scheduler.Scheduler.get_new_batch_prefill", before_prefill_admission, HookType.BEFORE)

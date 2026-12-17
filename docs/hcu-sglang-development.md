@@ -67,6 +67,7 @@
 - [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
 - [2026-12-17 Qwen4 正式 checkpoint 移植到 SGLang 1.0.0 发版线](#2026-12-17-qwen4-正式-checkpoint-移植到-sglang-100-发版线)
 - [2026-12-17 Qwen3.8 Flash Next Mixed W4A8 适配 SGLang 1.0.0](#2026-12-17-qwen38-flash-next-mixed-w4a8-适配-sglang-100)
+- [2026-12-17 Qwen3.8 W4A8 在 gfx938 上的 QSA 和 PD](#2026-12-17-qwen38-w4a8-在-gfx938-上的-qsa-和-pd)
 
 - [2026-12-17 Qwen3-8B 单卡适配](#2026-12-17-qwen3-8b-单卡适配)
 - [2026-12-17 Qwen3 MoE、双卡与图文回归](#2026-12-17-qwen3-moe双卡与图文回归)
@@ -6834,3 +6835,55 @@ PLE offload，D 启用 EAGLE 3/1/4 和 ReplaySSM。每轮完成 5 条生成请�
 未再出现段错误或未回收任务提示。仍有 nanobind 引用泄漏警告，来源未定位。
 插件 unittest 共 625 项，跳过 26 项，其余通过。专项 pytest 通过 242 项，
 跳过 63 项。两仓 L0 通过。
+
+## 2026-12-17 Qwen3.8 W4A8 在 gfx938 上的 QSA 和 PD
+
+本轮在 1.0.0 插件中修改 QSA、HC mix、状态写回和 Mooncake P 端调度。
+Adapter、上游调度循环、Router 和 FA 二进制保持不变。两端使用同一镜像
+`e0e9236a66d7`，核对了两机的 FA、sgl_kernel、模型配置和 tokenizer 文件哈希。
+
+- 以输入张量所在卡的架构判断 gfx936 或 gfx938。仍检查张量布局、数据类型、
+  头数、缩放和 FA 接口。分页选点以 4 个 128 维 BF16 查询头对 1 个压缩键头，
+  选 512 个组，展开到 2048 个位置并补齐最多 3 个尾部位置。保留负数掩码。
+  选点与注意力分开调度。在 gfx938 上压缩键数至少 8192、启用 key 分段且
+  未指定确定性选点时，长 prefill 使用分段 MQA 和原有 top-k。
+  设置 `SGLANG_HCU_QSA_PREFILL_KEY_SPAN=0` 可以恢复融合分页选点。
+  解码保持融合选点。分页注意力使用 24 个查询头、2 个 KV 头、头维 256 和 64 token 页。
+- P 端 wait 模式在等待上一批结果时按宿主能力轮询 transfer queue。
+  Mixed W4A8 配方对 Mooncake prefill 打开
+  `SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING`。下一次 forward 前，
+  仅在分片组大小、attention CP 和 PP 均为 1 时，给新提交且已握手的末块一次
+  补轮询机会。宿主负责确认完成、释放请求和响应客户端。
+  `SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS` 的配方值为 500，显式设为 0 可取消补轮询。
+- 用 `HCU_PLUGIN_RUN_GPU_TESTS=1` 运行 `tests/runtime` 下的
+  `qwen4_qsa_paged_long.py`、`qwen4_qsa_native_decode.py`、
+  `qwen4_qsa_split_key.py`、`qwen4_qsa_kv.py`、`qwen4_split_hc_mix.py`、
+  `qwen4_flat_state_scatter.py` 和 `qwen4_v1_launch.py`。
+  长度 250000 和 8455 的乱序页表上，prefill、decode 和换页后图重放共 30 行
+  的有效位置集合均与 FP32 参考一致。以相同 E5M2 KV 反量化后计算 FP32 参考，
+  prefill 最大绝对误差 0.0000891 以内。HC mix 使用 BF16 输入和权重，
+  覆盖 1、4、16 行，绝对和相对容差分别为 0.004 和 0.015。
+  FP32 状态按层、源行和步号写回，逐元素一致。ReplaySSM 服务不经过该写回路径。
+- 在 250000 上下文、35600 个新增 token 上，4 次热测中位数为融合选点 380.17 ms、
+  分段选点 133.32 ms、分页 FP8 注意力 40.11 ms、打包后 Triton 注意力 111.83 ms。
+  另一次同输入比较有 3 行各差一个组，交换组的 FP32 分数差最大约 0.00000763。
+  不能据此保证不同选点路径逐 token 一致。未在 gfx936 复测，其他模型的端到端精度待验。
+
+双机 6P1D 使用 6 个两卡 attention DP2/EP2 的 P 和 1 个四卡 attention DP4/EP4
+的 D，PLE offload、Mooncake RDMA、EAGLE 3/1/4 和 ReplaySSM。默认 500 ms
+补轮询下仍观察到同机末块跨越下一次 forward。仅在与 D 同机的两个 P 上显式设置
+`SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS=2500`，其余四个 P 保留 500 ms。
+同机 P 两个 rank 分别在 706 和 711 ms 内完成一次补轮询。
+
+250000 输入、实际复用 214400，14 并发各 42 条，固定输出 1000。
+清缓存重新预热后重复一次。两轮 P90 TTFT 为 10.795 和 12.325 秒，
+P90 TPOT 为 20.16 和 19.30 ms，吞吐 486.75 和 492.34 输出 token/s。
+D 发出后到客户端可见的最大间隔分别为 166.3 和 0.3 ms。
+两轮超 10 秒的请求在 D 端均已超标。12 并发、36 条、输出 1250 的一轮
+P90 TTFT 为 8.582 秒，P90 TPOT 为 20.97 ms，吞吐 459.19 输出 token/s。
+闭环补发受生成内容和投机接受长度影响。当前不满足 14 并发的 10 秒目标。
+
+同一算子组合、500 ms 配方下，250000 token 城市检索首次 10 条正确、2 条
+在共用卡期间触发 KV 等待超时。清缓存重新测量 12 条全部正确。
+GSM8K 前 128 题，生成上限 512 时 119 题正确，仅放宽截断题至 2048 后
+合计 123 题正确。没有验证完整数据集、长稳或其他拓扑的超时设置。

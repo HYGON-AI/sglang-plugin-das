@@ -11,7 +11,7 @@ from sglang.srt.layers.attention.qsa import sparse_attn as S
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.environ import envs
 from hcu_sglang.models.qwen.qsa_kv import read_kv, resolve_paged_attention, supports_paged_gqa_heads
-from hcu_sglang.models.qwen.qsa_select import _is_hcu_gfx936
+from hcu_sglang.models.qwen.qsa_select import _supports_paged_qsa
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,7 @@ def prepare_metadata(result, backend, batch):
     pool = backend.token_to_kv_pool
     storage = getattr(pool, 'full_kv_pool', pool)
     page = getattr(storage, 'page_size', 1)
-    if (impl == 'native-paged' and page > 1 and _is_hcu_gfx936(batch.positions)
+    if (impl == 'native-paged' and page > 1 and _supports_paged_qsa(batch.positions)
         and not getattr(storage, 'is_quantized_kv_cache', True)
         and not getattr(storage, 'use_hnd', True)):
         page_table = (result.token_slot_table[:, ::page] // page).to(torch.int32).contiguous()

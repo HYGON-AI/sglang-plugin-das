@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as N
-from hcu_sglang.models.qwen.qsa_select import _is_hcu_gfx936
+from hcu_sglang.models.qwen.qsa_select import _supports_paged_qsa
 
 logger = logging.getLogger("sglang.srt.layers.attention.qwen_sparse_attn_backend")
 
@@ -126,7 +126,7 @@ def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
         or k.shape[-1] != q.shape[-1] or k.stride(-1) != 1 or v.stride(-1) != 1
         or layer.scaling != q.shape[-1] ** -.5):
         return None
-    if not _is_hcu_gfx936(q):
+    if not _supports_paged_qsa(q):
         return None
     from hcu_sglang.mem_cache.hcu_mha_pool import HCUMHATokenToKVPool
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool

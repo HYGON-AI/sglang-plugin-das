@@ -51,9 +51,10 @@ def fake_torch():
     )
 
 
-def fake_envs(deterministic=False):
+def fake_envs(deterministic=False, key_span=0):
     return SimpleNamespace(envs=SimpleNamespace(
         SGLANG_HCU_QSA_DETERMINISTIC=SimpleNamespace(get=lambda: deterministic),
+        SGLANG_HCU_QSA_PREFILL_KEY_SPAN=SimpleNamespace(get=lambda: key_span),
         SGLANG_HCU_QSA_PREFILL_LOGITS_MIB=SimpleNamespace(get=lambda: 0),
     ))
 
@@ -113,8 +114,9 @@ class EligibleTests(unittest.TestCase):
     def test_padded_query_heads_are_eligible(self):
         self.assertTrue(self.check(extra_heads=8))
 
-    def test_non_gfx936_keeps_upstream(self):
-        self.assertFalse(self.check(arch="gfx938"))
+    def test_paged_architectures(self):
+        self.assertTrue(self.check(arch="gfx938:xnack-"))
+        self.assertFalse(self.check(arch="gfx928"))
 
     def test_fp8_compressed_cache_keeps_upstream(self):
         idx = indexer()
@@ -245,6 +247,14 @@ class HookTests(unittest.TestCase):
             "sglang.srt.runtime_context": SimpleNamespace(
                 get_parallel=lambda: SimpleNamespace(attn_tp_size=1)),
         }):
+            with patch.dict(sys.modules, {
+                "hcu_sglang.utils.detection": fake_detection("gfx938"),
+                "sglang.srt.environ": fake_envs(key_span=4096),
+            }):
+                self.assertIsNone(S.prefill_plan(meta, attention, positions, [250000]))
+                self.assertIsNotNone(S.prefill_plan(meta, attention, positions, [32767]))
+                sys.modules["sglang.srt.environ"] = fake_envs()
+                self.assertIsNotNone(S.prefill_plan(meta, attention, positions, [250000]))
             plan = S.prefill_plan(meta, attention, positions, [4096, 2048])
             self.assertIsNotNone(plan)
             inputs = S.PagedPrefillInputs(plan, meta, 0, positions, self.original)

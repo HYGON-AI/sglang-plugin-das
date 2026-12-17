@@ -111,11 +111,11 @@ Diffusion 注册器默认增加 fallback Hook，`stock` 下不增加。与 SRT �
 | `SGLANG_QWEN4_ROUTED_INT8` | bool / false | 局部 routing 后传输 INT8 codes/scales，直接交给支持预量化的 AITER moe_c 一次 |
 | `SGLANG_ENABLE_DP_GATHER_INT8` | bool / false | Qwen4 FFN 的独立 INT8 transport 入口；SUM_LEN/Gatherv、支持预量化的 quant method |
 | `SGLANG_MOE_C_NATIVE_SORT` | bool / false | E129/top-k10、HIP、支持的 block size 使用保留 drop-route 的 native sort；依赖 AITER sorting/conversion API |
-| `SGLANG_QWEN4_SPLIT_HC_MIX` | bool / false | gfx936/BF16、1–16 行、HC4/hidden2560/lowrank320 的分阶段 HC mix；保留确定性模式守卫 |
-| `SGLANG_QWEN4_FLAT_STATE_SCATTER` | bool / false | gfx936、36 层 FP32 48×128×128、1–16 条 metadata 的连续状态回写；保留 scratch 源行映射 |
+| `SGLANG_QWEN4_SPLIT_HC_MIX` | bool / false | gfx936 或 gfx938，BF16、1–16 行、HC4/hidden2560/lowrank320 的分阶段 HC mix；保留确定性模式守卫 |
+| `SGLANG_QWEN4_FLAT_STATE_SCATTER` | bool / false | gfx936 或 gfx938，36 层 FP32 48×128×128、1–16 条 metadata 的连续状态回写；保留 scratch 源行映射 |
 | `SGLANG_QWEN4_PREFILL_DIAGNOSTICS` | bool / false | 首次 compact 布局输出 rank/counts，和 routing 日志一起诊断实际路径 |
-| `SGLANG_QWEN4_PREFILL_QSA_IMPL` | str / `triton` | 实验性 QSA P 端 reader：`native-packed` 使用容器 FlashAttention 的 packed BF16 API；`native-paged` 在单位 scale、FP8 E5M2/E4M3、NHD 或 HCUMHA BHSD 分页缓存且各请求 prefix 不短于 top-k 槽位数时直接读分页缓存（该 paged provider 仅支持 GQA group12），其余受支持输入用 packed API。BF16 Q、head_dim=256、GQA group 1–16、CP=1；其他形状保留 Triton 路径。冷 prefill 保留 BF16 当前 K/V，不改 D 或 MTP。需包含这些专项 API 的 HCU FlashAttention；首次命中记录 provider/shape，缺依赖或内核错误直接传播。当前验证目标为 disabled prefill Graph，不能据此宣称 Graph 可用。`triton` 保留原有效路径；环境字段在 metadata 阶段读取，修改需重启 worker。 |
-| `SGLANG_HCU_QSA_DECODE_IMPL` | str / `triton` | `native-paged` 在 gfx936、CP1、page64、BF16 Q、D256、GQA group12、官方连续 NHD 或 HCUMHA BHSD 缓存及 BF16/E5M2/E4M3FN KV 下直接调用 HCU FA sparse paged GQA，省去 compact 和 BF16 scratch；支持 decode / MTP 的 eager 与 Graph。按当前 row request 从真实 `req_to_token` 生成页表，不能使用 Graph 的占位 token table；按每行 sequence length 屏蔽未来索引，保留空选择的 NaN。FP8 使用原 `k_scale_float/v_scale_float`（None 为 1）的设备 FP32 scalar，scale 在 Graph 捕获前固定。其他布局/dtype/形状/CP 保留现有 compact + Triton 路径；CPU 交给传入的 original。缺少 FA API 或 provider 报错直接传播，不伪装回退成功。`triton` 可显式回退；匹配下文 Qwen4 W4A8 配方时缺省设为 `native-paged`，其他模型默认不变。需要与 Torch ABI 匹配的 FA 构建。 |
+| `SGLANG_QWEN4_PREFILL_QSA_IMPL` | str / `triton` | 实验性 QSA P 端 reader：`native-packed` 使用容器 FlashAttention 的 packed BF16 API；`native-paged` 在单位 scale、FP8 E5M2/E4M3、NHD 或 HCUMHA BHSD 分页缓存且各请求 prefix 不短于 top-k 槽位数时直接读分页缓存（gfx936 或 gfx938，实测 GQA group12）。分页条件不满足时走 Triton。BF16 Q、head_dim=256、GQA group 1–16、CP=1；其他形状保留 Triton 路径。冷 prefill 保留 BF16 当前 K/V，不改 D 或 MTP。需包含这些专项 API 的 HCU FlashAttention；首次命中记录 provider/shape，分页 API 缺失时回退，内核错误直接传播。当前验证目标为 disabled prefill Graph，不能据此宣称 Graph 可用。`triton` 保留原有效路径；环境字段在 metadata 阶段读取，修改需重启 worker。 |
+| `SGLANG_HCU_QSA_DECODE_IMPL` | str / `triton` | `native-paged` 在 gfx936 或 gfx938 上，实测 CP1、page64、BF16 Q、D256、GQA group12、官方连续 NHD 或 HCUMHA BHSD 缓存及 BF16/E5M2/E4M3FN KV 下直接调用 HCU FA sparse paged GQA，省去 compact 和 BF16 scratch；支持 decode / MTP 的 eager 与 Graph。按当前 row request 从真实 `req_to_token` 生成页表，不能使用 Graph 的占位 token table；按每行 sequence length 屏蔽未来索引，保留空选择的 NaN。FP8 使用原 `k_scale_float/v_scale_float`（None 为 1）的设备 FP32 scalar，scale 在 Graph 捕获前固定。其他布局/dtype/形状/CP 保留现有 compact + Triton 路径；CPU 交给传入的 original。分页 FA API 缺失时回退，provider 执行错误直接传播。`triton` 可显式回退；匹配下文 Qwen4 W4A8 配方时缺省设为 `native-paged`，其他模型默认不变。需要与 Torch ABI 匹配的 FA 构建。 |
 | `SGLANG_QWEN4_PLE_PREFILL_INPLACE_SILU` | bool / `False` | 实验性 PLE 普通 EXTEND 临时激活复用：仅 HCU CUDA 张量、CP1、关闭 autograd 且非 decode fast path 时，对原 `_short_conv` 的独占 advanced-index 临时张量执行原生 inplace SiLU。卷积、状态和追踪写回保持社区方法；使用私有 functional facade，不改全局 Torch、社区文件或 D/MTP。首次启用验证固定目标方法的 AST 指纹，漂移直接拒绝并要求重新审查别名所有权；关闭或不满足条件保留传入的有效基线。验证边界见开发记录。 |
 | `SGLANG_PLE_ETP_REDUCE_SCATTER` | bool / true | 支持的 PLE 分片布局采用 reduce-scatter；其他布局保留 all-reduce + scatter |
 | `SGLANG_PLE_ETP_REDUCE_SCATTER_MIN_TOKENS` | int / 2048 | 小于阈值时使用 all-reduce + scatter |
@@ -361,8 +361,18 @@ sort、DP gatherv、Python radix core 和 PD prefill DP rank 查询。
 
 只有 prefill 角色默认 drain=wait；只有显式启用 prefill delayer 且
 `--prefill-delayer-queue-min-ratio 0` 时默认 mixed timeout。避免影响默认队列
-参数下的启动。已有内核的 dtype/shape/parallel/架构回退不变；尤其 split HC
-和 flat scatter 保留 gfx936 准入，不声称在 gfx938 上实际命中。
+参数下的启动。gfx936 和 gfx938 上按输入形状和布局选择 QSA、split HC mix
+和 flat scatter。ReplaySSM 可以绕开状态写回。gfx938 启用 key 分段时，
+压缩键数达到 8192 的非确定性 prefill 优先使用分段 MQA，保留分页注意力。
+显式设 `SGLANG_HCU_QSA_PREFILL_KEY_SPAN=0` 可以恢复融合分页选点。
+
+Mooncake prefill 默认启用 `SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING`。
+在 wait 模式下，单分片、attention CP=1、PP=1 时还会在下一批计算前
+补轮询已握手的新末块，`SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS` 配方值为 500。
+显式设为 0 可关闭补轮询。若与 D 同机的 P 经常需要超过 500 ms 确认传输，
+可仅在这些 P 上启动前设置 `SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS=2500`。
+队列完成时提前结束等待。增大上限也可能延后下一次计算，需按整轮 TTFT 验证。
+实测条件见[开发记录](hcu-sglang-development.md#2026-12-17-qwen38-w4a8-在-gfx938-上的-qsa-和-pd)。
 
 显式环境变量（包括 `0`）优先，其次是 adapter 的 HCU_CONFIG、配方条件规则和默认值。
 启动时检查标准错误流中的 `HCU recipe` 和各 worker 的实际后端日志。
