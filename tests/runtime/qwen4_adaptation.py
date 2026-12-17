@@ -186,7 +186,7 @@ def test_idle_public_init_and_padding_materialize_three_axis_positions():
     runner = SimpleNamespace(server_args=SimpleNamespace(disaggregation_mode=None),
         is_draft_worker=False,device="cpu",lora_manager=None,attn_backend=backend,
         model_config=SimpleNamespace(model_is_mrope=True),
-        kv_index_translator=SimpleNamespace(own_plan=lambda _:SimpleNamespace(bind=lambda *a,**k:None)))
+        runner_ids=SimpleNamespace(own_plan=lambda _:SimpleNamespace(bind=lambda *a,**k:None)))
     with patch.object(F.N,"_maybe_build_forward_token_modalities",return_value=None), \
          patch.object(F.N,"enable_num_token_non_padded",return_value=False), \
          patch.object(ForwardBatch,"init_mlp_sync_metadata",F.ForwardBatchMethods.init_mlp_sync_metadata):
@@ -273,8 +273,19 @@ def test_mtp_group_norm_and_projection_keep_all_logical_rows():
 
 
 def test_prefill_address_plan_reads_current_layer_data():
+    import importlib
     from hcu_sglang.models.qwen import qsa as S
     from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnMetadata
+    metadata_module = importlib.import_module("sglang.srt.layers.attention.qsa.metadata")
+    def gather_compressed_keys(compressed, token_slot_table, cu_blocks, total_blocks, max_blocks, compress_ratio):
+        # The host's kernel contract in torch: each sequence's complete blocks packed in sequence order, a block
+        # being its first token's slot // ratio. The kernel only launches on a device; this test runs on CPU tensors.
+        parts = []
+        for s in range(token_slot_table.shape[0]):
+            count = int(cu_blocks[s + 1] - cu_blocks[s])
+            first = token_slot_table[s, : count * compress_ratio : compress_ratio].long()
+            parts.append(compressed[first // compress_ratio])
+        return torch.cat(parts) if parts else compressed[:0]
     buffer = torch.arange(48.).reshape(6,1,8)
     pool = SimpleNamespace(get_qsa_compressed_k_buffer=lambda _:buffer)
     lens = torch.tensor([8,4], dtype=torch.int32)
@@ -289,7 +300,8 @@ def test_prefill_address_plan_reads_current_layer_data():
     original = S.M.QSAIndexerMetadata.get_prefill_mqa_inputs
     while hasattr(original,"__wrapped__"):
         original = original.__wrapped__
-    reference = original(meta,0,fb.positions)
+    with patch.object(metadata_module,"gather_qsa_compressed_keys",gather_compressed_keys):
+        reference = original(meta,0,fb.positions)
     actual = S.around_prefill_inputs(original,cached,0,fb.positions)
     for a,b in zip(actual,reference):
         torch.testing.assert_close(a,b)
