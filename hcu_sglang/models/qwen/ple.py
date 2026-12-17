@@ -36,19 +36,10 @@ def _etp_rs_min_tokens() -> int:
 
 @functools.lru_cache(maxsize=1)
 def _mapped_host_dtk():
-    """The adapter module that maps host memory, under its current name first.
+    """The adapter module that maps host memory, under its current name first (hcu_sglang.utils.adapter_modules)."""
+    from hcu_sglang.utils.adapter_modules import adapter_module
 
-    adapter-das moved it to hcu_adapter.infra in #152; an adapter built before
-    that still serves it from the top-level package.
-    """
-    from importlib import import_module
-
-    try:
-        return import_module("hcu_adapter.infra.mapped_host_dtk")
-    except ModuleNotFoundError as exc:
-        if exc.name not in {"hcu_adapter.infra", "hcu_adapter.infra.mapped_host_dtk"}:
-            raise
-    return import_module("hcu_adapter.mapped_host_dtk")
+    return adapter_module("hcu_adapter.infra.mapped_host_dtk", "hcu_adapter.mapped_host_dtk")
 
 
 def dp_reduce_scatter_etp(
