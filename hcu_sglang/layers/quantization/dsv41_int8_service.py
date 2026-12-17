@@ -79,7 +79,6 @@ _load = backend
 _lock = threading.RLock()
 _packs = {}
 _plans = {}
-_scale_seen = set()
 
 _DEFAULT_SERVICE_CONFIG = {'algorithms': {'wo_a:1:4096:8:8192:1024:0': '9d220000000000000000000000000000',
                 'wo_a:5:4096:8:8192:1024:0': '9d220000000000000000000000000000',
@@ -284,15 +283,6 @@ def _project_unpacked(
     return y
 
 
-def _scheduled_scale(raw,xs,ws,out,m,schedule):
- mode,tile,threads=map(int,schedule);key=(raw.device.index,m,mode,tile,threads)
- if key not in _scale_seen:
-  with _lock:
-   if key not in _scale_seen:
-    print('BLASLT_OPT_SCALE',json.dumps(dict(role='lm_head',m=m,mode=mode,tile=tile,threads=threads,output_dtype=str(out.dtype),device=raw.device.index)),flush=True);_scale_seen.add(key)
- _load().scale_scheduled(raw,xs,ws,out,mode,tile,threads)
-
-
 def _version(w):
  try:return w._version
  except RuntimeError:return -1
@@ -327,7 +317,6 @@ def _pack(w,g,n,k,batches,lda,astride):
   if g>1:storage.as_strided((k,g,n),(lda,astride,1)).copy_(w.reshape(g,n,k).permute(2,0,1))
   else:storage.as_strided((batches,k,width),(astride,lda,1)).copy_(w.reshape(batches,width,k).transpose(1,2))
   packed=storage.view(1,1,-1);_packs[key]=dict(owner=w,packed=packed)
-  print('BLASLT_OPT_PACK',json.dumps(dict(groups=g,rank=n,k=k,batches=batches,lda=lda,stride=astride,bytes=span)),flush=True)
   return packed
 
 
@@ -396,7 +385,7 @@ def _quantize_pitched(x, pitch):
     return q, scales
 
 
-def _packed_projection_plan(x, w, groups, rank, role, output_dtype):
+def _packed_projection_plan(x, w, groups, rank, role):
     """Cache descriptors by layout; packed weights keep their own owner key."""
     m, k = x.shape[0], x.shape[-1]
     batches, lda, astride, pitch, shard = _layout(role, m, groups, rank, k)
@@ -412,27 +401,6 @@ def _packed_projection_plan(x, w, groups, rank, role, output_dtype):
                 packed, m, groups, rank, k, batches, lda, astride, pitch, shard, aid
             )
             _plans[key] = plan
-            print(
-                "BLASLT_OPT_PLAN",
-                json.dumps(
-                    dict(
-                        role=role,
-                        m=m,
-                        groups=groups,
-                        rank=rank,
-                        k=k,
-                        batches=batches,
-                        lda=lda,
-                        stride=astride,
-                        q_pitch=pitch,
-                        shard=shard,
-                        algorithm=aid or "heuristic",
-                        input_dtype=str(x.dtype),
-                        output_dtype=str(output_dtype),
-                    )
-                ),
-                flush=True,
-            )
     return packed, plan, pitch, batches, shard
 
 
@@ -444,7 +412,8 @@ def _scale_packed_output(raw, xs, weight_scale, output, role, batches, shard):
     if shard:
         schedule = _scale_schedules().get(str(m)) if dtype == torch.float32 else None
         if schedule is not None:
-            _scheduled_scale(raw, xs, weight_scale, output, m, schedule)
+            mode, tile, threads = map(int, schedule)
+            ops.scale_scheduled(raw, xs, weight_scale, output, mode, tile, threads)
         elif dtype != torch.float32 or m <= 5:
             _scale_grid[(triton.cdiv(rank // batches, 2048), m, batches)](
                 raw,
@@ -532,7 +501,7 @@ def _project_packed(
         return torch.empty((m, groups, rank), device=x.device, dtype=dtype)
 
     packed, plan, pitch, batches, shard = _packed_projection_plan(
-        x, w, groups, rank, role, dtype
+        x, w, groups, rank, role
     )
     # LightOp emits this pair using grouped_input_pitch, the same layout above.
     q, xs = (
