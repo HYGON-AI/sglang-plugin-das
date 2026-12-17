@@ -94,10 +94,10 @@ class PrefillAdmissionCpuTests(unittest.TestCase):
         req=object.__new__(R.Req);self.assertIsInstance(req,BASE[1]);req.host_hit_length=req.swa_host_hit_length=req.mamba_host_hit_length=0
         # SGLang v1.0.0: the host's needs_host_load_back also asks the plan for its per-window host hits
         per_window={'window_host_hit_lengths':lambda:{}} if hasattr(StagedPrefetchPlan,'window_host_hit_lengths') else {}
-        # a legacy plan whatever its constructor takes on this host
+        # a legacy plan whatever its constructor takes on this host (the host's plan is a frozen dataclass)
         legacy=object.__new__(StagedPrefetchPlan)
         for name in ('windows','window_sub_pools'):
-            if name in getattr(StagedPrefetchPlan,'__dataclass_fields__',()):setattr(legacy,name,{})
+            if name in getattr(StagedPrefetchPlan,'__dataclass_fields__',()):object.__setattr__(legacy,name,{})
         req.staged_prefetch_plan=legacy
         self.assertEqual(req.auxiliary_swa_host_hit_length,0);self.assertFalse(req.needs_host_load_back())
         req.staged_prefetch_plan=S(window_tokens=lambda component:21,**per_window)
