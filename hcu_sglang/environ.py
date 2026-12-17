@@ -124,6 +124,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_LIGHTOP_KVALLOC_KERNEL": (EnvBool, False),
     "SGLANG_USE_FUSED_SILU_MUL_CLAMP_QUANT": (EnvBool, False),
     "SGLANG_HCU_FUSED_MHC_BOUNDARY": (EnvBool, False),
+    "SGLANG_HCU_DSV41_W4A8_HIPC_TUNING": (EnvBool, False),
     "SGLANG_OPT_DSV41_SMALL_OP_FUSION": (EnvBool, False),
     "SGLANG_HCU_OPT_QNORM_STRIDED": (EnvBool, True),
     'SGLANG_HCU_OPT_DSV41_CP_POOL_NORM': (EnvBool, True),
@@ -181,6 +182,8 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     'SGLANG_PREFILL_CP_MIN_TOKENS_PER_SEQUENCE': (EnvInt, 0),
 
     "SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA": (EnvBool, True),
+    "SGLANG_DSV41_HCU_INT8_INDEXER": (EnvBool, False),
+    "SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER": (EnvBool, False),
     "SGLANG_DSV4_HCU_USE_LIGHTOP_BF16_GATHER": (EnvBool, True),
     "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP": (EnvBool, True),
     "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP_MAX_QUERIES": (EnvInt, 8192),
@@ -279,6 +282,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_USE_LIGHTOP_MOE_SUM_MUL_ADD": (EnvBool, False),
     "SGLANG_USE_LINEAR_BF16_FP32_USE_BLASLT": (EnvBool, False),
     "SGLANG_USE_OPT_CAT": (EnvBool, False),
+    "SGLANG_HCU_AUTO_NUMA_BIND": (EnvBool, True),
     "SGLANG_HCU_USE_LIGHTOP_ROPE": (EnvBool, False),
 }
 

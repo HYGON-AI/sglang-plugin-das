@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from functools import lru_cache
+from contextlib import nullcontext
 
 from hcu_sglang.models.deepseek.deepseek_v2 import constants as C
 from sglang.srt import utils as U
@@ -142,21 +143,41 @@ def __init__(
         # with fused_shared_experts
         fused_shared_experts_scaling_factor = 1.0 / float(self.moe_ep_size)
 
-    self.experts = N0.get_moe_impl_class(quant_config)(
-        num_experts=num_experts_for_moe + N0.get_exec().moe.ep_num_redundant_experts,
-        num_fused_shared_experts=self.num_fused_shared_experts,
-        top_k=top_k_for_moe,
-        hidden_size=config.hidden_size,
-        intermediate_size=config.moe_intermediate_size,
-        layer_id=self.layer_id,
-        quant_config=quant_config,
-        routed_scaling_factor=self.routed_scaling_factor,
-        routing_method_type=getattr(
-            config, "routing_method_type", N0.RoutingMethodType.DeepSeekV3
-        ),
-        swiglu_limit=getattr(config, "swiglu_limit", None),
-        prefix=N0.add_prefix("experts", prefix),
-    )
+    graph_dispatchers = nullcontext()
+    if (
+        C._is_hcu
+        and is_deepseek_v4
+        and not is_nextn
+        and getattr(config, "model_type", None) == "deepseek_v41"
+        and config.moe_intermediate_size == 2304
+        and self.tp_size == self.moe_ep_size == N0.get_parallel().attn_cp_size == 8
+        and N0.get_moe_a2a_backend().is_deepep()
+        and N0.get_exec().features.enable_decoder_swa_bounded_replay
+        and U.get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL")
+        and U.get_bool_env_var("SGLANG_USE_W4A8_CONTIGUOUS_HIPC")
+        and U.get_bool_env_var("SGLANG_USE_W4A8_MASKED_HIPC")
+    ):
+        from hcu_sglang.layers.moe.deepep_current import dsv41_prefill_dispatchers, is_tbo_enabled
+        from sglang.srt.runtime_context import get_disagg
+
+        if get_disagg().disaggregation_mode == "prefill" and not is_tbo_enabled():
+            graph_dispatchers = dsv41_prefill_dispatchers()
+    with graph_dispatchers:
+        self.experts = N0.get_moe_impl_class(quant_config)(
+            num_experts=num_experts_for_moe + N0.get_exec().moe.ep_num_redundant_experts,
+            num_fused_shared_experts=self.num_fused_shared_experts,
+            top_k=top_k_for_moe,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+            layer_id=self.layer_id,
+            quant_config=quant_config,
+            routed_scaling_factor=self.routed_scaling_factor,
+            routing_method_type=getattr(
+                config, "routing_method_type", N0.RoutingMethodType.DeepSeekV3
+            ),
+            swiglu_limit=getattr(config, "swiglu_limit", None),
+            prefix=N0.add_prefix("experts", prefix),
+        )
 
     if self.is_hash and not (is_nextn and is_deepseek_v4):
         self.topk = N0.HashTopK(
@@ -768,6 +789,17 @@ def forward_deepep(
     forward_batch: N0.ForwardBatch,
     input_ids_global: N0.Optional[N0.torch.Tensor] = None,
 ) -> N0.torch.Tensor:
+    if (
+        C._is_hcu
+        and self.is_deepseek_v4
+        and not self.is_nextn
+        and U.get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL")
+    ):
+        from hcu_sglang.layers.moe.dsv41_prefill_graph import maybe_forward
+
+        output = maybe_forward(self, hidden_states, forward_batch)
+        if output is not None:
+            return output
     shared_output = None
     shared_event = None
     prefill_stream = None

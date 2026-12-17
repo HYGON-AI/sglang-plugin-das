@@ -10,15 +10,15 @@
 
 | 对象 | 本次固定输入 |
 |---|---|
-| Adapter 源码 | 节点 `/home/sglang/adapter-das`，HEAD `766879bee10a91aaac132f003c51a7a7c8cfc4cd` |
-| Plugin 源码 | 节点 `/home/sglang/sglang-plugin-das`，HEAD `9258ceff25c9735827aeadb2c2049f365a2129d5` 加当前未提交的模型修复 |
+| Adapter 源码 | 节点 `$ADAPTER_ROOT`，HEAD `766879bee10a91aaac132f003c51a7a7c8cfc4cd` |
+| Plugin 源码 | 节点 `$PLUGIN_ROOT`，HEAD `9258ceff25c9735827aeadb2c2049f365a2129d5` 加当前未提交的模型修复 |
 | 分支 | 两仓均为 `deepseek_v4.1_w4a8_cp8ep8` |
-| 迁移参照 | `/home/sglang/sglang-das`，HEAD `d9e87ae59573c7374e5de6e90c6b2c7054a4d9fc` |
+| 迁移参照 | `$DAS_ROOT`，HEAD `d9e87ae59573c7374e5de6e90c6b2c7054a4d9fc` |
 | 官方宿主 | SGLang `0.5.22`；plugin 包版本 `0.3.2.dev77` |
 | 模型 | `DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8-wo_a-markov_head-lm_head` |
 | 容器 | `sglang_deepseek_V4.1_LC_adapter`，Python 3.12 / 当前配套 HCU DTK 环境 |
-| P 节点 | `a12r4n16`，IB `12.1.12.76`，8卡，TP8/CP8/EP8 |
-| D 节点 | `a14r4n13`，IB `12.1.14.73`，8卡，TP8/attention-DP8/EP8 |
+| P 节点 | 服务地址由 `PREFILL_HOST` 指定，8 卡，TP8/CP8/EP8 |
+| D 节点 | 服务地址由 `DECODE_HOST` 指定，8 卡，TP8/attention-DP8/EP8 |
 | 推测解码 | DSPARK block size 5，verify window 6；保留实际 checkpoint 配置 |
 | 网络 | 每节点四个 SHCA，Mooncake P/D 传输；`/home` 共享，`/opt` 为节点本地 |
 
@@ -87,12 +87,12 @@
 
 本轮使用配套 host SDK 头文件、`libibverbs.so.1`、`libshca-rdmav34.so` 和完整 wheel。实际部署保留原 Mooncake package/dist-info 备份，仅替换精确入口链接；这些部署动作不属于两仓运行代码。新环境应在隔离环境内安装完整配套 wheel，核对实际模块、engine、动态库来源，不能照抄某次全局链接操作。
 
-当前节点本地依赖目录：
+节点本地依赖目录示例：
 
 ```text
-/opt/dsv41-redevelop-20261114-switch/providers01/megamoe-build01/site
-/opt/dsv41-redevelop-20261114-switch/providers01/deepgemm-w4a8-build01/site
-/opt/dsv41-redevelop-20261114-switch/mooncake-shca22-runtime01
+/path/to/megamoe/site
+/path/to/deepgemm/site
+$MOONCAKE_ROOT
 ```
 
 两个节点均须独立具备这些文件；共享 `/home` 不代表 `/opt` 已同步。`LD_LIBRARY_PATH` 只决定动态库搜索，不能代替 Python Mooncake package 的实际安装/激活。源码清单中的外部 wheel 哈希不代表这些二进制已加入 Git。
@@ -116,18 +116,18 @@ examples/deepseek_v41_w4a8/
 
 ### 5.1 环境输入
 
-在两个节点各自的容器中设置：
+在 P、D 各自的容器中设置。下列 IP 与路径用于说明参数格式，启动前替换为部署环境的实际值。
 
 ```bash
-export ADAPTER_ROOT=/home/sglang/adapter-das
-export PLUGIN_ROOT=/home/sglang/sglang-plugin-das
-export PROVIDER_PYTHONPATH=/opt/dsv41-redevelop-20261114-switch/providers01/megamoe-build01/site:/opt/dsv41-redevelop-20261114-switch/providers01/deepgemm-w4a8-build01/site
-export MOONCAKE_ROOT=/opt/dsv41-redevelop-20261114-switch/mooncake-shca22-runtime01
-export BLAS_TUNING_ROOT=/home/run/PD/test/blas_asm_tuning_20261111/packages/gemm_asm_gfx936_80cu_20261111
-export PREFILL_HOST=12.1.12.76
-export DECODE_HOST=12.1.14.73
-export PREFILL_EXPERT_LOCATION=/home/run/test/weiguan_test/launch_PD/pc093_tasks_20261101/eplb/static_load.pt
-export DECODE_EXPERT_LOCATION=/home/run/PD/EP8_1/static_eplb_20261015/decode/static_load.pt
+export ADAPTER_ROOT=/path/to/adapter-das
+export PLUGIN_ROOT=/path/to/sglang-plugin-das
+export PROVIDER_PYTHONPATH=/path/to/megamoe/site:/path/to/deepgemm/site
+export MOONCAKE_ROOT=/path/to/mooncake-shca-runtime
+export BLAS_TUNING_ROOT=/path/to/blas-tuning
+export PREFILL_HOST=192.0.2.10
+export DECODE_HOST=192.0.2.20
+export PREFILL_EXPERT_LOCATION=/path/to/prefill/static_load.pt
+export DECODE_EXPERT_LOCATION=/path/to/decode/static_load.pt
 export MODEL_PATH=/models/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8-wo_a-markov_head-lm_head
 ```
 
@@ -164,11 +164,11 @@ bash "$PLUGIN_ROOT/examples/deepseek_v41_w4a8/decode.sh" 30000 "$MODEL_PATH"
 两端完成各自 target/draft 加载与 ready，普通健康检查正常后，在 P 节点运行：
 
 ```bash
-export ROUTER_PYTHON=/home/plugin_adapt/redevelop-20261113/eval-client01/venv/bin/python
+export ROUTER_PYTHON=/path/to/router-venv/bin/python
 bash "$PLUGIN_ROOT/examples/deepseek_v41_w4a8/router.sh"
 ```
 
-路由器版本为0.3.2；API `http://12.1.12.76:30003/v1`，metrics29003；显式 HTTP request timeout120000秒和关闭自动重试。服务内部 KV transfer 等待超时与该值是不同层次的参数，不能由 HTTP 超时增大推定 KV 故障已解决。
+路由器版本为0.3.2；API `http://$PREFILL_HOST:30003/v1`，metrics29003；显式 HTTP request timeout120000秒和关闭自动重试。服务内部 KV transfer 等待超时与该值是不同层次的参数，不能由 HTTP 超时增大推定 KV 故障已解决。
 
 ## 6. 验证与精度结果
 

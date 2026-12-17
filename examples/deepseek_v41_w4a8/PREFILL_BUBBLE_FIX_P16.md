@@ -12,7 +12,7 @@ P16 同组快测 **20/20**（固定门槛19/20），无 profiler 三轮共384请
 
 ## 2. 固定条件与比较边界
 
-- P：a12r4n16；D：a14r4n13；容器 `sglang_deepseek_V4.1_LC_adapter`。仅P节点 `/home/sglang/sglang-plugin-das` 变化，adapter、D、router保持。
+- P：`$PREFILL_HOST`；D：`$DECODE_HOST`；容器 `sglang_deepseek_V4.1_LC_adapter`。仅P节点 `$PLUGIN_ROOT` 变化，adapter、D、router保持。
 - 原 `p_megamoe` 配方脚本SHA256 `2c4655a103679d40d3f5b8bc1575fa2f297b0bd83d185731da9a3466379f3dc9`；完整argv和env见归档preparation。TP8/CP8/EP8、LayerSplit、bounded replay、DSPARK、MegaMoE保持；seed55965328、chunk/max-prefill32768、mem0.85、KV262144、max-running32；Prefill Graph disabled。
 - FlashMLA沿用此前单独验证的私有兼容SO，SHA256 `d0d4018a4e6d63573e0b55b9cd435320415c41f4ac94b37bc8bdd1403cb7bd7b`；这是既有实验兼容产物，不是本轮供应方重编或全平台资格，本轮未换库。
 - 同128个完整32768输入IDs、输出1、客户端一次并发128（调度batch以实际trace为准）；原bench实现、三轮无prof输入和采样条件不变，不flush cache。用户实际原流程是在bench运行到32K时调用start_profile，故另抓稳态窗口，不替换原突发窗口。
@@ -105,16 +105,19 @@ P16 backend已恢复P13原字节SHA256 `eeb26eab14922603162fb48b38db4a53df612f7f
 - steady: `doc/prof/20261116-prefill-opt16-steady/1794855568.091571-TP-4-EP-4.trace.json.gz`，SHA256 `06ff18b3796c9b497ac373693cabe0316cf65ef5540760bb3bec1f12ec1a9c4b`。
 
 - 其余rank位于对应 `all-rank-traces`；两窗口共16份raw全部本地SHA/size/完整JSON验证。
-- 节点源码：`/home/sglang/sglang-plugin-das`；报告：`examples/deepseek_v41_w4a8/PREFILL_BUBBLE_FIX_P16.md`；优化流水：`examples/deepseek_v41_w4a8/PERFORMANCE_OPTIMIZATION.md`。
+- 节点源码：`$PLUGIN_ROOT`；报告：`examples/deepseek_v41_w4a8/PREFILL_BUBBLE_FIX_P16.md`；优化流水：`examples/deepseek_v41_w4a8/PERFORMANCE_OPTIMIZATION.md`。
 - P16运行source policy：`prefill-opt-change16/policy.json` SHA256 `61bd6ec60daf24deb7acfe965098210747eab08042e726755f5baf7af3fc6ae1`。最终交付policy额外绑定文档/持久化测试/658个目标目录清单，不把清单数量当整模型覆盖数量。
 - 关键检查包括实际HCU的async indices/Full index视图/原HookRegistry回归、设备full的eager/Graph/stream数值、真实CPU双rank共识与同负载模型复验。未恢复旧hostabi/Engram联调，未改变全局平台/adapter或默认flags。
-+
-+CPU共识测试可在仓库根目录独立复现（不启动模型）：
-+
-+```bash
-+out=$(mktemp -d)
-+HCU_ADAPTER_HOST=none SGLANG_PLUGINS=__ifb_no_general_plugins__ +CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= +GLOO_SOCKET_IFNAME=lo OMP_NUM_THREADS=1 PYTHONPATH= +python tests/runtime/pd_hidden_capture_consensus.py "$out" +  hcu_sglang/disagg/hidden_capture_consensus.py
-+```
-+
+
+在安装了支持 Gloo 的 PyTorch 的环境中，从仓库根目录运行以下 CPU 共识回归。测试启动两个 CPU rank。
+
+```bash
+out=$(mktemp -d)
+HCU_ADAPTER_HOST=none SGLANG_PLUGINS=__ifb_no_general_plugins__ \
+CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= \
+GLOO_SOCKET_IFNAME=lo OMP_NUM_THREADS=1 PYTHONPATH= \
+python tests/runtime/pd_hidden_capture_consensus.py "$out" \
+    hcu_sglang/disagg/hidden_capture_consensus.py
+```
 
 结论范围是已确认空泡位置的源码修复和本次真实复验。仍有CPU分页/调度、必要同步及历史DAS版本差异，未声称所有空白都可删除或DAS整套性能已经完全一致。

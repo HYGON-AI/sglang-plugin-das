@@ -10,7 +10,7 @@
 
 - 原SO SHA256：`7ad05bfbb2fa67148b3e6bd6cf288f54ea1baa074438dc457d9d69b90bb92301`。
 - 当前私有SO SHA256：`d0d4018a4e6d63573e0b55b9cd435320415c41f4ac94b37bc8bdd1403cb7bd7b`。
-- 私有site：`/opt/dsv41-redevelop-20261114-switch/providers01/flashmla-gfx936-v5compat01/site`。
+- 私有site：`/path/to/flashmla/site`。
 - plugin增加独立的`SGLANG_HCU_SPARSE_PREFILL_BACKEND=kernel`。公开调用宽度不是128倍数时，仅补无效索引-1；length外索引先置-1，保证不引入有效候选。
 - 全局`SGLANG_HACK_FLASHMLA_BACKEND=torch`保留，避免把未验证的原生paged decode一起启用。
 
@@ -51,11 +51,11 @@
 
 ## 使用和回退
 
-当前P启动记录在`/home/plugin_adapt/redevelop-20261114-node-switch/prefill32k-megamoe-compare01/flashmla-model06`。激活脚本为私有site上一级的`activate.sh`，它只设置当前shell的PYTHONPATH和两项Prefill/paged后端开关，不替换全局安装包。
+当前P启动记录在`$PREFILL_RUN_DIR`。激活脚本为私有site上一级的`activate.sh`，它只设置当前shell的PYTHONPATH和两项Prefill/paged后端开关，不替换全局安装包。
 
 回退需从启动环境移除私有provider路径，设Prefill后端为`triton`，再按实际PID/PGID/start_ticks核归属后重启P；不能对运行进程热换已加载SO。不要把该私有包无条件推广到其它Torch/DTK/gfx版本。
 
-本次新增运行行为在节点`/home/sglang/sglang-plugin-das/hcu_sglang/layers/attention/debug_flash_mla_adapter.py`与对应测试中，未改adapter。CPU dispatch7、L0=630Python/8skills、导览构建与freshness检查通过。此前导览截图因浏览器安全策略未完成，不作为运行验证证据。
+本次新增运行行为在节点`$PLUGIN_ROOT/hcu_sglang/layers/attention/debug_flash_mla_adapter.py`与对应测试中，未改adapter。CPU dispatch7、L0=630Python/8skills、导览构建与freshness检查通过。此前导览截图因浏览器安全策略未完成，不作为运行验证证据。
 
 ## 证据
 

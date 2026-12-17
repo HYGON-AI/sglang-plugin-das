@@ -971,9 +971,11 @@ def setup_state_kv_args(
         # DeepSeekV4TokenToKVPool inherits BaseSWAKVPool; its heterogeneous
         # state list is described per-entry via get_state_buf_infos.
         if isinstance(token_to_kv_pool, BaseSWAKVPool):
-            append_state_component(
-                kv_args, StateType.SWA, data_ptrs, data_lens, item_lens
-            )
+            # Request-window-only targets expose no page-addressed SWA component.
+            if data_ptrs or getattr(token_to_kv_pool, "request_window", None) is None:
+                append_state_component(
+                    kv_args, StateType.SWA, data_ptrs, data_lens, item_lens
+                )
             if isinstance(token_to_kv_pool, SWAKVPool) and isinstance(
                 token_to_kv_pool.swa_kv_pool, MHATokenToKVPool
             ):
@@ -1022,6 +1024,14 @@ def setup_state_kv_args(
                         c128_lens,
                         c128_item_lens,
                     )
+            window = getattr(token_to_kv_pool, "request_window", None)
+            if window is not None:
+                from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import window_transfer_buf_infos
+
+                append_state_component(
+                    kv_args, StateType.DSV41_SWA_WINDOW, *window_transfer_buf_infos(window),
+                    data_format=f"dsv41_swa_window_v1/{window.capacity}/{window.state.kv_layout.value}",
+                )
         elif isinstance(token_to_kv_pool, HybridLinearKVPool):
             kv_args.hcu_kda_state_sharded = getattr(token_to_kv_pool.mamba_pool, "use_hcu_kda", False)
             dim = (

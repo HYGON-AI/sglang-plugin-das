@@ -4,13 +4,13 @@
 
 ## 修改
 
-节点`/home/sglang/sglang-plugin-das/examples/deepseek_v41_w4a8/prefill.sh`在source共享env之后仅增加：
+节点`/path/to/prefill.sh`在source共享env之后仅增加：
 
 ```bash
 export SGLANG_HACK_FLASHMLA_BACKEND=kernel
 ```
 
-共享`env.sh`保持原Torch设置供D使用。实际P启动脚本`/home/plugin_adapt/redevelop-20261114-node-switch/prefill32k-megamoe-compare01/flashmla-model07/p_megamoe_plugin.sh`同步使用这一选择，并保留`SGLANG_HCU_SPARSE_PREFILL_BACKEND=kernel`。相对P06，完整CLI和其它环境逐项不变；seed55965328、TP8/EP8/CP8、LayerSplit/bounded replay、mem=.85/KV262144/running32、chunk32768、MegaMoE/DeepGEMM/BLAS/DSPARK均保持。
+共享`env.sh`保持原Torch设置供D使用。实际P启动脚本`/path/to/p_megamoe_plugin.sh`同步使用这一选择，并保留`SGLANG_HCU_SPARSE_PREFILL_BACKEND=kernel`。相对P06，完整CLI和其它环境逐项不变；seed55965328、TP8/EP8/CP8、LayerSplit/bounded replay、mem=.85/KV262144/running32、chunk32768、MegaMoE/DeepGEMM/BLAS/DSPARK均保持。
 
 原问题是Prefill复用了名为`_forward_flash_mla_decode`的paged接口。只切换独立BF16 Prefill开关仍会让另一支走Torch；修复后这个helper名称仍存在，实际执行已是原生FP8 kernel，不能再按名称判断请求阶段。
 
@@ -70,7 +70,7 @@ TP4包络相对修改前缩短48.88%。 当前863.002ms仍高于DAS历史506.012
 ## 文件和回退
 
 - 新TP4 trace：`doc/prof/20261116-flashmla-paged-kernel-prefill32k/1794816376.5560822-TP-4-EP-4.trace.json.gz`，SHA256 `66c951b1869d7d7cbd91723733ea02e749a2bd7a2c43e1ee521217f8be6a907e`，可直接拖入Perfetto。
-- 全部8rank位于节点`/home/plugin_adapt/redevelop-20261114-node-switch/prefill32k-megamoe-compare01/flashmla-model07-profile01/traces`；本地`capture-metadata.json`记录完整清单。
+- 全部8rank位于节点`$TRACE_DIR`；本地`capture-metadata.json`记录完整清单。
 - 本地完整核验：`doc/prof/20261116-flashmla-paged-kernel-prefill32k/local-proof01.json`。
 - 原始证据ZIP：`flashmla-model07-evidence01.zip`，SHA256 `648667350225c4c570c2de904ee8cc1c724776e9a37811a43c972e4e66ba4bf0`，124成员。
 - P recipe前后SHA：`391e8a19b354f06f83fb523d2b99e1f7797aaaa089f1cae388c1b47686d72029`→`d512c681dfae0656bb03fb0c4b8aa203a37b376f180341099c45cb19abaa6809`。Python runtime源与测试前相同。

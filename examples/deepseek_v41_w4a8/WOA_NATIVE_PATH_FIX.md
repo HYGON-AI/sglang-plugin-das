@@ -31,7 +31,7 @@ CPU inclusive 时间不与嵌套节点累加，也不能直接当作端到端可
 
 ## 无 profiler 性能复测
 
-P/D 拆分，P 为 a12r4n16、D 为 a14r4n13，容器 `sglang_deepseek_V4.1_LC_adapter`。P 的完整启动脚本与上一版逐字节相同，environment_delta={}，TP/EP/CP=8，seed、显存和上下文预算不变。使用原 `bench.sh` 对应 `prefill_throughput.py`，固定 32768 输入 IDs、输出 1、并发 128、prefix_ratio=0；三轮共 384 请求，另 3 次单请求。未重跑整套输入长度矩阵。
+P/D 拆分，P 为 `$PREFILL_HOST`、D 为 `$DECODE_HOST`，容器 `sglang_deepseek_V4.1_LC_adapter`。P 的完整启动脚本与上一版逐字节相同，environment_delta={}，TP/EP/CP=8，seed、显存和上下文预算不变。使用原 `bench.sh` 对应 `prefill_throughput.py`，固定 32768 输入 IDs、输出 1、并发 128、prefix_ratio=0；三轮共 384 请求，另 3 次单请求。未重跑整套输入长度矩阵。
 
 | 轮次 | 输入吞吐(token/s) | 平均 TTFT(s) | P99 TTFT(s) | 请求错误 |
 |---|---:|---:|---:|---:|
@@ -75,7 +75,7 @@ P/D 拆分，P 为 a12r4n16、D 为 a14r4n13，容器 `sglang_deepseek_V4.1_LC_a
 
 - 本地新 trace：`doc/prof/20261116-woa-native-prefill32k/1794823528.1714485-TP-4-EP-4.trace.json.gz`。
 - 新 trace SHA256：`866469038411c3d51905d1936a0ca5c4f1eb0ebe75281e9b33fca864d71bd1c7`。
-- 全部 8 rank：`/home/plugin_adapt/redevelop-20261114-node-switch/prefill32k-megamoe-compare01/woa-model08-profile01/traces`。
+- 全部 8 rank：`$TRACE_DIR`。
 - native SO SHA256：`fb8e5d71b6c36a3d33d62d6b6aadf253e2c05a284d3e9aa068b6a1a2d389b169`；源码/输入/环境、native 映射与完整配置均在本次 evidence ZIP。
 - 模型/请求/prof/性能证据：`woa-model08-evidence01.zip`，SHA256 `46233af02dea4f4272d2a5d62de755218a84aa2ce5d894c66024c817cfe0076e`。
 - 独立单位数值证据：`woa-native-units-evidence01.zip`，SHA256 `d45bfee33814fdf75e5570b73a7d7c0af0df4bca9d49f901c0cb5bb771a550ce`。

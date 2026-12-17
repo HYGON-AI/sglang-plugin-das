@@ -144,6 +144,7 @@ class HCUW4A8Int8TPMoEMethod(_HCUW4A8Int8MoEMethod):
 
 class HCUW4A8Int8DeepEPMoEMethod(_HCUW4A8Int8MoEMethod):
     hcu_w4a8_hipc = True
+    hcu_ct_w4a8_hipc = True
 
     def __init__(self, quant_config, *, use_mega_moe: bool = False):
         if use_mega_moe:
@@ -444,6 +445,16 @@ def around_get_quant_method(original, config, layer, prefix):
     ):
         return original(config, layer, prefix)
     backend = get_moe_a2a_backend()
+    if _is_dsv41_config(config.target_scheme_map, config.ignore) and (
+        backend.is_megamoe() or (backend.is_deepep() and get_moe_runner_backend().is_deep_gemm())
+    ):
+        from hcu_sglang.layers.quantization.slimquant_w4a8_marlin import (
+            HCUW4A8Int8DeepEPMoEMethod as Dsv41DeepEPMoEMethod,
+        )
+
+        if _is_channel_w4a8_scheme(_projection_scheme(config, layer, prefix)):
+            return Dsv41DeepEPMoEMethod(config, use_mega_moe=backend.is_megamoe())
+        return original(config, layer, prefix)
     method_kwargs = {}
     if backend.is_megamoe():
         method = HCUW4A8Int8DeepEPMoEMethod
