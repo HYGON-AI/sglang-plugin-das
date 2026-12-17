@@ -65,6 +65,7 @@
 - [2026-12-01：SGLang v0.5.23 的 DSA 缓存导入兼容](#2026-12-01-sglang-v0523-的-dsa-缓存导入兼容)
 - [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
 - [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
+- [2026-12-17 Qwen4 正式 checkpoint 移植到 SGLang 1.0.0 发版线](#2026-12-17-qwen4-正式-checkpoint-移植到-sglang-100-发版线)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -6505,3 +6506,40 @@ tokenizer-compat/chat_template.jinja。源码哈希、启动参数、服务日�
 Windows unittest 全量与固定基线的 2 项失败、62 项错误及 37 项跳过一致。
 本次验证覆盖单节点聚合部署及文本生成。跨节点 P/D、多模态、全量准确率
 及性能留待独立验证。
+
+## 2026-12-17 Qwen4 正式 checkpoint 移植到 SGLang 1.0.0 发版线
+
+基于 `release/sglang_v1.0.0` 的 `49f9c3d`，上游 v1.0.0 为 `168f85b3`。正式权重
+`Qwen/Qwen4-35B-A3B`（`model_type: qwen4_moe`）在这条线上无法启动：`qwen4_moe`
+别名、`slimquant_w8a8` 转换、KV FP4 回环和 QSA MTP pending 环此前只存在于
+`release/sglang_v0.5.22`。owner 于 2026-12-17 决定正式权重纳入 1.0.0。本次从
+0.5.22 线挑入 `932d32a`（#213）、`8da175a`（#197）和 `0f61fa0`，保留原作者；
+`perf(qwen4)` 各笔、`recipes.py` 和 `launch_configs/` 不随带，优化点进 main。
+
+与 0.5.22 的差异有三处。`HfModelConfigParser.parse` 位于
+`sglang.srt.hf_transformers.config`，配置钩子随之迁移；`fake_quant_compressed_kv`
+位于 `sglang.kernels.ops.quantization.fp4_fake_quant`，导入时保留 0.5.22 的路径
+回退；[QSA 来源清单](../tests/contracts/qwen4_qsa_mtp_sources.json) 按上游 v1.0.0
+的 `graph_metadata.py`、`qsa_kv_pool.py` 和 `metadata.py` 记录哈希，2 个目标文件、
+3 个来源文件和许可证哈希均已对账。清单本身不由单测读取。
+
+adapter-das #152 把 `mapped_host_dtk`、`hcu_env` 和 `lightop_metadata` 挪到
+`hcu_adapter.infra`，1.0.0 线的 adapter 只在新路径提供。`ple.py` 的 5 处、
+`layer_split_pipeline.py`、`detection.py` 和 `hisparse_host_registration.py` 改为
+经 `hcu_sglang/utils/adapter_modules.py` 解析：先取当前名，模块缺失才回退旧名，
+模块存在但自身导入失败时原样抛出。本树全部 `hcu_adapter` 导入在 adapter 的
+`release/sglang_v1.0.0` 和 `main` 上均可解析（静态审计）。
+
+在回归镜像 `sglang:1.0.0-ubuntu22.04-dtk2610-py3.12-20261215-1815` 的 CPU 容器内
+（nmz26，本树优先于镜像内插件），`tests/test_qwen4_ple_mapped_host.py` 4 项、
+`tests/runtime/qwen4_ple_prefetch.py` 10 项通过、5 项因无卡跳过、
+`tests/runtime/test_qwen4_released_config.py` 6 项、`tests/test_qwen4_kv_fp4.py`
+2 项（7 个子测试）、`tests/runtime/test_qwen4_qsa_pending_ring.py` 5 项、
+`tests/test_adapter_modules.py` 6 项通过。L0 通过（1109 个 Python 文件）。
+
+真卡验证未执行：截至 10:20，nmz26、nmz20、nmz16 的八张卡均被其他任务占用。
+`qwen4_ple_prefetch.py` 的 GPU 通道红绿，以及按 dashhub-143 参数（TP2、EAGLE
+3/1/4、FP8 E4M3 KV、PLE offload）的整模启动，均未取得结果。本线首个请求路径
+仍停在 `hcu_sglang/prefill_admission.py:433`（见 #290），整模生成、吞吐和精度
+均未验证。对比报告中 dashhub 配方使用的 `--enable-dp-attention` 与
+`--disable-cuda-graph` 在 SGLang 1.0 已改名，由配方负责人处理。

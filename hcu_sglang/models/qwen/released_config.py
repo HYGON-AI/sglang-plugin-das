@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Load the released Qwen4-MoE family on the SGLang 0.5.22 stack.
+"""Load the released Qwen4-MoE family on the SGLang stack of this line.
 
 Two checkpoint dialects differ from what this build registers natively:
 
