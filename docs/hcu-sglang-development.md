@@ -6732,3 +6732,22 @@ SGLang 1.0 的 TopK 从模型配置计算共享槽，DeepSeek V2 路由只传路
 - 在 HCU 容器执行 `python tests/runtime/fix_prefix_protocol.py -v`。用 TreeSlot 创建真实 Python 树，按新版 evict_until 检验提前停止，并按 KVDemand 检验基础缓存共享池回收；旧接口分支保留。
 - 修复测试构造后，SWA 已回收但 FULL 仍在的 8 token 前缀只匹配 FULL 时命中 0。tree_protocol.py 在新版仅适配 _create_match_validators，普通请求仍调用原生方法；普通、仅 FULL、再普通的命中长度分别为 0、8、0。
 - 修复后 fix_prefix_protocol 6/6、fix_kv_demand 2/2 通过，取代前述四项报错记录。未覆盖 Rust 树、旧版运行时、HiCache 和模型端到端回归。
+
+## 2026-12-17 MiniMax H3 TeaCache 迁移到 SGLang 1.0.0
+
+基于 `release/sglang_v1.0.0` 的 `e356301`，迁移 0.5.22 的 #267（`92ca9a1`）。
+上游 H3 默认拒绝 TeaCache，插件仅对基础采样器显式开启的请求接管校验与跳步，
+复用 DiT 的 Spectrum 分支入口而不启用 Spectrum。保留 1.0.0 独立扩散注册表，
+新增 7 个 Hook 并同步目标清单和注册测试。未开启时沿用原路径。
+
+请求使用 `quality="lossless"`、`enable_teacache=true`，可选
+`teacache_params={"teacache_thresh":0.1}`。关闭 Spectrum、Cache-DiT、rollout、
+编译、breakable CUDA Graph 和 FSDP，保持 AdaLN 常驻。缓存按请求隔离；
+SP/TP 使用跨卡判定，逐层卸载时先预取第 0 层，再计算探针。Sol-Attn 切换步强制计算。
+
+验证使用 0.5.22 Cookbook 依赖镜像、上游 `v1.0.0` 的 `python/`、本插件及
+adapter-das `5055932` 源码优先。运行 `python -m pytest -q tests/test_minimax_h3*.py tests/test_diffusion_plugin_registration.py`：
+30 项通过、11 个子测试通过，25 项独占 GPU 融合测试跳过。独立进程调用
+`minimax_h3.register_hooks(HookRegistry)` 和扩散注册表 `apply_hooks()`，确认新增
+7 个目标均已应用，实际构造采样参数验证默认关闭、显式开启及视频字段透传。
+环境有 DTK 解包告警，未验证完整 1.0.0 镜像、真实多卡推理、视频精度和性能。
