@@ -726,7 +726,7 @@ def _layer_replay_src(backend, st, lid, ent):
     """
     layer_cache = ent.layer_cache
     if layer_cache is None:
-        layer_cache = backend.req_to_token_pool.mamba2_layer_cache(lid)
+        layer_cache = backend.state_layer_cache(lid)
         ent.layer_cache = layer_cache
     inter = layer_cache.intermediate_ssm
     if inter is None:
