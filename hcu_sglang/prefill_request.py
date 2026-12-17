@@ -658,9 +658,12 @@ class Req(N.Req):
         plan = self.staged_prefetch_plan
         if isinstance(plan, _LEGACY_PLAN[0]):
             return 0
-        return (
-            plan.window_tokens(ComponentType.AUXILIARY_SWA) if plan is not None else 0
-        )
+        auxiliary_swa = getattr(ComponentType, "AUXILIARY_SWA", None)
+        if auxiliary_swa is None:
+            # SGLang v1.0.0 names window slots dynamically; the plan's per-window host hits
+            # (window_host_hit_lengths, read by needs_host_load_back) carry the auxiliary window.
+            return 0
+        return plan.window_tokens(auxiliary_swa) if plan is not None else 0
 
     def needs_host_load_back(self) -> bool:
         """Whether any cache layer has a host hit that needs L2 H2D load_back."""
