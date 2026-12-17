@@ -6713,3 +6713,17 @@ Kimi-K3 的 FP8 W8A8（compressed-tensors channel）专家使用 SiTU 激活
 未验证：未在 HCU 机器上重跑 Kimi-K3 FP8 服务与 CI 全量；前置 lightop
 PR #250 未合入前，插件侧的 situ 算子导入会失败并报错。`/tokenize` 修复
 属于上游通用缺陷，后续应按协作规范另提 sgl-project/sglang MR，合入后从插件移除。
+
+## 2026-12-17 DeepSeek-V4.1 CP 解码的稀疏 KV 顺序
+
+HCU 上各 CP rank 重复执行 Decode。Top-K 选中的集合相同，返回顺序仍可能
+不同。按该顺序收集 KV 会改变 FlashMLA 浮点归约顺序，使各 rank 的输出
+出现差异。
+
+- 在 `current_v4/hcu_backend/backend.py` 的 `_forward_flash_mla_decode` 中，收集 KV 前按物理槽位升序排列每行有效索引，保留填充位及原始缓冲区。限于 HCU、V4.1、CP 大于 1、压缩比 1 或 2 的普通 Decode。Prefill、Target Verify、CP1 和 SWA 索引沿用原路径。
+- 在 `tests/runtime/test_dsv41_decode_bf16_gather.py` 中覆盖两种排列、变长和空行、非目标分支及 CP1 和 CP8 配置下的图回放。修复前两个 CP8 排序用例失败。修复后该文件的 18 个用例在单张 HCU 通过。
+- 基于 `9fb701e`，用单卡回放八个 rank 的同一层输入，设置 CP 大小为 8。压缩长度 721，Top-K 512，页大小 64。BF16 FlashMLA 输出与首个 rank 不同的元素总数从 375 降至 0。用该分支的 V2 算子重复生成索引 64 轮，选中集合保持一致，修复后各轮注意力输出逐元素相同。
+
+本次验证覆盖单卡回放，未用该提交重跑八卡整模、HumanEval 或端到端性能。
+各 rank 需有相同的物理页映射和入选集合。若分数并列导致入选集合变化，
+仅排序无法保证一致。
