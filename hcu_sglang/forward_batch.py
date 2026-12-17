@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 from sglang.srt.model_executor import forward_batch_info as N
 from sglang.srt.distributed.utils import all_gather_single
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, use_qwen4_kv_storage
 from hcu_sglang.disagg.hidden_state import get_pd_hidden_capture_layer_ids
 from hcu_sglang.disagg.hidden_capture_consensus import agree_pd_hidden_capture_layers
 
@@ -1022,8 +1022,7 @@ def register_hooks():
         return
     from inspect import signature
     from hcu_sglang.models.deepseek.current_v4.hcu_backend.forward_batch import ForwardBatch
-    from sglang.srt.environ import envs
-    if envs.SGLANG_HCU_QWEN4_W4A8.get():
+    if use_qwen4_kv_storage():
         _install_qwen4_batch_hooks(ForwardBatch)
         return
     if "iteration_ids" in signature(ForwardBatch.init_new).parameters:

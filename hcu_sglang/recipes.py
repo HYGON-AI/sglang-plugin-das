@@ -146,7 +146,10 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
         groups = [g for g in quant["config_groups"].values() if isinstance(g, dict)]
 
     family = None
-    if groups and all(_group_is_fp8_channel(g) for g in groups):
+    if (config.get("model_type") == "qwen4_moe" and not quant
+            and compression_method == "slimquant_w8a8"):
+        family = "channel_int8"
+    elif groups and all(_group_is_fp8_channel(g) for g in groups):
         family = "channel_fp8"
     elif groups and all(_group_is_int8_channel(g) for g in groups):
         family = "channel_int8"
@@ -158,6 +161,7 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
         "model_type": config.get("model_type"),
         "text_model_type": text.get("model_type"),
         "source_model_type": text.get("source_model_type"),
+        "is_35b": text.get("hidden_size") == 2048 and text.get("num_experts") == 256,
         "dtype": _norm_dtype(dtype),
         "family": family,
         "quantization": args.get("quantization", compression_method),

@@ -1469,6 +1469,7 @@ class SchedulerDisaggregationPrefillMixin:
                 break
 
             # Receive requests
+            self._process_deferred_reqs()
             self.ingest_requests()
             if self._engine_paused:
                 self._record_scheduler_state_for_paused_engine()

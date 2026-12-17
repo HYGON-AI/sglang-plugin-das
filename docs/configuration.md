@@ -344,13 +344,14 @@ DeepGEMM 分发，即使 runner 和 A2A backend 分别选择 `deep_gemm`、`deep
 
 `hcu_sglang.launch_server` 在导入服务之前调用
 `serve_defaults.apply_qwen4_serve_defaults()`；plugin 注册入口在加载 vendor
-与模型模块之前补调。仅匹配本地 `config.json` 的
+与模型模块之前补调。Mixed W4A8 配方仅匹配本地 `config.json` 的
 `model_type=qwen4_exp/qwen4_exp_text`、BF16 和
 `slimquant_w4a8/slimquant_w4a8_marlin`，不依赖权重目录名。
 显式 CLI dtype/quantization 优先于 checkpoint。未匹配、非 HCU、远程模型 ID
 及没有 argv 的程序化 Engine 不应用本配方。
 
-默认项由 `hcu_sglang/serve_defaults.py` 集中维护：QSA 4096 key span /
+默认项由 `hcu_sglang/launch_configs/qwen38-flash-next-mixed-w4a8.yaml` 维护，
+包括 QSA 4096 key span /
 512 MiB logits / native-paged，compact prefill、local routing、routed INT8、
 SiLU INT8 融合、split HC mix、flat scatter、LightOp、fused top-k、causal
 conv、AITER linear attention / AR、W8A8 method 3、AITER W4A8 MoE C / native
@@ -363,9 +364,9 @@ sort、DP gatherv、Python radix core 和 PD prefill DP rank 查询。
 参数下的启动。已有内核的 dtype/shape/parallel/架构回退不变；尤其 split HC
 和 flat scatter 保留 gfx936 准入，不声称在 gfx938 上实际命中。
 
-所有项均使用 `setdefault`，显式环境变量（包括 `0`）优先；模块以 INFO 记录最终
-值及来源。该调用早于上游日志初始化时，默认启动日志可能不显示此记录；
-可检查 spawn worker 的继承环境及实际后端日志。可以用对应原值逐项回退，例如
+显式环境变量（包括 `0`）优先，其次是 adapter 的 HCU_CONFIG、配方条件规则和默认值。
+启动时检查标准错误流中的 `HCU recipe` 和各 worker 的实际后端日志。
+配方日志只列出本轮修改的变量。可以用对应原值逐项回退，例如
 `SGLANG_QWEN4_ROUTED_INT8=0`、`SGLANG_QWEN4_PREFILL_QSA_IMPL=triton`
 或 `SGLANG_HCU_QSA_DECODE_IMPL=triton`。
 这只是验证过的模型配方，不修改所有模型的 SGLang 全局默认值。
@@ -382,3 +383,21 @@ NUMA 两项和 AITER AG 在固定上游已默认开启，PLE inplace SiLU 已默
 核对各 rank 的 CPU 亲和性及内存策略。保留 `SGLANG_PLE_PIN_MEMORY` 默认值
 `auto`，使 INT8 表优先尝试锁页分配。设为 `off` 会跳过该尝试，仍会尝试注册
 主机内存并映射到设备。
+
+## Qwen3.8 和 Qwen4 的其他精度配方
+
+`hcu_sglang/recipes.py` 从本地配置读取模型类型、文本维度、精度和量化分组。
+可在 `hcu_sglang/launch_configs/` 下核对以下配方。
+
+| 配方 | 匹配条件与限制 |
+| --- | --- |
+| `qwen38-flash-next-bf16` | 未量化的 qwen4_exp，保留原配方的 TP8 检查，排除下列 35B 规格 |
+| `qwen4-35b-a3b-bf16` | 未量化的 qwen4_moe 或 qwen4_exp，hidden_size 为 2048 且 num_experts 为 256，可用 DP2/EP2 和 DP4/EP4 |
+| `qwen38-flash-next-channel-fp8` | qwen4_exp，逐通道 FP8 权重和逐 token 动态 FP8 激活 |
+| `qwen38-flash-next-channel-int8` | qwen4_exp 或 qwen4_moe，逐通道 INT8 权重和逐 token 动态 INT8 激活，也匹配仅提供 slimquant_w8a8 压缩配置的 qwen4_moe |
+
+这些 BF16 计算配方默认设置 `SGLANG_HCU_QWEN4_KV_STORAGE=1`，使用 1.0.0 原生
+KVStorage 接口。PD 角色另启用 `SGLANG_HCU_QWEN4_PD`。W4A8 保留原有专用开关。
+在标准 dispatcher 的 BF16 gated SiLU EP 路径上，AITER 按本地专家数选择
+W16A16 MoE-C，保留全局 top-k ID 和专家映射。缺少对应的 MoE-C 配置时尝试
+Triton，权重保持原布局。检查 `HCU AITER W16A16` 日志确认实际命中的实现。

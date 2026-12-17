@@ -6799,3 +6799,38 @@ D 端 DP4/EP4 开启 PLE offload、EAGLE 3/1/4、ReplaySSM 和解码图。
 六个 rank 均映射 INT8 表。同机 Mooncake TCP 下 5 条生成请求完成，
 跨分块首句城市提取两轮共 8/8 正确，第二轮 4 条各命中 4608 token。
 两端健康检查返回 200。无绑定的旧测试仅用于诊断，生产节点需按实际拓扑配置。
+
+### PD 的 SIGTERM 退出与其他精度适配复查
+
+对照官方 0.5.22 和 1.0.0，P 端的 CommonKVBootstrapServer 在独立守护线程上运行
+uvloop。两个版本都提供 close，但常规 SIGTERM 收尾没有回收这个线程。整模原日志在
+HTTP 关闭后两次出现 uvloop 回调进入 PyGILState_Ensure 时的段错误，退出码 139。
+使用真实 Mooncake bootstrap 和模拟的 watchdog 返回，原路径仍有一个运行中的循环
+和一个清理任务。单独调用 close 又会留下未取消的任务。
+
+在 Qwen4 PD 的 TokenizerManager.sigterm_watchdog 返回时，插件在所属循环上
+取消 bootstrap 后台任务，再调用原生 close 并检查线程是否已退出。请求排空和
+scheduler 退出仍沿用宿主逻辑。无 bootstrap 的 D 端跳过清理。最小复现中线程退出、
+循环关闭、任务数归零。旧版替换的非 overlap prefill 循环也补回 deferred 请求回放，
+优先使用宿主方法。1.0.0 原生队列保留 ingest_requests。
+
+补齐 Flash Next BF16、Channel FP8、Channel INT8 配方，区分 35B BF16 与
+Flash Next 的并行约束，识别正式 qwen4_moe 的 slimquant_w8a8 配置。
+W16A16 EP 按本地专家数选型，传全局专家数与映射。使用模拟算子检查 MoE-C
+权重重排和映射。在 gfx938 上没有对应 MoE-C 表，实测 AITER Triton 回退。
+BF16 输入与权重，K=2048、中间维度 512、全局 256 个专家、top-k 8，
+本地 128 或 64 个专家、1 或 32 个 token，对照同输入的 FP32 SiLU 逐专家
+加权结果，四组相对 L2 误差均低于 0.43%。该测试构造单 rank 的专家映射，
+没有测试跨卡通信或 gfx936 MoE-C 实际执行。
+
+单元测试覆盖配方选择、参数覆盖、EP 布局、deferred 回放和后台线程回收。
+在 gfx938 上以 P DP2/EP2、D DP4/EP4 验证同机 Mooncake TCP，双方均开启
+PLE offload，D 启用 EAGLE 3/1/4 和 ReplaySSM。每轮完成 5 条生成请求和
+两批共 8 条跨分块城市提取，健康检查均为 200。整模覆盖 Mixed W4A8，
+其余精度仅覆盖配方或算子。未验证多机、强制退出、启动中断和长时间负载。
+
+两次独立启动分别先停 P 和先停 D。P 从收到 SIGTERM 到确认 bootstrap 线程退出
+分别约 8 秒和 6 秒，均早于 HTTP 关闭完成。两次 P 和 D 退出码均为 0，
+未再出现段错误或未回收任务提示。仍有 nanobind 引用泄漏警告，来源未定位。
+插件 unittest 共 625 项，跳过 26 项，其余通过。专项 pytest 通过 242 项，
+跳过 63 项。两仓 L0 通过。

@@ -116,5 +116,5 @@ def use_qwen4_kv_storage():
 
     return (
         envs.SGLANG_HCU_QWEN4_W4A8.get()
-        and sglang_has_kv_storage()
-    )
+        or envs.SGLANG_HCU_QWEN4_KV_STORAGE.get()
+    ) and sglang_has_kv_storage()

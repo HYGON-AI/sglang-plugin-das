@@ -245,3 +245,51 @@ def test_drain_before_chunked_slot_is_reassigned(monkeypatch):
         scheduler, S(), scheduler.last_batch)
     scheduler.process_batch_result.assert_called_once()
     assert scheduler.last_batch is None and not scheduler.result_queue
+
+
+def test_sigterm_joins_bootstrap_on_its_own_loop():
+    import asyncio
+    import uvloop
+    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVBootstrapServer
+
+    async def run():
+        server = MooncakeKVBootstrapServer("127.0.0.1", 0)
+        manager = S(bootstrap_server=server, gracefully_exit=False)
+
+        async def drain(owner):
+            assert owner.bootstrap_server.thread.is_alive()
+            owner.gracefully_exit = True
+            return 42
+
+        try:
+            for _ in range(200):
+                if server._runner and server._runner.addresses:
+                    break
+                await asyncio.sleep(0.01)
+            assert server._runner.addresses
+            assert server._background_tasks
+            assert await pd.around_sigterm_watchdog(drain, manager) == 42
+            assert not server.thread.is_alive()
+            assert server._loop.is_closed()
+            assert not server._background_tasks
+        finally:
+            if server.thread.is_alive():
+                server.close()
+
+    policy = asyncio.get_event_loop_policy()
+    try:
+        asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+        asyncio.run(run())
+    finally:
+        asyncio.set_event_loop_policy(policy)
+
+
+def test_watchdog_skips_decode_and_propagates_exit():
+    import asyncio
+
+    async def done(manager):
+        raise SystemExit(0)
+
+    with pytest.raises(SystemExit) as exc:
+        asyncio.run(pd.around_sigterm_watchdog(done, S(bootstrap_server=None)))
+    assert exc.value.code == 0

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
+import logging
 import time
 
 import torch
@@ -11,6 +12,33 @@ from sglang.srt.runtime_context import get_disagg
 
 from .common import prefill_bootstrap_timeout
 from .prefill_drain import drain_mode
+
+
+logger = logging.getLogger(__name__)
+
+
+def _cancel_bootstrap_tasks(server):
+    for task in tuple(server._background_tasks):
+        task.cancel()
+
+
+async def around_sigterm_watchdog(original, manager):
+    try:
+        return await original(manager)
+    finally:
+        server = getattr(manager, "bootstrap_server", None)
+        if server is not None and manager.gracefully_exit:
+            from sglang.srt.disaggregation.common.conn import CommonKVBootstrapServer
+
+            if isinstance(server, CommonKVBootstrapServer) and server.thread.is_alive():
+                loop = server._loop
+                if loop is not None and loop.is_running():
+                    loop.call_soon_threadsafe(_cancel_bootstrap_tasks, server)
+                server.close()
+                if server.thread.is_alive():
+                    logger.error("PD bootstrap thread still alive after close")
+                else:
+                    logger.info("PD bootstrap thread joined on SIGTERM")
 
 
 def after_manager_init(result, manager, *args, **kwargs):
@@ -117,6 +145,8 @@ def register_hooks():
     register = HookRegistry.register
     conn = "sglang.srt.disaggregation.common.conn."
     queue = "sglang.srt.disaggregation.decode.DecodePreallocQueue."
+    register("sglang.srt.managers.tokenizer_manager.TokenizerManager.sigterm_watchdog",
+             around_sigterm_watchdog, HookType.AROUND)
     register(conn + "CommonKVManager.__init__", after_manager_init, HookType.AFTER)
     register(conn + "CommonKVSender._register_prefill_dp_rank",
              CommonKVSenderMethods._register_prefill_dp_rank, HookType.REPLACE)
