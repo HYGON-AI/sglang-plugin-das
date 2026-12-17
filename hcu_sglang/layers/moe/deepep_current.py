@@ -484,6 +484,7 @@ class DeepEPBuffer:
             state = SimpleNamespace(
                 buffer=None,
                 dispatch_mode=None,
+                rail_only=False,
                 deepep_mode=None,
                 group_size=None,
                 hidden_size=None,
@@ -517,19 +518,25 @@ class DeepEPBuffer:
     def prepare_for_models(cls, *models):
         if not _is_hcu:
             return
+        shared_layout = envs.SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT.get()
         impls = []
+        draft = []
         for model in models:
             for module in model.modules():
                 dispatcher = getattr(module, "dispatcher", None)
                 for inner in getattr(dispatcher, "_inners", (dispatcher,)):
                     if isinstance(inner, DeepEPDispatcher):
-                        impls.append(
-                            inner._low_latency_dispatcher
-                            if inner.deepep_mode.enable_low_latency()
-                            else inner._normal_dispatcher
-                        )
+                        if inner.deepep_mode.enable_low_latency():
+                            impl = inner._low_latency_dispatcher
+                            if shared_layout and impl.router_topk == 3:
+                                draft.append((impl, module))
+                        else:
+                            impl = inner._normal_dispatcher
+                        impls.append(impl)
         ll_impls = [impl for impl in impls if impl.deepep_mode.enable_low_latency()]
         if not ll_impls:
+            if shared_layout:
+                raise ValueError("DSpark shared layout requires low-latency DeepEP dispatchers")
             return
         group, hidden = ll_impls[0].group, ll_impls[0].hidden_size
         for impl in impls:
@@ -554,6 +561,22 @@ class DeepEPBuffer:
             or state.num_qps_per_rank is None or state.num_qps_per_rank < qps
         ):
             raise RuntimeError("Prepare the shared HCU DeepEP buffer before the first forward or Graph capture")
+        if shared_layout:
+            from hcu_sglang.layers.moe.deepep_fp8 import _use_hcu_legacy_channel_fp8_deepep
+
+            layouts = {(i.num_experts, i.router_topk) for i in ll_impls}
+            if (
+                not envs.SGLANG_HCU_DEEPEP_DECODE_RAILS.get()
+                or group.size() != 16
+                or hidden != 5120
+                or layouts not in ({(416, 6), (160, 3)}, {(416, 6), (128, 3)})
+                or any(i.num_max_dispatch_tokens_per_rank != max_tokens for i in ll_impls)
+                or not all(_use_hcu_legacy_channel_fp8_deepep(layer) for _, layer in draft)
+            ):
+                raise ValueError(f"Unsupported DSpark shared DeepEP layout: {layouts}")
+            for impl, layer in draft:
+                impl.comm_experts, impl.comm_topk = experts, topk
+                layer._dspark_local_experts = impl.num_experts // group.size()
         return cls.get_deepep_buffer(
             group=group, hidden_size=hidden,
             param_bytes=max(i.params_bytes for i in impls), deepep_mode=mode,
@@ -719,7 +742,28 @@ class DeepEPBuffer:
         if not is_cu12 and use_mnnvl_fabric and supports_use_fabric:
             buffer_kwargs["use_fabric"] = True
 
-        state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
+        rails = envs.SGLANG_HCU_DEEPEP_DECODE_RAILS.get() if _is_hcu else ""
+        rail_ctx = nullcontext()
+        if rails:
+            from sglang.srt.runtime_context import get_disagg
+            from sglang.srt.utils.common import temp_set_env
+            from hcu_sglang.layers.moe.deepep_rails import decode_rail_env
+
+            if (
+                get_disagg().disaggregation_mode != "decode"
+                or not deepep_mode.enable_low_latency()
+                or state.dispatch_mode == DeepEPDispatchMode.NORMAL
+                or group.size() != 16
+                or not Buffer.is_ll_layered_opt_enabled(group.size())
+                or Buffer.ll_layered_opt_token_nums_threshold() != 0
+            ):
+                raise ValueError("DeepEP decode rails require EP16 layered low latency on every step")
+            rail_ctx = temp_set_env(**decode_rail_env(rails))
+        with rail_ctx:
+            state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
+        state.rail_only = bool(rails)
+        if rails:
+            logger.info("DeepEP decode rail-only transport initialized with %s", rails)
         state.num_qps_per_rank = num_qps_per_rank
         return state.buffer
 
@@ -781,7 +825,10 @@ class DeepEPBuffer:
 
     @classmethod
     def set_dispatch_mode_as_normal(cls):
-        cls._state().dispatch_mode = DeepEPDispatchMode.NORMAL
+        state = cls._state()
+        if state.rail_only:
+            raise RuntimeError("DeepEP normal dispatch is incompatible with decode-only rails")
+        state.dispatch_mode = DeepEPDispatchMode.NORMAL
 
     @classmethod
     def set_dispatch_mode_as_low_latency(cls):
@@ -1317,6 +1364,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         num_max_dispatch_tokens_per_rank: the actual batch size in the decoding engine should be less than 256
         https://github.com/deepseek-ai/DeepEP?tab=readme-ov-file#example-use-in-inference-decoding
         """
+        self.comm_experts, self.comm_topk = self.num_experts, self.router_topk
         self.return_recv_hook = return_recv_hook
         self.device_module = torch.get_device_module()
         self.quant_config = {}
@@ -1365,6 +1413,13 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             hidden_states.shape[0] * buffer.group_size * topk_ids.shape[1]
             + self.num_experts
         ) // self.num_experts
+        if self.comm_experts != self.num_experts:
+            from hcu_sglang.layers.moe.dspark_layout import remap_draft_routes
+
+            topk_ids, topk_weights = remap_draft_routes(
+                topk_ids, topk_weights, self.num_experts // buffer.group_size,
+                self.comm_experts // buffer.group_size, self.comm_topk,
+            )
         hidden_states, masked_m, event, hook = self._dispatch_core(
             hidden_states,
             topk_ids,
@@ -1392,9 +1447,10 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
     ):
         hook() if self.return_recv_hook else event.current_stream_wait()
 
-        get_global_expert_distribution_recorder().on_deepep_dispatch_low_latency(
-            masked_m
-        )
+        counts = masked_m
+        if self.comm_experts != self.num_experts:
+            counts = masked_m[: self.num_experts // self.group.size()]
+        get_global_expert_distribution_recorder().on_deepep_dispatch_low_latency(counts)
 
         if isinstance(hidden_states, tuple):
             hidden_states, hidden_states_scale = hidden_states
@@ -1458,7 +1514,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                         topk_ids,
                         topk_weights,
                         self.num_max_dispatch_tokens_per_rank,
-                        self.num_experts,
+                        self.comm_experts,
                         quant_type=1,
                         fp8_round_scale=False,
                         async_finish=not self.return_recv_hook,
@@ -1473,7 +1529,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                         topk_ids,
                         topk_weights,
                         self.num_max_dispatch_tokens_per_rank,
-                        self.num_experts,
+                        self.comm_experts,
                         quant_type=2,
                         fp8_round_scale=False,
                         async_finish=not self.return_recv_hook,
@@ -1493,7 +1549,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                         topk_ids,
                         topk_weights,
                         self.num_max_dispatch_tokens_per_rank,
-                        self.num_experts,
+                        self.comm_experts,
                         quant_type=0,
                         fp8_round_scale=False,
                         async_finish=not self.return_recv_hook,
@@ -1508,7 +1564,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                         topk_ids,
                         topk_weights,
                         self.num_max_dispatch_tokens_per_rank,
-                        self.num_experts,
+                        self.comm_experts,
                         quant_type=1,
                         fp8_round_scale=False,
                         async_finish=not self.return_recv_hook,
@@ -1523,7 +1579,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                     topk_ids,
                     topk_weights,
                     self.num_max_dispatch_tokens_per_rank,
-                    self.num_experts,
+                    self.comm_experts,
                     use_fp8=self.use_fp8 and not preserve_input_dtype,
                     use_nvfp4=self.use_nvfp4 and not preserve_input_dtype,
                     input_global_scale=input_global_scale,
@@ -1665,8 +1721,8 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             self.params_bytes,
             self.deepep_mode,
             self.num_max_dispatch_tokens_per_rank,
-            self.num_experts,
-            self.router_topk,
+            self.comm_experts,
+            self.comm_topk,
         )
 
 

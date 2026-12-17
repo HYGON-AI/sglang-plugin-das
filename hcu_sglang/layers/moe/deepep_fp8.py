@@ -612,6 +612,14 @@ def forward_groupgemm_w8a8_fp8_masked(
     hidden_states, hidden_states_scale, topk_ids, _, masked_m, expected_m = (
         dispatch_output
     )
+    comm_groups, m, k = hidden_states.size()
+    num_groups = getattr(self, "_dspark_local_experts", comm_groups)
+    if num_groups != comm_groups:
+        hidden_states = hidden_states[:num_groups]
+        hidden_states_scale = hidden_states_scale[:num_groups]
+        masked_m = masked_m[:num_groups]
+    if hidden_states_scale is not None and not hidden_states_scale.is_contiguous():
+        hidden_states_scale = hidden_states_scale.contiguous()
     # This HCU low-latency DeepGEMM path predates the MoeRunner refactor.
     # Its overlap state is therefore stored directly on DeepEPMoE by
     # FusedMoE.set_overlap_args(), and no ``self.runner`` is constructed.
@@ -621,8 +629,6 @@ def forward_groupgemm_w8a8_fp8_masked(
     meta_overlap_args: Optional[dict] = getattr(self, "meta_overlap_args", None)
     activation = self.moe_runner_config.activation
     assert activation in ("silu", "situ"), activation
-    # base shapes
-    num_groups, m, k = hidden_states.size()
     expected_m = min(m, expected_m)
 
     # ---- weights & scales ----
@@ -672,7 +678,7 @@ def forward_groupgemm_w8a8_fp8_masked(
     # ---- second GEMM ----
     n2 = w2_scales.size(1)
     down_output = torch.empty(
-        (num_groups, m, n2), device=q_a2_all.device, dtype=torch.bfloat16
+        (comm_groups, m, n2), device=q_a2_all.device, dtype=torch.bfloat16
     )
 
     enable_overlap = down_gemm_overlap_args is not None
@@ -685,7 +691,7 @@ def forward_groupgemm_w8a8_fp8_masked(
     m_grouped_fp8_gemm_nt_masked(
         (q_a2_all, q_a2_scale.contiguous()),
         (w2_weight, w2_scales),
-        down_output,
+        down_output[:num_groups] if num_groups != comm_groups else down_output,
         masked_m,
         expected_m,
         enable_overlap=enable_overlap,

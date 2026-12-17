@@ -401,6 +401,8 @@ For HCU LP expert dispatch, `SGLANG_LPLB_HIP_SOLVER=device` selects the on-devic
 | `SGLANG_HCU_OPT_DSV41_ROPE_FQ_STORE` | 1 | 支持融合写入的分页 V4 FP8 池在连续 BF16 latent（宽 512、RoPE 宽 64）上合并 RoPE、量化与写回。关闭后由原 KV 写入流程完成，V4.1 FP4 的路径独立。 |
 | `SGLANG_DSV4_FUSE_MHC_REPEAT_CP_SPLIT` | 1 | 旧版 round-robin CP 在非 speculative extend 的首个 PP rank 直接复制本 rank 的 mHC 输入行，TBO 保留完整行。 |
 | `SGLANG_DSV41_CP_PRUNE_FINISHING_PREFILL` | 1 | DeepSeek-V4.1 CP 单 P 的 overlap 调度在 prefill 准入前移除已完成或最后一个输出已排队的请求。0 沿用当前框架调度。 |
+| `SGLANG_HCU_DEEPEP_DECODE_RAILS` | str / 空 | 双机各 8 卡的 EP16 Decode 可指定 8 个逗号分隔的本机 RDMA 端口，仅用于全程分层低延迟 DeepEP。要求 ROCSHMEM 支持 GDA 同轨连接。重启生效。 |
+| `SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT` | bool / false | 仅用于 EP16 同轨 Decode 的 DSV4.1 Channel FP8 DSpark，将 draft 的物理专家映射到 target 的通信布局。需在两个 Decode 节点同时启用并重启。 |
 | `SGLANG_DSV4_CP_OUTPUT_INPLACE` | 1 | 已完成的等长 round-robin all-gather 在独占输出上重排。带显式 gather index 的 tail 和 graph capture 保留原路径。 |
 | `SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE` | 128 | 置 0 取消排列周期上限。正值限制 LightOp 就地重排的最长周期，超限的大规模二维模型输出可分块还原。 |
 | `SGLANG_DSV4_HC_BF16X3_MIN_ROWS` | 128 | 连续 BF16 mHC 投影在此行数至 65536 行间可使用 BF16x3，同时要求已加载拆分权重并关闭 batch invariant。 |
