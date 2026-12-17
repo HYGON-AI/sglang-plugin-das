@@ -374,3 +374,11 @@ NUMA 两项和 AITER AG 在固定上游已默认开启，PLE inplace SiLU 已默
 部署可以省略这些重复 export。`GPU_MAX_HW_QUEUES`、网络/RDMA、缓存路径、
 插件启用、`HCU_SLIMQUANT`、bootstrap timeout 与超长上下文许可保留在部署层；
 不能把本节点的驱动绕行和资源选择作为所有模型的默认值。
+
+启用 NUMA 开关后仍需核实节点探测结果。1.0.0 的自动探测依赖设备管理接口，
+在缺少 `pynvml` 的 HCU 环境中可能跳过绑定。Qwen3.8 Flash Next Mixed W4A8
+的 [DPEP 示例](../examples/README.md#qwen38-flash-next-mixed-w4a8) 按物理卡顺序
+查询本机拓扑，在 P 和 D 两端显式传入 `--numa-node` 和 `--ple-offload-embedding`。
+核对各 rank 的 CPU 亲和性及内存策略。保留 `SGLANG_PLE_PIN_MEMORY` 默认值
+`auto`，使 INT8 表优先尝试锁页分配。设为 `off` 会跳过该尝试，仍会尝试注册
+主机内存并映射到设备。
