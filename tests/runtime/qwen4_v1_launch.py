@@ -75,11 +75,10 @@ def test_prefill_drain_once(monkeypatch):
     monkeypatch.setattr(pd, "get_disagg", lambda: S(disaggregation_mode="prefill"))
     monkeypatch.setenv("SGLANG_HCU_PD_PREFILL_DRAIN_MODE", "wait")
     scheduler = Mock(enable_overlap=True, last_batch=True, result_queue=deque([(1, 2)]))
-    def run(scheduler):
-        scheduler.process_batch_result.assert_called_once_with(1, 2)
-        scheduler.process_disagg_prefill_transfer_queue.assert_called_once()
-        return 3
-    assert pd.around_run_batch(run, scheduler) == 3
+    pd.before_prefill_admission(scheduler, running_batch=None)
+    pd.before_prefill_admission(scheduler, running_batch=None)
+    scheduler.process_batch_result.assert_called_once_with(1, 2)
+    scheduler.process_disagg_prefill_transfer_queue.assert_called_once()
     assert scheduler.last_batch is None and not scheduler.result_queue
 
 
@@ -210,3 +209,39 @@ def test_v1_replayssm_commit_uses_verify_slots(monkeypatch):
         commit, worker, None, None, None, 4, state_slots=slots
     )
     commit.assert_called_once_with(worker, None, None, None, 4, state_slots=slots)
+
+
+def test_drain_before_chunked_slot_is_reassigned(monkeypatch):
+    from collections import deque
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+
+    monkeypatch.setattr(pd, "get_disagg", lambda: S(disaggregation_mode="prefill"))
+    monkeypatch.setenv("SGLANG_HCU_PD_PREFILL_DRAIN_MODE", "wait")
+    hooks = {}
+    monkeypatch.setattr(HookRegistry, "register", lambda target, fn, kind: hooks.update(
+        {target: (fn, kind)}))
+    pd.register_hooks()
+    drain, kind = hooks["sglang.srt.managers.scheduler.Scheduler.get_new_batch_prefill"]
+    assert kind == HookType.BEFORE
+    req = S(inflight_steps=1, extend_end=4096)
+    scheduler = Mock(enable_overlap=True, last_batch=S(prefill_chunk_processed=False),
+                     chunked_req=req, result_queue=deque([(S(chunked_req=req), None)]))
+    def consume(batch, result):
+        assert scheduler.last_batch.prefill_chunk_processed
+        assert scheduler.chunked_req is batch.chunked_req
+        req.inflight_steps -= 1
+
+    def admit(running_batch):
+        drain(scheduler, running_batch)
+        assert req.inflight_steps == 0
+        scheduler.chunked_req = None
+        return S(batch_to_run=None, running_batch=running_batch)
+
+    scheduler.process_batch_result.side_effect = consume
+    scheduler.get_new_batch_prefill.side_effect = admit
+    scheduler.dp_attn_adapter.maybe_prepare_mlp_sync_batch.return_value = None
+    SchedulerDisaggregationPrefillMixin.get_next_disagg_prefill_batch_to_run(
+        scheduler, S(), scheduler.last_batch)
+    scheduler.process_batch_result.assert_called_once()
+    assert scheduler.last_batch is None and not scheduler.result_queue

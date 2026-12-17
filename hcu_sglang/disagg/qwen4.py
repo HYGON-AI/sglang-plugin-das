@@ -89,25 +89,23 @@ def resolve_pending(original, queue):
                 queue._init_receiver(entry, int(rank))
 
 
-def around_run_batch(original, scheduler, *args, **kwargs):
+def before_prefill_admission(scheduler, *args, **kwargs):
     if (get_disagg().disaggregation_mode != "prefill" or not scheduler.enable_overlap
             or not scheduler.last_batch or not getattr(scheduler, "result_queue", None)):
-        return original(scheduler, *args, **kwargs)
+        return
     mode = drain_mode()
     if mode == "off":
-        return original(scheduler, *args, **kwargs)
+        return
     if mode == "ready":
         if not hasattr(scheduler, "_hcu_completion_status"):
             scheduler._hcu_completion_status = torch.empty(1, dtype=torch.int32, device="cpu")
         if not scheduler.is_disagg_prefill_batch_result_ready(
             scheduler.result_queue[0][1], scheduler._hcu_completion_status
         ):
-            return original(scheduler, *args, **kwargs)
+            return
     scheduler.process_batch_result(*scheduler.result_queue.popleft())
     scheduler.process_disagg_prefill_transfer_queue()
-    result = original(scheduler, *args, **kwargs)
     scheduler.last_batch = None
-    return result
 
 
 def register_hooks():
@@ -128,4 +126,4 @@ def register_hooks():
     register(queue + "_resolve_pending_reqs", resolve_pending, HookType.AROUND)
     register("sglang.srt.managers.prefill_delayer.PrefillDelayer._negotiate_should_allow_prefill_pure",
              around_negotiate, HookType.AROUND)
-    register("sglang.srt.managers.scheduler.Scheduler.run_batch", around_run_batch, HookType.AROUND)
+    register("sglang.srt.managers.scheduler.Scheduler.get_new_batch_prefill", before_prefill_admission, HookType.BEFORE)

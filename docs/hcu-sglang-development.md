@@ -6767,3 +6767,17 @@ attention DP4/EP4。对应的 `--tp-size` 分别为 2 和 4。两个服务内的
 提交会访问已移除的请求池方法。该配方改用 1.0.0 的 speculative commit，
 通过 layer_router 获取状态池，并原样传递 verify 保存的物理 state_slots。
 保留 speculative_compat 刷新当前草稿宽度的逻辑。
+
+PD 分块请求在下一次准入时可能离开 chunked 槽，而新步的 inflight 计数在
+run_batch 内才增加。在这两者之间提前处理结果，会触发错误的 optimistic requeue
+并清空 extend_end。改在 process_prefill_chunk 保存边界之后、get_new_batch_prefill
+准入之前处理，避开 forward_launched 到 forward_recorded 之间禁止释放 KV 的区间。
+测试直接走 1.0.0 的分离式调度入口检查执行顺序和单次消费。
+
+同机 Mooncake TCP 的 1P1D 验证中，P 端保持 DP2/EP2。PLE offload 时两个 rank
+加载耗时约 630 和 644 秒，预热期间有 rank 长时间等待 HIP 加载 GDN 内核，
+该配置未完成传输验证。另以 `--no-ple-offload-embedding` 将 P 的 PLE 放到显存，
+静态内存比例调到 0.91，D 保留 PLE offload。两端上下文 16384、总 token 上限
+65536。单请求和 4 路并发生成共 5 次通过，覆盖全部 D rank。四路并发的
+4614 到 4650 token 聊天请求跨越 4096 分块，首句城市提取两轮共 8/8 正确，
+第二轮有两条命中 4608 token。未验证双机 6P1D、长上下文容量或性能等价。
