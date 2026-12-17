@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+import time
+
+import torch
+from sglang.srt.disaggregation import decode
+from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_disagg
+
+from .common import prefill_bootstrap_timeout
+from .prefill_drain import drain_mode
+
+
+def after_manager_init(result, manager, *args, **kwargs):
+    if hasattr(manager, "bootstrap_timeout"):
+        manager.bootstrap_timeout = prefill_bootstrap_timeout()
+    return result
+
+
+def after_receiver_created(entry, queue, *args, **kwargs):
+    entry.rank_query_start_time = time.monotonic()
+    return entry
+
+
+def around_prefetch(original, queue):
+    if envs.SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT.get() <= 0:
+        return original(queue)
+    now = time.monotonic()
+    retry = getattr(queue, "_prefill_rank_query_retry_after", {})
+    if not any(deadline > now for deadline in retry.values()):
+        return original(queue)
+
+
+def resolve_pending(original, queue):
+    if envs.SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT.get() <= 0:
+        return original(queue)
+    from .decode import consume_prefill_rank_query
+
+    now = time.monotonic()
+    timeout = prefill_bootstrap_timeout()
+    groups = {}
+    for entry in queue._reqs_awaiting_prefill_dp_rank():
+        receiver = entry.kv_receiver
+        req = entry.req
+        if receiver is None or receiver.conclude_state == KVPoll.Failed:
+            entry.awaiting_prefill_dp_rank = False
+        elif now - entry.rank_query_start_time >= timeout:
+            entry.awaiting_prefill_dp_rank = False
+            message = (
+                f"Timed out resolving prefill DP rank after {timeout}s: "
+                f"rid={req.rid}, bootstrap_room={req.bootstrap_room}, "
+                f"bootstrap_addr={decode._bootstrap_addr(req)}"
+            )
+            receiver.kv_mgr.record_failure(req.bootstrap_room, message)
+            receiver.kv_mgr.update_status(req.bootstrap_room, KVPoll.Failed)
+            receiver.conclude_state = KVPoll.Failed
+            receiver.ensure_abort_notified()
+        else:
+            groups.setdefault(decode._bootstrap_addr(req), []).append(entry)
+
+    if not hasattr(queue, "_prefill_rank_query_retry_after"):
+        queue._prefill_rank_query_retry_after = {}
+    retry = queue._prefill_rank_query_retry_after
+    for addr in retry.keys() - groups.keys():
+        del retry[addr]
+    queries = queue._prefill_dp_rank_queries
+    for addr in queries.keys() - groups.keys():
+        queries.pop(addr)[1].cancel()
+
+    for addr, entries in queue._ensure_prefill_info(groups).items():
+        unresolved = []
+        for entry in entries:
+            rank = queue._resolve_prefill_dp_rank(entry.req)
+            if rank is None:
+                unresolved.append(entry)
+            else:
+                queue._init_receiver(entry, rank)
+        if not unresolved:
+            if addr in queries:
+                queries.pop(addr)[1].cancel()
+            continue
+        rooms = [entry.req.bootstrap_room for entry in unresolved]
+        mapping = consume_prefill_rank_query(queue, addr, rooms, now)
+        for entry, room in zip(unresolved, rooms):
+            rank = mapping.get(str(room))
+            if rank is not None:
+                queue._init_receiver(entry, int(rank))
+
+
+def around_run_batch(original, scheduler, *args, **kwargs):
+    if (get_disagg().disaggregation_mode != "prefill" or not scheduler.enable_overlap
+            or not scheduler.last_batch or not getattr(scheduler, "result_queue", None)):
+        return original(scheduler, *args, **kwargs)
+    mode = drain_mode()
+    if mode == "off":
+        return original(scheduler, *args, **kwargs)
+    if mode == "ready":
+        if not hasattr(scheduler, "_hcu_completion_status"):
+            scheduler._hcu_completion_status = torch.empty(1, dtype=torch.int32, device="cpu")
+        if not scheduler.is_disagg_prefill_batch_result_ready(
+            scheduler.result_queue[0][1], scheduler._hcu_completion_status
+        ):
+            return original(scheduler, *args, **kwargs)
+    scheduler.process_batch_result(*scheduler.result_queue.popleft())
+    scheduler.process_disagg_prefill_transfer_queue()
+    result = original(scheduler, *args, **kwargs)
+    scheduler.last_batch = None
+    return result
+
+
+def register_hooks():
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from .decode import around_init_receiver
+    from .prefill_pairing import around_negotiate
+    from .transport_common import CommonKVSenderMethods
+
+    register = HookRegistry.register
+    conn = "sglang.srt.disaggregation.common.conn."
+    queue = "sglang.srt.disaggregation.decode.DecodePreallocQueue."
+    register(conn + "CommonKVManager.__init__", after_manager_init, HookType.AFTER)
+    register(conn + "CommonKVSender._register_prefill_dp_rank",
+             CommonKVSenderMethods._register_prefill_dp_rank, HookType.REPLACE)
+    register(queue + "_create_receiver_and_enqueue", after_receiver_created, HookType.AFTER)
+    register(queue + "_init_receiver", around_init_receiver, HookType.AROUND)
+    register(queue + "prefetch_prefill_dp_rank_queries", around_prefetch, HookType.AROUND)
+    register(queue + "_resolve_pending_reqs", resolve_pending, HookType.AROUND)
+    register("sglang.srt.managers.prefill_delayer.PrefillDelayer._negotiate_should_allow_prefill_pure",
+             around_negotiate, HookType.AROUND)
+    register("sglang.srt.managers.scheduler.Scheduler.run_batch", around_run_batch, HookType.AROUND)

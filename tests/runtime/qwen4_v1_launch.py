@@ -1,0 +1,189 @@
+from concurrent.futures import Future
+from types import SimpleNamespace as S
+from unittest.mock import Mock
+
+import pytest
+
+from hcu_sglang import recipes
+from hcu_sglang.disagg import qwen4 as pd
+from hcu_sglang.environ import register_envs
+from hcu_sglang.models.qwen import qsa_tp_rows
+from sglang.srt.disaggregation import decode
+from sglang.srt.disaggregation.base import KVPoll
+
+register_envs()
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode", "null"])
+def test_v1_launch(mode):
+    args = recipes.parse_launch_args([
+        "--attn-dp-size", "4", "--disaggregation-mode", mode,
+        "--enable-prefill-delayer", "--prefill-delayer-queue-min-ratio", "0",
+    ])
+    assert args["attn_dp_size"] == "4"
+    recipe = recipes.load_recipe("qwen38-flash-next-mixed-w4a8.yaml")
+    env, sources = recipes.resolve(recipe, args, inherited={"GPU_MAX_HW_QUEUES": "3"})
+    assert sources["GPU_MAX_HW_QUEUES"] == "explicit"
+    assert env["GPU_MAX_HW_QUEUES"] == "3"
+    assert env["HCU_SLIMQUANT"] == "0"
+    assert env["SGLANG_QWEN4_PREFILL_QSA_IMPL"] == "native-paged"
+    assert ("SGLANG_HCU_PD_BALANCE" in env) == (mode != "null")
+    assert ("SGLANG_HCU_QWEN4_PD" in env) == (mode != "null")
+    assert ("SGLANG_HCU_PREFILL_MIXED_TIMEOUT" in env) == (mode == "prefill")
+    assert ("SGLANG_DISAGGREGATION_WAITING_TIMEOUT" in env) == (mode == "decode")
+
+
+@pytest.mark.parametrize("width", [0, 16])
+def test_v1_max_row_keys(monkeypatch, width):
+    monkeypatch.setenv("SGLANG_HCU_QSA_PREFILL_TP_ROWS", "0")
+    original = Mock()
+    args = [object() for _ in range(7)]
+    qsa_tp_rows.around_select_prefill_tokens(original, *args, max_row_keys=width)
+    original.assert_called_once_with(*args, max_row_keys=width)
+
+
+def test_v1_rank_deadline(monkeypatch):
+    monkeypatch.setenv("SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT", "100")
+    monkeypatch.setattr(pd.time, "monotonic", lambda: 130)
+    queue = object.__new__(decode.DecodePreallocQueue)
+    entries = []
+    for room, start in enumerate([0, 60, 70]):
+        req = S(bootstrap_room=room, bootstrap_host="127.0.0.1", bootstrap_port=8100, rid=str(room))
+        receiver = Mock(conclude_state=None)
+        entry = decode.DecodeRequest(req, receiver, awaiting_prefill_dp_rank=True)
+        entry.rank_query_start_time = start
+        entries.append(entry)
+    queue.queue = S(items=lambda: entries)
+    queue._ensure_prefill_info = lambda groups: groups
+    queue._resolve_prefill_dp_rank = lambda req: None
+    queue._init_receiver = Mock()
+    future = Future()
+    queue._prefill_dp_rank_queries = {"127.0.0.1:8100": ((1, 2), future)}
+    pd.resolve_pending(None, queue)
+    assert entries[0].kv_receiver.conclude_state == KVPoll.Failed
+    assert not entries[0].awaiting_prefill_dp_rank
+    entries[0].kv_receiver.ensure_abort_notified.assert_called_once()
+    queue._init_receiver.assert_not_called()
+    future.set_result({"2": 3})
+    pd.resolve_pending(None, queue)
+    queue._init_receiver.assert_called_once_with(entries[2], 3)
+    assert entries[1].awaiting_prefill_dp_rank
+
+
+def test_prefill_drain_once(monkeypatch):
+    from collections import deque
+    monkeypatch.setattr(pd, "get_disagg", lambda: S(disaggregation_mode="prefill"))
+    monkeypatch.setenv("SGLANG_HCU_PD_PREFILL_DRAIN_MODE", "wait")
+    scheduler = Mock(enable_overlap=True, last_batch=True, result_queue=deque([(1, 2)]))
+    def run(scheduler):
+        scheduler.process_batch_result.assert_called_once_with(1, 2)
+        scheduler.process_disagg_prefill_transfer_queue.assert_called_once()
+        return 3
+    assert pd.around_run_batch(run, scheduler) == 3
+    assert scheduler.last_batch is None and not scheduler.result_queue
+
+
+def test_v1_staging_snapshot(monkeypatch):
+    from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+    from hcu_sglang.disagg.prefill import SchedulerDisaggregationPrefillMixin as HCU
+
+    monkeypatch.setenv("SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX", "1")
+    for cls in (SchedulerDisaggregationPrefillMixin, HCU):
+        req = S(early_send_prefix_end=None, pending_bootstrap=False, prefix_len=96, host_hit_length=32)
+        cls.maybe_send_cached_prefix_chunk(S(enable_staging=True), req, allow_send=False)
+        assert req.early_send_prefix_end == 64
+
+
+def test_v1_handoff_replay_preserves_native_slots(monkeypatch):
+    import torch
+    from hcu_sglang.layers.attention.linear import kda_backend as backend
+
+    class Base:
+        device = "cpu"
+        _graph_seq_len_fill_value = 1
+
+        def _forward_metadata(self, forward_batch):
+            return forward_batch
+
+        def _capture_metadata(self, bs, req_pool_indices, *args):
+            return bs
+
+        def _replay_metadata(self, bs, indices, mode, spec, lengths, padding, **kwargs):
+            return padding, kwargs["ragged_verify_layout"]
+
+    class Hybrid:
+        def update_mamba_state_after_mtp_verify(self, *, state_slots):
+            return state_slots
+
+    monkeypatch.setattr(backend.gdn_commit, "enabled", lambda: True)
+    backend._install_state_slot_hooks(Base, Hybrid)
+    linear = Base()
+    linear._capture_metadata(2, torch.tensor([4, 9]))
+    rows = linear.handoff_rows_list[1]
+    sentinel = object()
+    assert linear._replay_metadata(2, torch.tensor([8, 0]), None, None, torch.tensor([7, 1]),
+                                   ragged_verify_layout=sentinel) == (1, sentinel)
+    assert rows is linear.handoff_rows_list[1]
+    assert rows.tolist() == [8, -1]
+    monkeypatch.setattr(backend.gdn_commit, "enabled", lambda: False)
+    hybrid = Hybrid()
+    hybrid.linear_attn_backend = S(state_pool=S())
+    assert hybrid.update_mamba_state_after_mtp_verify(state_slots=sentinel) is sentinel
+
+
+def test_use_native_v1_request_and_dp_interfaces(monkeypatch):
+    from hcu_sglang import prefill_admission, prefill_graph_sync, prefill_memory_budget, prefill_request
+    from hcu_sglang.mem_cache import window_cache_init
+    from sglang.srt.plugins.hook_registry import HookRegistry
+    from hcu_sglang.utils.detection import use_qwen4_kv_storage
+
+    monkeypatch.setenv("SGLANG_HCU_QWEN4_W4A8", "1")
+    assert use_qwen4_kv_storage()
+    register = Mock()
+    monkeypatch.setattr(HookRegistry, "register", register)
+    for module in (prefill_admission, prefill_graph_sync, prefill_memory_budget,
+                   prefill_request, window_cache_init):
+        monkeypatch.setattr(module, "is_hcu", lambda: True)
+        module.register_hooks()
+    register.assert_not_called()
+
+
+def test_v1_decode_routing(monkeypatch):
+    from hcu_sglang.disagg import decode_routing as routing
+
+    monkeypatch.setenv("SGLANG_HCU_PD_BALANCE", "1")
+    monkeypatch.setattr(routing, "get_disagg", lambda: S(disaggregation_mode="decode"))
+    monkeypatch.setattr(routing, "get_parallel", lambda: S(
+        load_balance_method="total_requests", num_dp_ranks=4))
+    monkeypatch.setattr(routing, "get_serving", lambda: S(tokenizer_worker_num=1))
+    monkeypatch.setattr(routing, "get_exec", lambda: S(moe=S(elastic_ep_backend=None)))
+    states = {rid: S(dispatched=False, finished=False) for rid in ("one", "two", "three")}
+    states["active"] = S(dispatched=True, finished=False, hcu_dispatched_rank=0)
+    states["done"] = S(dispatched=True, finished=True, hcu_dispatched_rank=2)
+    manager = S(rid_to_state=states)
+    routing.route_decode_requests(manager, routing.ActiveRanksOutput(status=[True, False, True, True]))
+    batch = routing.BatchTokenizedGenerateReqInput(batch=[
+        S(rid="one", routed_dp_rank=None),
+        S(rid="two", routed_dp_rank=0),
+        S(rid="three", routed_dp_rank=None),
+    ])
+    routing.route_decode_requests(manager, batch)
+    assert [req.routed_dp_rank for req in batch] == [2, 0, 3]
+    assert [states[req.rid].hcu_dispatched_rank for req in batch] == [2, 0, 3]
+
+
+def test_v1_mamba_checkpoint_uses_native_slots(monkeypatch):
+    from hcu_sglang.mem_cache import cpu_cache
+    from sglang.srt.plugins.hook_registry import HookRegistry
+
+    register = Mock()
+    monkeypatch.setattr(HookRegistry, "register", register)
+    monkeypatch.setattr(cpu_cache, "is_hcu", lambda: True)
+    for flag in ("1", "0"):
+        monkeypatch.setenv("SGLANG_HCU_QWEN4_W4A8", flag)
+        register.reset_mock()
+        cpu_cache.register_hooks()
+        names = [call.args[0] for call in register.call_args_list]
+        assert any(name.endswith("MambaComponent.prepare_for_caching_req")
+                   for name in names) == (flag == "0")
+        assert any(name.endswith("MultiModalStaticCache.set") for name in names)

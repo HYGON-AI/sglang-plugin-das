@@ -1829,6 +1829,7 @@ class _HybridMethods:
         mamba_steps_to_track: Optional[torch.Tensor],
         model,
         req_pool_indices: Optional[torch.Tensor] = None,
+        state_slots=None,
     ):
         """Commit accepted Mamba states; PP rows identify the delayed batch."""
         request_number = last_correct_step_indices.shape[0]
@@ -1836,27 +1837,38 @@ class _HybridMethods:
         if pp_spec_stable_rows_enabled() and req_pool_indices is not None:
             src_indices_raw = req_pool_indices[:request_number]
 
-        # `mamba_track_indices` is VIRTUAL; the scatter writes physical views.
-        if mamba_track_indices is not None:
-            mamba_track_indices = self.linear_attn_backend._translate_mamba_indices(
-                mamba_track_indices
-            )
-
-        if src_indices_raw is not None:
-            state_indices_tensor = self.linear_attn_backend._translate_mamba_indices(
-                self.linear_attn_backend.req_to_token_pool.get_mamba_indices(
-                    req_pool_indices[:request_number]
-                )
-            )
+        if hasattr(self.linear_attn_backend, "state_pool"):
+            if state_slots is None:
+                state_slots = self.forward_state_slots(request_number, mamba_track_indices)
+            state_indices_tensor = state_slots.working[:request_number]
+            if mamba_track_indices is not None:
+                assert state_slots.track is not None
+                mamba_track_indices = state_slots.track[:request_number]
+            mamba_pool = self.linear_attn_backend.state_pool
+            mamba_caches = mamba_pool.get_speculative_mamba2_params_all_layers()
         else:
-            state_indices_tensor = (
-                self.linear_attn_backend.forward_metadata.mamba_cache_indices[
-                    :request_number
-                ]
-            )
+            # `mamba_track_indices` is VIRTUAL; the scatter writes physical views.
+            if mamba_track_indices is not None:
+                mamba_track_indices = self.linear_attn_backend._translate_mamba_indices(
+                    mamba_track_indices
+                )
 
-        req_pool = self.linear_attn_backend.req_to_token_pool
-        mamba_caches = req_pool.get_speculative_mamba2_params_all_layers()
+            if src_indices_raw is not None:
+                state_indices_tensor = self.linear_attn_backend._translate_mamba_indices(
+                    self.linear_attn_backend.req_to_token_pool.get_mamba_indices(
+                        req_pool_indices[:request_number]
+                    )
+                )
+            else:
+                state_indices_tensor = (
+                    self.linear_attn_backend.forward_metadata.mamba_cache_indices[
+                        :request_number
+                    ]
+                )
+
+            req_pool = self.linear_attn_backend.req_to_token_pool
+            mamba_caches = req_pool.get_speculative_mamba2_params_all_layers()
+            mamba_pool = req_pool.mamba_pool
 
         # ReplaySSM-KDA: the accepted drafts live in the per-slot ring (written
         # during verify); no intermediate_ssm is allocated. Replay the accepted
@@ -1865,7 +1877,6 @@ class _HybridMethods:
         # handles replayssm before reaching here (returns early), so this branch is
         # only hit by the direct callers. Chain layout only (topk <= 1), so
         # accept_lens == last_correct_step_indices + 1.
-        mamba_pool = req_pool.mamba_pool
         if getattr(mamba_pool, "gdn_ssm_replay", False):
             from hcu_sglang.layers.attention.linear.gdn_ssm_replay import commit
             from sglang.srt.runtime_context import get_memory
@@ -2161,6 +2172,60 @@ def _bind(raw, module, owner, name, decorators):
     return fn
 
 
+def _install_state_slot_hooks(base, hybrid):
+    from functools import wraps
+
+    forward = base._forward_metadata
+    capture = base._capture_metadata
+    replay = base._replay_metadata
+    commit = hybrid.update_mamba_state_after_mtp_verify
+    hcu_commit = _bind(_HybridMethods.update_mamba_state_after_mtp_verify, H, hybrid,
+                       "update_mamba_state_after_mtp_verify", [])
+
+    def refresh(self, bs, indices, padding=0):
+        if bs and gdn_commit.enabled():
+            if not hasattr(self, "handoff_rows_list"):
+                self.handoff_rows_list = []
+            _refresh_handoff_rows(self, bs, indices, padding)
+
+    @wraps(forward)
+    def forward_metadata(self, forward_batch):
+        refresh(self, forward_batch.batch_size, forward_batch.req_pool_indices)
+        return forward(self, forward_batch)
+
+    @wraps(capture)
+    def capture_metadata(self, bs, req_pool_indices, *args, **kwargs):
+        refresh(self, bs, req_pool_indices)
+        return capture(self, bs, req_pool_indices, *args, **kwargs)
+
+    @wraps(replay)
+    def replay_metadata(self, bs, req_pool_indices, forward_mode, spec_info,
+                        seq_lens_cpu, num_padding=None, *args, **kwargs):
+        if gdn_commit.enabled():
+            if num_padding is None:
+                num_padding = 0 if seq_lens_cpu is None else int(torch.count_nonzero(
+                    seq_lens_cpu == self._graph_seq_len_fill_value
+                ))
+            refresh(self, bs, req_pool_indices, num_padding)
+        return replay(self, bs, req_pool_indices, forward_mode, spec_info,
+                      seq_lens_cpu, num_padding, *args, **kwargs)
+
+    @wraps(commit)
+    def update(self, *args, **kwargs):
+        pool = self.linear_attn_backend.state_pool
+        if getattr(pool, "gdn_ssm_replay", False) or (
+            gdn_commit.enabled() and not pool.replayssm_is_kda
+            and getattr(pool, "replayssm_cache_base", None) is None
+        ):
+            return hcu_commit(self, *args, **kwargs)
+        return commit(self, *args, **kwargs)
+
+    base._forward_metadata = forward_metadata
+    base._capture_metadata = capture_metadata
+    base._replay_metadata = replay_metadata
+    hybrid.update_mamba_state_after_mtp_verify = update
+
+
 def register_hooks():
     global _REGISTERED
     if not is_hcu():
@@ -2189,10 +2254,16 @@ def register_hooks():
         setattr(K.KDAKernelDispatcher, name, _bind(vars(_DispatcherMethods)[name], K, K.KDAKernelDispatcher, name, decorators))
     for name, decorators in [('__init__', []), ('init_forward_metadata', []), ('forward_decode', []), ('forward_extend', []), ('_hcu_forward_decode', []), ('_hcu_forward_extend', [])]:
         setattr(K.KDAAttnBackend, name, _bind(vars(_KdaMethods)[name], K, K.KDAAttnBackend, name, decorators))
-    for name, decorators in [('__init__', []), ('_forward_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('_replay_metadata', [])]:
-        setattr(H.MambaAttnBackendBase, name, _bind(vars(_BaseMethods)[name], H, H.MambaAttnBackendBase, name, decorators))
-    for name, decorators in [('get_indexer_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('forward', []), ('update_mamba_state_after_mtp_verify', []), ('commit_handoff', [])]:
-        setattr(H.HybridLinearAttnBackend, name, _bind(vars(_HybridMethods)[name], H, H.HybridLinearAttnBackend, name, decorators))
+    if hasattr(H.MambaAttnBackendBase, "state_layer_cache"):
+        _install_state_slot_hooks(H.MambaAttnBackendBase, H.HybridLinearAttnBackend)
+        H.HybridLinearAttnBackend.commit_handoff = _bind(
+            _HybridMethods.commit_handoff, H, H.HybridLinearAttnBackend, "commit_handoff", []
+        )
+    else:
+        for name, decorators in [('__init__', []), ('_forward_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('_replay_metadata', [])]:
+            setattr(H.MambaAttnBackendBase, name, _bind(vars(_BaseMethods)[name], H, H.MambaAttnBackendBase, name, decorators))
+        for name, decorators in [('get_indexer_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('forward', []), ('update_mamba_state_after_mtp_verify', []), ('commit_handoff', [])]:
+            setattr(H.HybridLinearAttnBackend, name, _bind(vars(_HybridMethods)[name], H, H.HybridLinearAttnBackend, name, decorators))
     for name, decorators in [('prepare_mixed', ['classmethod'])]:
         setattr(MD.Mamba2Metadata, name, _bind(vars(_MetadataMethods)[name], MD, MD.Mamba2Metadata, name, decorators))
     from hcu_sglang import speculative_kda

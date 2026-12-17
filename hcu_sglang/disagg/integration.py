@@ -1,10 +1,16 @@
 """Formal HCU PD registration; optional wire fields preserve legacy positions."""
 from __future__ import annotations
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, use_qwen4_kv_storage
 
 
 def register_hooks():
     if not is_hcu():
+        return
+    if use_qwen4_kv_storage():
+        from sglang.srt.environ import envs
+        if envs.SGLANG_HCU_QWEN4_PD.get():
+            from . import qwen4
+            qwen4.register_hooks()
         return
     from hcu_sglang.mem_cache import common as cache_common
     cache_common.register_hooks()

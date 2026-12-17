@@ -66,6 +66,7 @@
 - [2026-12-03 Qwen GDN LoRA 0.5.22 回移](#2026-12-03-qwen-gdn-lora-0522-回移)
 - [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
 - [2026-12-17 Qwen4 正式 checkpoint 移植到 SGLang 1.0.0 发版线](#2026-12-17-qwen4-正式-checkpoint-移植到-sglang-100-发版线)
+- [2026-12-17 Qwen3.8 Flash Next Mixed W4A8 适配 SGLang 1.0.0](#2026-12-17-qwen38-flash-next-mixed-w4a8-适配-sglang-100)
 
 - [2026-12-17 Qwen3-8B 单卡适配](#2026-12-17-qwen3-8b-单卡适配)
 - [2026-12-17 Qwen3 MoE、双卡与图文回归](#2026-12-17-qwen3-moe双卡与图文回归)
@@ -6708,3 +6709,51 @@ target(s) absent in this SGLang build` 中。已变与已删的 141 个里只有
 SGLang 1.0 的 TopK 从模型配置计算共享槽，DeepSeek V2 路由只传路由专家数并绑定专家后端。MLA 初始化同步 CP decode 的延迟归约配置。HCU 以 CUDA 平台语义运行时，compressed-tensors 的自动分支可能选择 CUDA Marlin。插件复用上游 Triton 支持判定，仅对 pack-quantized、无输入量化的静态对称 INT4 分组权重（32/128、无 actorder）在 auto 下选择 WNA16 Triton；保留显式选择和原 W4A8 路由。
 
 验证：BW1100 TP2 使用真实前两层权重，显式 Triton 和 auto 均完成加载；运行 compressed_w4a8_int8 的分组路由、未命中回退及 W4A8 选择测试，3 项通过。另在 8×96 GiB BW1100 完成 61 层 TP8 加载、预热和两条对话冒烟验证（FP8 KV、关闭图模式）。未覆盖全模型精度、性能及分布式专家并行。
+
+## 2026-12-17 Qwen3.8 Flash Next Mixed W4A8 适配 SGLang 1.0.0
+
+### 适用范围与改动
+
+在 plugin `56d5f06` 和 adapter `5055932` 上，对照 0.5.22 的 `4b68cc8` 和
+`f5c72b2` 迁移混合 W4A8 权重。目标是 BF16、TP4、attention DP4、EP4、E5M2 KV、
+page 64、INT8 ngram PLE offload 和 EAGLE 3/1/4。1.0.0 使用 `--attn-dp-size 4`。
+通过 `python -m hcu_sglang.launch_server` 启动，包内 YAML 按本地 checkpoint 和参数匹配。
+环境变量优先于 adapter 配置、命令行派生值和配方默认值。两仓分别安装，保留匹配镜像的
+原生 sgl_kernel 动态库。配方默认关闭 adapter 的 SlimQuant 注册。显式请求 Marlin 时，
+即使基础名称已经注册，仍保留它的原有提供方。
+
+- 混合注意力使用官方 state pool、layer router、物理状态槽及图回放。额外交接行只在
+  GDN HIP 开启时刷新。adapter 增加可选 `aiter_hip` VERIFY 和 HIP JIT、PDL 处理。
+- 使用 1.0.0 的请求、预算、调度同步、批次初始化和前缀树校验。纯 prefill 满足布局要求时
+  保留 compact、local routing 和 INT8 交接。DeepEP 的 dispatcher 接收每个 runner 的 backend。
+- QSA 传递 `max_row_keys`，通过 KV 层访问器读写，打包分块读取显式使用
+  `SLOT_INDICES=False`。fast top-k 保留平分时的逻辑索引顺序，支持省略起点。
+  gfx936 上根据布局、数据类型、头数和 FA 符号选择分页路径。回退时压实含空洞的索引，
+  保持图内 scratch 的生命周期。确定性开关为 `SGLANG_HCU_QSA_DETERMINISTIC`。
+- PD 在该配方命中时复用官方 KVStorage、队列和状态传输，通过注册钩子处理提前消费、
+  请求配对、负载分配、异步 rank 查询、超时及注册重试。保留其他模型的版本限制。
+  `allow_send=False` 允许记录前缀边界，禁止提前传输。
+- 核对 PLE 临时卷积输出和 AITER 0.1.9 激活分支。SiLU 原地计算与激活量化融合仍需显式开启。
+  新版 AITER 自带融合路径，私有替换在每个 chunk 初始化量化结果，避免不同分支复用旧值。
+
+### 验证范围
+
+在 DTK 26.10、SGLang 1.0.0、gfx938 上运行 adapter 目标测试、plugin 单元测试、
+Qwen4 运行时和 PD 队列测试。单独开启 GPU 测试验证 GDN、PLE、缓存、图回放与
+fast top-k 的 512/2048 宽度、空行、显式及省略行起点、同分和长行边界。
+分别解析 Mooncake P/D 参数，确认默认分配为 `round_robin` 和 `total_requests`。
+实际 gfx938 按已有保护使用 Triton。gfx936 的 FA 原生分页路径、跨机 PD 传输、
+完整数据集精度和吞吐对比仍待验证。
+
+整模预热时还需要跳过旧版 CPU cache 对 MambaComponent 和回读上下文的覆盖。
+在该配方下，checkpoint 和回读由 1.0.0 管理物理状态槽，避免依赖已移除的
+`int8_ckpt_pool`。保留其他 CPU cache 注册项。回归测试覆盖该选择、关闭配方后的
+原始行为、D 端活跃 rank 和显式路由的优先级。
+
+四卡实测加载 131 个分片和 MTP 草稿模型，目标验证、草稿解码和扩展捕图完成。
+日志确认 compact、局部路由和 INT8 交接均命中。单实例四条 4236 到 4371 token 的输入
+固定到不同 rank，第二轮缓存命中 4224、4224、4288、4352 token。温度为零时，原始长文本
+自由续写仍有差异，未验证与 0.5.22 逐 token 对齐。使用聊天模板关闭思考后，
+约 5600 token 的首句城市提取两轮均为 4/4。
+可选 SiLU 和 INT8 融合核以 BF16 宽度 1280 的 gate/up 输入对比 PyTorch，
+测 0、1、127、128、129、1024、1027 行，最大码差 1，scale 最大绝对差小于 4e-9。

@@ -109,3 +109,12 @@ def sglang_has_kv_storage() -> bool:
     from importlib.util import find_spec
 
     return find_spec("sglang.srt.mem_cache.static_kv_storage") is not None
+
+
+def use_qwen4_kv_storage():
+    from sglang.srt.environ import envs
+
+    return (
+        envs.SGLANG_HCU_QWEN4_W4A8.get()
+        and sglang_has_kv_storage()
+    )

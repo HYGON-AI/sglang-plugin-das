@@ -994,11 +994,38 @@ class ForwardBatchMethods:
 
 
 
+def _install_qwen4_batch_hooks(batch_class):
+    from functools import wraps
+    from hcu_sglang.models.qwen.qwen4_exp import compact_layout
+
+    init = batch_class.init_new.__func__
+    prepare = batch_class.prepare_mlp_sync_batch
+
+    @wraps(init)
+    def init_new(cls, batch, model_runner, **kwargs):
+        result = init(cls, batch, model_runner, **kwargs)
+        result.dp_pure_prefill = getattr(batch, "dp_pure_prefill", False)
+        return result
+
+    @wraps(prepare)
+    def prepare_sync(self, model_runner):
+        if self.dp_pure_prefill and compact_layout(self, model_runner, self.global_num_tokens_cpu) is not None:
+            return ForwardBatchMethods.prepare_mlp_sync_batch(self, model_runner)
+        return prepare(self, model_runner)
+
+    batch_class.init_new = classmethod(init_new)
+    batch_class.prepare_mlp_sync_batch = prepare_sync
+
+
 def register_hooks():
     if not is_hcu():
         return
     from inspect import signature
     from hcu_sglang.models.deepseek.current_v4.hcu_backend.forward_batch import ForwardBatch
+    from sglang.srt.environ import envs
+    if envs.SGLANG_HCU_QWEN4_W4A8.get():
+        _install_qwen4_batch_hooks(ForwardBatch)
+        return
     if "iteration_ids" in signature(ForwardBatch.init_new).parameters:
         return
     for name in ('init_mlp_sync_metadata', 'init_new', 'logical_forward_mode', 'materialize_deferred_device_metadata', 'moe_num_token_non_padded', 'post_forward_mlp_sync_batch', 'prepare_attn_tp_scatter_input', 'prepare_mlp_sync_batch', 'set_local_num_token_non_padded'):
