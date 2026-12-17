@@ -100,6 +100,8 @@ def register() -> None:
     server_args_hooks.register()
     speculative_compat.register_hooks()
     multimodal_processor.register_hooks()
+    from hcu_sglang.multimodal.dsv41 import epd
+    epd.register_hooks()
     batch_overlap.register_hooks()
     quick_all_reduce.register_hooks()
     distributed.register_hooks()
@@ -268,6 +270,8 @@ def register() -> None:
     from hcu_sglang import speculative_dspark, numa_utils
     speculative_dspark.register_hooks()
     numa_utils.register_hooks()
+    from hcu_sglang.speculative_vp import dspark as dspark_vp
+    dspark_vp.register_hooks()
     from hcu_sglang.layers.gemm import hooks as gemm_hooks
     gemm_hooks.register()
     logger.info("[hcu_sglang] optimization hooks registered")
