@@ -411,8 +411,9 @@ class DecodeContracts(unittest.TestCase):
 
     def test_masked_moe_uses_ll_weights_and_pads_second_operand(self):
         combine = namedtuple("Combine", "hidden_states topk_ids topk_weights")
-        n = selected("hcu_sglang/layers/moe/deepep_w4a8.py", ["run_masked_moe_core", "_pad_intermediate", "_fuse_silu_mul_clamp_quant"],
-                     DeepEPLLCombineInput=combine, _masked_hipc_launch_kwargs=lambda *a: {})
+        n = selected("hcu_sglang/layers/moe/deepep_w4a8.py", ["run_masked_moe_core", "_pad_intermediate", "_fuse_silu_mul_clamp_quant",
+                      "_get_w4a8_masked_workspace"],
+                     math=math, DeepEPLLCombineInput=combine, _masked_hipc_launch_kwargs=lambda *a: {})
         x = torch.ones(2, 4, 8, dtype=torch.int8)
         scales = torch.ones(2, 4, 1)
         counts = torch.tensor([2, 0], dtype=torch.int32)
