@@ -4,7 +4,7 @@ import triton.language as tl
 
 
 @triton.jit
-def _i8(
+def _dsv41_int8_scaled_gemm_kernel(
     A, B, S, T, Y, M, N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr,
     BN: tl.constexpr, BK: tl.constexpr, SK: tl.constexpr, ORDER: tl.constexpr,
 ):
@@ -39,7 +39,7 @@ def _i8(
 
 
 @triton.jit
-def _finish(
+def _dsv41_int8_splitk_reduce_scale_kernel(
     X, S, T, Y, M, N: tl.constexpr, SK: tl.constexpr, B: tl.constexpr,
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
@@ -52,7 +52,7 @@ def _finish(
 
 
 @triton.jit
-def _dense(
+def _dsv41_bf16_gemm_kernel(
     X, W, Y, M, N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
     BK: tl.constexpr, SK: tl.constexpr, ORDER: tl.constexpr,
 ):
@@ -80,7 +80,7 @@ def _dense(
 
 
 @triton.jit
-def _skinny(
+def _dsv41_bf16_fp32_gemm_kernel(
     X, W, Y, M, N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
     BK: tl.constexpr, SK: tl.constexpr,
 ):
@@ -102,7 +102,7 @@ def _skinny(
 
 
 @triton.jit
-def _sum(
+def _dsv41_fp32_splitk_reduce_kernel(
     X, Y, M, N: tl.constexpr, SK: tl.constexpr, B: tl.constexpr,
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
@@ -113,7 +113,7 @@ def _sum(
 
 
 @triton.jit
-def _ds41_i8_project(
+def _dsv41_markov_int8_gemm_kernel(
     X, W, S, T, Y, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
     WIDTH: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):
@@ -142,7 +142,7 @@ def markov(q, packed, xs, ws):
     m, _, k = q.shape
     n = ws.numel()
     out = torch.empty((m, 1, n), device=q.device, dtype=torch.bfloat16)
-    _ds41_i8_project[(n // 256, 1)](
+    _dsv41_markov_int8_gemm_kernel[(n // 256, 1)](
         q, packed, xs, ws, out, m, n, k, 1280, 32, 256, 32,
         num_warps=4, num_stages=2, matrix_instr_nonkdim=16,
         kpack=1, enable_fp_fusion=False,
@@ -165,12 +165,14 @@ def scaled_mm(x, w, xs, ws, config):
     tmp = out
     if split > 1:
         tmp = torch.empty((split, m, n), device=x.device, dtype=torch.int32)
-    _i8[(triton.cdiv(m, bm) * (n // bn), split)](
+    _dsv41_int8_scaled_gemm_kernel[(triton.cdiv(m, bm) * (n // bn), split)](
         x, w, xs, ws, tmp, m, n, k, bm, bn, bk, split, order,
         num_warps=warps, num_stages=stages, **_options(config),
     )
     if split > 1:
-        _finish[(triton.cdiv(m * n, 256),)](tmp, xs, ws, out, m, n, split, 256, num_warps=2)
+        _dsv41_int8_splitk_reduce_scale_kernel[(triton.cdiv(m * n, 256),)](
+            tmp, xs, ws, out, m, n, split, 256, num_warps=2,
+        )
     return out
 
 
@@ -185,14 +187,16 @@ def linear(x, w, config, *, fp32_output):
         tmp = torch.empty((split, m, n), device=x.device, dtype=torch.float32)
     grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn), split)
     if fp32_output:
-        _skinny[grid](
+        _dsv41_bf16_fp32_gemm_kernel[grid](
             x, w, tmp, m, n, k, bm, bn, bk, split, num_warps=warps, num_stages=stages,
         )
     else:
-        _dense[grid](
+        _dsv41_bf16_gemm_kernel[grid](
             x, w, tmp, m, n, k, bm, bn, bk, split, config[6],
             num_warps=warps, num_stages=stages, **_options(config),
         )
     if split > 1:
-        _sum[(triton.cdiv(m * n, 128),)](tmp, out, m, n, split, 128, num_warps=1)
+        _dsv41_fp32_splitk_reduce_kernel[(triton.cdiv(m * n, 128),)](
+            tmp, out, m, n, split, 128, num_warps=1,
+        )
     return out
