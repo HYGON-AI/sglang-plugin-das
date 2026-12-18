@@ -114,7 +114,9 @@ def sglang_has_kv_storage() -> bool:
 def use_qwen4_kv_storage():
     from sglang.srt.environ import envs
 
+    w4a8 = getattr(envs, "SGLANG_HCU_QWEN4_W4A8", None)
+    storage = getattr(envs, "SGLANG_HCU_QWEN4_KV_STORAGE", None)
     return (
-        envs.SGLANG_HCU_QWEN4_W4A8.get()
-        or envs.SGLANG_HCU_QWEN4_KV_STORAGE.get()
+        (w4a8 is not None and w4a8.get())
+        or (storage is not None and storage.get())
     ) and sglang_has_kv_storage()

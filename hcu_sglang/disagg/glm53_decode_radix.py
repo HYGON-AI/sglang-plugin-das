@@ -9,7 +9,7 @@ import inspect
 from functools import lru_cache
 from types import FunctionType
 
-from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage
+from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage, use_qwen4_kv_storage
 
 
 def supports_decode_radix_mtp(cfg):
@@ -77,13 +77,16 @@ def resolve_pd_disaggregation(server_args, previous):
         from sglang.srt.arg_groups.overrides import resolving_view
 
         view = resolving_view(server_args)
-        from hcu_sglang.utils.detection import use_qwen4_kv_storage
-
-        if (use_qwen4_kv_storage()
-                and view.disaggregation_mode in ("prefill", "decode")
-                and model_config_of(server_args).hf_config.model_type in ("qwen4_exp", "qwen4_exp_text")
-                and view.quantization in ("slimquant_w4a8", "slimquant_w4a8_marlin")):
-            return previous(server_args)
+        if view.disaggregation_mode in ("prefill", "decode") and sglang_has_kv_storage():
+            model_type = model_config_of(server_args).hf_config.model_type
+            if model_type == "deepseek_v41" and view.disaggregation_transfer_backend == "mooncake":
+                return previous(server_args)
+            if (
+                model_type in ("qwen4_exp", "qwen4_exp_text")
+                and use_qwen4_kv_storage()
+                and view.quantization in ("slimquant_w4a8", "slimquant_w4a8_marlin")
+            ):
+                return previous(server_args)
         _refuse_pd_on_kv_storage_release(view)
         if supports_decode_radix_mtp(view) and model_matches(model_config_of(server_args).hf_config):
             return _allow_glm53_mtp(previous)(server_args)
