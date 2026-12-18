@@ -346,6 +346,16 @@ def _low_ratio_sparse_buffers(topk_lengths_clamp1: torch.Tensor, topk: int, is_p
     raw_indices = torch.empty_like(page_indices) if is_prefill else None
     return (sparse_topk_lengths, page_indices, raw_indices)
 
+def _order_cp_decode_indices(
+    indices: torch.Tensor, lengths: Optional[torch.Tensor]
+) -> torch.Tensor:
+    if lengths is None:
+        return indices.sort(dim=-1).values
+    slots = torch.arange(indices.shape[-1], device=indices.device, dtype=torch.int32)
+    valid = slots < lengths.reshape(-1, 1, 1)
+    padded = torch.where(valid, indices, torch.iinfo(indices.dtype).max)
+    return torch.where(valid, padded.sort(dim=-1).values, indices)
+
 def _create_dummy_paged_compress_data(compress_ratio: int):
     return None
 
@@ -3737,6 +3747,15 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             extra_indices = extra_indices.unsqueeze(1)
 
         logical_forward_mode = _get_logical_forward_mode(forward_batch)
+        if (
+            _is_hcu
+            and extra_indices is not None
+            and compress_ratio in (1, 2)
+            and logical_forward_mode.is_decode()
+            and self.is_dsv41
+            and get_parallel().attn_cp_size > 1
+        ):
+            extra_indices = _order_cp_decode_indices(extra_indices, extra_topk_lengths)
         if (
             self._compact_verify_gather is not None
             and logical_forward_mode.is_target_verify()

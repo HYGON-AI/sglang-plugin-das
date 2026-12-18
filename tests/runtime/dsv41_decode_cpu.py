@@ -831,7 +831,7 @@ class DecodeContracts(unittest.TestCase):
 
     def test_bf16_gather_only_runs_on_decode_family(self):
         cls = methods("hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py", "DeepseekV4AttnBackend",
-                      ["_forward_flash_mla_decode"], _get_logical_forward_mode=lambda b: b, use_bf16_decode_gather=use_bf16_decode_gather)
+                      ["_forward_flash_mla_decode"], _is_hcu=True, _get_logical_forward_mode=lambda b: b, use_bf16_decode_gather=use_bf16_decode_gather)
         obj = cls()
         obj._dsv4_bf16_flashmla_decode = True
         obj._dsv41_fp8_decode_gather = False
