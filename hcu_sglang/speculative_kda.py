@@ -198,6 +198,7 @@ def commit_mamba_states_after_verify(
         commit_kda_replayssm_after_verify(
             spec_state=spec_state,
             use_hcu_kda=mamba_pool.use_hcu_kda,
+            pending=getattr(mamba_pool, "replayssm_pending", None),
             state_batch_indices=replay_state_indices,
             accept_lens=accept_lens,  # incl. bonus token
             last_correct_step_indices=last_correct_step_indices,
@@ -225,7 +226,11 @@ _HOOK = None
 
 def register_hooks():
     global _HOOK
-    if not is_hcu():
+    if not is_hcu() or not hasattr(N, "relayed_commit_state_slots"):
+        return
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+
+    if not hasattr(MambaAttnBackendBase, "state_layer_cache"):
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     target = "sglang.srt.speculative.spec_utils.commit_mamba_states_after_verify"

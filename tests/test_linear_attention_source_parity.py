@@ -41,6 +41,7 @@ COPIES = {
     (KDA, "_BaseMethods.init_forward_metadata_capture_cpu_graph"):
         (HYB_MODULE, "MambaAttnBackendBase.init_forward_metadata_capture_cpu_graph"),
     (KDA, "_BaseMethods._replay_metadata"): (HYB_MODULE, "MambaAttnBackendBase._replay_metadata"),
+    (KDA, "_HybridMethods.forward"): (HYB_MODULE, "HybridLinearAttnBackend.forward"),
     (KDA, "_HybridMethods.update_mamba_state_after_mtp_verify"):
         (HYB_MODULE, "HybridLinearAttnBackend.update_mamba_state_after_mtp_verify"),
     ("hcu_sglang/layers/attention/linear/gdn_source.py", "forward_decode"): (GDN_MODULE, "GDNAttnBackend.forward_decode"),
@@ -93,6 +94,10 @@ HCU_LINES = {
         "layer, forward_batch, mixed_qkv, a, b, **kwargs",
         "qkv = _run_causal_conv1d_update(",
         "return self._hcu_forward_decode(",
+        # #301: an empty batch (idle rank) gets a zero output instead of touching the state
+        "empty_output = _maybe_empty_kda_output(forward_batch, mixed_qkv, layer)",
+        "if empty_output is not None:",
+        "return empty_output",
     ],
     "_KdaMethods.forward_extend": [
         ")",
@@ -145,6 +150,15 @@ HCU_LINES = {
         "v,",
         "v_bias,",
         "v_conv_weight,",
+        # #301: an empty batch (idle rank) gets a zero output instead of touching the state
+        "empty_output = _maybe_empty_kda_output(forward_batch, mixed_qkv, layer)",
+        "if empty_output is not None:",
+        "return empty_output",
+    ],
+    "_HybridMethods.forward": [
+        # #301: GLM-5.3 may hand the linear branch a tuple on an idle batch
+        "if isinstance(mixed_qkv, tuple):",
+        "mixed_qkv = mixed_qkv[0]",
     ],
     "_BaseMethods.__init__": [
         "\"SGLANG_USE_FUSED_REPLAY_STATE_INDICES\", default=\"false\"",
@@ -152,6 +166,8 @@ HCU_LINES = {
         ")",
         "):",
         "and get_bool_env_var(",
+        # #301: the prepared variant reproduces the identity mapping only
+        "and self._state_ids.read_v2p is None",
         "if (",
         "self._fused_replay_state_indices = fused_replay_state_indices",
         "self._fused_replay_state_indices = prepare_fused_replay_state_indices(",
@@ -163,6 +179,21 @@ HCU_LINES = {
     "_BaseMethods._forward_metadata": [
         "_refresh_handoff_rows(self, bs, forward_batch.req_pool_indices)",
         "logical_mode = forward_batch.logical_forward_mode",
+        # #301: an empty batch (bs == 0) gets empty metadata before the handoff refresh (#301 reaches the class
+        # through its own alias of the metadata module; this copy, like the host's own returns, names it plain)
+        "if bs == 0:",
+        "return ForwardMetadata(",
+        "query_start_loc=forward_batch.seq_lens.new_zeros(1, dtype=torch.int32),",
+        "mamba_cache_indices=forward_batch.req_pool_indices.new_empty(0, dtype=torch.int32),",
+        "logical_num_tokens=0,",
+        ")",
+        # #301: a layout only spec_info carries is read from there; a batch without the attribute gets the
+        # evenly spaced one
+        "ragged_layout = getattr(forward_batch, \"ragged_verify_layout\", None)",
+        "if ragged_layout is None:",
+        "ragged_layout = getattr(",
+        "forward_batch.spec_info, \"ragged_verify_layout\", None",
+        ")",
     ],
     "_BaseMethods.init_forward_metadata_capture_cpu_graph": [
         "_refresh_handoff_rows(self, bs, req_pool_indices)",
@@ -170,6 +201,9 @@ HCU_LINES = {
     "_BaseMethods._replay_metadata": [
         "_refresh_handoff_rows(self, bs, req_pool_indices, num_padding)",
         "mamba_indices = self._fused_replay_state_indices(",
+        # #301: as in _forward_metadata
+        "if ragged_verify_layout is None:",
+        "ragged_verify_layout = getattr(spec_info, \"ragged_verify_layout\", None)",
     ],
     "_HybridMethods.update_mamba_state_after_mtp_verify": [
         ")",
@@ -227,6 +261,8 @@ HCU_LINES = {
         "state_indices=state_indices_tensor,",
         "state_indices_tensor,",
         "use_hcu_kda=mamba_pool.use_hcu_kda,",
+        # #301: GLM-5.3 parks the accept lengths for the next verify (deferred commit)
+        "pending=getattr(mamba_pool, \"replayssm_pending\", None),",
     ],
     "forward_decode": [
         "if eligible and not _use_hcu_causal_conv1d:",
@@ -235,6 +271,8 @@ HCU_LINES = {
     "commit_mamba_states_after_verify": [
         "from hcu_sglang.layers.attention.linear.kda_replayssm import (",
         "use_hcu_kda=mamba_pool.use_hcu_kda,",
+        # #301: GLM-5.3 parks the accept lengths for the next verify (deferred commit)
+        "pending=getattr(mamba_pool, \"replayssm_pending\", None),",
     ],
     "commit_kda_replayssm_after_verify": [
         ")",
@@ -247,7 +285,7 @@ HCU_LINES = {
         "else:",
         "from hcu_sglang.layers.attention.linear.kda_kernels.kda_replayssm_spec_decode import (",
         "g_cache=spec_state.replayssm_g,",
-        "if use_hcu_kda and ring_indices is None:",
+        "elif use_hcu_kda and ring_indices is None:",
         "mamba_steps_to_track=mamba_steps_to_track,",
         "mamba_track_indices=mamba_track_indices,",
         "null_block_id=null_block_id,",
@@ -255,6 +293,28 @@ HCU_LINES = {
         "rawv_cache=spec_state.replayssm_rawv,",
         "ssm_state_indices=state_batch_indices,",
         "use_hcu_kda: bool = False,",
+        # #301: the deferred commit parks the accept lengths for the next verify; the ring guard of this
+        # branch joins it (a request-level ring passed: no HCU fold now, none deferred)
+        "pending: torch.Tensor | None = None,",
+        "from sglang.srt.environ import envs",
+        "defer = (",
+        "pending is not None",
+        "and use_hcu_kda",
+        "and envs.SGLANG_KDA_REPLAYSSM_DEFER_COMMIT.get()",
+        "and envs.SGLANG_KDA_USE_TILELANG_VERIFY.get()",
+        "and 2 <= L <= 8",
+        "and mamba_track_indices is None",
+        "and mamba_steps_to_track is None",
+        "and ring_indices is None",
+        ")",
+        ")",
+        ")",
+        "if pending is not None and not defer:",
+        "set_kda_replayssm_pending(",
+        "pending, state_batch_indices.contiguous(), torch.zeros_like(accept_lens)",
+        "if defer:",
+        "set_kda_replayssm_pending(",
+        "pending, state_batch_indices.contiguous(), accept_lens.contiguous()",
     ],
 }
 
@@ -278,11 +338,14 @@ HOST_LINES_DROPPED = {
     "_BaseMethods.__init__": [
         "super().__init__()",
     ],
-    "_BaseMethods._forward_metadata": [],
+    "_BaseMethods._forward_metadata": [
+        "ragged_layout = forward_batch.ragged_verify_layout",
+    ],
     "_BaseMethods.init_forward_metadata_capture_cpu_graph": [],
     "_BaseMethods._replay_metadata": [
         "mamba_indices = fused_replay_state_indices(",
     ],
+    "_HybridMethods.forward": [],
     "_HybridMethods.update_mamba_state_after_mtp_verify": [
         "from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (",
     ],
@@ -296,17 +359,21 @@ HOST_LINES_DROPPED = {
     "commit_kda_replayssm_after_verify": [],
 }
 
-# written by HCU alone; the host has no counterpart to compare against
+# written by HCU alone; the host has no counterpart to compare against (init_cuda_graph_state and
+# _precompile_tilelang_verify are #301's: the first calls the base method through super() and precompiles, the
+# second is new)
 HCU_ONLY = {
     "_KdaMethods._hcu_forward_decode",
     "_KdaMethods._hcu_forward_extend",
+    "_KdaMethods.init_cuda_graph_state",
+    "_KdaMethods._precompile_tilelang_verify",
     "_HybridMethods.commit_handoff",
 }
 # copies of v0.5.22 that the v1.0.0 host carries itself: no longer declared in the plugin, no longer bound
+# (HybridLinearAttnBackend.forward is back among the copies: #301 gave it a line of its own)
 NOT_BOUND = {
     "HybridLinearAttnBackend.get_indexer_metadata",
     "HybridLinearAttnBackend.init_forward_metadata_capture_cpu_graph",
-    "HybridLinearAttnBackend.forward",
 }
 # gdn_source.py wraps the host method instead of copying it: its parameters must still take everything the host
 # method takes (after `original`, for the AROUND hook)
@@ -463,7 +530,8 @@ class LinearAttentionCopyParityTests(unittest.TestCase):
         for qualname in ("_HybridMethods.update_mamba_state_after_mtp_verify", "commit_mamba_states_after_verify"):
             self.assertIn("use_hcu_kda=mamba_pool.use_hcu_kda,", self.copy[qualname][0])
             self.assertIn("ring_indices=ring_indices,", self.copy[qualname][0])
-        self.assertIn("if use_hcu_kda and ring_indices is None:", self.copy["commit_kda_replayssm_after_verify"][0])
+        self.assertIn("elif use_hcu_kda and ring_indices is None:", self.copy["commit_kda_replayssm_after_verify"][0])
+        self.assertIn("and ring_indices is None", self.copy["commit_kda_replayssm_after_verify"][0])
 
 
 if __name__ == "__main__":

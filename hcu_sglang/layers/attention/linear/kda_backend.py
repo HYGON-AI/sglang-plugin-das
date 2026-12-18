@@ -5,10 +5,14 @@ import types
 import torch
 import dis
 import builtins
-from typing import Optional, Tuple, Union
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 import sglang.srt.layers.attention.linear.kda_backend as K
 import sglang.srt.layers.attention.hybrid_linear_attn_backend as H
 from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
 globals().update({name: value for name, value in vars(K).items() if not name.startswith("__")})
 globals().update({name: value for name, value in vars(H).items() if not name.startswith("__")})
@@ -27,6 +31,16 @@ if _use_hcu_cc1d:
         causal_conv1d_fn_hcu as _hcu_causal_conv1d_fn,
         causal_conv1d_update as _hcu_causal_conv1d_update,
     )
+
+
+def _maybe_empty_kda_output(forward_batch, mixed_qkv, layer):
+    qkv_input = mixed_qkv[0] if isinstance(mixed_qkv, tuple) else mixed_qkv
+    num_tokens = qkv_input.shape[0]
+    if forward_batch.batch_size == 0 or num_tokens == 0:
+        return qkv_input.new_zeros(
+            (1, num_tokens, layer.num_v_heads, layer.head_v_dim)
+        )
+    return None
 
 
 def _run_causal_conv1d_fn(
@@ -435,6 +449,70 @@ class _KdaMethods:
                     self.mamba_chunk_size,
                 )
 
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+
+        super(KDAAttnBackend, self).init_cuda_graph_state(max_bs, max_num_tokens)
+        if not (self.use_hcu_kda and envs.SGLANG_KDA_USE_TILELANG_VERIFY.get()):
+            return
+        if max_num_tokens % max_bs != 0:
+            raise AssertionError(
+                f"max_num_tokens={max_num_tokens} must be divisible by max_bs={max_bs}"
+            )
+        self._precompile_tilelang_verify(max_bs, max_num_tokens // max_bs)
+
+    def _precompile_tilelang_verify(self, max_bs: int, draft_token_num: int) -> None:
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor.runner.base_cuda_graph_runner import get_batch_sizes_to_capture
+
+        mamba_pool = self.req_to_token_pool.mamba_pool
+        if not (
+            getattr(mamba_pool, "use_hcu_kda_replayssm", False)
+            and envs.SGLANG_KDA_USE_TILELANG_VERIFY.get()
+            and 2 <= draft_token_num <= 8
+        ):
+            return
+        from hcu_sglang.layers.attention.linear.kda_kernels.kda_tilelang_verify import precompile
+
+        spec_cache = mamba_pool.mamba_cache
+        ring = spec_cache.replayssm_g
+        _, pool_slots, hv, window_len, k_dim = ring.shape
+        _, _, v_dim, k_check = spec_cache.temporal[0].shape
+        if k_check != k_dim:
+            raise ValueError("KDA replay ring and temporal state dimensions disagree")
+        bs_list = [
+            bs for bs in get_batch_sizes_to_capture(
+                self._model_runner, captured_req_width=draft_token_num
+            )[0] if 1 <= bs <= max_bs
+        ]
+        qkv_stride = hv * (2 * k_dim + v_dim)
+        beta_stride = hv
+        if envs.SGLANG_GLM5_NEXT_FUSE_QKVBFG.get():
+            beta_stride += qkv_stride + 2 * k_dim
+        precompile(
+            n_list=bs_list,
+            S=draft_token_num,
+            HV=hv,
+            K=k_dim,
+            V=v_dim,
+            P=pool_slots,
+            PR=pool_slots,
+            W=window_len,
+            pool_dtype=str(spec_cache.temporal.dtype).removeprefix("torch."),
+            defer=getattr(mamba_pool, "replayssm_pending", None) is not None,
+            a_stride=hv * k_dim,
+            b_stride=beta_stride,
+            q_stride=qkv_stride,
+            k_stride=qkv_stride,
+            v_stride=qkv_stride,
+            h0_stride=spec_cache.temporal[0].stride(0),
+            rv_slot=spec_cache.replayssm_rawv[0].stride(0),
+            rk_slot=spec_cache.replayssm_rawk[0].stride(0),
+            rg_slot=spec_cache.replayssm_g[0].stride(0),
+            rb_slot=spec_cache.replayssm_beta[0].stride(0),
+        )
+
     def forward_decode(
         self,
         layer: RadixLinearAttention,
@@ -444,6 +522,10 @@ class _KdaMethods:
         b: torch.Tensor,
         **kwargs,
     ):
+        empty_output = _maybe_empty_kda_output(forward_batch, mixed_qkv, layer)
+        if empty_output is not None:
+            return empty_output
+
         if self.use_hcu_kda:
             return self._hcu_forward_decode(
                 layer, forward_batch, mixed_qkv, a, b, **kwargs
@@ -700,6 +782,10 @@ class _KdaMethods:
         b: torch.Tensor,
         **kwargs,
     ):
+        empty_output = _maybe_empty_kda_output(forward_batch, mixed_qkv, layer)
+        if empty_output is not None:
+            return empty_output
+
         # MTP / speculative-decode verify is a multi-token-per-seq path with
         # per-step state checkpointing + central rollback; handled separately.
         if self.use_hcu_kda:
@@ -1157,6 +1243,7 @@ class _KdaMethods:
                     replayssm_rawk=mamba_cache_params.replayssm_rawk,
                     replayssm_g=mamba_cache_params.replayssm_g,
                     replayssm_beta=mamba_cache_params.replayssm_beta,
+                    replayssm_pending=getattr(mamba_pool, "replayssm_pending", None),
                 )
             core_attn_out = self.hcu_kernel.target_verify(
                 A_log=layer.A_log,
@@ -1288,6 +1375,7 @@ class _BaseMethods:
         self._fused_replay_state_indices = fused_replay_state_indices
         if (
             self._fused_state_indices_ok
+            and self._state_ids.read_v2p is None
             and get_bool_env_var(
                 "SGLANG_USE_FUSED_REPLAY_STATE_INDICES", default="false"
             )
@@ -1323,8 +1411,14 @@ class _BaseMethods:
 
     def _forward_metadata(self, forward_batch: ForwardBatch):
         bs = forward_batch.batch_size
-        _refresh_handoff_rows(self, bs, forward_batch.req_pool_indices)
+        if bs == 0:
+            return ForwardMetadata(
+                query_start_loc=forward_batch.seq_lens.new_zeros(1, dtype=torch.int32),
+                mamba_cache_indices=forward_batch.req_pool_indices.new_empty(0, dtype=torch.int32),
+                logical_num_tokens=0,
+            )
 
+        _refresh_handoff_rows(self, bs, forward_batch.req_pool_indices)
         logical_mode = forward_batch.logical_forward_mode
 
         logical_mode = forward_batch.logical_forward_mode
@@ -1450,7 +1544,11 @@ class _BaseMethods:
                 # full-attention layers.
                 query_start_loc = None
             elif forward_batch.forward_mode.is_target_verify():
-                ragged_layout = forward_batch.ragged_verify_layout
+                ragged_layout = getattr(forward_batch, "ragged_verify_layout", None)
+                if ragged_layout is None:
+                    ragged_layout = getattr(
+                        forward_batch.spec_info, "ragged_verify_layout", None
+                    )
                 if ragged_layout is not None:
                     # Compact ragged verify: variable per-request verify lens.
                     query_start_loc = ragged_layout.qo_indptr_device
@@ -1695,6 +1793,8 @@ class _BaseMethods:
                     bs - num_padding
                 )
         elif forward_mode.is_target_verify():
+            if ragged_verify_layout is None:
+                ragged_verify_layout = getattr(spec_info, "ragged_verify_layout", None)
             if ragged_verify_layout is not None:
                 # Mamba kernels index dense [bs, N] scratch, so they need the
                 # capped variant (see padded_to_bucket). Padding rows carry
@@ -1808,6 +1908,63 @@ def _scatter_track_rows(mamba_caches, track_indices, track_steps,
 
 
 class _HybridMethods:
+    def forward(
+        self,
+        q: Optional[torch.Tensor] = None,  # For full attention
+        k: Optional[torch.Tensor] = None,  # For full attention
+        v: Optional[torch.Tensor] = None,  # For full attention
+        layer: RadixAttention = None,
+        forward_batch: ForwardBatch = None,
+        save_kv_cache: bool = True,
+        mixed_qkv: Optional[torch.Tensor] = None,  # For linear attention
+        a: Optional[torch.Tensor] = None,  # For linear attention
+        b: Optional[torch.Tensor] = None,  # For linear attention
+        **kwargs,
+    ):
+        is_linear_attn = not self._is_full_attn(layer, kwargs.get("layer_id"))
+
+        # For linear attention, dispatch on the logical mode to match the
+        # built metadata.
+        dispatch_mode = (
+            forward_batch.logical_forward_mode
+            if is_linear_attn
+            else forward_batch.forward_mode
+        )
+
+        if forward_batch.forward_mode.is_idle():
+            if is_linear_attn:
+                if isinstance(mixed_qkv, tuple):
+                    mixed_qkv = mixed_qkv[0]
+                return mixed_qkv.new_empty(
+                    mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim
+                )
+            return q.new_empty(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+        elif dispatch_mode.is_decode():
+            return self.forward_decode(
+                layer,
+                forward_batch,
+                save_kv_cache,
+                q,
+                k,
+                v,
+                mixed_qkv,
+                a,
+                b,
+                **kwargs,
+            )
+        else:
+            return self.forward_extend(
+                layer,
+                forward_batch,
+                save_kv_cache,
+                q,
+                k,
+                v,
+                mixed_qkv,
+                a,
+                b,
+                **kwargs,
+            )
 
     def update_mamba_state_after_mtp_verify(
         self,
@@ -1871,6 +2028,7 @@ class _HybridMethods:
             commit_kda_replayssm_after_verify(
                 spec_state=mamba_caches,
                 use_hcu_kda=mamba_pool.use_hcu_kda,
+                pending=getattr(mamba_pool, "replayssm_pending", None),
                 state_batch_indices=state_indices_tensor,
                 accept_lens=last_correct_step_indices + 1,
                 last_correct_step_indices=last_correct_step_indices,
@@ -2082,6 +2240,11 @@ def register_hooks():
     global _REGISTERED
     if not is_hcu():
         return
+    routed = hasattr(H.MambaAttnBackendBase, "state_layer_cache")
+    if routed:
+        from hcu_sglang.layers.attention.linear import kda_deferred
+
+        kda_deferred.register_hooks()
     if _REGISTERED:
         from hcu_sglang import speculative_kda
         speculative_kda.register_hooks()
@@ -2095,13 +2258,15 @@ def register_hooks():
     K.causal_conv1d_update = _run_causal_conv1d_update
     for name, decorators in [('__init__', [])]:
         setattr(K.KDAKernelDispatcher, name, _bind(vars(_DispatcherMethods)[name], K, K.KDAKernelDispatcher, name, decorators))
-    for name, decorators in [('__init__', []), ('init_forward_metadata', []), ('forward_decode', []), ('forward_extend', []), ('_hcu_forward_decode', []), ('_hcu_forward_extend', [])]:
+    for name, decorators in [('__init__', []), ('init_forward_metadata', []), ('init_cuda_graph_state', []), ('_precompile_tilelang_verify', []), ('forward_decode', []), ('forward_extend', []), ('_hcu_forward_decode', []), ('_hcu_forward_extend', [])]:
+        if not routed and name in ("init_cuda_graph_state", "_precompile_tilelang_verify"):
+            continue
         setattr(K.KDAAttnBackend, name, _bind(vars(_KdaMethods)[name], K, K.KDAAttnBackend, name, decorators))
     for name, decorators in [('__init__', []), ('_forward_metadata', []), ('init_forward_metadata_capture_cpu_graph', []), ('_replay_metadata', [])]:
         setattr(H.MambaAttnBackendBase, name, _bind(vars(_BaseMethods)[name], H, H.MambaAttnBackendBase, name, decorators))
-    # get_indexer_metadata, init_forward_metadata_capture_cpu_graph and forward are not bound: the host carries
-    # the same methods, and so does Mamba2Metadata.prepare_mixed.
-    for name, decorators in [('update_mamba_state_after_mtp_verify', []), ('commit_handoff', [])]:
+    # get_indexer_metadata and init_forward_metadata_capture_cpu_graph are not bound: the host carries the
+    # same methods, and so does Mamba2Metadata.prepare_mixed. forward is bound for #301's tuple line alone.
+    for name, decorators in [('forward', []), ('update_mamba_state_after_mtp_verify', []), ('commit_handoff', [])]:
         setattr(H.HybridLinearAttnBackend, name, _bind(vars(_HybridMethods)[name], H, H.HybridLinearAttnBackend, name, decorators))
     from hcu_sglang import speculative_kda
     speculative_kda.register_hooks()
