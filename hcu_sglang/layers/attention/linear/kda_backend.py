@@ -282,6 +282,12 @@ class _DispatcherMethods:
             f"packed_decode={self.supports_packed_decode}"
         )
 
+def _kda_layer_cache(backend, layer_id):
+    if hasattr(backend, "state_layer_cache"):
+        return backend.state_layer_cache(layer_id)
+    return backend.req_to_token_pool.mamba2_layer_cache(layer_id)
+
+
 class _KdaMethods:
     def __init__(self, model_runner: ModelRunner):
         super(KDAAttnBackend, self).__init__(model_runner)
@@ -294,6 +300,8 @@ class _KdaMethods:
             self.state_pool.mamba_cache.conv[0].transpose(-1, -2).shape
         )
         self.use_hcu_kda = self.req_to_token_pool.mamba_pool.use_hcu_kda
+        hf = getattr(getattr(model_runner, "model_config", None), "hf_config", None)
+        self._kimi_raw_beta = getattr(hf, "model_type", None) in ("kimi_k3", "kimi_k31") and hasattr(self, "state_layer_cache")
         self.hcu_kernel = None
         if self.use_hcu_kda:
             from hcu_sglang.layers.attention.linear.kda_hcu import HcuKDAKernel
@@ -1176,8 +1184,10 @@ class _KdaMethods:
         else:
             # Main models may supply raw flattened gate/beta; GLM already supplies
             # [1, T, H, K] gates and activated beta on extend.
-            if a.ndim != 4:
+            flat_gate = a.ndim != 4
+            if flat_gate:
                 a = a.reshape(1, q.shape[1], -1, layer.head_k_dim)
+            if flat_gate or self._kimi_raw_beta:
                 b = b.reshape(1, q.shape[1], -1).float().sigmoid() * getattr(
                     layer, "beta_scale", 1.0
                 )

@@ -121,6 +121,18 @@ def register_hooks():
     global _REGISTERED
     if _REGISTERED or not is_hcu():
         return
+    # The rebuilt _match_prefix_helper below builds its validators itself; this wrapper
+    # only serves callers of the host's entry.
+    if hasattr(N.UnifiedTreeCore, "_create_match_validators"):
+        native = N.UnifiedTreeCore._create_match_validators
+
+        def create_match_validators(self, params, match_device_only):
+            if not getattr(params, "return_full_match", False):
+                return native(self, params, match_device_only=match_device_only)
+            full = self.components_by_type[N.BASE_COMPONENT_TYPE]
+            return (full.create_match_validator(match_device_only=match_device_only),)
+
+        N.UnifiedTreeCore._create_match_validators = create_match_validators
     for name, raw in vars(_TreeMethods).items():
         if not isinstance(raw, types.FunctionType):
             continue

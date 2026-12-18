@@ -31,6 +31,7 @@ CT=T.ComponentType
 HOST_EVICT={name:getattr(UnifiedRadixCache,name) for name in ('evict_for_alloc','_evict','_evict_components')}
 HOST_BASE_EVICT=B.BasePrefixCache.evict_for_alloc
 HOST_LEND=S.StreamingSession.will_lend_record
+USE_DEMAND = hasattr(UnifiedRadixCache, "evict_pool_shortfalls")
 
 
 def fixture(with_swa=True):
@@ -86,6 +87,7 @@ class PrefixProtocolTests(unittest.TestCase):
         self.assertEqual(ordinary.device_prefix_len,0)
         self.assertEqual(full.device_prefix_len,8)
         self.assertEqual(full.last_device_node,node.id)
+        self.assertEqual(tree.match_prefix(B.MatchPrefixParams(key)).device_prefix_len, 0)
         self.assertTrue(torch.equal(node.component_data[CT.FULL].value,before))
         self.assertIsNone(node.component_data[CT.SWA].value)
         self.assertEqual(freed,[])
@@ -112,7 +114,15 @@ class PrefixProtocolTests(unittest.TestCase):
             cache.insert(B.InsertParams(key=T.RadixKey(array('q',range(start,start+4)),None),value=torch.arange(start,start+4)))
         self.assertEqual(tree.full_evictable_size(),8)
         # SGLang v1.0.0 carries the walk that stops at the first sufficient victim itself
-        result=cache.evict_until(B.EvictParams(num_tokens=8),satisfied=lambda:len(freed)>=4)
+        params = B.EvictParams(num_tokens=8)
+
+        def satisfied():
+            return len(freed) >= 4
+
+        if USE_DEMAND:
+            result = cache.evict_until(params, satisfied=satisfied)
+        else:
+            result = cache.evict_for_alloc(params, allocation_reclaim_satisfied=satisfied)
         self.assertEqual(result.num_tokens_evicted,4)
         self.assertEqual(len(freed),4);self.assertEqual(tree.full_evictable_size(),4)
         survivor=next(iter(tree.root_node.children.values()))
@@ -127,6 +137,28 @@ class PrefixProtocolTests(unittest.TestCase):
             self.assertIs(getattr(UnifiedRadixCache,name),HOST_EVICT[name])
         self.assertIs(B.BasePrefixCache.evict_for_alloc,HOST_BASE_EVICT)
         self.assertIs(S.StreamingSession.will_lend_record,HOST_LEND)
+
+    def test_base_cache_joint_reclaim_contract(self):
+        if USE_DEMAND:
+            from unittest.mock import Mock, patch
+            from sglang.srt.mem_cache import capacity
+
+            allocator = NS(
+                pools_share_memory=True, page_size=2, window_pool_names=lambda: (),
+                page_demands=lambda demand: {"full": demand.full_tokens // 2},
+            )
+            cache = NS(token_to_kv_pool_allocator=allocator)
+            cache.reclaim_jointly = B.BasePrefixCache.reclaim_jointly.__get__(cache)
+            cache.evict = Mock(return_value=B.EvictResult(num_tokens_evicted=2))
+            allocator.fits_after_frees = lambda pages: 1 + cache.evict.call_count >= pages["full"]
+            with patch.object(capacity, "windows_reclaimed_first", return_value=False):
+                result = B.BasePrefixCache.evict_for_alloc(cache, P.U.KVDemand(full_tokens=4))
+            cache.evict.assert_called_once_with(B.EvictParams(num_tokens=2))
+            self.assertEqual(result.num_tokens_evicted, 2)
+            return
+        self.assertEqual(B.BasePrefixCache.evict_for_alloc(NS(evict=lambda params:'native'),B.EvictParams()),'native')
+        with self.assertRaisesRegex(NotImplementedError,'joint reclaim'):
+            B.BasePrefixCache.evict_for_alloc(NS(),B.EvictParams(),allocation_reclaim_satisfied=lambda:True)
 
     def test_streaming_session_reuses_own_live_record_without_changing_abort_state(self):
         from sglang.srt.session.streaming_session import StreamingSession

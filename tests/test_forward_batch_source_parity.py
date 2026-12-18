@@ -24,10 +24,11 @@ from pathlib import Path
 HCU_LINES = {
     "init_mlp_sync_metadata": [
         ')',
-        'batch.global_cp_num_tokens',
         'dtype=torch.int64,',
         'else:',
         'from sglang.srt.layers.cp.utils import cp_v2_dp_token_counts_for_strategy',
+        # #312 reads the count through getattr: a host whose ScheduleBatch has none passes None
+        'getattr(batch, "global_cp_num_tokens", None)',
         'global_num_tokens,',
         'if materialize_device_tensors:',
         'materialize_device_tensors: bool = True,',
