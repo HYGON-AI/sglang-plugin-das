@@ -470,6 +470,7 @@ class _KdaMethods:
         if not (
             getattr(mamba_pool, "use_hcu_kda_replayssm", False)
             and envs.SGLANG_KDA_USE_TILELANG_VERIFY.get()
+            and not getattr(mamba_pool, "replayssm_request_ring", False)
             and 2 <= draft_token_num <= 8
         ):
             return
@@ -1235,17 +1236,7 @@ class _KdaMethods:
             replayssm_on = mamba_pool.use_hcu_kda_replayssm
             if not replayssm_on:
                 assert mamba_cache_params.intermediate_ssm is not None
-            replayssm_kwargs = {}
-            if replayssm_on:
-                replayssm_kwargs = dict(
-                    cache_replayssm_inputs=True,
-                    replayssm_rawv=mamba_cache_params.replayssm_rawv,
-                    replayssm_rawk=mamba_cache_params.replayssm_rawk,
-                    replayssm_g=mamba_cache_params.replayssm_g,
-                    replayssm_beta=mamba_cache_params.replayssm_beta,
-                    replayssm_pending=getattr(mamba_pool, "replayssm_pending", None),
-                )
-            core_attn_out = self.hcu_kernel.target_verify(
+            verify_kwargs = dict(
                 A_log=layer.A_log,
                 dt_bias=layer.dt_bias,
                 q=q,
@@ -1253,11 +1244,6 @@ class _KdaMethods:
                 v=v,
                 a=a,
                 b=b,
-                ssm_states=ssm_states,
-                cache_indices=cache_indices,
-                query_start_loc=query_start_loc,
-                intermediate_states_buffer=mamba_cache_params.intermediate_ssm,
-                intermediate_state_indices=intermediate_state_indices,
                 cache_steps=draft_token_num,
                 retrieve_parent_token=retrieve_parent_token,
                 beta_scale=getattr(layer, "beta_scale", 1.0),
@@ -1266,8 +1252,43 @@ class _KdaMethods:
                     if getattr(layer, "safe_gate", True)
                     else None
                 ),
-                **replayssm_kwargs,
             )
+            if replayssm_on:
+                verify_kwargs.update(
+                    cache_replayssm_inputs=True,
+                    replayssm_rawv=mamba_cache_params.replayssm_rawv,
+                    replayssm_rawk=mamba_cache_params.replayssm_rawk,
+                    replayssm_g=mamba_cache_params.replayssm_g,
+                    replayssm_beta=mamba_cache_params.replayssm_beta,
+                )
+            if replayssm_on and getattr(mamba_pool, "replayssm_request_ring", False):
+                from hcu_sglang.layers.attention.linear.kda_kernels.fused_sigmoid_gating_recurrent import (
+                    fused_sigmoid_gating_delta_rule_update,
+                )
+
+                assert forward_metadata.replayssm_ring_indices is not None
+                core_attn_out = fused_sigmoid_gating_delta_rule_update(
+                    initial_state_source=ssm_states,
+                    initial_state_indices=cache_indices,
+                    ring_indices=forward_metadata.replayssm_ring_indices,
+                    cu_seqlens=query_start_loc,
+                    use_qk_l2norm_in_kernel=True,
+                    softplus_beta=1.0,
+                    softplus_threshold=20.0,
+                    is_kda=True,
+                    disable_state_update=True,
+                    **verify_kwargs,
+                )
+            else:
+                core_attn_out = self.hcu_kernel.target_verify(
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc,
+                    intermediate_states_buffer=mamba_cache_params.intermediate_ssm,
+                    intermediate_state_indices=intermediate_state_indices,
+                    replayssm_pending=getattr(mamba_pool, "replayssm_pending", None),
+                    **verify_kwargs,
+                )
         else:
             # Main models may supply raw flattened gate/beta; GLM already supplies
             # [1, T, H, K] gates and activated beta on extend.

@@ -7202,7 +7202,8 @@ TileLang 验证的预热、延迟提交的 `pending`、状态槽经 v2p 表映�
 `spec_info` 上时从那里读。#301 的 `Mamba2Metadata.prepare_mixed` 拷贝与 1.0.0 宿主原文逐行相同，不声明也不
 绑定。#301 测试里的替身按重建后的拷贝补了宿主自有方法，`__init__` 一条改为跑完整的拷贝（#307 的提前返回
 不保留，见上）。请求级 ring 传入时本分支不让 HCU fold 内核跑，这个条件同时加在
-延迟提交上：此时既不立即折叠，也不延后。GLM-5.3 与 MTP 在这一组合上没有设备验证。
+延迟提交上：此时既不立即折叠，也不延后（#316 之后 fold 一半有变化，见下）。GLM-5.3 与 MTP 在这一组合上
+没有设备验证。
 
 再合入 #304（Qwen3.8 Flash Next W4A8 DPEP，线头 `14827e08`）。#304 在 `forward_batch`、`prefill_graph_sync`、
 `speculative_kda`、`disaggregation`、`cpu_cache` 的注册入口上按 Qwen4 KV 存储模式（`SGLANG_HCU_QWEN4_W4A8`
@@ -7212,6 +7213,18 @@ TileLang 验证的预热、延迟提交的 `pending`、状态槽经 v2p 表映�
 命中即不装。GDN 拷贝仍按 1.0.0 宿主原文读层缓存，#304 的 `layer_cache_for` 在 1.0.0 上解析到同一个调用，只
 保留在 `gdn_commit.py` 的插件自有函数里。KDA 后端的 `update_mamba_state_after_mtp_verify` 取本分支重建的拷贝；
 `register_hooks` 保留 #304 的模式分支，另一分支用本分支的绑定清单。Qwen3.8 在合并后的树上没有设备验证。
+
+再合入 #316（线头 `6523f8f4`）。#316 给 HCU 的递归内核和 fold 内核补了请求级 ring 的行号，按它的口径，
+上面「请求级 ring 传入时本分支不让 HCU fold 内核跑」不再成立：`commit_kda_replayssm_after_verify` 的 HCU
+分支去掉 ring 条件，ring 行号一并传给 fold 内核。非 HCU 分支仍是 1.0.0 宿主原文的调用（本分支的 fold 模块
+就是宿主内核模块的拷贝，#316 在旧文本上绕到宿主模块去的那段不搬）。延迟提交上的 ring 条件保留：#316 没有
+让延迟提交认识请求级 ring，建池时 ring 开启本来也不装延迟提交。KDA 后端的 `_hcu_forward_extend` 取 #316
+的 target-verify 重排：ring 开启时走 `fused_sigmoid_gating_delta_rule_update` 并带 ring 行号，
+`replayssm_pending` 一律传给 `target_verify`；TileLang 验证的预热在 ring 开启时不做。`_forward_metadata`
+与 `_replay_metadata` 里 #316 给 `metadata.replayssm_ring_indices` 赋值的几行是对旧文本的适配，1.0.0 宿主
+原文构造 `ForwardMetadata` 时已经传了这一项，不搬；`update_mamba_state_after_mtp_verify` 里 `routed` 一段
+同理。`speculative_kda.py` 与本分支合并前的文本一字不差。#316 的两条新测试按 v1.0.0 文本的读法改了替身
+（池经 layer router 取，层缓存走 `state_layer_cache`）。请求级 ring 在合并后的树上没有设备验证。
 
 ## 2026-12-17 GLM-5.3 与 Flash 适配 SGLang 1.0.0
 
@@ -7426,3 +7439,14 @@ AROUND Hook 3 项和版本兼容 26 项通过，版本兼容测试在导入时�
 - 调整 DeepSeek 后端选择和分块 MHA 核心：仅在非 CP、非推测的 HCU MLA 可分段预填充图中选择分块 MHA，按回放时实际行数和前缀执行注意力，补零其余输出。保留原有解码、普通预填充及其他后端路径。专家 GEMM 由独立 adapter 仓库处理。
 - 运行 `python tests/runtime/hcu_mla_prefill_graph.py -v`，分支和有效行测试 2/2 通过。Kimi-K2.7-Code INT4 两层 TP8、BF16、FP8 E4M3 KV、page 64，预填充图和解码图捕获通过；23、9300、9370 token 请求均生成 4 token，最后一次命中 9280 token 前缀。两层用例不验证语义。未覆盖 CP、推测解码、全量数据集及其他模型。
 - 完整模型 TP8 复测：保留 131072 上下文配置、8192 分块及预填充和解码图，8 个 TP rank 均记录 Marlin 两阶段 GEMM。默认聊天模板的问候、上下文记忆与算术、Python 函数、8728 token 跨块标记提取均正常停止。未压测最大上下文及 64 并发。
+
+## 2026-12-18 SGLang 1.0.0 KDA 投机状态与 HookRegistry 空表复位
+
+在 `14827e08`（#304）上合入 #316，修改 KDA 后端、投机提交、ReplaySSM 内核、延迟提交建池条件及 Hook 注册保护。保留 Qwen4 KVStorage 的原生投机提交入口和 `_install_state_slot_hooks` 包装。
+
+1. 普通 EAGLE 验证提交和 KDA 直接提交优先使用显式传入的 `state_slots`。省略时使用本次 forward 保存的槽位，避免请求行复用后写错状态。带 `state_pool` 的后端沿用 #304 的解析逻辑。
+2. 在 `SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1`、HiCache 和 ReplaySSM 同时开启时，验证和提交都用物理槽读写持久状态，用 `state_slots.ring` 对应的请求行读写草稿窗口。两个池的容量可以不同。
+3. 自适应草稿宽度从建池起禁用延迟提交，每轮直接提交。满足原有条件的固定宽度仍可延迟提交。
+4. `hook_guard.register_once()` 在空表且零写入时失败，允许在 `reset()` 或 `clear()` 后重试。部分写入和缺少 `_hooks` 的情况仍受重复注册保护。
+
+对照官方 SGLang 1.0.0 源码核查槽位、建池及注册表复位流程。本地 Torch CPU 环境通过 GLM 运行时、AROUND Hook、Hook 保护和工具契约共 50 项测试。工具契约在临时仓库中以本地对象复制和 `update-ref` 准备引用，保留原断言。另用官方 `forward_state_slots` 核对两种池、显式传槽与请求行开关的 8 种组合。L0 和离线导览检查通过。全仓测试受本地依赖限制，未执行 HCU 多卡、设备图回放和端到端精度验证。

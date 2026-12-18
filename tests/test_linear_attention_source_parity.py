@@ -285,16 +285,18 @@ HCU_LINES = {
         "else:",
         "from hcu_sglang.layers.attention.linear.kda_kernels.kda_replayssm_spec_decode import (",
         "g_cache=spec_state.replayssm_g,",
-        "elif use_hcu_kda and ring_indices is None:",
+        "elif use_hcu_kda:",
         "mamba_steps_to_track=mamba_steps_to_track,",
         "mamba_track_indices=mamba_track_indices,",
         "null_block_id=null_block_id,",
         "rawk_cache=spec_state.replayssm_rawk,",
         "rawv_cache=spec_state.replayssm_rawv,",
+        # #316: the HCU fold kernel takes the ring rows itself, so it runs under a request-level ring too
+        "ring_indices=ring_indices,",
         "ssm_state_indices=state_batch_indices,",
         "use_hcu_kda: bool = False,",
         # #301: the deferred commit parks the accept lengths for the next verify; the ring guard of this
-        # branch joins it (a request-level ring passed: no HCU fold now, none deferred)
+        # branch joins it (a request-level ring passed: the fold runs now, none deferred)
         "pending: torch.Tensor | None = None,",
         "from sglang.srt.environ import envs",
         "defer = (",
@@ -530,8 +532,11 @@ class LinearAttentionCopyParityTests(unittest.TestCase):
         for qualname in ("_HybridMethods.update_mamba_state_after_mtp_verify", "commit_mamba_states_after_verify"):
             self.assertIn("use_hcu_kda=mamba_pool.use_hcu_kda,", self.copy[qualname][0])
             self.assertIn("ring_indices=ring_indices,", self.copy[qualname][0])
-        self.assertIn("elif use_hcu_kda and ring_indices is None:", self.copy["commit_kda_replayssm_after_verify"][0])
-        self.assertIn("and ring_indices is None", self.copy["commit_kda_replayssm_after_verify"][0])
+        fold = self.copy["commit_kda_replayssm_after_verify"][0]
+        self.assertIn("elif use_hcu_kda:", fold)
+        self.assertIn("and ring_indices is None", fold)
+        # #316: the HCU fold kernel is given the ring rows, as the host text's fold is
+        self.assertEqual(fold.count("ring_indices=ring_indices,"), 2)
 
 
 if __name__ == "__main__":

@@ -391,7 +391,7 @@ def commit_kda_replayssm_after_verify(
         set_kda_replayssm_pending(
             pending, state_batch_indices.contiguous(), accept_lens.contiguous()
         )
-    elif use_hcu_kda and ring_indices is None:
+    elif use_hcu_kda:
         from hcu_sglang.layers.attention.linear.kda_kernels.kda_replayssm_spec_decode import (
             commit_kda_replayssm_spec_all_layers as commit_hcu_kda,
         )
@@ -401,6 +401,7 @@ def commit_kda_replayssm_after_verify(
             rawv_cache=spec_state.replayssm_rawv,
             rawk_cache=spec_state.replayssm_rawk,
             g_cache=spec_state.replayssm_g,
+            ring_indices=ring_indices,
             beta_cache=spec_state.replayssm_beta,
             ssm_state_indices=state_batch_indices,
             accept_lens=accept_lens,
