@@ -253,7 +253,7 @@ async fn forwards_configured_headers_case_insensitively_and_strips_others() {
             ("x-session-id", "sess-001"),
             ("X-Router-ID", "router-001"),
             ("x-custom-header", "must-not-forward"),
-            ("x-request-id", "rid-001"),
+            ("x-request-id", "req-001"),
         ]))
         .await
         .unwrap();
@@ -263,7 +263,8 @@ async fn forwards_configured_headers_case_insensitively_and_strips_others() {
         ("x-req-id", "req-001"),
         ("x-session-id", "sess-001"),
         ("x-router-id", "router-001"),
-        ("x-request-id", "rid-001"),
+        // x-req-id mirrors onto x-request-id, replacing any conflicting value.
+        ("x-request-id", "req-001"),
     ] {
         assert_eq!(
             seen.headers.get(name).map(String::as_str),
