@@ -107,6 +107,8 @@ def around_create_numactl_executable(original_fn, numactl_args: str, *args, **kw
 
 
 def register_hooks() -> None:
+    if not _hcu_enabled():
+        return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(

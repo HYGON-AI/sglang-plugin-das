@@ -153,10 +153,12 @@ class DecodeContracts(unittest.TestCase):
         route.opt_shared_expert_into_fused_silu_mul_quant(S(shared_experts=S(down_proj=down)))
         self.assertFalse(capability.supports_fused_silu_mul_quant_input(down))
         envs.SGLANG_USE_FUSED_SILU_MUL_QUANT = S(is_set=lambda: False, get=lambda: False)
+        envs.SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT = S(is_set=lambda: False, get=lambda: True)
         down = S(quant_method=S(supports_prequantized_input=True))
         with modules(**{scheme_module.__name__: scheme_module}):
             route.opt_shared_expert_into_fused_silu_mul_quant(S(shared_experts=S(down_proj=down)))
-        self.assertTrue(capability.supports_fused_silu_mul_quant_input(down))
+        self.assertFalse(capability.supports_fused_silu_mul_quant_input(down))
+        self.assertFalse(down.fused_silu_mul_fp8_quant_enabled)
         fp8_capability = selected("hcu_sglang/layers/row_fusion.py", ["supports_fused_silu_mul_fp8_quant_input"],
                                   _use_fused_silu_mul_fp8_quant=False,
                                   _lightop_fuse_silu_mul_fp8_quant=object())
@@ -598,6 +600,37 @@ class DecodeContracts(unittest.TestCase):
             mode = S(is_target_verify=lambda: verify, is_draft_extend_v2=lambda: draft)
             self.assertEqual(obj._use_dsv4_bf16_gather_dedup(mode, 5), expected)
             self.assertFalse(obj._use_dsv4_bf16_gather_dedup(mode, 9))
+
+    def test_deepgemm_decode_limit_requires_explicit_configuration(self):
+        limit = Mock()
+        ns = selected("hcu_sglang/layers/moe/mega_moe.py", ["_configure_deepgemm_w8a8_decode_limit"],
+                      envs=S(SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=limit))
+        setter = Mock()
+        mega = S(set_megamoe_w8a8_decode_opt_max_tokens=setter)
+        with modules(**{"deepgemm": S(mega=mega), "deepgemm.mega": mega}):
+            limit.is_set.return_value = False
+            ns._configure_deepgemm_w8a8_decode_limit()
+            setter.assert_not_called()
+            limit.is_set.return_value = True
+            limit.get.return_value = 128
+            ns._configure_deepgemm_w8a8_decode_limit()
+            setter.assert_called_once_with(128)
+
+    def test_mega_gate_fake_matches_static_and_dynamic_outputs(self):
+        ns = selected("hcu_sglang/layers/moe/topk_source.py", [
+            "_fake_hcu_bf16_mega_gate", "_fake_hcu_bf16_static_mega_gate",
+        ])
+        x = torch.empty((3, 256), device="meta", dtype=torch.bfloat16)
+        weight = x.new_empty((16, 256))
+        args = (x, weight, None, 4, True, 1.0, False, None)
+        for op, extra, dtype in (
+            (ns._fake_hcu_bf16_mega_gate, (), torch.float32),
+            (ns._fake_hcu_bf16_static_mega_gate, (None,), torch.bfloat16),
+        ):
+            outputs = op(*args, *extra)
+            self.assertEqual([t.shape for t in outputs], [(3, 4), (3, 4), (3, 16)])
+            self.assertEqual([t.dtype for t in outputs], [torch.float32, torch.int64, dtype])
+            self.assertTrue(all(t.device == x.device for t in outputs))
 
     def test_mega_gate_mapping_keeps_padding_sentinel(self):
         remap = lambda ids, info: info.mapping[ids]

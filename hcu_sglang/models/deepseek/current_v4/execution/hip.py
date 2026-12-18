@@ -121,10 +121,9 @@ def opt_shared_expert_into_fused_silu_mul_quant(mlp) -> None:
     if shared_experts is None:
         return
     down_proj = shared_experts.down_proj
-    down_proj.fused_silu_mul_fp8_quant_enabled = _hcu_fusion_on(
-        envs.SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT
-    )
-    if _hcu_fusion_on(envs.SGLANG_USE_FUSED_SILU_MUL_QUANT):
+    fp8 = envs.SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT
+    down_proj.fused_silu_mul_fp8_quant_enabled = _is_hcu and fp8.is_set() and fp8.get()
+    if _is_hcu and envs.SGLANG_USE_FUSED_SILU_MUL_QUANT.get():
         down_proj.fused_silu_mul_int8_quant_enabled = opt_into_int8_operand(down_proj)
 
 

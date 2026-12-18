@@ -72,6 +72,7 @@
 - [2026-12-14：DeepSeek-V4.1 mHC prefill 整 K 投影](#2026-12-14-deepseek-v41-mhc-prefill-整-k-投影)
 - [2026-12-16 Kimi-K3 FP8 SiTU 激活与 /tokenize max_model_len](#2026-12-16-kimi-k3-fp8-situ-激活与-tokenize-max_model_len)
 - [2026-12-17 DeepSeek V4.1 推理与分离部署](#2026-12-17-deepseek-v41-推理与分离部署)
+- [2026-12-18 DeepSeek V4.1 分离部署检查与推理开关](#2026-12-18-deepseek-v41-分离部署检查与推理开关)
 
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -6780,3 +6781,32 @@ HCU 上各 CP rank 重复执行 Decode。Top-K 选中的集合相同，返回顺
 - 同一无卡环境下，本分支及基线 `13f274d` 的 unittest 发现测试
   均运行 544 项，跳过 36 项，同一组 19 项报错。本次未验证插件版
   的 HCU 整模服务、双机 PD、精度或性能。
+
+## 2026-12-18 DeepSeek V4.1 分离部署检查与推理开关
+
+**部署前检查**
+
+1. 在 `examples/deepseek_v41_epd/` 下参照 `.env.example` 填写本机 `.env`。执行 `source env.sh` 后可用 `epd_find_paths` 查找候选目录。核对模型、调优包和对应角色的专家文件，填写实际主机地址。使用系统 Mooncake 时留空 `MOONCAKE_ROOT`。
+2. 用各角色脚本的 `--dry-run` 检查命令和设备列表。Encoder 使用一张卡，Prefill、Decode 各使用八张卡。正式启动时再检查本地文件、目录及可选 Mooncake 库。单独调用 `epd_runtime_env prefill` 时需设置 `EPD_DEVICES` 并检查返回值。
+3. 核对[插件默认值](configuration.md)和启动脚本。ViT 融合、WoA 按 token 排列和 HCU 自动 NUMA 绑定默认关闭。示例脚本会显式设置部分开关，例如 Encoder 的 ViT 融合和 Decode 的 WoA。
+
+新增 mHC 分派受 Unified Prefill 开关控制。共享专家新增的量化融合按显式配置选择，
+原有 FP8 专项路径保留。仅在显式设置每卡 token 上限时向 DeepGEMM 传入 W8A8 Decode 上限。
+
+**接口与回退**
+
+- 静态 Mega Gate 的 fake 输出与运行时一致，logits 为 BF16。动态路径保持 FP32。
+- MegaMoE 和 DeepEP 配合 DeepGEMM 时，若 W4A8 投影方案解析抛出 `ValueError`，
+  交回宿主选择量化方法。提供方初始化异常继续上报。
+- 元数据端点在本地等待或 DP 分发前校验 `req_id` 和 `part_idx`。
+  无效字段返回结构化 HTTP 400，分片序号 0 有效。
+
+**验证范围**
+
+Windows CPU 专项 99 项通过，包含本机双进程 Gloo 和 Bash 入口测试。
+EPD 另有 21 项通过。Encoder、Prefill、Decode 和 Router 均完成命令预演。
+替代依赖下另测 Graph、窗口与 IPC 等 13 项、CP 9 项和 MQA 11 项，4 项设备测试跳过。
+同环境对比主线 `2322db5` 与本次改动，unittest 分别发现 540 和 550 项，
+两边各有 81 项失败、78 项报错、61 项跳过，失败和报错用例集合一致。
+未在 HCU 实测吞吐、显存、PD 或 EPD 端到端请求、DSPARK 接受率和精度、
+长上下文或 EP16 双机通信。

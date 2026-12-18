@@ -465,13 +465,17 @@ def around_get_quant_method(original, config, layer, prefix):
     if is_dsv41 and (
         backend.is_megamoe() or (backend.is_deepep() and get_moe_runner_backend().is_deep_gemm())
     ):
+        try:
+            scheme = _projection_scheme(config, layer, prefix)
+        except ValueError:
+            return original(config, layer, prefix)
+        if not _is_channel_w4a8_scheme(scheme):
+            return original(config, layer, prefix)
         from hcu_sglang.layers.quantization.slimquant_w4a8_marlin import (
             HCUW4A8Int8DeepEPMoEMethod as Dsv41DeepEPMoEMethod,
         )
 
-        if _is_channel_w4a8_scheme(_projection_scheme(config, layer, prefix)):
-            return Dsv41DeepEPMoEMethod(config, use_mega_moe=backend.is_megamoe())
-        return original(config, layer, prefix)
+        return Dsv41DeepEPMoEMethod(config, use_mega_moe=backend.is_megamoe())
     method_kwargs = {}
     if backend.is_megamoe():
         method = HCUW4A8Int8DeepEPMoEMethod

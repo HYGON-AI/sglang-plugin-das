@@ -131,6 +131,24 @@ class MhcLifecycleTests(unittest.TestCase):
         if hashlib.sha256(cls.official.read_bytes()).hexdigest() != expected:
             raise RuntimeError("Pinned native mHC source differs")
 
+    def test_small_cp_projection_keeps_existing_path_without_unified(self):
+        ops = S(hc_mix_stats=None, hc_mix_stats_sinkhorn=None, hc_split_sinkhorn=None)
+        lightop = S(hc_mix_stats_sinkhorn_bf16x3=Mock(return_value="bf16x3"),
+                    hc_mix_stats_sinkhorn_deepgemm=Mock(return_value="deepgemm"))
+        with runtime(self.official) as r, patch.dict(sys.modules, {
+            "sglang.kernels.ops.layernorm.mhc": ops, "lightop": lightop,
+        }):
+            r.mhc._use_hcu_hc_mix_stats = True
+            r.mhc.envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS = S(get=lambda: 128)
+            hc = S(cfg=S(cp_prefill=True, sinkhorn_iters=10, rms_eps=1e-6, eps=1e-6),
+                   tf32_parts=object(), bf16_parts=object(), scale=None, base=None)
+            rows = torch.zeros(256, 2, 4, dtype=torch.bfloat16)
+            self.assertEqual(r.mhc._mix_stats_impl(hc, rows), "bf16x3")
+            r.mhc.get_bool_env_var = lambda name: name == "SGLANG_HCU_DSV41_UNIFIED_PREFILL"
+            self.assertEqual(r.mhc._mix_stats_impl(hc, rows), "deepgemm")
+            hc.cfg.cp_prefill = False
+            self.assertEqual(r.mhc._mix_stats_impl(hc, rows), "bf16x3")
+
     def test_reload_keeps_packed_address_and_rebuilds_boundary(self):
         with runtime(self.official) as r:
             layer = r.layer_type(r.config, layer_id=0)

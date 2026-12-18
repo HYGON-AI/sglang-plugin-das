@@ -363,10 +363,12 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     ):
         parts, bf16_parts = hc.tf32_parts, hc.bf16_parts
         rows = x_flat.shape[0]
+        unified = cfg.cp_prefill and get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL")
         use_bf16x3 = (
             envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.get() <= rows <= 65536
             and (
-                rows == 0
+                not unified
+                or rows == 0
                 or rows >= 4096
                 or get_gcn_arch(x.device.index).split(":", 1)[0] == "gfx938"
             )
@@ -374,10 +376,9 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         if (
             use_bf16x3
             and bf16_parts is not None
-            and cfg.cp_prefill
+            and unified
             and x.is_cuda
             and rows == 4096
-            and get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL")
         ):
             from sglang.srt.runtime_context import get_forward
 

@@ -731,6 +731,32 @@ class ErrorProtocolTests(unittest.TestCase):
         http.encoder = self.enc
         http.dp_dispatcher = None
 
+    def test_metadata_rejects_invalid_fields_before_wait_or_dispatch(self):
+        meta = dict(embedding_size=8, embedding_len=2, embedding_dim=4)
+        server.meta_registry._rid_to_meta["ok"] = meta
+        for dispatcher in (None, S()):
+            http.dp_dispatcher = dispatcher
+            encoder_errors.resolve_method.cache_clear()
+            with TestClient(http.app) as client:
+                for data, field in (
+                    ({"part_idx": 0}, "req_id"),
+                    ({"req_id": "", "part_idx": 0}, "req_id"),
+                    ({"req_id": "ok"}, "part_idx"),
+                    ({"req_id": "ok", "part_idx": -1}, "part_idx"),
+                    ({"req_id": "ok", "part_idx": False}, "part_idx"),
+                ):
+                    with self.subTest(data=data, dp=dispatcher is not None):
+                        response = client.post("/scheduler_receive_meta_data", json=data)
+                        self.assertEqual(response.status_code, 400)
+                        self.assertEqual(response.json()["status"], "error")
+                        self.assertIn(field, response.json()["message"])
+                        self.assertEqual(response.json()["req_id"], data.get("req_id"))
+                if dispatcher is None:
+                    data = {"req_id": "ok", "part_idx": 0}
+                    response = client.post("/scheduler_receive_meta_data", json=data)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json(), {**meta, **data})
+
     def test_http_encode_metadata_and_dp_errors_keep_status(self):
         cases = (
             (ValueError("bad media"), 400, "bad media", "bad media"),

@@ -49,7 +49,7 @@ if _is_hip or _is_hcu:
         rmsnorm_per_token_fp8_with_sinkhorn,
         rmsnorm_per_token_int8_with_sinkhorn,
     )
-if _is_hcu:
+if _is_hcu and get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL"):
     from hcu_sglang.models.deepseek.current_v4.hcu_backend.mhc_boundary_hip import (
         hc_boundary_fused_deferred, rmsnorm_with_sinkhorn,
     )

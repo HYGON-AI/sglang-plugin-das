@@ -838,7 +838,9 @@ def _hcu_mega_gate_remap_ids(
 def _fake_hcu_bf16_static_mega_gate(x, weight, bias, topk, renormalize,
                                  scale, apply_scale, mask, physical_map):
     return _fake_hcu_bf16_mega_gate(
-        x, weight, bias, topk, renormalize, scale, apply_scale, mask)
+        x, weight, bias, topk, renormalize, scale, apply_scale, mask,
+        logits_dtype=torch.bfloat16,
+    )
 
 
 @register_custom_op(mutates_args=[], fake_impl=_fake_hcu_bf16_static_mega_gate)
@@ -908,12 +910,13 @@ def _hcu_mega_gate_inputs_supported(
 
 
 def _fake_hcu_bf16_mega_gate(
-    x, weight, bias, topk, renormalize, scale, apply_scale, mask
+    x, weight, bias, topk, renormalize, scale, apply_scale, mask, *,
+    logits_dtype=torch.float32,
 ):
     return (
         x.new_empty((x.shape[0], topk), dtype=torch.float32),
         x.new_empty((x.shape[0], topk), dtype=torch.int64),
-        x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32),
+        x.new_empty((x.shape[0], weight.shape[0]), dtype=logits_dtype),
     )
 
 

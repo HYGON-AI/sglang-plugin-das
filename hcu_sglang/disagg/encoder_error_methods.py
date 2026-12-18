@@ -386,7 +386,18 @@ async def handle_encode_request(request: dict):
 async def handle_scheduler_receive_meta_data(request: dict):
     """Decoder pull endpoint for the per-part encode metadata. Blocks until the
     encode publishes its sizes, so a pull that beats the encode simply waits."""
-    req_id = request["req_id"]
+    req_id = request.get("req_id")
+    part_idx = request.get("part_idx")
+    if not isinstance(req_id, str) or not req_id:
+        return ORJSONResponse(
+            status_code=HTTPStatus.BAD_REQUEST,
+            content={"status": "error", "message": "missing or invalid req_id", "req_id": req_id},
+        )
+    if not isinstance(part_idx, int) or isinstance(part_idx, bool) or part_idx < 0:
+        return ORJSONResponse(
+            status_code=HTTPStatus.BAD_REQUEST,
+            content={"status": "error", "message": "missing or invalid part_idx", "req_id": req_id},
+        )
     if dp_dispatcher is not None:
         try:
             result = await dp_dispatcher.dispatch_wait_metadata(request)
@@ -428,7 +439,7 @@ async def handle_scheduler_receive_meta_data(request: dict):
     return ORJSONResponse(
         content={
             "req_id": req_id,
-            "part_idx": request["part_idx"],
+            "part_idx": part_idx,
             "embedding_size": meta["embedding_size"],
             "embedding_len": meta["embedding_len"],
             "embedding_dim": meta["embedding_dim"],

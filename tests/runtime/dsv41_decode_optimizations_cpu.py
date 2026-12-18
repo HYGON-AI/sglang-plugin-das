@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 from types import SimpleNamespace as S
@@ -324,6 +325,33 @@ class DecodeOptimizations(unittest.TestCase):
         constructor.assert_called_once_with(config, weight)
         original.assert_not_called()
 
+    def test_w4a8_projection_mismatch_falls_back_before_provider_import(self):
+        cls = type("FusedMoE", (), {})
+        layer = cls()
+        config = S(quant_format="pack-quantized", target_scheme_map={}, ignore=(),
+                   _add_fused_moe_to_target_scheme_map=lambda: None,
+                   get_scheme_dict=lambda layer, name: name)
+        ns = selected("hcu_sglang/layers/quantization/compressed_w4a8.py",
+                      ["_projection_scheme", "around_get_quant_method"],
+                      _is_dsv41_config=lambda *_: True)
+        for name in ("megamoe", "deepep", "triton"):
+            backend = S(is_none=lambda: name == "triton", is_megamoe=lambda: name == "megamoe",
+                        is_deepep=lambda: name == "deepep")
+            deps = {
+                "compressed_tensors": S(CompressionFormat=S(pack_quantized=S(value="pack-quantized"))),
+                "hcu_sglang.utils.detection": S(is_hcu=lambda: True),
+                "sglang.srt.layers.moe.fused_moe_triton": S(FusedMoE=cls),
+                "sglang.srt.layers.moe.utils": S(get_moe_a2a_backend=lambda: backend,
+                    get_moe_runner_backend=lambda: S(is_triton=lambda: True, is_deep_gemm=lambda: True)),
+                "hcu_sglang.layers.quantization.slimquant_w4a8_marlin": None,
+            }
+            with self.subTest(backend=name), modules(**deps):
+                original = Mock()
+                result = ns.around_get_quant_method(original, config, layer, "experts")
+                self.assertIs(result, original.return_value)
+                original.assert_called_once_with(config, layer, "experts")
+                self.assertFalse(hasattr(layer, "scheme"))
+
     def test_w4a8_launcher_passes_int8_rows_and_unsigned_packed_weights(self):
         launch = Mock()
         class Kernel:
@@ -369,22 +397,76 @@ class DecodeOptimizations(unittest.TestCase):
         self.assertIs(provider.call_args.args[2], pre)
         self.assertIs(ns.combine(next_hc, state), normalized)
 
+    def test_epd_env_validates_before_export_without_errexit(self):
+        bash = os.environ.get("BASH_EXE") or shutil.which("bash")
+        if not bash:
+            self.skipTest("Set BASH_EXE to a Bash executable")
+        script = ROOT / "examples/deepseek_v41_epd/env.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder in ("rocblas/library", "hipblaslt/library", "sdk/lib", "sdk/include", "site/mooncake"):
+                (root / folder).mkdir(parents=True)
+            for path in ("sitecustomize.py", "config.json", "hipblaslt/tuning.txt", "wo_a_algo.json",
+                         "prefill.pt", "decode.pt", "sdk/lib/libibverbs.so.1", "sdk/lib/libshca-rdmav34.so"):
+                (root / path).write_bytes(b"test")
+            env = dict(os.environ, PLUGIN_ROOT=ROOT.as_posix(), ADAPTER_ROOT=root.as_posix(),
+                       PREFILL_HOST="prefill-host", DECODE_HOST="decode-host", ENCODER_HOST="encoder-host",
+                       MODEL_PATH=root.as_posix(), BLAS_TUNING_ROOT=root.as_posix(), MOONCAKE_ROOT="",
+                       PREFILL_EXPERT_LOCATION=(root / "prefill.pt").as_posix(),
+                       DECODE_EXPERT_LOCATION=(root / "decode.pt").as_posix(), EPD_DRY_RUN="0",
+                       CUDA_VISIBLE_DEVICES="untouched", EPD_DEVICES="0,1,2,3,4,5,6,7")
+            env.pop("EPD_MODEL_PATH", None)
+            command = ('set +e; source "$1"; epd_runtime_env "$2"; status=$?; '
+                       'printf "%s" "$CUDA_VISIBLE_DEVICES"; exit "$status"')
+
+            def run(role, **overrides):
+                return subprocess.run([bash, "-c", command, "test", script.as_posix(), role],
+                                      env={**env, **overrides}, capture_output=True, text=True, timeout=15)
+
+            for overrides, expected in (
+                (dict(EPD_DEVICES=""), "EPD_DEVICES"),
+                (dict(EPD_DEVICES="0,1"), "EPD_DEVICES"),
+                (dict(EPD_DEVICES="0,0,2,3,4,5,6,7"), "duplicate"),
+                (dict(PREFILL_HOST=""), "PREFILL_HOST"),
+                (dict(ADAPTER_ROOT="/missing"), "sitecustomize.py"),
+                (dict(PLUGIN_ROOT="/missing"), "hcu_sglang/__init__.py"),
+                (dict(MODEL_PATH="/missing"), "config.json"),
+                (dict(BLAS_TUNING_ROOT="/missing"), "rocblas/library"),
+                (dict(PREFILL_EXPERT_LOCATION="/missing.pt"), "missing.pt"),
+                (dict(MOONCAKE_ROOT="/missing"), "libibverbs.so.1"),
+            ):
+                with self.subTest(expected=expected):
+                    result = run("prefill", **overrides)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(expected, result.stderr)
+                    self.assertEqual(result.stdout, "untouched")
+            for role, overrides in (
+                ("encoder", dict(EPD_DEVICES="3", BLAS_TUNING_ROOT="", MOONCAKE_ROOT=root.as_posix())),
+                ("prefill", dict(MODEL_PATH="", EPD_MODEL_PATH=root.as_posix(), DECODE_EXPERT_LOCATION="")),
+                ("decode", dict(ENCODER_HOST="", PREFILL_EXPERT_LOCATION="")),
+            ):
+                with self.subTest(role=role):
+                    result = run(role, **overrides)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, overrides.get("EPD_DEVICES", env["EPD_DEVICES"]))
+
     def test_decode_shell_defaults_and_pinned_kernel_backend(self):
-        bash = os.environ.get("BASH_EXE", "D:/git/Git/bin/bash.exe")
-        if not Path(bash).is_file():
+        bash = os.environ.get("BASH_EXE") or shutil.which("bash")
+        if not bash:
             self.skipTest("Set BASH_EXE to a Bash executable")
         script = ROOT / "examples/deepseek_v41_epd/decode.sh"
         command = 'source "$1" --dry-run >/dev/null; env'
         for backend in (None, "torch"):
             env = dict(os.environ, MODEL_PATH="/models/test", ADAPTER_ROOT="/adapter",
                        PLUGIN_ROOT=ROOT.as_posix(), BLAS_TUNING_ROOT="/blas",
-                       DECODE_EXPERT_LOCATION="/experts.pt")
+                       DECODE_EXPERT_LOCATION="/experts.pt", PREFILL_HOST="prefill-host",
+                       DECODE_HOST="decode-host", EPD_CONFIG="/dev/null")
             env.pop("SGLANG_HACK_FLASHMLA_BACKEND", None)
             env.pop("SGLANG_DSV41_CHANNELWISE_FP8_RUNTIME", None)
             if backend is not None:
                 env["SGLANG_HACK_FLASHMLA_BACKEND"] = backend
             result = subprocess.run([bash, "-c", command, "test", script.as_posix()],
-                                    env=env, capture_output=True, text=True, check=True)
+                                    env=env, capture_output=True, text=True, check=True, timeout=15)
             values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
             self.assertEqual(values["SGLANG_HACK_FLASHMLA_BACKEND"], "kernel")
             self.assertEqual(values["HCU_PLUGIN_DRAFT_LM_HEAD_VP_SIZE"], "8")

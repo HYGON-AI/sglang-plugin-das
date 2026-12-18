@@ -403,6 +403,15 @@ For HCU LP expert dispatch, `SGLANG_LPLB_HIP_SOLVER=device` selects the on-devic
 | `SGLANG_DSV41_CP_PRUNE_FINISHING_PREFILL` | 1 | DeepSeek-V4.1 CP 单 P 的 overlap 调度在 prefill 准入前移除已完成或最后一个输出已排队的请求。0 沿用当前框架调度。 |
 | `SGLANG_HCU_DEEPEP_DECODE_RAILS` | str / 空 | 双机各 8 卡的 EP16 Decode 可指定 8 个逗号分隔的本机 RDMA 端口，仅用于全程分层低延迟 DeepEP。要求 ROCSHMEM 支持 GDA 同轨连接。重启生效。 |
 | `SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT` | bool / false | 仅用于 EP16 同轨 Decode 的 DSV4.1 Channel FP8 DSpark，将 draft 的物理专家映射到 target 的通信布局。需在两个 Decode 节点同时启用并重启。 |
+| `SGLANG_HCU_DSV41_UNIFIED_PREFILL` | 0 | 显式启用后，满足条件的 CP Prefill 可使用增加的 MoE Graph 和 mHC 路径。未开启时保留已有的 mHC 投影行数判定。 |
+| `SGLANG_DSV41_VIT_FUSED_KERNELS` | 0 | 选择 V4.1 视觉编码器的融合算子。ViT Graph 单独由 `SGLANG_VIT_ENABLE_CUDA_GRAPH` 控制。 |
+| `SGLANG_HCU_OPT_WO_A_TOKEN_MAJOR` | 0 | 对满足形状和布局要求的 BF16 Decode 或 Verify，将 WoA 结果按 token 排列。 |
+| `SGLANG_HCU_AUTO_NUMA_BIND` | 0 | 设为 1 且检测到 HCU 时注册 NUMA 亲和性钩子。默认保留宿主的 NUMA 逻辑。 |
+| `SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE` | 0 | 允许符合条件的 BF16 专家路由使用融合算子。静态映射返回 BF16 logits，动态映射返回 FP32 logits。 |
+| `SGLANG_DSV41_INT8_SERVICE_OPT` | 0 | 为满足条件的 INT8 投影选择服务端实现。 |
+| `SGLANG_DSV41_HCU_INT8_INDEXER` | 0 | 选择 INT8 Indexer。涉及缓存布局，修改后重启各角色。 |
+| `SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER` | 0 | 为满足条件的 Verify 请求启用紧凑 KV 读取。 |
+| `SGLANG_HCU_DSV41_W4A8_HIPC_TUNING` | 0 | 允许 W4A8 HIPC 使用调优配置。 |
 | `SGLANG_DSV4_CP_OUTPUT_INPLACE` | 1 | 已完成的等长 round-robin all-gather 在独占输出上重排。带显式 gather index 的 tail 和 graph capture 保留原路径。 |
 | `SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE` | 128 | 置 0 取消排列周期上限。正值限制 LightOp 就地重排的最长周期，超限的大规模二维模型输出可分块还原。 |
 | `SGLANG_DSV4_HC_BF16X3_MIN_ROWS` | 128 | 连续 BF16 mHC 投影在此行数至 65536 行间可使用 BF16x3，同时要求已加载拆分权重并关闭 batch invariant。 |

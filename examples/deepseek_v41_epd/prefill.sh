@@ -4,11 +4,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/common.sh"
 epd_options prefill "${PREFILL_PORT:-30000}" "$@"
 EPD_DEVICES="${PREFILL_DEVICES:-0,1,2,3,4,5,6,7}"
-: "${BLAS_TUNING_ROOT:?set BLAS_TUNING_ROOT; source env.sh and run epd_find_paths}"
-epd_runtime_env
+epd_runtime_env prefill || exit $?
 export SGLANG_HACK_FLASHMLA_BACKEND=kernel
-: "${PREFILL_EXPERT_LOCATION:?set PREFILL_EXPERT_LOCATION}"
-: "${ENCODER_HOST:?set ENCODER_HOST}"
 set -o pipefail
 ulimit -c 0
 
@@ -67,7 +64,7 @@ printf 'SGLANG_HCU_MEGA_MOE_RUNTIME=%q\n' "$SGLANG_HCU_MEGA_MOE_RUNTIME"
 epd_run prefill "running_dpsk-v41_EPD_P_CP8EP8_pc0.93_${the_host}.log" sglang serve \
     --disable-custom-all-reduce \
     --model-path "$MODEL_PATH" \
-    --tp-size 8 \
+    --tp-size "$PREFILL_TP_SIZE" \
     --ep-size 8 \
     --enable-prefill-cp \
     --attn-cp-size 8 \

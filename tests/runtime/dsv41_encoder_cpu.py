@@ -380,6 +380,21 @@ class EncoderOptimizationTests(unittest.TestCase):
         self.assertEqual(state.current, "origin")
         self.assertIs(entry.graph, graph)
 
+    def test_hcu_performance_features_require_opt_in(self):
+        for name in (
+            "SGLANG_DSV41_VIT_FUSED_KERNELS", "SGLANG_HCU_OPT_WO_A_TOKEN_MAJOR",
+            "SGLANG_HCU_AUTO_NUMA_BIND", "SGLANG_HCU_FUSE_INDEX_Q_ROPE_PACK",
+            "SGLANG_DSV41_INT8_SERVICE_OPT", "SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE",
+            "SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT", "SGLANG_HCU_DSV41_W4A8_HIPC_TUNING",
+            "SGLANG_DSV41_HCU_INT8_INDEXER", "SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER",
+        ):
+            with self.subTest(name=name), patch.dict(os.environ):
+                os.environ.pop(name, None)
+                field = getattr(self.env.envs, name)
+                self.assertIs(field.get(), False)
+                os.environ[name] = "1"
+                self.assertIs(field.get(), True)
+
     def test_environment_fields_use_real_host_descriptors_and_overrides(self):
         self.assertEqual(self.env.envs.SGLANG_DSV41_VIT_CUDA_GRAPH_BUCKET_PATCHES.get(), 256)
         with patch.dict(os.environ, {"SGLANG_DSV41_VIT_FUSED_KERNELS": "0", "SGLANG_DSV41_VIT_CUDA_GRAPH_CACHE_CAPACITY": "3"}):

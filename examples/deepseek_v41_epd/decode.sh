@@ -4,10 +4,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/common.sh"
 epd_options decode "${DECODE_PORT:-30000}" "$@"
 EPD_DEVICES="${DECODE_DEVICES:-0,1,2,3,4,5,6,7}"
-: "${BLAS_TUNING_ROOT:?set BLAS_TUNING_ROOT; source env.sh and run epd_find_paths}"
 export SGLANG_HACK_FLASHMLA_BACKEND=kernel
-epd_runtime_env
-: "${DECODE_EXPERT_LOCATION:?set DECODE_EXPERT_LOCATION}"
+epd_runtime_env decode || exit $?
 set -o pipefail
 ulimit -c 0
 
@@ -86,7 +84,7 @@ the_host=${HOSTNAME:-node}
 
 epd_run decode "running_dpsk-v41_EPD_D_DP8EP8_${the_host}.log" sglang serve \
     --model-path "$MODEL_PATH" \
-    --tp-size 8 \
+    --tp-size "$DECODE_TP_SIZE" \
     --dp 8 \
     --ep 8 \
     --reasoning-parser auto \

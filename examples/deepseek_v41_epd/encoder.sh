@@ -4,8 +4,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/common.sh"
 epd_options encoder "${ENCODER_PORT:-30010}" "$@"
 EPD_DEVICES="${ENCODER_DEVICES:-0}"
-epd_runtime_env
-: "${ENCODER_HOST:?set ENCODER_HOST}"
+epd_runtime_env encoder || exit $?
 ulimit -c 0
 
 export no_proxy="${no_proxy:-},localhost,127.0.0.1,${PREFILL_HOST},${DECODE_HOST},${ENCODER_HOST}"
