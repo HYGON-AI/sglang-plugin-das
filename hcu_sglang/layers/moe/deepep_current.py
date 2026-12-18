@@ -292,11 +292,11 @@ def _compute_enable_hcu_deepgemm():
 _hcu_deepgemm_available = _compute_enable_hcu_deepgemm()
 
 
-def _hcu_deepgemm_is_selected() -> bool:
+def _hcu_deepgemm_is_selected(runner_backend=None) -> bool:
     """Keep package availability separate from the active MoE runner."""
     return (
         _hcu_deepgemm_available
-        and get_moe_runner_backend().is_deep_gemm()
+        and (runner_backend or get_moe_runner_backend()).is_deep_gemm()
         # SlimQuant's legacy HCU grouped kernels consume INT8 activations.
         # Selecting DeepGEMM must not change their vendor quant_type ABI.
         and get_model().quantization
@@ -304,11 +304,11 @@ def _hcu_deepgemm_is_selected() -> bool:
     )
 
 
-def _deepgemm_is_selected() -> bool:
+def _deepgemm_is_selected(runner_backend=None) -> bool:
     # Preserve CUDA's existing JIT-DeepGEMM policy. HCU DeepGEMM is opt-in via
     # --moe-runner-backend deep_gemm and must not alter an AITER deployment
     # merely because the vendor package happens to be installed.
-    return deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM or _hcu_deepgemm_is_selected()
+    return deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM or _hcu_deepgemm_is_selected(runner_backend)
 
 
 def _is_mnnvl_fabric_supported() -> bool:
@@ -889,6 +889,7 @@ class _DeepEPDispatcherImplBase:
         deepep_mode: DeepEPMode,
         runner_backend=None,
     ):
+        self.runner_backend = runner_backend
         if not use_deepep:
             raise ImportError(
                 "DeepEP is not available. Please install DeepEP package from "
@@ -1103,12 +1104,12 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         elif _is_hcu and self.quant_config.get("hcu_w4a8_int8_dispatch", False):
             hidden_states = per_token_quant_int8(hidden_states)
         elif (
-            _deepgemm_is_selected()
+            _deepgemm_is_selected(self.runner_backend)
             and self.use_fp8
             and not self.quant_config.get("hcu_legacy_groupgemm", False)
         ):
             quant_group_size = (
-                hidden_states.shape[-1] if _hcu_deepgemm_is_selected() else 128
+                hidden_states.shape[-1] if _hcu_deepgemm_is_selected(self.runner_backend) else 128
             )
             hidden_states = sglang_per_token_group_quant_fp8(
                 hidden_states,
@@ -1127,7 +1128,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             else:
                 hidden_states = per_token_quant_int8(hidden_states)
         else:
-            backend = get_moe_runner_backend()
+            backend = self.runner_backend or get_moe_runner_backend()
             # BF16 dispatch is needed when:
             #   - cutlass backend (uses different kernel)
             #   - deep_gemm backend with SGLANG_DEEPEP_BF16_DISPATCH enabled
@@ -1236,7 +1237,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
         _deepep_precompile_tp_barrier()
         npu_quantization_opts = self._get_quantization_kwargs(buffer)
-        needs_256_alignment = self.quant_config.get("normal_expert_alignment") == 256 or _hcu_deepgemm_is_selected() or (
+        needs_256_alignment = self.quant_config.get("normal_expert_alignment") == 256 or _hcu_deepgemm_is_selected(self.runner_backend) or (
             use_groupgemm
             and (
                 self.quant_config.get("hcu_slimquant_w4a8_contiguous_hipc", False)
@@ -1297,7 +1298,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         # Legacy HCU groupgemm/Marlin paths also gather their expert outputs
         # back into dispatch-token order before normal combine.
         if (
-            _deepgemm_is_selected()
+            _deepgemm_is_selected(self.runner_backend)
             or should_use_aiter_runner()
             or _is_npu
             or (_is_hcu and use_groupgemm)
@@ -1498,7 +1499,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             use_groupgemm
             and _DEEPEP_LL_DISPATCH_USES_QUANT_TYPE
             and (
-                not _hcu_deepgemm_is_selected()
+                not _hcu_deepgemm_is_selected(self.runner_backend)
                 # DeepEPMoE kept the HCU groupgemm kernels: vendor quant_type.
                 or self.quant_config.get("hcu_legacy_groupgemm", False)
                 or self.quant_config.get("hcu_w4a8_int8_dispatch", False)
