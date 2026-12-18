@@ -131,10 +131,6 @@ const GATEWAY_ONLY_FLAGS: &[(&str, Migration)] = &[
     ("--prometheus-duration-buckets", Unsupported(None)),
     // Request handling and upstream HTTP client
     (
-        "--request-id-headers",
-        Unsupported(Some("the access log reads x-request-id")),
-    ),
-    (
         "--shutdown-grace-period-secs",
         Unsupported(Some(
             "the in-flight drain has no time limit, \

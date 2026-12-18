@@ -4,7 +4,7 @@
 //! Header forwarding whitelist and configurable `--forward-request-headers`
 //! allowlist.
 
-use axum::http::HeaderName;
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
 fn builtin_should_forward_request_header(name: &str) -> bool {
     const REQUEST_ID_PREFIX: &str = "x-request-id-";
@@ -110,6 +110,136 @@ pub fn forward_header_allowlist_from_config(specs: &[String]) -> Vec<HeaderName>
             Vec::new()
         }
     }
+}
+
+/// Business request ID header carrying the MaaS request id.
+pub const BUSINESS_REQ_ID_HEADER: &str = "x-req-id";
+
+/// Request-id header the SGLang engines read for their own request logs.
+pub const COMPAT_REQ_ID_HEADER: &str = "x-request-id";
+
+/// Maximum accepted length of a business request id, in bytes.
+pub const MAX_BUSINESS_REQ_ID_LEN: usize = 256;
+
+/// Why a business request id could not be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusinessReqIdError {
+    TooLong,
+    IllegalCharacter,
+    ConflictingDuplicates,
+}
+
+impl BusinessReqIdError {
+    /// Human-readable reason for `x-req-id`, safe to return to a client.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::TooLong => "x-req-id is longer than 256 bytes",
+            Self::IllegalCharacter => "x-req-id must be non-empty printable ASCII (0x21-0x7e)",
+            Self::ConflictingDuplicates => "request carries conflicting x-req-id headers",
+        }
+    }
+
+    /// Same reason with the offending header name substituted.
+    pub fn reason_for(&self, header: &str) -> String {
+        self.reason().replace("x-req-id", header)
+    }
+}
+
+/// Whether `value` is acceptable as a business request id: short printable
+/// ASCII (0x21-0x7e) with no empty value or control characters.
+pub fn is_valid_business_req_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_BUSINESS_REQ_ID_LEN
+        && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Validate one request-id header, rejecting conflicting duplicates, oversized
+/// values and non-printable bytes.
+pub fn extract_request_id_header(
+    headers: &HeaderMap,
+    header: &str,
+) -> Result<Option<HeaderValue>, BusinessReqIdError> {
+    let mut values = headers.get_all(header).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.any(|other| other != first) {
+        return Err(BusinessReqIdError::ConflictingDuplicates);
+    }
+    let Ok(text) = first.to_str() else {
+        return Err(BusinessReqIdError::IllegalCharacter);
+    };
+    if text.len() > MAX_BUSINESS_REQ_ID_LEN {
+        return Err(BusinessReqIdError::TooLong);
+    }
+    if !is_valid_business_req_id(text) {
+        return Err(BusinessReqIdError::IllegalCharacter);
+    }
+    Ok(Some(first.clone()))
+}
+
+/// Read [`BUSINESS_REQ_ID_HEADER`] (`x-req-id`) out of inbound request headers.
+/// `Ok(None)` means the header is absent and legacy behavior applies.
+pub fn extract_business_req_id(
+    headers: &HeaderMap,
+) -> Result<Option<HeaderValue>, BusinessReqIdError> {
+    extract_request_id_header(headers, BUSINESS_REQ_ID_HEADER)
+}
+
+/// Extract the business request id, mirror `x-req-id` onto `x-request-id`, and
+/// validate it per the production SMG rules.
+///
+/// `x-req-id` is authoritative when present and overwrites `x-request-id`
+/// (mirroring). Without `x-req-id`, the configured request-id headers are tried
+/// in order (default `x-req-id`, `x-request-id`). Returns `Ok(None)` when no
+/// business id is supplied so callers keep their existing behavior.
+pub fn prepare_business_request_id(
+    headers: &mut HeaderMap,
+    configured: &[String],
+) -> Result<Option<String>, (String, BusinessReqIdError)> {
+    if let Some(id) = extract_business_req_id(headers)
+        .map_err(|error| (BUSINESS_REQ_ID_HEADER.to_owned(), error))?
+    {
+        headers.insert(COMPAT_REQ_ID_HEADER, id.clone());
+        return Ok(id.to_str().ok().map(str::to_owned));
+    }
+    for header in configured {
+        if header.eq_ignore_ascii_case(BUSINESS_REQ_ID_HEADER) {
+            continue;
+        }
+        if let Some(id) =
+            extract_request_id_header(headers, header).map_err(|error| (header.clone(), error))?
+        {
+            return Ok(id.to_str().ok().map(str::to_owned));
+        }
+    }
+    Ok(None)
+}
+
+/// Default request-id headers when `--request-id-headers` is omitted.
+pub fn default_request_id_headers() -> Vec<String> {
+    vec![
+        BUSINESS_REQ_ID_HEADER.to_owned(),
+        COMPAT_REQ_ID_HEADER.to_owned(),
+    ]
+}
+
+/// Validate and normalize `--request-id-headers`. Empty input returns the
+/// default list; invalid names are rejected.
+pub fn parse_request_id_headers(specs: &[String]) -> Result<Vec<String>, String> {
+    if specs.is_empty() {
+        return Ok(default_request_id_headers());
+    }
+    let mut headers: Vec<String> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let name = HeaderName::from_bytes(spec.trim().as_bytes())
+            .map_err(|e| format!("'{spec}' is not a valid HTTP header name: {e}"))?;
+        let name = name.as_str().to_owned();
+        if !headers.iter().any(|existing| existing == &name) {
+            headers.push(name);
+        }
+    }
+    Ok(headers)
 }
 
 #[cfg(test)]
@@ -286,5 +416,100 @@ mod tests {
             !should_forward_request_header_with("x-req-id", &[]),
             "empty allowlist keeps legacy behavior"
         );
+    }
+
+    #[test]
+    fn request_id_validation_matches_production_smg_rules() {
+        assert!(is_valid_business_req_id("req-001"));
+        assert!(is_valid_business_req_id("a"));
+        assert!(is_valid_business_req_id(
+            &"x".repeat(MAX_BUSINESS_REQ_ID_LEN)
+        ));
+        for bad in [
+            "",
+            "has space",
+            "line\nbreak",
+            "tab\there",
+            "非ascii",
+            &"x".repeat(MAX_BUSINESS_REQ_ID_LEN + 1),
+        ] {
+            assert!(!is_valid_business_req_id(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn prepare_business_request_id_mirrors_and_validates() {
+        let configured = parse_request_id_headers(&[]).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-req-id", "req-001".parse().unwrap());
+        headers.insert("x-request-id", "different".parse().unwrap());
+        assert_eq!(
+            prepare_business_request_id(&mut headers, &configured).unwrap(),
+            Some("req-001".to_owned())
+        );
+        assert_eq!(
+            headers.get("x-request-id").and_then(|v| v.to_str().ok()),
+            Some("req-001"),
+            "x-req-id mirrors onto x-request-id and wins"
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "req-only".parse().unwrap());
+        assert_eq!(
+            prepare_business_request_id(&mut headers, &configured).unwrap(),
+            Some("req-only".to_owned())
+        );
+        assert!(headers.get("x-req-id").is_none());
+
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            prepare_business_request_id(&mut headers, &configured).unwrap(),
+            None
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.append("x-req-id", "req-001".parse().unwrap());
+        headers.append("x-req-id", "req-001".parse().unwrap());
+        assert_eq!(
+            prepare_business_request_id(&mut headers, &configured).unwrap(),
+            Some("req-001".to_owned())
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.append("x-req-id", "req-001".parse().unwrap());
+        headers.append("x-req-id", "req-002".parse().unwrap());
+        assert!(matches!(
+            prepare_business_request_id(&mut headers, &configured),
+            Err((header, BusinessReqIdError::ConflictingDuplicates)) if header == "x-req-id"
+        ));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "bad id".parse().unwrap());
+        assert!(matches!(
+            prepare_business_request_id(&mut headers, &configured),
+            Err((header, BusinessReqIdError::IllegalCharacter)) if header == "x-request-id"
+        ));
+        assert_eq!(
+            BusinessReqIdError::TooLong.reason_for("x-request-id"),
+            "x-request-id is longer than 256 bytes"
+        );
+    }
+
+    #[test]
+    fn request_id_header_config_validation() {
+        assert_eq!(
+            parse_request_id_headers(&[]).unwrap(),
+            vec!["x-req-id".to_string(), "x-request-id".to_string()]
+        );
+        assert_eq!(
+            parse_request_id_headers(&[
+                "X-Req-Id".into(),
+                "x-request-id".into(),
+                "X-REQ-ID".into()
+            ])
+            .unwrap(),
+            vec!["x-req-id".to_string(), "x-request-id".to_string()]
+        );
+        assert!(parse_request_id_headers(&["bad header".into()]).is_err());
     }
 }

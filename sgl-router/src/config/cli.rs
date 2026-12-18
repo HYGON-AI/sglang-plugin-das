@@ -176,6 +176,11 @@ pub struct ServerArgs {
     #[arg(long, num_args = 1..)]
     pub forward_request_headers: Vec<String>,
 
+    /// Request-id headers checked in order for logging and validation when no
+    /// `x-req-id` is present. Defaults to `x-req-id`, `x-request-id`.
+    #[arg(long, num_args = 1..)]
+    pub request_id_headers: Vec<String>,
+
     /// Upstream timeout in seconds: the whole response of a non-streaming request,
     /// the response headers of a streaming one. SGLang's chat endpoint sends those
     /// headers with the first token, so for streaming chat this bounds time to
@@ -783,6 +788,9 @@ impl Cli {
             .as_deref()
             .map(|key| bearer(key, "--worker-management-api-key"))
             .transpose()?;
+        let request_id_headers =
+            crate::server::header_utils::parse_request_id_headers(&self.server.request_id_headers)
+                .map_err(|reason| anyhow!("--request-id-headers: {reason}"))?;
         let trace = self.server.trace_config();
         let config = Config {
             server: ServerConfig {
@@ -794,6 +802,7 @@ impl Cli {
                 termination_grace_secs: self.server.termination_grace_secs,
                 api_key,
                 forward_request_headers: self.server.forward_request_headers,
+                request_id_headers,
                 worker_auth,
                 worker_management_auth,
             },
@@ -1737,6 +1746,37 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("--forward-request-headers"), "{err}");
+    }
+
+    #[test]
+    fn request_id_headers_default_custom_and_invalid() {
+        let c = into_config_owned(with_model(&["--worker-urls", "http://10.0.0.1:30000"])).unwrap();
+        assert_eq!(
+            c.server.request_id_headers,
+            vec!["x-req-id".to_string(), "x-request-id".to_string()]
+        );
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://10.0.0.1:30000",
+            "--request-id-headers",
+            "X-Req-Id",
+            "x-correlation-id",
+            "X-REQ-ID",
+        ]))
+        .unwrap();
+        assert_eq!(
+            c.server.request_id_headers,
+            vec!["x-req-id".to_string(), "x-correlation-id".to_string()]
+        );
+        let err = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://10.0.0.1:30000",
+            "--request-id-headers",
+            "bad:name",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--request-id-headers"), "{err}");
     }
 
     /// Several values, not just the default: a clamp or a rescale in the

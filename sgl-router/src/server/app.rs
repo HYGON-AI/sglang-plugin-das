@@ -108,7 +108,7 @@ pub(crate) fn pod_id() -> &'static str {
 ///     lines; `stream_outcome_total` carries their real ending.
 async fn access_log_and_record(
     State(ctx): State<Arc<AppContext>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let method = req.method().clone();
@@ -119,12 +119,16 @@ async fn access_log_and_record(
         .get::<MatchedPath>()
         .map(|m| m.as_str().to_owned())
         .unwrap_or_else(|| "unmatched".to_owned());
-    let request_id = req
-        .headers()
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("-")
-        .to_owned();
+    // Validate the business request id and mirror x-req-id onto x-request-id
+    // before logging, auth, tracing, routing or worker forwarding.
+    let request_id_prep = crate::server::header_utils::prepare_business_request_id(
+        req.headers_mut(),
+        &ctx.config.server.request_id_headers,
+    );
+    let request_id = match &request_id_prep {
+        Ok(Some(id)) => id.clone(),
+        _ => "-".to_owned(),
+    };
     let start = std::time::Instant::now();
 
     ctx.metrics.record_ingress(&route, method_label);
@@ -136,7 +140,17 @@ async fn access_log_and_record(
     } else {
         crate::server::spans::http_span(&method, &path, &route, req.headers())
     };
-    let resp = next.run(req).instrument(span.clone()).await;
+    let resp = match request_id_prep {
+        Ok(_) => next.run(req).instrument(span.clone()).await,
+        Err((header, error)) => {
+            tracing::warn!(
+                header = %header,
+                reason = %error.reason_for(&header),
+                "rejecting request with invalid business request id"
+            );
+            ApiError::InvalidBusinessRequestId { header, error }.into_response()
+        }
+    };
     let status = resp.status();
     crate::server::spans::set_response_status(&span, "http.response.status_code", status.as_u16());
     let trace_ids = crate::server::spans::trace_ids(&span);
@@ -772,6 +786,25 @@ mod tests {
         assert!(
             !m.contains("BREW"),
             "the raw verb must never reach a metric label: {m}",
+        );
+    }
+
+    #[tokio::test]
+    async fn business_request_id_is_mirrored_and_logged() {
+        let (buf, _guard) = capture_logs();
+        let ctx = Arc::new(AppContext::stub());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("x-req-id", "req-log-1")
+            .body(Body::from("{}"))
+            .unwrap();
+        let _ = build_router(ctx).oneshot(req).await.unwrap();
+        let logs = captured(&buf);
+        assert!(
+            logs.contains("request_id=req-log-1"),
+            "business request id must be queryable in the access log:\n{logs}"
         );
     }
 
