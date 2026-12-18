@@ -721,6 +721,10 @@ def host_carries_prefill_admission() -> bool:
 def register_hooks():
     if not is_hcu():
         return
+    from sglang.srt.mem_cache import prefill_budget
+
+    if hasattr(prefill_budget, "ChainPrefillBudget"):
+        return
     if host_carries_prefill_admission():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType

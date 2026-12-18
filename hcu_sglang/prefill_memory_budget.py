@@ -135,6 +135,10 @@ def register_hooks():
     # hcu_sglang.prefill_admission passes; they are the v0.5.22 shape of check_prefill. Where the host
     # carries that admission itself nothing passes the keyword, and the copies would refuse the
     # keywords the host's own PrefillAdder passes (state slots, window host hits, chunk alignment).
+    from sglang.srt.mem_cache import prefill_budget
+
+    if hasattr(prefill_budget, "ChainPrefillBudget"):
+        return
     from hcu_sglang.prefill_admission import host_carries_prefill_admission
 
     if host_carries_prefill_admission():

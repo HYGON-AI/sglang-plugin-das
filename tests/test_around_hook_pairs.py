@@ -64,7 +64,7 @@ class Dependency(MagicMock):
 class CpuImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     packages = set(
         "aiohttp aiter causal_conv1d compressed_tensors deep_ep deepgemm flash_mla "
-        "lightop mate msgspec numpy requests scipy sgl_kernel sglang torch transformers triton zmq".split()
+        "lightop mate msgspec numpy requests scipy sgl_kernel sglang torch torchaudio transformers triton zmq".split()
     )
 
     def find_spec(self, fullname, path=None, target=None):
@@ -222,15 +222,20 @@ def probe(plugin, mode):
     }
     check.assertEqual(len(pairs), expected[plugin, mode], pairs)
     if plugin == HCU and mode != "day0":
+        # Where the host's MambaComponent carries the checkpoint state itself (v1.0.0 does), the plugin's
+        # copies of it stay off and the host's methods run alone.
+        from hcu_sglang.mem_cache.cpu_cache import host_carries_mamba_checkpoint_state
+
+        around = [] if host_carries_mamba_checkpoint_state() else ["hcu_sglang.mem_cache.cpu_cache"]
         for method in ("build_external_linker_transfer", "update_external_linker_load"):
             target = "sglang.srt.mem_cache.unified_cache.components.mamba.MambaComponent." + method
             check.assertEqual(
                 [
                     fn.__module__
-                    for kind, fn, _ in hooks[target]
+                    for kind, fn, _ in hooks.get(target, ())
                     if kind == registry.HookType.AROUND
                 ],
-                ["hcu_sglang.mem_cache.cpu_cache"],
+                around,
             )
         from hcu_sglang.layers.quantization.channelwise_fp8 import ChannelwiseFp8Method
 

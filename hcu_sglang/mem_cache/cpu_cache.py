@@ -9,7 +9,7 @@ from importlib.util import find_spec
 from types import FunctionType
 
 from hcu_sglang.mem_cache import cpu_cache_methods
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, use_qwen4_kv_storage
 
 
 _GROUPS = (('sglang.srt.mem_cache.layout.token_major',
@@ -184,6 +184,8 @@ def register_hooks():
 
     mamba_copies_stay_off = host_carries_mamba_checkpoint_state()
     for module_name, class_name, donor_name, methods, helpers in _GROUPS:
+        if module_name.endswith(".components.mamba") and use_qwen4_kv_storage():
+            continue
         if donor_name == "Tensorcast" and find_spec("tensorcast") is None:
             continue
         if mamba_copies_stay_off and donor_name == "MambaComponent":
