@@ -167,10 +167,12 @@ def register() -> None:
     from hcu_sglang import encoder_swa_replay, encoder_swa_worker
     encoder_swa_replay.register_hooks()
     encoder_swa_worker.register_hooks()
-    from hcu_sglang import prefill_admission, prefill_memory_budget, prefill_request
-    prefill_admission.register_hooks()
-    prefill_memory_budget.register_hooks()
-    prefill_request.register_hooks()
+    from hcu_sglang.utils.detection import sglang_has_kv_storage
+    if not sglang_has_kv_storage():
+        from hcu_sglang import prefill_admission, prefill_memory_budget, prefill_request
+        prefill_admission.register_hooks()
+        prefill_memory_budget.register_hooks()
+        prefill_request.register_hooks()
     from hcu_sglang import replay_validation, model_replay_budget
     replay_validation.register_hooks()
     model_replay_budget.register_hooks()
