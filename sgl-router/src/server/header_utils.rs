@@ -5,6 +5,7 @@
 //! allowlist.
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use rand::Rng;
 
 fn builtin_should_forward_request_header(name: &str) -> bool {
     const REQUEST_ID_PREFIX: &str = "x-request-id-";
@@ -186,13 +187,51 @@ pub fn extract_business_req_id(
     extract_request_id_header(headers, BUSINESS_REQ_ID_HEADER)
 }
 
+/// Generate a request id with the production SMG shape: a path-derived prefix
+/// and 24 alphanumeric characters. Used only when the caller supplied neither
+/// `x-req-id` nor a configured fallback header.
+pub fn generate_request_id(path: &str) -> String {
+    const ALPHANUMERIC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let prefix = if path.contains("/chat/completions") {
+        "chatcmpl-"
+    } else if path.contains("/completions") {
+        "cmpl-"
+    } else if path.contains("/generate") {
+        "gnt-"
+    } else if path.contains("/responses") {
+        "resp-"
+    } else {
+        "req-"
+    };
+    let mut rng = rand::thread_rng();
+    let suffix: String = (0..24)
+        .map(|_| {
+            let index = rng.gen_range(0..ALPHANUMERIC.len());
+            ALPHANUMERIC[index] as char
+        })
+        .collect();
+    format!("{prefix}{suffix}")
+}
+
+/// Read one fallback request-id header exactly as production SMG does: the
+/// first header's value, with no business-id character or length validation.
+/// A non-UTF-8 value is skipped; a later configured header may still answer.
+fn extract_fallback_request_id(headers: &HeaderMap, header: &str) -> Option<String> {
+    headers
+        .get(header)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
 /// Extract the business request id, mirror `x-req-id` onto `x-request-id`, and
 /// validate it per the production SMG rules.
 ///
 /// `x-req-id` is authoritative when present and overwrites `x-request-id`
 /// (mirroring). Without `x-req-id`, the configured request-id headers are tried
-/// in order (default `x-req-id`, `x-request-id`). Returns `Ok(None)` when no
-/// business id is supplied so callers keep their existing behavior.
+/// in order (default `x-req-id`, `x-request-id`) and accepted as-is. Production
+/// SMG validates only `x-req-id`; fallback headers are request-bookkeeping
+/// values, not the MaaS business id. Returns `Ok(None)` when no request id was
+/// supplied; the HTTP edge then generates one.
 pub fn prepare_business_request_id(
     headers: &mut HeaderMap,
     configured: &[String],
@@ -207,10 +246,8 @@ pub fn prepare_business_request_id(
         if header.eq_ignore_ascii_case(BUSINESS_REQ_ID_HEADER) {
             continue;
         }
-        if let Some(id) =
-            extract_request_id_header(headers, header).map_err(|error| (header.clone(), error))?
-        {
-            return Ok(id.to_str().ok().map(str::to_owned));
+        if let Some(id) = extract_fallback_request_id(headers, header) {
+            return Ok(Some(id));
         }
     }
     Ok(None)
@@ -485,13 +522,57 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert("x-request-id", "bad id".parse().unwrap());
-        assert!(matches!(
-            prepare_business_request_id(&mut headers, &configured),
-            Err((header, BusinessReqIdError::IllegalCharacter)) if header == "x-request-id"
-        ));
+        assert_eq!(
+            prepare_business_request_id(&mut headers, &configured).unwrap(),
+            Some("bad id".to_owned()),
+            "fallback headers are accepted as-is, as in production SMG"
+        );
         assert_eq!(
             BusinessReqIdError::TooLong.reason_for("x-request-id"),
             "x-request-id is longer than 256 bytes"
+        );
+    }
+
+    #[test]
+    fn protected_control_headers_cannot_be_added_by_configuration() {
+        for name in [
+            "x-sgl-decode-url",
+            "x-data-parallel-rank",
+            "x-sgl-messages-stream",
+        ] {
+            assert!(
+                parse_forward_header_allowlist(&[name.to_string()]).is_err(),
+                "{name} must not be addable through --forward-request-headers"
+            );
+        }
+        assert!(
+            should_forward_request_header_with("x-sgl-route-key", &[]),
+            "ordinary x-sgl-* extensions remain forwarded"
+        );
+    }
+
+    #[test]
+    fn generated_request_ids_use_the_production_prefixes_and_shape() {
+        for (path, prefix) in [
+            ("/v1/chat/completions", "chatcmpl-"),
+            ("/v1/completions", "cmpl-"),
+            ("/generate", "gnt-"),
+            ("/v1/responses", "resp-"),
+            ("/v1/models", "req-"),
+        ] {
+            let id = generate_request_id(path);
+            assert!(id.starts_with(prefix), "{path}: {id}");
+            assert_eq!(id.len(), prefix.len() + 24, "{path}: {id}");
+            assert!(
+                id[prefix.len()..]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric()),
+                "{path}: {id}"
+            );
+        }
+        assert_ne!(
+            generate_request_id("/v1/chat/completions"),
+            generate_request_id("/v1/chat/completions")
         );
     }
 

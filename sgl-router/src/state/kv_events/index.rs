@@ -29,6 +29,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::http::HeaderValue;
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{mpsc, oneshot};
@@ -325,6 +326,7 @@ impl KvEventIndex {
             block_size_oracle,
             Arc::new(BootstrapTracker::disabled()),
             true,
+            None,
         )
     }
 
@@ -334,7 +336,19 @@ impl KvEventIndex {
         block_size_oracle: Arc<BlockSizeOracle>,
         bootstrap: Arc<BootstrapTracker>,
     ) -> Arc<Self> {
-        Self::new_with_mode(http, block_size_oracle, bootstrap, true)
+        Self::new_with_mode(http, block_size_oracle, bootstrap, true, None)
+    }
+
+    /// Peer-bootstrap constructor that authenticates snapshot fetches with the
+    /// router's management credential. `/internal/kv_snapshot` is protected by
+    /// that credential, so every sibling fetch must carry it.
+    pub fn new_with_bootstrap_auth(
+        http: reqwest::Client,
+        block_size_oracle: Arc<BlockSizeOracle>,
+        bootstrap: Arc<BootstrapTracker>,
+        snapshot_auth: Option<HeaderValue>,
+    ) -> Arc<Self> {
+        Self::new_with_mode(http, block_size_oracle, bootstrap, true, snapshot_auth)
     }
 
     /// Discovers worker hash metadata only: seeds the shared [`BlockSizeOracle`]
@@ -349,6 +363,7 @@ impl KvEventIndex {
             block_size_oracle,
             Arc::new(BootstrapTracker::disabled()),
             false,
+            None,
         )
     }
 
@@ -357,6 +372,7 @@ impl KvEventIndex {
         block_size_oracle: Arc<BlockSizeOracle>,
         bootstrap: Arc<BootstrapTracker>,
         maintain_tree: bool,
+        snapshot_auth: Option<HeaderValue>,
     ) -> Arc<Self> {
         // Connect and read timeouts cut a gone or stalled peer; the total
         // bounds a progressing transfer to a fraction of the deadline so the
@@ -380,24 +396,32 @@ impl KvEventIndex {
                  --kv-bootstrap-timeout-ms (the fetch cap cannot lift this on its own)",
             );
         }
-        let snapshot_http = reqwest::Client::builder()
-            .connect_timeout(SNAPSHOT_FETCH_CONNECT_TIMEOUT)
-            .read_timeout(SNAPSHOT_FETCH_READ_TIMEOUT)
-            .timeout(per_fetch)
-            // A sibling router never redirects this route, so a redirect is
-            // either a misconfigured peer or a hostile one steering the fetch
-            // — and its multi-gigabyte buffering budget — at an arbitrary
-            // in-cluster URL. Refuse to follow: the 3xx lands as
-            // `FetchAnswer::NoBody` and the peer is just not a source.
-            .redirect(reqwest::redirect::Policy::none())
+        let snapshot_http = {
+            let mut builder = reqwest::Client::builder()
+                .connect_timeout(SNAPSHOT_FETCH_CONNECT_TIMEOUT)
+                .read_timeout(SNAPSHOT_FETCH_READ_TIMEOUT)
+                .timeout(per_fetch)
+                // A sibling router never redirects this route, so a redirect is
+                // either a misconfigured peer or a hostile one steering the fetch
+                // — and its multi-gigabyte buffering budget — at an arbitrary
+                // in-cluster URL. Refuse to follow: the 3xx lands as
+                // `FetchAnswer::NoBody` and the peer is just not a source.
+                .redirect(reqwest::redirect::Policy::none());
+            if let Some(auth) = snapshot_auth {
+                let mut headers = reqwest::header::HeaderMap::new();
+                headers.insert(reqwest::header::AUTHORIZATION, auth);
+                builder = builder.default_headers(headers);
+            }
             // No fallback to the introspection client: it follows redirects,
             // which would silently reopen the hole the policy above closes
             // (and its total timeout cannot fit a large snapshot anyway).
             // Every option set here is an infallible setter — `build()` only
             // fails when the TLS backend cannot initialize, and `new()`
             // already treats that as fatal for the introspection client.
-            .build()
-            .expect("snapshot http client builds: no fallible builder options are set");
+            builder
+                .build()
+                .expect("snapshot http client builds: no fallible builder options are set")
+        };
         let tree = Arc::new(HashTree::new());
         let (tx, rx) = mpsc::channel::<WorkerEvent>(EVENT_CHANNEL_BUFFER);
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<PumpControl>(16);

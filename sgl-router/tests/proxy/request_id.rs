@@ -111,13 +111,26 @@ fn request(headers: &[(&str, &str)]) -> Request<Body> {
     req
 }
 
-async fn send(app: &axum::Router, headers: &[(&str, &str)]) -> (StatusCode, String) {
+async fn send_with_headers(
+    app: &axum::Router,
+    headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, String) {
     let res = app.clone().oneshot(request(headers)).await.unwrap();
     let status = res.status();
+    let response_headers = res.headers().clone();
     let body = axum::body::to_bytes(res.into_body(), usize::MAX)
         .await
         .unwrap();
-    (status, String::from_utf8_lossy(&body).into_owned())
+    (
+        status,
+        response_headers,
+        String::from_utf8_lossy(&body).into_owned(),
+    )
+}
+
+async fn send(app: &axum::Router, headers: &[(&str, &str)]) -> (StatusCode, String) {
+    let (status, _, body) = send_with_headers(app, headers).await;
+    (status, body)
 }
 
 #[tokio::test]
@@ -240,7 +253,6 @@ async fn invalid_or_conflicting_business_request_id_is_rejected_before_worker() 
         vec![("x-req-id", "req-a"), ("x-req-id", "req-b")],
         vec![("x-req-id", "has space")],
         vec![("x-req-id", long.as_str())],
-        vec![("x-request-id", "has space")],
     ];
     for headers in cases {
         let (status, body) = send(&app, &headers).await;
@@ -254,15 +266,122 @@ async fn invalid_or_conflicting_business_request_id_is_rejected_before_worker() 
 }
 
 #[tokio::test]
-async fn missing_request_id_keeps_legacy_behavior() {
+async fn invalid_fallback_header_is_not_a_business_id_error() {
+    let worker = crate::common::mock_worker::MockWorker::start(vec![]).await;
+    let cfg = config(&["x-req-id"], None);
+    let app = build_router(build_ctx(cfg, &worker.url));
+
+    // Production SMG validates only x-req-id. A fallback x-request-id is
+    // bookkeeping, not the MaaS business id, and must pass through untouched.
+    let (status, headers, body) = send_with_headers(&app, &[("x-request-id", "has space")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        headers.get("x-request-id").and_then(|v| v.to_str().ok()),
+        Some("has space"),
+        "the response echoes the supplied fallback id"
+    );
+    assert_eq!(
+        worker
+            .captured
+            .lock()
+            .unwrap()
+            .headers
+            .get("x-request-id")
+            .map(String::as_str),
+        Some("has space")
+    );
+}
+
+#[tokio::test]
+async fn missing_request_id_is_generated_forwarded_and_echoed() {
     let worker = crate::common::mock_worker::MockWorker::start(vec![]).await;
     let cfg = config(&[], None);
     let app = build_router(build_ctx(cfg, &worker.url));
-    let (status, body) = send(&app, &[]).await;
+    let (status, headers, body) = send_with_headers(&app, &[]).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let generated = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("a generated request id must be echoed");
+    assert!(
+        generated.starts_with("chatcmpl-"),
+        "chat path must use the production chatcmpl prefix: {generated}"
+    );
+    assert_eq!(generated.len(), "chatcmpl-".len() + 24);
+    assert!(
+        generated["chatcmpl-".len()..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric()),
+        "generated suffix must be alphanumeric: {generated}"
+    );
     let seen = worker.captured.lock().unwrap();
-    assert!(!seen.headers.contains_key("x-request-id"));
+    assert_eq!(
+        seen.headers.get("x-request-id").map(String::as_str),
+        Some(generated),
+        "the generated id must reach the worker so P/D logs join"
+    );
     assert!(!seen.headers.contains_key("x-req-id"));
+}
+
+#[tokio::test]
+async fn generated_request_id_is_echoed_on_streaming_and_401() {
+    let worker = crate::common::mock_worker::MockWorker::start(vec![
+        "data: {\"id\":\"chatcmpl-test\",\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    ])
+    .await;
+    let cfg = config(&[], None);
+    let app = build_router(build_ctx(cfg, &worker.url));
+
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": "tiny",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": true,
+    }))
+    .unwrap();
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let stream_id = res
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("streaming response must carry the generated request id")
+        .to_owned();
+    assert!(stream_id.starts_with("chatcmpl-"));
+
+    // A 401 is produced after the access-log middleware minted/echoed the id.
+    let mut cfg = config(&[], None);
+    cfg.server.api_key = Some(sgl_router::config::ApiKey::new("router-secret".into()));
+    let app = build_router(build_ctx(cfg, &worker.url));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let unauthorized_id = res
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("401 response must carry a request id");
+    assert!(unauthorized_id.starts_with("chatcmpl-"));
 }
 
 #[tokio::test]
@@ -352,4 +471,49 @@ async fn concurrent_requests_do_not_mix_business_request_ids() {
         assert!(seen_ids.insert(req_id.clone()), "duplicate id {req_id}");
     }
     assert_eq!(seen_ids.len(), 24);
+}
+
+#[tokio::test]
+async fn concurrent_generated_request_ids_are_unique_and_match_forwarded_ids() {
+    let (url, recorder) = recording_worker().await;
+    let cfg = config(&[], None);
+    let app = build_router(build_ctx(cfg, &url));
+
+    let mut tasks = Vec::new();
+    for _ in 0..32 {
+        let app = app.clone();
+        tasks.push(tokio::spawn(async move {
+            let (status, headers, body) = send_with_headers(&app, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .expect("generated id echoed")
+                .to_owned()
+        }));
+    }
+    let mut generated = std::collections::HashSet::new();
+    for task in tasks {
+        assert!(
+            generated.insert(task.await.unwrap()),
+            "duplicate generated id"
+        );
+    }
+    assert_eq!(generated.len(), 32);
+
+    let recorded = recorder.0.lock().unwrap();
+    assert_eq!(recorded.len(), 32);
+    let forwarded: std::collections::HashSet<String> = recorded
+        .iter()
+        .map(|headers| {
+            headers
+                .get("x-request-id")
+                .expect("generated id forwarded")
+                .clone()
+        })
+        .collect();
+    assert_eq!(
+        forwarded, generated,
+        "every response id must match the id the worker saw"
+    );
 }

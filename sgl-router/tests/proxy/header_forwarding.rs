@@ -87,6 +87,9 @@ async fn forwards_whitelisted_headers_strips_others() {
         .header("authorization", "Bearer test")
         .header("x-request-id", "abc-123")
         .header("x-sgl-route-key", "k1")
+        .header("x-sgl-decode-url", "http://evil.example:8000")
+        .header("x-sgl-messages-stream", "1")
+        .header("x-data-parallel-rank", "7")
         .header("cookie", "should-not-forward=true")
         .header("host", "example.com")
         .header("content-length", spoofed_content_length)
@@ -114,6 +117,16 @@ async fn forwards_whitelisted_headers_strips_others() {
         Some("k1"),
         "x-sgl-route-key must be forwarded with its inbound value verbatim",
     );
+    for control in [
+        "x-sgl-decode-url",
+        "x-sgl-messages-stream",
+        "x-data-parallel-rank",
+    ] {
+        assert!(
+            !seen.headers.contains_key(control),
+            "client-supplied router control header {control} must be stripped"
+        );
+    }
     // Cookie must be stripped.
     assert!(!seen.seen.contains("cookie"));
     // transfer-encoding is hop-by-hop and must not be forwarded (reqwest does not

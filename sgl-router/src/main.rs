@@ -239,6 +239,14 @@ fn log_startup(config: &Config) {
     // Resolve (and log, or warn about) SGLANG_ROUTER_MAX_BODY_BYTES with the
     // rest of the startup configuration, not when the router is first built.
     sgl_router::server::routes::chat::max_chat_body_bytes();
+    if config.server.worker_management_auth.is_none() {
+        tracing::warn!(
+            "worker management API key is not configured; /workers and \
+             /internal/kv_snapshot are disabled (fail closed). Set \
+             --worker-management-api-key in any deployment that needs worker \
+             management or peer KV bootstrap"
+        );
+    }
     if let Some(advisory) = sgl_router::config::shutdown_drain_advisory(
         config.server.shutdown_drain_secs,
         config.server.termination_grace_secs,
@@ -308,7 +316,12 @@ fn start_engine_state_monitor(config: &Config, use_external_indexer: bool) -> Ar
             _ => BootstrapTracker::disabled(),
         },
     );
-    KvEventIndex::new_with_bootstrap(http, BlockSizeOracle::new(), bootstrap)
+    KvEventIndex::new_with_bootstrap_auth(
+        http,
+        BlockSizeOracle::new(),
+        bootstrap,
+        config.server.worker_management_auth.clone(),
+    )
 }
 
 fn start_local_inflight_tracker(

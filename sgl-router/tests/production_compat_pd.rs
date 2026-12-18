@@ -33,6 +33,7 @@ use tower::ServiceExt;
 
 const ROUTER_KEY: &str = "router-secret";
 const WORKER_KEY: &str = "worker-secret";
+const MANAGEMENT_KEY: &str = "management-secret";
 const CALLER_TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
 const CALLER_SPAN_ID: &str = "b7ad6b7169203331";
 const CALLER_TRACE_ID_2: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
@@ -144,6 +145,7 @@ fn config() -> Config {
             port: 0,
             api_key: Some(ApiKey::new(ROUTER_KEY.to_owned())),
             worker_auth: Some(format!("Bearer {WORKER_KEY}").parse().unwrap()),
+            worker_management_auth: Some(format!("Bearer {MANAGEMENT_KEY}").parse().unwrap()),
             forward_request_headers: vec![
                 "x-req-id".into(),
                 "x-router-id".into(),
@@ -245,6 +247,18 @@ async fn send(app: &axum::Router, headers: &[(&str, &str)], stream: bool) -> (St
     (status, String::from_utf8_lossy(&body).into_owned())
 }
 
+async fn get_status(app: &axum::Router, path: &str, auth: Option<&str>) -> StatusCode {
+    let mut builder = Request::builder().method("GET").uri(path);
+    if let Some(auth) = auth {
+        builder = builder.header(header::AUTHORIZATION, auth);
+    }
+    app.clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+        .status()
+}
+
 async fn wait_pd_requests(
     prefills: &[&MockWorker],
     decode: &MockWorker,
@@ -300,6 +314,36 @@ async fn production_compat_pd_mock_chain() {
             (WorkerMode::Prefill, p2.url.clone(), Some(8998)),
             (WorkerMode::Decode, decode.url.clone(), None),
         ],
+    );
+
+    // Management and internal topology are independent of the inference key.
+    assert_eq!(
+        get_status(&app, "/workers", None).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get_status(&app, "/workers", Some("Bearer router-secret")).await,
+        StatusCode::UNAUTHORIZED,
+        "the inbound business key must not unlock worker management"
+    );
+    assert_eq!(
+        get_status(&app, "/workers", Some("Bearer management-secret")).await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the test router has no worker control service, but the key passed auth"
+    );
+    assert_eq!(
+        get_status(&app, "/internal/kv_snapshot", None).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get_status(
+            &app,
+            "/internal/kv_snapshot",
+            Some("Bearer management-secret")
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+        "authorized snapshot access reaches the route; no local tree is present"
     );
 
     // 1) Non-streaming valid request through the full chain.
