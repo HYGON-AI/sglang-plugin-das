@@ -165,7 +165,7 @@ def _select_solution(mlp, hidden_states):
         or type(layer.dispatcher) is not StandardDispatcher
         or layer.dispatcher.local_expert_mapping is not None
         or not layer.dispatcher.use_aiter_moe_runner
-        or getattr(layer, "_hcu_w16a16_moe_c_ep", False)
+        or getattr(layer, "_hcu_w16a16_ep_solution", None) is not None
         or type(mlp.topk) is not TopK
         or mlp.topk.enable_waterfill
     ):
@@ -176,7 +176,7 @@ def _select_solution(mlp, hidden_states):
         or not topk.renormalize
         or topk.scoring_func != "softmax"
         or topk.use_grouped_topk
-        or topk.num_fused_shared_experts
+        or topk.num_shared_topk_slots
         or topk.custom_routing_function is not None
         or topk.correction_bias is not None
         or topk.apply_routed_scaling_factor_on_output

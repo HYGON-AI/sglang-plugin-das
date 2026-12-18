@@ -27,8 +27,8 @@ def _weight_tensor(weight: Any) -> torch.Tensor:
     return weight[0] if isinstance(weight, tuple) else weight
 
 
-def _select_config(w13, w2, tokens, topk, dtype, *, moe_c=False):
-    from aiter.moe import MoeQuantType, MoeSolutionType, get_aiter_moe_config
+def _select_config(w13, w2, tokens, topk, dtype, *, solution=None):
+    from aiter.moe import MoeQuantType, get_aiter_moe_config
 
     return get_aiter_moe_config(
         M=tokens,
@@ -40,7 +40,7 @@ def _select_config(w13, w2, tokens, topk, dtype, *, moe_c=False):
         block_size=0,
         dtype=dtype,
         quant_type=MoeQuantType.W16A16,
-        spec_sol_type=MoeSolutionType.MOE_C if moe_c else None,
+        spec_sol_type=solution,
     )
 
 
@@ -77,9 +77,15 @@ def around_process_weights(original, method, layer):
     from hcu_sglang.compat.aiter import install_aiter_compat
 
     install_aiter_compat()
-    from aiter.moe import aiter_moe_shfl_weight
+    from aiter.moe import MoeSolutionType, aiter_moe_shfl_weight
 
-    ok, moe_config = _select_config(w13, w2, 1, config.top_k, w13.dtype, moe_c=True)
+    ok, moe_config = _select_config(
+        w13, w2, 1, config.top_k, w13.dtype, solution=MoeSolutionType.MOE_C
+    )
+    if not ok:
+        ok, moe_config = _select_config(
+            w13, w2, 1, config.top_k, w13.dtype, solution=MoeSolutionType.TRITON
+        )
     if not ok:
         return original(method, layer)
     skip_shuffle = layer._skip_aiter_moe_shuffle
@@ -91,11 +97,14 @@ def around_process_weights(original, method, layer):
     w13 = layer.w13_weight.data
     if method.w13_swiglu_interleaved:
         w13 = torch.cat((w13[:, 0::2], w13[:, 1::2]), dim=1)
-    w13, w2 = aiter_moe_shfl_weight(w13, layer.w2_weight.data, moe_config)
-    copy_or_rebind_param(layer, "w13_weight", w13)
-    copy_or_rebind_param(layer, "w2_weight", w2)
+    moe_c = moe_config.solution_type == MoeSolutionType.MOE_C
+    if moe_c:
+        w13, w2 = aiter_moe_shfl_weight(w13, layer.w2_weight.data, moe_config)
+        copy_or_rebind_param(layer, "w2_weight", w2)
+    if moe_c or method.w13_swiglu_interleaved:
+        copy_or_rebind_param(layer, "w13_weight", w13)
     method.w13_swiglu_interleaved = False
-    layer._hcu_w16a16_moe_c_ep = True
+    layer._hcu_w16a16_ep_solution = moe_config.solution_type
     return result
 
 
@@ -146,8 +155,8 @@ def around_forward_cuda(
 
     num_tokens, hidden_size = hidden_states.shape
     num_experts = config.num_experts
-    moe_c_ep = getattr(layer, "_hcu_w16a16_moe_c_ep", False)
-    local_experts = config.num_local_experts if moe_c_ep else num_experts
+    solution = getattr(layer, "_hcu_w16a16_ep_solution", None)
+    local_experts = config.num_local_experts if solution is not None else num_experts
     if w13_weight.shape[0] != local_experts or w2_weight.shape[0] != local_experts:
         raise RuntimeError(
             "HCU AITER W16A16 expert count mismatch: "
@@ -163,7 +172,7 @@ def around_forward_cuda(
 
     status, moe_config = _select_config(
         w13_weight, w2_weight, num_tokens, topk_ids.shape[1],
-        hidden_states.dtype, moe_c=moe_c_ep,
+        hidden_states.dtype, solution=solution,
     )
     if not status:
         raise RuntimeError(
@@ -172,7 +181,7 @@ def around_forward_cuda(
             f"N1={w13_weight.shape[1]}, N2={w2_weight.shape[2]}, "
             f"topk={topk_ids.shape[1]}"
         )
-    supported = {MoeSolutionType.MOE_C} if moe_c_ep else {
+    supported = {solution} if solution is not None else {
         MoeSolutionType.ASM,
         MoeSolutionType.TRITON,
         MoeSolutionType.CK,
@@ -184,14 +193,14 @@ def around_forward_cuda(
     if moe_config.quant_type != MoeQuantType.W16A16:
         raise RuntimeError(f"Unexpected HCU AITER quant type: {moe_config.quant_type}")
 
-    expert_map = layer.dispatcher.local_expert_mapping if moe_c_ep else None
-    if moe_c_ep:
+    expert_map = layer.dispatcher.local_expert_mapping if solution is not None else None
+    if solution is not None:
         if expert_map is None:
             raise RuntimeError("HCU AITER W16A16 EP requires the standard dispatcher expert map")
         if not getattr(around_forward_cuda, "reported_ep", False):
             logger.info(
-                "HCU AITER W16A16 MoE-C EP active: global_experts=%s local_experts=%s",
-                num_experts, local_experts,
+                "HCU AITER W16A16 %s EP active: global_experts=%s local_experts=%s",
+                solution, num_experts, local_experts,
             )
             around_forward_cuda.reported_ep = True
 
@@ -209,7 +218,7 @@ def around_forward_cuda(
         block_shape=None,
         global_num_experts=num_experts,
         expert_map=expert_map,
-        use_weight_shuffle=moe_c_ep,
+        use_weight_shuffle=solution == MoeSolutionType.MOE_C,
         routed_scaling_factor=(config.routed_scaling_factor if config.routed_scaling_factor is not None else 1.0),
     )
     return StandardCombineInput(hidden_states=output)

@@ -33,16 +33,62 @@ def _config(**overrides):
 
 
 def _layer(config, mapping):
+    from aiter.moe import MoeSolutionType
+
     return SimpleNamespace(
         w13_weight=torch.empty(LOCAL_EXPERTS, 8, 4, dtype=torch.bfloat16),
         w2_weight=torch.empty(LOCAL_EXPERTS, 4, 4, dtype=torch.bfloat16),
         dispatcher=SimpleNamespace(local_expert_mapping=mapping),
-        _hcu_w16a16_moe_c_ep=True,
+        _hcu_w16a16_ep_solution=MoeSolutionType.MOE_C,
         moe_runner_config=config,
     )
 
 
 class AiterW16A16ExpertParallelTest(unittest.TestCase):
+    def test_ep_load_selects_layout_before_forward(self):
+        from aiter.moe import MoeSolutionType
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+
+        for solution in [MoeSolutionType.MOE_C, MoeSolutionType.TRITON]:
+            with self.subTest(solution=solution):
+                config = _config(gemm1_alpha=None, gemm1_clamp_limit=None, swiglu_limit=None)
+                dispatcher = object.__new__(StandardDispatcher)
+                dispatcher.use_aiter_moe_runner = True
+                dispatcher.moe_ep_size = 2
+                layer = SimpleNamespace(
+                    w13_weight=torch.zeros(2, 16, 32, dtype=torch.bfloat16),
+                    w2_weight=torch.zeros(2, 32, 8, dtype=torch.bfloat16),
+                    dispatcher=dispatcher, moe_runner_config=config,
+                    _skip_aiter_moe_shuffle=False,
+                )
+                method = SimpleNamespace(with_bias=False, w13_swiglu_interleaved=False)
+
+                def original(method, layer):
+                    self.assertTrue(layer._skip_aiter_moe_shuffle)
+                    return 42
+
+                selected = [(True, SimpleNamespace(solution_type=solution))]
+                if solution == MoeSolutionType.TRITON:
+                    selected.insert(0, (False, None))
+                with (
+                    patch.object(route, "_enabled", return_value=True),
+                    patch("sglang.srt.layers.moe.get_moe_a2a_backend") as backend,
+                    patch("hcu_sglang.compat.aiter.install_aiter_compat"),
+                    patch.object(route, "_select_config", side_effect=selected) as select,
+                    patch("aiter.moe.aiter_moe_shfl_weight", return_value=(
+                        layer.w13_weight + 1, layer.w2_weight + 2
+                    )) as shuffle,
+                ):
+                    backend.return_value.is_none.return_value = True
+                    self.assertEqual(route.around_process_weights(original, method, layer), 42)
+                self.assertFalse(layer._skip_aiter_moe_shuffle)
+                self.assertEqual(layer._hcu_w16a16_ep_solution, solution)
+                self.assertEqual(select.call_args.kwargs["solution"], solution)
+                packed = solution == MoeSolutionType.MOE_C
+                self.assertEqual(shuffle.call_count, int(packed))
+                self.assertTrue(torch.all(layer.w13_weight == int(packed)))
+                self.assertTrue(torch.all(layer.w2_weight == 2 * int(packed)))
+
     def test_forward_selects_moe_c_with_local_experts_and_global_expert_map(self):
         from aiter.moe import MoeQuantType, MoeSolutionType
 
