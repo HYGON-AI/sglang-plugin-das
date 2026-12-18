@@ -2351,9 +2351,25 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             if not use_hcu_prep:
                 ke = ks + compress_lens
             candidate_blocks = self._hcu_prefill_candidate_blocks(indexer, lc_per_req, q_lens_cpu)
-            if forward_batch.forward_mode == ForwardMode.EXTEND and get_disagg().disaggregation_mode != 'decode':
+            if (
+                forward_batch.forward_mode == ForwardMode.EXTEND
+                and (role := get_disagg().disaggregation_mode) != 'decode'
+            ):
                 from hcu_sglang.models.deepseek.current_v4.hcu_backend.mqa_logits_utils import dsv41_mqa_logits_rows_per_chunk
-                rows_per_chunk = dsv41_mqa_logits_rows_per_chunk(num_rows=num_tokens, num_cols=ceil_align(max(lc_per_req), 4), device_index=device.index, reusable_workspace_bytes=self._dense_mqa_workspace.capacity_bytes if self._dense_mqa_workspace is not None else 0)
+
+                rows_per_chunk = dsv41_mqa_logits_rows_per_chunk(
+                    num_rows=num_tokens,
+                    num_cols=ceil_align(max(lc_per_req), 4),
+                    device_index=device.index,
+                    reusable_workspace_bytes=(
+                        self._dense_mqa_workspace.capacity_bytes if self._dense_mqa_workspace is not None else 0
+                    ),
+                    default_fraction=(
+                        0.10
+                        if role == 'prefill' and self.is_dsv41 and is_cp_cache_layer_split_deepseek_v4_pool(pool)
+                        else None
+                    ),
+                )
                 if rows_per_chunk is not None:
                     self._low_ratio_index_topk_chunked(indexer, q, (k_fp4.contiguous(), k_sf.contiguous()), weights, ks, ke, compress_lens, k_slots, lc_per_req, q_lens_cpu, page_indices, raw_indices, candidate_blocks, rows_per_chunk)
                     return

@@ -6727,3 +6727,26 @@ HCU 上各 CP rank 重复执行 Decode。Top-K 选中的集合相同，返回顺
 本次验证覆盖单卡回放，未用该提交重跑八卡整模、HumanEval 或端到端性能。
 各 rank 需有相同的物理页映射和入选集合。若分数并列导致入选集合变化，
 仅排序无法保证一致。
+
+## 2026-12-18 DeepSeek-V4.1 CP Prefill 的 MQA 临时显存
+
+长上下文下，CP 将查询行分到各卡，索引计算仍需覆盖全部历史。以每卡
+4096 行、884736 列为例，完整 FP32 logits 需要 13.5 GiB，候选掩码
+及其拼接还会提高峰值。
+
+- 在 `current_v4/hcu_backend/backend.py` 的低压缩比稠密索引路径中，
+  仅当 HCU V4.1 使用 CP Cache LayerSplit，角色为 Prefill 且处于
+  EXTEND 时，将默认行分块预算比例设为 0.10。继续复用原有查询行
+  分块与工作区，不改变 K 的范围。
+- `mqa_logits_utils.py` 优先使用显式设置的
+  `SGLANG_DSV41_PAGED_MQA_LOGITS_FREE_MEM_FRACTION`。
+  其他调用方保持原默认行为。图捕获、小矩阵、Decode 和 Verify 的
+  分派不变。0.10 约束单块 logits 的预算，不限制进程总显存。
+- 在 CPU 上运行 `python -m pytest -q tests/runtime/test_single_p_sparse.py`，
+  11 项通过，4 项需 HCU 的用例跳过。模拟可用显存 32 GiB、总显存
+  144 GiB 和静态比例 0.8 时，默认每块 873 行，显式 0.05 时为
+  436 行。修改前默认分派用例进入全量 logits 路径。
+  `python tests/runtime/dense_mqa_output_dispatch.py` 通过。
+- 同一无卡环境下，本分支及基线 `13f274d` 的 unittest 发现测试
+  均运行 544 项，跳过 36 项，同一组 19 项报错。本次未验证插件版
+  的 HCU 整模服务、双机 PD、精度或性能。
