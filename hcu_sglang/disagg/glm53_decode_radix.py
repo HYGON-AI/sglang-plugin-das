@@ -9,7 +9,7 @@ import inspect
 from functools import lru_cache
 from types import FunctionType
 
-from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage, use_qwen4_kv_storage
+from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage
 
 
 def supports_decode_radix_mtp(cfg):
@@ -55,39 +55,13 @@ def _allow_glm53_mtp(original):
     return FunctionType(function_code, original.__globals__, original.__name__)
 
 
-def _refuse_pd_on_kv_storage_release(view) -> None:
-    # sglang v1.0.0 pairs the P/D wire entries through KVStorage regions and
-    # pre-allocates through it; the HCU P/D layer models the v0.5.22/v0.5.23
-    # layout only, so refuse at launch rather than at the first request.
-    if (
-        getattr(view, "disaggregation_mode", "null") != "null"
-        and sglang_has_kv_storage()
-    ):
-        raise ValueError(
-            "HCU P/D disaggregation supports sglang v0.5.22/v0.5.23 only: sglang "
-            "v1.0.0 routes pre-allocation and state registration through "
-            "KVStorage, which this plugin does not model"
-        )
-
-
 def resolve_pd_disaggregation(server_args, previous):
-    if is_hcu():
+    if is_hcu() and not sglang_has_kv_storage():
         from hcu_sglang.layers.glm53_decode import model_matches
         from sglang.srt.arg_groups.model_override_base import model_config_of
         from sglang.srt.arg_groups.overrides import resolving_view
 
         view = resolving_view(server_args)
-        if view.disaggregation_mode in ("prefill", "decode") and sglang_has_kv_storage():
-            model_type = model_config_of(server_args).hf_config.model_type
-            if model_type == "deepseek_v41" and view.disaggregation_transfer_backend == "mooncake":
-                return previous(server_args)
-            if (
-                model_type in ("qwen4_exp", "qwen4_exp_text")
-                and use_qwen4_kv_storage()
-                and view.quantization in ("slimquant_w4a8", "slimquant_w4a8_marlin")
-            ):
-                return previous(server_args)
-        _refuse_pd_on_kv_storage_release(view)
         if supports_decode_radix_mtp(view) and model_matches(model_config_of(server_args).hf_config):
             return _allow_glm53_mtp(previous)(server_args)
     return previous(server_args)

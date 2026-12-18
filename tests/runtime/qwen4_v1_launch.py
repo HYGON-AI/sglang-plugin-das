@@ -347,16 +347,17 @@ def test_final_poll_hook_is_opt_in(monkeypatch, timeout, enabled):
     assert hooks == ([(pd.before_prefill_forward, HookType.BEFORE)] if enabled else [])
 
 
-@pytest.mark.parametrize("qwen,enabled", [(True, True), (True, False), (False, False)])
+@pytest.mark.parametrize("qwen,enabled", [(True, True), (True, False), (False, True), (False, False)])
 def test_v1_pd_registration(monkeypatch, qwen, enabled):
     from hcu_sglang import disaggregation
-    from hcu_sglang.disagg import integration
+    from hcu_sglang.disagg import integration, kv_storage, storage_queues
     from sglang.srt.plugins.hook_registry import HookRegistry
 
     monkeypatch.setenv("SGLANG_HCU_QWEN4_W4A8", str(int(qwen)))
     monkeypatch.setenv("SGLANG_HCU_QWEN4_KV_STORAGE", "0")
     monkeypatch.setenv("SGLANG_HCU_QWEN4_PD", str(int(enabled)))
     monkeypatch.setenv("SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS", "500")
+    monkeypatch.setattr(disaggregation, "is_hcu", lambda: True)
     monkeypatch.setattr(integration, "is_hcu", lambda: True)
     register = Mock()
     monkeypatch.setattr(HookRegistry, "register", register)
@@ -364,8 +365,10 @@ def test_v1_pd_registration(monkeypatch, qwen, enabled):
     hooks = [call.args[1] for call in register.call_args_list]
     for hook in (pd.before_prefill_admission, pd.before_prefill_forward,
                  pd.resolve_pending, pd.around_sigterm_watchdog):
-        assert hooks.count(hook) == int(enabled)
-    assert hooks.count(disaggregation.after_storage_setup) == int(not qwen)
+        assert hooks.count(hook) == int(qwen and enabled)
+    for hook in (kv_storage.setup_state_kv_args, storage_queues.pre_alloc,
+                 kv_storage.validate_peer, disaggregation.after_storage_setup):
+        assert hooks.count(hook) == int(not qwen)
 
 
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
@@ -380,7 +383,10 @@ def test_v1_qwen4_pd_resolution(monkeypatch, mode):
     model = S(hf_config=S(model_type="qwen4_exp"))
     monkeypatch.setattr(overrides, "resolving_view", lambda _: view)
     monkeypatch.setattr(model_override_base, "model_config_of", lambda _: model)
-    assert resolver.resolve_pd_disaggregation(view, lambda args: args) is view
+    previous = Mock()
+    assert resolver.resolve_pd_disaggregation(view, previous) is previous.return_value
+    previous.assert_called_once_with(view)
     view.quantization = "other"
-    with pytest.raises(ValueError, match="KVStorage"):
-        resolver.resolve_pd_disaggregation(view, lambda args: args)
+    previous.side_effect = ValueError("native PD validation")
+    with pytest.raises(ValueError, match="native PD validation"):
+        resolver.resolve_pd_disaggregation(view, previous)
