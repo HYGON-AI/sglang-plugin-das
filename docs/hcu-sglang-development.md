@@ -6848,6 +6848,102 @@ Prefill 运行分层写入修正后的代码，Decode 在修改前已启动，�
 
 合并后在 SGLang 1.0.0 容器运行 83 项定向 CPU 测试及 8 项 KV 回收和前缀匹配测试，均通过。
 本地 EPLB 静态放置回归 4 项通过。上文的设备推理和精度结果来自合并前，本次没有重跑。
+## 2026-12-17 GLM-5.3 与 Flash 适配 SGLang 1.0.0
+
+在 56d5f069 上对照 1.0.0 解包源码，按 #260、#270、#138、#241、#242、#250、#271 分支移植。范围为插件启动默认值、主模型注意力与缓存、Flash 量化加载、KDA 和多模态处理，以及对应测试与来源契约。保留现有注册冲突检查、路由、Mamba 池和 pdmux 处理。调度与 P/D 存储改造由各自分支负责。此处记录工作区变更，未提交。
+
+在插件注册和服务入口读取本地权重配置。HCU 上按主模型 W4A8、Channel FP8 及 Flash INT8、W4A8、Channel FP8 选择默认值。显式环境变量优先。DCP4 默认关闭融合 top-k，prefill 默认关闭 PP 推测，独立编码进程跳过语言模型算子设置。
+
+| 分支 | 1.0.0 入口与插件处理 | 需要在设备上比对的输入和状态 |
+|---|---|---|
+| 主模型 IFB | HiSparse JIT 转发设备位置和主机绑定。图捕获期间跳过 FP8 scaled_mm 探测。LightOp RoPE 检查接口和 BF16 输入 | 四种 JIT 组合的驻留位置、主机行跨度、命中顺序和换入结果。DCP4 与 HiSparse 分开验证 |
+| 草稿专家 | 复核 #219，保留 1.0.0 draft_model_build_scope 中的专家加载逻辑 | 比对草稿与目标专家的物理编号、权重和首 token 并列候选 |
+| Flash DSA | 两个后端共用逻辑页校验。KPool 1 和 4 对应 64 和 256，物理索引页均为 64。TP8 BF16 KV 保留 GLM 专用后端 | FP8 KV 无旋转维时每行 528 字节。核对 INT8 索引每行 128 个值及 FP32 缩放、尾部顺序、负一填充、ragged MQA 和草稿扩展 |
+| Flash KDA 与 mHC | 通过 1.0.0 的 Mamba 槽分配器重置延迟提交状态。预热 TileLang verify。按设备解析 adapter 的 mHC 函数 | 线性草稿 2 至 8 个 token，top-k 为 1。逐步核对接受长度、FP32 检查点、环形缓存、槽复用和图重放 |
+| Flash 加载 | 转换前按视觉、语言及 NextN 层筛选。SlimQuant 分离路由和共享专家，DeepEP INT8 普通模式按 256 对齐 | 分开核对裁剪 INT8、混合 W4A8 和 Channel FP8，检查权重打包、缩放、共享专家输出及图像和视频输入 |
+
+本机 Python 3.12 的 24 项 GLM 专项测试通过。使用独立抽取的函数和 CPU 张量核对了 SlimQuant 权重与缩放，以及 KPool 尾部填充。导览重建、快照校验、L0 和差异空白检查通过。浏览器启动审批未成功，未验证截图与交互。全量测试运行 576 项，未修改基线运行 558 项。两次同有 37 项跳过、19 项报错，报错用例一致，涉及缺少 Triton、AITER 及本地 HTTP 监听权限。动态钩子签名检查缺少 AITER。
+
+尚未在 DCU 启动服务。25 套配置的实际算子命中、同输入数值、精度和性能均待验证。需逐角色采集容器镜像及核心算子共享库哈希，并核实 adapter 加载顺序、mHC 桥接和缺省路径。
+
+### GLM-5.3 审查修复与 1.0.0 接口复核
+
+2026-12-17 在上述工作区继续修复八项审查问题和两项接口差异。只调整插件运行时、GLM 回归和相应来源契约，保留来源哈希。未改动分离部署代码。
+
+- GLM 专用 DSA 在 KPool 为 4 时保留 256 个 token 的分配页与 64 个 token 的主 KV 物理页。预填充、解码、验证和草稿更新使用官方 `build_pooled_page_table_64` 构造独立索引表，每页 64 个压缩槽。关闭 LightOp 解码收集后，528 字节的 KV 行按有效索引解量化，FlashMLA sparse 保留尾部及负一填充。
+- Flash 草稿改用 1.0.0 的注意力并行度。服务参数别名按最后一次指定解析。TileLang 验证关闭、草稿宽度超出 2 至 8、树形草稿或启用 Mamba 跟踪时使用即时提交。KDA 复用官方基类初始化和当前状态映射表。DSA 池接收 UE8M0 缩放、FP8 写入转换与 FP4 索引选项。
+- GLM 自有模型分开加载 SlimQuant 的 W8A8 共享专家和 INT4 路由专家。DeepEP HIPC 打包后通过官方更新检查拒绝在线改权。NextN 加载统一四种语言层前缀。
+
+本机使用 Python 3.12、已有 CPU Torch 和解包的官方 1.0.0 源码。GLM 专项 44 项通过，含新增回归 13 项。单独抽取官方函数与插件联测，主 KV 页号 [4, 5, 6, 7] 转为 [1]，同址换批后 [12, 13, 14, 15] 转为 [3]。260 个 token 的预填充在压缩页 [2, 1] 上写入槽 128 至 191 和槽 64。核对了池构造参数顺序和默认值、KDA 重放读取新映射、官方更新检查拒绝打包层。设备内核使用替身，未在 DCU 上验证 TP8 BF16 KV、图重放、精度或性能。
+
+本次修改文件的 Ruff 对照无新增诊断。全量单测修改前 576 项，修改后 589 项，两次均跳过 37 项且相同 19 项报错，其中 17 项缺 Triton，1 项缺 AITER，1 项无法绑定本机 HTTP 端口。
+
+已通过导览重建与快照检查、L0、Python 语法和差异空白检查。无头浏览器启动审批请求失败，未验收本次宽窄屏截图、搜索和导航交互。
+
+### 2026-12-18 合入 Kimi 缓存兼容改动
+
+将 #301 迁到 #307 后，KDA 按运行时能力选择状态路由或旧池。空批次通过已导入的元数据模块构造返回值，避免遮蔽非空批次的原生绑定。保留 Kimi 的 beta 激活、GLM 的 ReplaySSM 和 TileLang 验证。HCU 拒绝 FP4 索引，预填充与解码都使用 hcu_mla 时沿用原始 MLA 行宽。按来源契约更新 Indexer 类和 SlimQuant 模块的当前 AST 指纹，保留来源记录。
+
+本机 Python 3.12 与 CPU Torch 2.6 通过 37 项 GLM-5.3 测试和 83 项契约及相关回归。未运行整套测试、HCU 实机生成、图回放或精度和性能验证。
+
+### 2026-12-18 KDA 验证布局、空批次与旧版提交钩子
+
+对照 SGLang 1.0.0 的 `hybrid_linear_attn_backend.py`，图捕获和回放共用 `init_forward_metadata_out_graph`。插件的 `_replay_metadata` 接收该入口传入的 `ragged_verify_layout`，按批次大小和草稿宽度补齐布局，原地更新 `query_start_loc`。EAGLE 直接验证优先读批次布局，缺失时兼容旧版 `spec_info`。空批次在刷新请求行之前返回。官方两个后端均从 `mamba2_metadata` 导入 `ForwardMetadata`，空批次和正常批次使用同一类。缺少 `state_layer_cache` 或 `relayed_commit_state_slots` 时，保留原有提交逻辑。
+
+本次仅改 KDA 后端、推测解码提交钩子、GLM 运行时测试及开发记录和导览。四项回归在修复前均失败。Python 3.12 与 CPU Torch 2.6 下，GLM-5.3 测试 41 项、相关契约及回归 87 项通过。另抽取官方图入口、回放方法和元数据类联测，固定缓冲区依次得到 [0, 4, 8]、[0, 2, 5]、[0, 3, 3]、[0, 4, 4]，与原生偏移、缓存及跟踪索引一致。首次及已有请求行时的空批次均返回 [0]、空缓存索引和零逻辑 token。
+
+扩展检查中，L2Norm 和 Qwen 链接器因环境缺少 SGLang、Triton 或 AITER 报错，依赖外部源码的比对跳过。未运行需要拉取 Git 引用的迁移测试、浏览器交互、HCU 图捕获与重放、模型精度或性能验证。
+## 2026-12-18 SGLang 1.0.0 多 AROUND 注册审计
+
+在 55c9f567 上读取两个 SRT 入口，使用官方 1.0.0 的 HookRegistry 和环境字段，在 CPU 子进程模拟 HCU 与算子依赖。首次执行已有多层包装，再次直接调用还会追加注册。两个互斥入口现在共用进程内注册状态，先检查 MiniMax 是否被选中。重入不追加，注册异常原样抛出，部分失败后在注册表重置前拒绝重试，避免重复应用已有副作用。
+
+按注册先后列出本次观测到的 19 个目标。位置相对 `hcu_sglang/`，从左至右为内层到外层。除标注已移除的位置外，行号对应修复后的注册调用。可选项包含 GEMM、同时打开的 Qwen INT8 和 FP8 融合，以及 MiniMax HiSparse、CP 和诊断。逐项条件见 `hook_guard.SAFE_AROUND_PAIRS`。
+
+| 完整目标 | 注册位置 | 调用与回退 |
+|---|---|---|
+| `sglang.srt.model_executor.model_runner.ModelRunner.load_model` | `weight_cache/__init__.py:50` → `layers/gemm/hooks.py:92` | 加载时设置草稿上下文，返回后才做可选 GEMM 转换。 |
+| `sglang.srt.layers.attention.flashattention_backend.FlashAttentionBackend.prepare_paged_mha_query` | `layers/attention/flashattention_backend.py:50` → `layers/attention/flashattention_backend.py:50` | 同文件第 42、46 行分别处理无 RoPE 的 BF16 查询和缺失的 descale。外层先调用内层，保留现有顺序契约。 |
+| `sglang.srt.layers.attention.dsa_backend.DeepseekSparseAttnBackend.init_forward_metadata` | `layers/attention/dsa_empty_batch.py:55` → `mem_cache/glm5_layer_split.py:185` | 分层页配置总会继续调用，内层只接管空验证批次。 |
+| `hcu_sglang.layers.attention.glm5_next.dsa_backend.NativeSparseAttnBackend.init_forward_metadata` | `layers/attention/dsa_empty_batch.py:60` → `mem_cache/glm5_layer_split.py:190` | 自有后端复用相同的页配置和空验证逻辑。 |
+| `sglang.srt.layers.quantization.w8a8_int8.W8A8Int8MoEMethod.process_weights_after_loading` | `layers/moe/deepep_fp8.py:729` → `layers/quantization/w8a8_lightop.py:200` | LightOp 与 DeepGEMM 加 DeepEP 的后端选择互斥。 |
+| `sglang.srt.layers.quantization.compressed_tensors.compressed_tensors.CompressedTensorsConfig.get_moe_scheme` | `layers/quantization/w8a8_aiter.py:111` → `layers/quantization/compressed_w4a8_int8_moe.py:182` | 外层处理无激活量化或通道 INT4，内层先调用原方法再处理动态 INT8 的特定异常。 |
+| `sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head` | `layers/quantization/channelwise_fp8_heads.py:31` → `layers/glm53_decode.py:678` → `layers/gemm/hooks.py:92` | 可选 BF16 提供方优先，未命中进入 GLM 非 FP32 或通道 FP8 的 FP32 路径。显式传入 `out=None` 时仍可命中 GEMM 和通道 FP8。传入缓冲区时交给原方法。 |
+| `sglang.srt.mem_cache.storage.mooncake_store.mooncake_store.MooncakeStore._get_hybrid_page_component_keys` | `mem_cache/cpu_cache.py:169` → `mem_cache/qwen_direct_linker.py:295` | Qwen 专用格式生成打包键，其他布局交给 CPU 缓存分支。 |
+| `sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_hybrid_linear_kv_pool` | `mem_cache/glm5_index_cache.py:59` → `mem_cache/hcu_mha_pool.py:216` | MHA 类替换后继续调用，GLM 索引上下文在退出时恢复。 |
+| `sglang.srt.mem_cache.pool_host.mla.MLATokenToKVPoolHost._backup_from_device_per_layer` | `mem_cache/glm5_layer_split.py:218` → `mem_cache/dsa_layer_split_integration.py:303` | 打包草稿仅由所属分片备份，其他情况沿用内层映射。 |
+| `sglang.srt.mem_cache.pool_host.mla.MLATokenToKVPoolHost.load_to_device_per_layer` | `mem_cache/glm5_layer_split.py:223` → `mem_cache/dsa_layer_split_integration.py:299` | 打包草稿仅由所属分片加载，其他情况沿用内层映射。 |
+| `sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward` | `models/qwen/qwen3_5.py:37` → `models/qwen/qwen3_5.py:56` | 输出投影的 FP8 和动态对称 INT8 量化类型互斥。 |
+| `sglang.srt.models.qwen3_5.Qwen3_5AttentionDecoderLayer.forward` | `models/qwen/qwen3_5.py:73` → `models/qwen/qwen3_5.py:73` | INT8 与 FP8 各自管理投影上下文，都调用原方法。 |
+| `sglang.srt.models.qwen3_5.Qwen3_5LinearDecoderLayer.forward` | `models/qwen/qwen3_5.py:73` → `models/qwen/qwen3_5.py:73` | 与注意力解码层相同，投影改为 GDN 输入。 |
+| `sglang.srt.models.qwen2_moe.Qwen2MoeMLP.forward` | `models/qwen/silu_int8.py:24` → `models/qwen/silu_fp8.py:20` | 动态对称 INT8 与可接收 FP8 输入的下投影分开选择。 |
+| `sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2._forward_decode` | `models/minimax_m31_seq_lens.py:167` → `models/minimax_m31_hisparse.py:200` | HiSparse 分支自行消费已发布长度，未命中由内层消费后调用原方法。 |
+| `sglang.srt.models.minimax_m3.MiniMaxM3MoE.forward_deepep` | `layers/moe/minimax_m31_prefill_overlap.py:179` → `models/minimax_m31_decode_diagnostics.py:112` | 预填充分支按条件接管，外层诊断总会继续调用。保留原有 DeepEP 注册入口，未启用或验证实验性 HIPC 分支。 |
+| `sglang.srt.mem_cache.unified_cache.components.mamba.MambaComponent.build_external_linker_transfer` | `mem_cache/cpu_cache.py:169` → `mem_cache/qwen_direct_linker.py:292`（基线，已移除外层） | 外层完全覆盖内层，传输键与槽位分配相同。完整入口只注册内层，保留独立模块调用行为。 |
+| `sglang.srt.mem_cache.unified_cache.components.mamba.MambaComponent.update_external_linker_load` | `mem_cache/cpu_cache.py:169` → `mem_cache/qwen_direct_linker.py:292`（基线，已移除外层） | 外层覆盖准备和取消阶段，内层已负责相同的请求状态交接。完整入口只注册内层，保留独立模块调用行为。 |
+
+过滤器核对完整目标、条数、插件名、发行包及警告格式。只有 LM head 与 MiniMax MoE 允许三层。其他插件参与、来源未知、额外层数或未知目标继续告警。设置 `HCU_HOOK_KNOWN_PAIRS=0` 可恢复提示。
+
+- 用官方 1.0.0 注册器和离线替身分别运行五组 CPU 注册回归。默认 HCU 和可选组合分别有 10 和 15 个多层目标，MiniMax 可选组合有 2 个，Kimi 精简入口与 MiniMax 默认入口均无多层目标。
+- `tests/test_around_hook_pairs.py` 比对重复注册、`reset()` 和直接清空注册表后的完整目标、个数与顺序。两个 Mamba 外部链接器仍各由 CPU 缓存注册一次。缓存索引、DSpark、MiniMax 诊断与 GEMM 按注册表补回钩子，避免重复修改宿主类。
+- 本地检查覆盖 L0、导览构建和契约测试。契约检查使用官方源码片段和 CPU 依赖替身。保留此前核对的 Indexer 和 SlimQuant 实现指纹与来源指纹。本次修复的文件未被 JSON 中的 AST 指纹覆盖。未验证设备推理、浏览器截图或远端 CI。
+## 2026-12-17 MiniMax H3 TeaCache 迁移到 SGLang 1.0.0
+
+基于 `release/sglang_v1.0.0` 的 `e356301`，迁移 0.5.22 的 #267（`92ca9a1`）。
+上游 H3 默认拒绝 TeaCache，插件仅对基础采样器显式开启的请求接管校验与跳步，
+复用 DiT 的 Spectrum 分支入口而不启用 Spectrum。保留 1.0.0 独立扩散注册表，
+新增 7 个 Hook 并同步目标清单和注册测试。未开启时沿用原路径。
+
+请求使用 `quality="lossless"`、`enable_teacache=true`，可选
+`teacache_params={"teacache_thresh":0.1}`。关闭 Spectrum、Cache-DiT、rollout、
+编译、breakable CUDA Graph 和 FSDP，保持 AdaLN 常驻。缓存按请求隔离；
+SP/TP 使用跨卡判定，逐层卸载时先预取第 0 层，再计算探针。Sol-Attn 切换步强制计算。
+
+验证使用 0.5.22 Cookbook 依赖镜像、上游 `v1.0.0` 的 `python/`、本插件及
+adapter-das `5055932` 源码优先。运行 `python -m pytest -q tests/test_minimax_h3*.py tests/test_diffusion_plugin_registration.py`：
+30 项通过、11 个子测试通过，25 项独占 GPU 融合测试跳过。独立进程调用
+`minimax_h3.register_hooks(HookRegistry)` 和扩散注册表 `apply_hooks()`，确认新增
+7 个目标均已应用，实际构造采样参数验证默认关闭、显式开启及视频字段透传。
+环境有 DTK 解包告警，未验证完整 1.0.0 镜像、真实多卡推理、视频精度和性能。
 
 ## HCU MLA 在可分段预填充图中处理带前缀的请求
 
