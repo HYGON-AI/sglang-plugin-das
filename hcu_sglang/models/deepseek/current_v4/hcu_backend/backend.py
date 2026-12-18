@@ -332,6 +332,16 @@ def _low_ratio_sparse_buffers(topk_lengths_clamp1: torch.Tensor, topk: int, is_p
     raw_indices = torch.empty_like(page_indices) if is_prefill else None
     return (sparse_topk_lengths, page_indices, raw_indices)
 
+def _order_cp_decode_indices(
+    indices: torch.Tensor, lengths: Optional[torch.Tensor]
+) -> torch.Tensor:
+    if lengths is None:
+        return indices.sort(dim=-1).values
+    slots = torch.arange(indices.shape[-1], device=indices.device, dtype=torch.int32)
+    valid = slots < lengths.reshape(-1, 1, 1)
+    padded = torch.where(valid, indices, torch.iinfo(indices.dtype).max)
+    return torch.where(valid, padded.sort(dim=-1).values, indices)
+
 def _create_dummy_paged_compress_data(compress_ratio: int):
     return None
 
@@ -3115,6 +3125,15 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         if extra_indices is not None and extra_indices.ndim == 2:
             extra_indices = extra_indices.unsqueeze(1)
         logical_forward_mode = _get_logical_forward_mode(forward_batch)
+        if (
+            _is_hcu
+            and extra_indices is not None
+            and compress_ratio in (1, 2)
+            and logical_forward_mode.is_decode()
+            and self.is_dsv41
+            and get_parallel().attn_cp_size > 1
+        ):
+            extra_indices = _order_cp_decode_indices(extra_indices, extra_topk_lengths)
         use_bf16_gather = use_bf16_decode_gather(self, logical_forward_mode)
         if use_bf16_gather and swa_k_cache.dtype != torch.bfloat16:
             (swa_k_cache, swa_page_indices, swa_topk_lengths, extra_k_cache, extra_indices, extra_topk_lengths) = self._prepare_dsv4_bf16_flashmla_inputs(swa_k_cache=swa_k_cache, swa_indices=swa_page_indices, swa_topk_lengths=swa_topk_lengths, extra_k_cache=extra_k_cache, extra_indices=extra_indices, extra_topk_lengths=extra_topk_lengths, dedup=self._use_dsv4_bf16_gather_dedup(forward_batch, swa_page_indices.shape[0]))
