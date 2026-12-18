@@ -57,3 +57,12 @@ jobs:
         run: |
           cargo test --locked --test tracing --test tracing_pd --test tracing_http \
             --test tracing_sampling --test tracing_decode_admit
+
+      - name: Proxy compatibility tests
+        run: |
+          cargo test --locked --test proxy auth
+          cargo test --locked --test proxy request_id
+          cargo test --locked --test proxy header_forwarding
+
+      - name: HTTP PD joint compatibility test
+        run: cargo test --locked --test production_compat_pd
