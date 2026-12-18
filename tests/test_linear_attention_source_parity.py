@@ -415,18 +415,36 @@ def parameters_of(source):
 
 
 def module_bound_names(path):
-    """Names a module binds anywhere at module level, conditional imports included."""
+    """Names a module binds at module level, conditional imports included; what its functions and
+    classes bind in their own scopes is not among them."""
     names = set()
-    for node in ast.walk(ast.parse(Path(path).read_text(encoding="utf-8"))):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
-        elif isinstance(node, ast.ImportFrom):
-            names |= {a.asname or a.name for a in node.names}
-        elif isinstance(node, ast.Import):
-            names |= {(a.asname or a.name).split(".")[0] for a in node.names}
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            for t in node.targets if isinstance(node, ast.Assign) else [node.target]:
-                names |= {n.id for n in ast.walk(t) if isinstance(n, ast.Name)}
+
+    def visit(statements):
+        for node in statements:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)  # the statement binds the name; the body is another scope
+            elif isinstance(node, ast.ImportFrom):
+                names.update(a.asname or a.name for a in node.names)
+            elif isinstance(node, ast.Import):
+                names.update((a.asname or a.name).split(".")[0] for a in node.names)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    names.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
+            elif isinstance(node, (ast.AnnAssign, ast.For, ast.AsyncFor)):
+                if node.target is not None:
+                    names.update(n.id for n in ast.walk(node.target) if isinstance(n, ast.Name))
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        names.update(n.id for n in ast.walk(item.optional_vars) if isinstance(n, ast.Name))
+            # the branches of a module-level if, try or with are module level too
+            for field in ("body", "orelse", "finalbody"):
+                if isinstance(getattr(node, field, None), list):
+                    visit(getattr(node, field))
+            for handler in getattr(node, "handlers", None) or []:
+                visit(handler.body)
+
+    visit(ast.parse(Path(path).read_text(encoding="utf-8")).body)
     return names
 
 

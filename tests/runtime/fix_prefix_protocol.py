@@ -14,23 +14,24 @@ from sglang.srt.mem_cache import base_prefix_cache as B
 BASE_MATCH=B.MatchPrefixParams
 BASE_INSERT=B.InsertParams
 from hcu_sglang.mem_cache import prefix_protocol as P, tree_protocol
+from sglang.srt.mem_cache.unified_cache import unified_tree_core as T
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.session import streaming_session as S
+# what the host serves before the plugin binds anything (read before register_hooks: a name the plugin binds
+# would otherwise be compared with itself)
+HOST_EVICT={name:getattr(UnifiedRadixCache,name) for name in ('evict_for_alloc','_evict','_evict_components')}
+HOST_BASE_EVICT=B.BasePrefixCache.evict_for_alloc
+HOST_LEND=S.StreamingSession.will_lend_record
 # The copies bind exactly as on a card; the HCU check of the registration is answered yes for it, so the test
 # also runs where is_hcu() is false (a CPU-only container).
 with patch.object(P,'is_hcu',return_value=True),patch.object(tree_protocol,'is_hcu',return_value=True):
     P.register_hooks()
-from sglang.srt.mem_cache.unified_cache import unified_tree_core as T
-from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.plan import TreeSlot, TREE_TOKEN, TREE_WINDOW
 from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
 from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
-from sglang.srt.session import streaming_session as S
 CT=T.ComponentType
-# what the host serves before the plugin binds anything
-HOST_EVICT={name:getattr(UnifiedRadixCache,name) for name in ('evict_for_alloc','_evict','_evict_components')}
-HOST_BASE_EVICT=B.BasePrefixCache.evict_for_alloc
-HOST_LEND=S.StreamingSession.will_lend_record
 USE_DEMAND = hasattr(UnifiedRadixCache, "evict_pool_shortfalls")
 
 
