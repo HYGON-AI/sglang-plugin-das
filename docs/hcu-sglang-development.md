@@ -6711,6 +6711,30 @@ SGLang 1.0 的 TopK 从模型配置计算共享槽，DeepSeek V2 路由只传路
 
 验证：BW1100 TP2 使用真实前两层权重，显式 Triton 和 auto 均完成加载；运行 compressed_w4a8_int8 的分组路由、未命中回退及 W4A8 选择测试，3 项通过。另在 8×96 GiB BW1100 完成 61 层 TP8 加载、预热和两条对话冒烟验证（FP8 KV、关闭图模式）。未覆盖全模型精度、性能及分布式专家并行。
 
+## Kimi K2.7 全量评测时的 KV 回收兼容
+
+- 复现：连续混合图文与文本请求，分页 decode 申请空间时，旧回收钩子把 `KVDemand` 误作 `EvictParams`，读取 `num_tokens` 失败。
+- 范围：`mem_cache/prefix_protocol.py` 在提供 `evict_pool_shortfalls` 的版本保留原生基类和统一缓存的回收入口及内部遍历，旧版本仍注册原有钩子。需求总量不等于待释放的差额。
+- 验证：在 HCU 容器运行 `python tests/runtime/fix_kv_demand.py -v`，两项通过。模拟可用 64、需求 64 不触发回收，需求 192 仅请求释放 128。旧 `fix_prefix_protocol.py` 运行 6 项有 4 项报错，涉及旧组件构造和旧回收接口；尚未验证旧版、混合池和整套模型精度。
+
+## Kimi K3 的 KDA 状态路由适配
+
+- 复现：双机 PP2 × TP8 加载 INT4 后，在初始化 KDA 时读取已移除的 `mamba_translate_is_fusable` 失败。
+- 范围：`layers/attention/linear/kda_backend.py` 对具有 `state_layer_cache` 的运行时复用原生基类初始化，由原生 router 确定本地层及物理状态索引；保留 HCU handoff 缓冲和旧池访问分支。启动前使用 `HCU_SLIMQUANT=0` 避免两侧同时注册。
+- 验证：`python tests/runtime/fix_kda_state_router.py -v` 两项通过，覆盖旧池访问和模拟路由下的全局层 70 → 本地层 3、状态槽转换。该测试不证明实机数值对齐、图回放、推测解码或多轮对话。
+
+## Kimi K3 / K3.1 INT4 混合精度与缓存布局
+
+- K3 双机 PP2 × TP8，分层 60,33。专家量化检查点的 dense 层保持 BF16；带新版状态路由的 Kimi KDA prefill 即使 gate 为四维也需对原始 beta 做 sigmoid。使用 Triton MoE 和 Triton 线性注意力 prefill，关闭图回放和 radix，非思考模式下三轮中文记忆、加法、英译均正常结束。
+- K3.1 根据 modules_to_not_convert 识别混合投影，加载时只对 Q/K/V 按通道解量化，保留原始 BF16 gate。运行 python tests/runtime/fix_kimi_mixed.py -v 验证专家限定与混合分片，两项通过。该路径以额外显存换取兼容性。
+- HCU Indexer 使用独立投影；DSA 池接受新版构造参数，拒绝未实现的 FP4 索引。K3.1 强制 FP8 KV；当 prefill、decode 同为 hcu_mla 时使用原始 MLA 行宽，避免将拼接行写入带块级 scale 的 DSA 池。其他后端保留原布局。短文本不验证超出 index_topk 的稀疏检索、长上下文精度或性能。
+
+## Prefix Cache 新版 Python 树的 FULL 匹配与回收回归
+
+- 在 HCU 容器执行 `python tests/runtime/fix_prefix_protocol.py -v`。用 TreeSlot 创建真实 Python 树，按新版 evict_until 检验提前停止，并按 KVDemand 检验基础缓存共享池回收；旧接口分支保留。
+- 修复测试构造后，SWA 已回收但 FULL 仍在的 8 token 前缀只匹配 FULL 时命中 0。tree_protocol.py 在新版仅适配 _create_match_validators，普通请求仍调用原生方法；普通、仅 FULL、再普通的命中长度分别为 0、8、0。
+- 修复后 fix_prefix_protocol 6/6、fix_kv_demand 2/2 通过，取代前述四项报错记录。未覆盖 Rust 树、旧版运行时、HiCache 和模型端到端回归。
+
 ## 2026-12-17 Qwen3.8 Flash Next Mixed W4A8 适配 SGLang 1.0.0
 
 ### 适用范围与改动
@@ -6887,3 +6911,18 @@ P90 TTFT 为 8.582 秒，P90 TPOT 为 20.97 ms，吞吐 459.19 输出 token/s。
 在共用卡期间触发 KV 等待超时。清缓存重新测量 12 条全部正确。
 GSM8K 前 128 题，生成上限 512 时 119 题正确，仅放宽截断题至 2048 后
 合计 123 题正确。没有验证完整数据集、长稳或其他拓扑的超时设置。
+
+## 2026-12-18 Qwen3.8 与 Kimi KDA 状态初始化兼容
+
+同步 SGLang 1.0.0 分支的 Kimi 修复后，先运行
+`tests/runtime/fix_kda_state_router.py` 复现 KDA 初始化缺少 `handoff_rows_list`。
+在有 `state_layer_cache` 的版本，注册 Qwen4 状态槽钩子前绑定上游的初始化方法。
+该方法先调用原生构造函数建立状态路由，再初始化 HCU 交接缓冲区。
+旧版池和 Qwen4 的图捕获、重放及 ReplaySSM 提交路径保持不变。
+核对上游 Indexer 的独立投影与 Kimi SlimQuant 的混合 QKVG 变化后，
+更新两份 AST 校验记录，保留原始来源摘要。
+
+与 adapter 的 GLM 默认配置合并结果组合验证。gfx938、DTK 26.10、SGLang 1.0.0
+环境下，KDA 状态路由、Kimi 混合精度、KV 回收及前缀匹配共 12 项通过。
+Qwen4 等专项 251 项通过、64 项跳过，实卡算子测试 60 项和 16 个子用例通过。
+unittest 共 625 项，26 项跳过，其余通过。未重跑整模精度和 6P1D 性能。
