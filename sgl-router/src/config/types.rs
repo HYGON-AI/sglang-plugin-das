@@ -312,6 +312,31 @@ impl std::fmt::Display for StickyFallbackKind {
     }
 }
 
+/// Inbound client API key (`--api-key`). Debug output is redacted so config
+/// dumps, logs and test failure messages cannot leak the credential.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct ApiKey(String);
+
+impl ApiKey {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiKey(<redacted>)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub host: String,
@@ -326,6 +351,9 @@ pub struct ServerConfig {
     pub shutdown_drain_secs: u64,
     /// Declared pod termination grace period; `None` uses the Kubernetes default for advisories.
     pub termination_grace_secs: Option<u64>,
+    /// Inbound client API key required by inference routes, from `--api-key`.
+    /// Distinct from `worker_auth` and `worker_management_auth`.
+    pub api_key: Option<ApiKey>,
     /// `Authorization` for the router's own requests to workers, from `--worker-api-key`.
     pub worker_auth: Option<HeaderValue>,
     /// `Authorization` required by Worker management mutation endpoints.
@@ -361,6 +389,7 @@ impl Default for ServerConfig {
             strict_openai_lowering: false,
             shutdown_drain_secs: default_shutdown_drain_secs(),
             termination_grace_secs: None,
+            api_key: None,
             worker_auth: None,
             worker_management_auth: None,
         }

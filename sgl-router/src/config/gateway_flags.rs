@@ -254,14 +254,6 @@ const GATEWAY_ONLY_FLAGS: &[(&str, Migration)] = &[
     ("--client-key-path", Unsupported(None)),
     ("--ca-cert-paths", Unsupported(None)),
     // Authentication
-    (
-        "--api-key",
-        Unsupported(Some(
-            "it does not check client keys and passes the caller's Authorization header \
-             on to the engines, which check it when launched with an API key; \
-             --worker-api-key is the key for its own requests to workers",
-        )),
-    ),
     ("--jwt-issuer", Unsupported(None)),
     ("--jwt-audience", Unsupported(None)),
     ("--jwt-jwks-uri", Unsupported(None)),

@@ -160,7 +160,23 @@ macro_rules! sglang_service {
                 let (metadata, _, request) = request.into_parts();
                 let headers = metadata.into_headers();
                 let span = crate::server::spans::grpc_span(GENERATE_ROUTE, &headers);
-                let call = route_generate(&self.ctx, request, headers.clone()).instrument(span.clone());
+                let auth_denied = self
+                    .ctx
+                    .config
+                    .server
+                    .api_key
+                    .as_ref()
+                    .is_some_and(|expected| !crate::server::auth::authorized(expected, &headers));
+                let call_span = span.clone();
+                let route_headers = headers.clone();
+                let call = async move {
+                    if auth_denied {
+                        return (Err(ApiError::Unauthorized), None);
+                    }
+                    route_generate(&self.ctx, request, route_headers)
+                        .instrument(call_span)
+                        .await
+                };
                 self.finish(headers, call, span).await.map(Response::new)
             }
 

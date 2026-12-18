@@ -252,7 +252,10 @@ pub async fn flush_cache(
         &workers,
         ctx.proxy.admin_client(),
         ctx.proxy.request_timeout,
-        headers.get(header::AUTHORIZATION),
+        crate::server::auth::outbound_authorization(
+            &ctx.config.server,
+            headers.get(header::AUTHORIZATION),
+        ),
         params.timeout,
     )
     .await;
