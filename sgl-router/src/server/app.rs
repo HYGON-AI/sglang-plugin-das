@@ -384,6 +384,13 @@ pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize)
                 ApiError::Internal(anyhow::anyhow!("handler panicked")).into_response()
             },
         ))
+        // Inbound client auth sits outside the handlers (so rejected requests
+        // never reach a worker) but inside the access log (so 401s are
+        // counted and logged).
+        .layer(middleware::from_fn_with_state(
+            ctx.clone(),
+            crate::server::auth::auth_middleware,
+        ))
         // After routing, so MatchedPath is set for every route.
         .layer(middleware::from_fn_with_state(
             ctx.clone(),
@@ -766,6 +773,30 @@ mod tests {
             !m.contains("BREW"),
             "the raw verb must never reach a metric label: {m}",
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_api_key_is_logged_without_the_secret() {
+        let (buf, _guard) = capture_logs();
+        let mut stub = AppContext::stub();
+        stub.config.server.api_key = Some(crate::config::ApiKey::new("router-secret".into()));
+        let ctx = Arc::new(stub);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer wrong-secret")
+            .body(Body::from("{}"))
+            .unwrap();
+        let res = build_router(Arc::clone(&ctx)).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let logs = captured(&buf);
+        assert!(logs.contains("status=401"), "captured:\n{logs}");
+        assert!(
+            !logs.contains("router-secret") && !logs.contains("wrong-secret"),
+            "API key leaked into logs:\n{logs}"
+        );
+        assert!(!ctx.metrics.render().contains("router-secret"));
     }
 
     /// `build_router` takes its body cap from `SGLANG_ROUTER_MAX_BODY_BYTES`.

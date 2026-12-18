@@ -153,8 +153,15 @@ pub struct ServerArgs {
     #[arg(long)]
     pub termination_grace_secs: Option<u64>,
 
+    /// API key required from inbound clients on inference routes
+    /// (`Authorization: Bearer <key>`). Distinct from --worker-api-key and
+    /// --worker-management-api-key.
+    #[arg(long)]
+    pub api_key: Option<String>,
+
     /// API key the router sends on its own requests to workers (`/server_info`,
-    /// `/model_info`). Set it to the engines' `--api-key`.
+    /// `/model_info` and forwarded inference requests). Set it to the engines'
+    /// `--api-key`.
     #[arg(long)]
     pub worker_api_key: Option<String>,
 
@@ -744,6 +751,19 @@ impl Cli {
             .context("--default-chat-template-kwargs must be a JSON object")?
             .unwrap_or_default();
 
+        let api_key = self
+            .server
+            .api_key
+            .as_deref()
+            .map(|key| {
+                ensure!(!key.is_empty(), "--api-key must not be empty");
+                ensure!(
+                    HeaderValue::from_str(&format!("Bearer {key}")).is_ok(),
+                    "--api-key contains characters that are not valid in an HTTP header"
+                );
+                Ok::<_, anyhow::Error>(crate::config::ApiKey::new(key.to_owned()))
+            })
+            .transpose()?;
         let worker_auth = self
             .server
             .worker_api_key
@@ -765,6 +785,7 @@ impl Cli {
                 strict_openai_lowering: self.server.strict_openai_lowering,
                 shutdown_drain_secs: self.server.shutdown_drain_secs,
                 termination_grace_secs: self.server.termination_grace_secs,
+                api_key,
                 worker_auth,
                 worker_management_auth,
             },

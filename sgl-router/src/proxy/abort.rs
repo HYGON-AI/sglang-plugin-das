@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::server::spans::abort_span;
-use axum::http::{header::AUTHORIZATION, HeaderMap};
+use axum::http::{header::AUTHORIZATION, HeaderValue};
 use opentelemetry::KeyValue;
 use reqwest::{Client, RequestBuilder, Url};
 use std::time::Duration;
@@ -26,7 +26,7 @@ impl AbortOnDrop {
         client: &Client,
         worker_url: &str,
         worker: &Url,
-        headers: &HeaderMap,
+        auth: Option<&HeaderValue>,
         rid: Option<&str>,
     ) -> Self {
         Self(rid.filter(|rid| !rid.is_empty()).map(|rid| {
@@ -34,7 +34,7 @@ impl AbortOnDrop {
                 .post(worker.join("/abort_request").expect("validated worker URL"))
                 .json(&serde_json::json!({"rid": rid, "abort_all": false}))
                 .timeout(Duration::from_secs(5));
-            if let Some(auth) = headers.get(AUTHORIZATION) {
+            if let Some(auth) = auth {
                 request = request.header(AUTHORIZATION, auth);
             }
             Pending {

@@ -151,7 +151,9 @@ async fn forward(
         .admin_client()
         .get(url.clone())
         .timeout(ctx.proxy.request_timeout);
-    if let Some(auth) = headers.get(AUTHORIZATION) {
+    if let Some(auth) =
+        crate::server::auth::outbound_authorization(&ctx.config.server, headers.get(AUTHORIZATION))
+    {
         request = request.header(AUTHORIZATION, auth);
     }
     let upstream = request.send().await.map_err(|e| {

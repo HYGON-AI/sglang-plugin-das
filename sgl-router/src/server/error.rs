@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use axum::http::header::WWW_AUTHENTICATE;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -79,6 +80,11 @@ fn grpc_error_class(code: tonic::Code) -> ErrorClass {
 pub enum ApiError {
     #[error("bad request: {0}")]
     BadRequest(String),
+
+    /// Missing, malformed or wrong inbound client credential (`--api-key`).
+    /// The message deliberately carries no credential material.
+    #[error("invalid or missing API key")]
+    Unauthorized,
 
     #[error("cannot lower this request to /generate: {0}")]
     OpenAiLowering(&'static str),
@@ -225,6 +231,7 @@ impl ApiError {
     fn class(&self) -> ErrorClass {
         match self {
             ApiError::BadRequest(_) => ErrorClass::BadRequest,
+            ApiError::Unauthorized => ErrorClass::Unauthorized,
             ApiError::OpenAiLowering("engine_settings_unknown") => ErrorClass::NoTarget,
             ApiError::OpenAiLowering("generate_serialization") => ErrorClass::Internal,
             ApiError::OpenAiLowering(_) => ErrorClass::BadRequest,
@@ -272,6 +279,7 @@ impl ApiError {
     fn error_code(&self) -> &'static str {
         match self {
             ApiError::BadRequest(_) => "bad_request",
+            ApiError::Unauthorized => "unauthorized",
             ApiError::OpenAiLowering(_) => "openai_lowering_failed",
             // Shares `ErrorClass::BadRequest` (and thus the 400) with
             // `BadRequest`, but keeps its own code: an operator rolling a
@@ -312,6 +320,7 @@ impl ApiError {
             ApiError::UpstreamStatus { status } => Some(*status),
             ApiError::PrefillFailed { status } => *status,
             ApiError::BadRequest(_)
+            | ApiError::Unauthorized
             | ApiError::SamplingContract { .. }
             | ApiError::OpenAiLowering(_)
             | ApiError::ModelNotFound(_)
@@ -368,6 +377,10 @@ impl IntoResponse for ApiError {
             .into_response();
         resp.headers_mut()
             .insert(X_ROUTER_ERROR_CODE, HeaderValue::from_static(code));
+        if matches!(self, ApiError::Unauthorized) {
+            resp.headers_mut()
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
         // Preserve the worker's real status when we synthesized our own.
         if let Some(upstream) = self.upstream_status() {
             resp.headers_mut().insert(
@@ -479,6 +492,7 @@ impl ApiError {
                 "service unavailable".to_string()
             }
             ApiError::BadRequest(_)
+            | ApiError::Unauthorized
             | ApiError::ModelNotFound(_)
             | ApiError::OpenAiLowering(_)
             | ApiError::SamplingContract { .. }

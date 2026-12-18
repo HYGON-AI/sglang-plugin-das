@@ -12,6 +12,7 @@ use crate::server::error::{router_grpc_status, ApiError};
 use crate::server::header_utils::should_forward_request_header;
 use crate::server::metrics::MediaCounts;
 use crate::workers::Worker;
+use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use futures::stream::{BoxStream, StreamExt, TryStreamExt};
 use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
@@ -304,16 +305,23 @@ struct AbortOnDrop(Option<Pending>);
 struct Pending {
     client: SglangServiceClient<Channel>,
     rid: String,
+    auth: Option<axum::http::HeaderValue>,
     /// The dispatch the cancelled request was sent under.
     parent: tracing::Span,
     attributes: Vec<opentelemetry::KeyValue>,
 }
 
 impl AbortOnDrop {
-    fn new(client: &SglangServiceClient<Channel>, worker_url: &str, rid: Option<&str>) -> Self {
+    fn new(
+        client: &SglangServiceClient<Channel>,
+        worker_url: &str,
+        auth: Option<&axum::http::HeaderValue>,
+        rid: Option<&str>,
+    ) -> Self {
         Self(rid.filter(|rid| !rid.is_empty()).map(|rid| Pending {
             client: client.clone(),
             rid: rid.to_owned(),
+            auth: auth.cloned(),
             parent: tracing::Span::current(),
             attributes: vec![
                 opentelemetry::KeyValue::new("sgl_router.worker.url", worker_url.to_owned()),
@@ -340,10 +348,17 @@ impl Drop for AbortOnDrop {
             let failed = span.clone();
             runtime.spawn(
                 async move {
-                    let abort = pending.client.abort(proto::AbortRequest {
+                    let mut request = tonic::Request::new(proto::AbortRequest {
                         rid: pending.rid,
                         abort_all: false,
                     });
+                    if let Some(auth) = pending.auth {
+                        if let Ok(value) = tonic::metadata::MetadataValue::try_from(auth.as_bytes())
+                        {
+                            request.metadata_mut().insert("authorization", value);
+                        }
+                    }
+                    let abort = pending.client.abort(request);
                     let failure = match tokio::time::timeout(Duration::from_secs(5), abort).await {
                         Ok(Ok(_)) => None,
                         Ok(Err(error)) => {
@@ -392,15 +407,19 @@ impl Proxy {
         let permit = breaker.acquire().ok_or_else(|| ApiError::BreakerOpen {
             worker: worker.url.clone(),
         })?;
-        let mut abort = AbortOnDrop::new(&client, &worker.url, abort_rid);
+        let abort_auth = self.outbound_authorization(headers);
+        let mut abort = AbortOnDrop::new(&client, &worker.url, abort_auth.as_ref(), abort_rid);
         let mut request = request.clone();
         apply_generation(&mut request, additions);
         let mut request = tonic::Request::new(request);
         let mut forwarded = HeaderMap::new();
         for (name, value) in headers {
-            if name != "authorization" && should_forward_request_header(name) {
+            if name != &AUTHORIZATION && should_forward_request_header(name) {
                 forwarded.append(name.clone(), value.clone());
             }
+        }
+        if let Some(auth) = &self.worker_auth {
+            forwarded.insert(AUTHORIZATION, auth.clone());
         }
         crate::server::spans::inject_trace_context(&mut forwarded);
         *request.metadata_mut() = tonic::metadata::MetadataMap::from_headers(forwarded);

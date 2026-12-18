@@ -16,6 +16,7 @@ use crate::server::metrics::{ClosedConnectionAction, MetricsRegistry};
 use crate::workers::WireProtocol;
 use anyhow::Context;
 use axum::body::Body;
+use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response};
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -139,6 +140,12 @@ pub struct Proxy {
     pub request_timeout: Duration,
     /// Maximum silence between streamed upstream chunks; `None` waits forever.
     pub stream_idle_timeout: Option<Duration>,
+    /// `--worker-api-key` as an `Authorization` header. When set, it is always
+    /// sent on router -> worker requests and replaces any inbound Authorization.
+    worker_auth: Option<HeaderValue>,
+    /// True when inbound `--api-key` is configured: the client's Authorization is
+    /// a router credential and must never be forwarded to workers.
+    strip_inbound_authorization: bool,
     /// Attached by the app context, which builds the registry after the proxy.
     metrics: Mutex<Option<Arc<MetricsRegistry>>>,
 }
@@ -220,6 +227,8 @@ impl Proxy {
             h2c_client: build_client(WireProtocol::H2c)?,
             request_timeout,
             stream_idle_timeout: None,
+            worker_auth: None,
+            strip_inbound_authorization: false,
             metrics: Mutex::new(None),
         })
     }
@@ -227,6 +236,31 @@ impl Proxy {
     pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
         self.stream_idle_timeout = Some(timeout);
         self
+    }
+
+    /// Send `--worker-api-key` on router -> worker requests, replacing any
+    /// inbound Authorization.
+    pub fn with_worker_auth(mut self, auth: Option<HeaderValue>) -> Self {
+        self.worker_auth = auth;
+        self
+    }
+
+    /// When inbound `--api-key` is enabled, never forward the client's
+    /// Authorization header to workers.
+    pub fn with_inbound_api_key(mut self, enabled: bool) -> Self {
+        self.strip_inbound_authorization = enabled;
+        self
+    }
+
+    /// Authorization for a router -> worker request, including aborts.
+    fn outbound_authorization(&self, headers: &HeaderMap) -> Option<HeaderValue> {
+        if let Some(auth) = &self.worker_auth {
+            Some(auth.clone())
+        } else if self.strip_inbound_authorization {
+            None
+        } else {
+            headers.get(AUTHORIZATION).cloned()
+        }
     }
 
     /// Where the proxy's own counters go; without one they are only logged.
@@ -294,9 +328,18 @@ impl Proxy {
         headers: &HeaderMap,
         rid: Option<&str>,
     ) -> AbortOnDrop {
+        let auth = self.outbound_authorization(headers);
         Url::parse(worker_url).map_or_else(
             |_| AbortOnDrop::default(),
-            |worker| AbortOnDrop::new(self.client_for(protocol), worker_url, &worker, headers, rid),
+            |worker| {
+                AbortOnDrop::new(
+                    self.client_for(protocol),
+                    worker_url,
+                    &worker,
+                    auth.as_ref(),
+                    rid,
+                )
+            },
         )
     }
 
@@ -384,15 +427,16 @@ impl Proxy {
             ApiError::Internal(anyhow::Error::new(e).context(format!("join worker path {path}")))
         })?;
         let mut req = self.client_for(protocol).post(url.clone()).body(body);
-        req = Self::forwarded_headers(req, headers);
+        req = self.forwarded_headers(req, headers);
         req = req
             .header("content-type", "application/json")
             .timeout(self.request_timeout);
+        let abort_auth = self.outbound_authorization(headers);
         let mut abort = AbortOnDrop::new(
             self.client_for(protocol),
             worker,
             &worker_url,
-            headers,
+            abort_auth.as_ref(),
             abort_rid,
         );
         let resp = self
@@ -448,12 +492,20 @@ impl Proxy {
 
     /// `req` with the caller's allow-listed headers, under the trace context of
     /// the span the request is sent in.
-    fn forwarded_headers(mut req: RequestBuilder, headers: &HeaderMap) -> RequestBuilder {
+    fn forwarded_headers(&self, mut req: RequestBuilder, headers: &HeaderMap) -> RequestBuilder {
         let mut forwarded = HeaderMap::new();
         for (name, value) in headers {
+            if name == &AUTHORIZATION
+                && (self.worker_auth.is_some() || self.strip_inbound_authorization)
+            {
+                continue;
+            }
             if should_forward_request_header(name) {
                 forwarded.append(name, value.clone());
             }
+        }
+        if let Some(auth) = &self.worker_auth {
+            forwarded.insert(AUTHORIZATION, auth.clone());
         }
         crate::server::spans::inject_trace_context(&mut forwarded);
         for (name, value) in &forwarded {
@@ -504,15 +556,16 @@ impl Proxy {
             ApiError::Internal(anyhow::Error::new(e).context(format!("join worker path {path}")))
         })?;
         let mut req = self.client_for(protocol).post(url.clone()).body(body);
-        req = Self::forwarded_headers(req, headers);
+        req = self.forwarded_headers(req, headers);
         req = req
             .header("content-type", "application/json")
             .header("accept", "text/event-stream");
+        let abort_auth = self.outbound_authorization(headers);
         let mut abort = AbortOnDrop::new(
             self.client_for(protocol),
             worker,
             &worker_url,
-            headers,
+            abort_auth.as_ref(),
             abort_rid,
         );
         // A worker that never answers is a fault, unlike a long stream once it answers.
