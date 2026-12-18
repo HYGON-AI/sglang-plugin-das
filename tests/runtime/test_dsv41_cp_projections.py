@@ -70,7 +70,7 @@ def test_mhc_bf16x3_threshold(rows):
     )
     platform = SimpleNamespace(is_sm90=False, is_sm100=False, is_blackwell=False)
     with patch.object(mhc, "get_platform", return_value=platform), patch.object(mhc, "_use_hcu_hc_mix_stats", True):
-        with envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.override(128), patch.object(
+        with envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.override(rows), patch.object(
             lightop, "hc_mix_stats_sinkhorn_bf16x3", wraps=lightop.hc_mix_stats_sinkhorn_bf16x3
         ) as bf16x3, patch.object(
             lightop, "hc_mix_stats_sinkhorn_deepgemm", wraps=lightop.hc_mix_stats_sinkhorn_deepgemm

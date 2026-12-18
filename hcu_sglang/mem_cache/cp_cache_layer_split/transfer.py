@@ -82,7 +82,7 @@ def configure_v4_transfer(kv_args, pool, draft_pool):
                 raise RuntimeError("SWA request-window layer descriptors are incomplete")
             layout = [(family, layer) for family in ("dsv41_swa_window_kv", "dsv41_swa_window_tags")
                       for layer in layer_ids]
-        elif state_type in (StateType.PD_HIDDEN, StateType.REQUEST_ROW):
+        elif state_type.value in ("pd_hidden", "request_row"):
             layout = [(state_type.value, index) for index in range(len(ptrs))]
         else:
             layout = []

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from inspect import signature
+
 from hcu_sglang.layers.quantization import channelwise_fp8, channelwise_int8
 from hcu_sglang.multimodal.dsv41.encoder import supports_mm, validate_roles
 from sglang.srt.models.deepseek_v4 import (
@@ -137,6 +139,7 @@ from hcu_sglang.models.deepseek.current_v4.execution.mm_padding import pad_mm_to
 from hcu_sglang.utils.detection import is_hcu
 from sglang.srt.utils import get_bool_env_var
 _is_hcu = is_hcu()
+_engram_takes_input_ids = "input_ids" in signature(Engram.forward).parameters
 if _is_hcu:
     _is_cuda = False
 MHC_POST_MULT_VALUE = mhc.MHC_POST_MULT_VALUE
@@ -739,11 +742,6 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             self.hc_sinkhorn_iters,
             self.hc_eps,
         )
-        try:
-            from sglang.kernels.ops.elementwise.hc_combine import hc_combine
-        except ImportError:
-            from sglang.kernels.ops.layernorm.mhc import hc_combine
-
         # y is the post-norm activation fed into the MoE. Allocate it in the
         # symmetric memory pool so the downstream all-reduce uses the low-latency
         # NCCL symmetric path: the Triton inplace MoE runner writes the expert
@@ -753,7 +751,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         with use_symmetric_memory(
             get_parallel().tp_group, disabled=not is_allocation_symmetric()
         ):
-            y = hc_combine(x_flat, pre.squeeze(1), self.hc_mult, dtype)
+            y = mhc.hc_combine(x_flat, pre.squeeze(1), self.hc_mult, dtype)
         return y, post.squeeze(1), comb.squeeze(1), False
 
     def hc_post(
@@ -1251,6 +1249,7 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                     hash_ids[:, engram.layer_hash_index],
                     forward_batch,
                     cp_all_tokens=cp_extend,
+                    **({"input_ids": input_ids} if _engram_takes_input_ids else {}),
                 )
                 if (
                     supports_mm(self.config)
@@ -1800,12 +1799,7 @@ class DeepseekV4Model(NativeDeepseekV4Model):
 
         pre_hc_head = hidden_states.flatten(1)
         if self.hc_pre_from_prev_sublayer:
-            try:
-                from sglang.kernels.ops.elementwise.hc_combine import hc_combine
-            except ImportError:
-                from sglang.kernels.ops.layernorm.mhc import hc_combine
-
-            hidden_states = hc_combine(
+            hidden_states = mhc.hc_combine(
                 pre_hc_head.float(), last_pre, self.hc_mult, hidden_states.dtype
             )
         else:
