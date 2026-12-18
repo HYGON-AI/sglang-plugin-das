@@ -613,13 +613,17 @@ mod tests {
     use crate::state::kv_events::{KvEventIndex, KvWorkerId};
     use axum::http::header;
 
+    /// Credential the internal snapshot route requires in these tests.
+    const TEST_MANAGEMENT: &str = "Bearer test-management-key";
+
     /// An `AppContext` serving `index`, with a 64-token unigram hash config
-    /// established.
+    /// established and the internal snapshot credential configured.
     fn ctx_for(index: &Arc<KvEventIndex>) -> Arc<AppContext> {
         index.block_size_oracle().try_set(64).unwrap();
         index.block_size_oracle().set_bigram(false);
         let mut ctx = AppContext::stub();
         ctx.kv_index = index.snapshot_source();
+        ctx.config.server.worker_management_auth = Some(HeaderValue::from_static(TEST_MANAGEMENT));
         Arc::new(ctx)
     }
 
@@ -634,7 +638,13 @@ mod tests {
 
     async fn get_snapshot(ctx: Arc<AppContext>, uri: &str) -> Response {
         crate::server::app::build_router(ctx)
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, TEST_MANAGEMENT)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap()
     }
@@ -657,6 +667,49 @@ mod tests {
         assert_eq!(snap.workers.len(), 1);
         assert_eq!(snap.workers[0].url, "http://carrier:30000");
         assert_eq!(snap.cursors, vec![(0, 41)]);
+    }
+
+    #[tokio::test]
+    async fn kv_snapshot_route_requires_management_auth() {
+        let ctx = ctx_with_seeded_index();
+        for headers in [
+            Vec::new(),
+            vec![(header::AUTHORIZATION, "Bearer inbound-only")],
+            vec![(header::AUTHORIZATION, "Bearer wrong-management-key")],
+        ] {
+            let mut builder = Request::builder().uri(SNAPSHOT_PATH);
+            for (name, value) in headers {
+                builder = builder.header(name, value);
+            }
+            let resp = crate::server::app::build_router(Arc::clone(&ctx))
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                resp.headers()["x-router-error-code"],
+                "worker_management_unauthorized"
+            );
+            assert_eq!(resp.headers()["www-authenticate"], "Bearer");
+        }
+
+        // No configured management key is a closed surface, not a public one.
+        let mut unconfigured = AppContext::stub();
+        unconfigured.kv_index = ctx.kv_index.clone();
+        let resp = crate::server::app::build_router(Arc::new(unconfigured))
+            .oneshot(
+                Request::builder()
+                    .uri(SNAPSHOT_PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()["x-router-error-code"],
+            "worker_control_unavailable"
+        );
     }
 
     #[tokio::test]
@@ -686,7 +739,16 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let app = crate::server::app::build_router(ctx.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let FetchAnswer::Body(full) = fetch_snapshot(&Client::new(), &url, Some(Duration::ZERO))
+        let mut auth_headers = HeaderMap::new();
+        auth_headers.insert(
+            reqwest::header::AUTHORIZATION,
+            HeaderValue::from_static(TEST_MANAGEMENT),
+        );
+        let auth_client = Client::builder()
+            .default_headers(auth_headers)
+            .build()
+            .unwrap();
+        let FetchAnswer::Body(full) = fetch_snapshot(&auth_client, &url, Some(Duration::ZERO))
             .await
             .unwrap()
         else {
@@ -711,7 +773,9 @@ mod tests {
     /// No local index means 404, not an empty snapshot.
     #[tokio::test]
     async fn kv_snapshot_route_is_absent_without_a_local_tree() {
-        let resp = get_snapshot(Arc::new(AppContext::stub()), SNAPSHOT_PATH).await;
+        let mut ctx = AppContext::stub();
+        ctx.config.server.worker_management_auth = Some(HeaderValue::from_static(TEST_MANAGEMENT));
+        let resp = get_snapshot(Arc::new(ctx), SNAPSHOT_PATH).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
@@ -727,6 +791,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(SNAPSHOT_PATH)
+                    .header(header::AUTHORIZATION, TEST_MANAGEMENT)
                     .header(header::ACCEPT_ENCODING, "gzip")
                     .body(Body::empty())
                     .unwrap(),
@@ -889,6 +954,7 @@ mod tests {
         index.seed_stored_block_for_test(&KvWorkerId::new("http://carrier:30000".into(), 0), 1, 7);
         let mut ctx = AppContext::stub();
         ctx.kv_index = index.snapshot_source();
+        ctx.config.server.worker_management_auth = Some(HeaderValue::from_static(TEST_MANAGEMENT));
 
         let snap = parse_snapshot(get_snapshot(Arc::new(ctx), SNAPSHOT_PATH).await).await;
         assert!(

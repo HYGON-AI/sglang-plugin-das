@@ -37,7 +37,7 @@
 3. **测试与镜像路径**：`tests/component/tokenizer/render_parity.rs`、`tests/proxy/messages_api.rs` 中指向共享 crate 测试夹具的相对路径适配新位置；`tests/e2e/k8s_integration/Dockerfile.router` 改为直接复制 `sgl-router` 目录（其中已含 `rust/`）。
 4. **文档外链**：`EXAMPLES.md` 与 `rust/sglang-processor/README.md` 中 4 处指向 SGLang 仓库 `docs/`、`.claude/` 的相对链接改为指向 `99ad11895c` 的 GitHub 绝对链接，避免迁入后成为失效相对链接。
 5. **未纳入内容**：本地构建用的 `.cargo/config.toml`、`vendor/`、`target/`、日志、wheel、`.so` 等不进入 Git；`rust/` 原 workspace 清单中与本仓无关的成员和 `sglang-radix-tree` 排除项未迁入。
-6. **自研生产兼容功能（F14/F15/F16）**：在 `src/server/auth.rs`、`src/server/header_utils.rs`、`src/server/app.rs`、`src/server/grpc.rs`、`src/server/error.rs`、`src/proxy/*`、`src/config/*` 等新增可配置 Header 白名单、业务 Request ID 镜像/校验与入站 API Key 鉴权；未修改 SGLang 引擎，未引入 `751ace139a`。参数、规则、测试与回退说明见 [PRODUCTION_COMPATIBILITY.md](PRODUCTION_COMPATIBILITY.md)。
+6. **自研生产兼容功能（F14/F15/F16）**：在 `src/server/auth.rs`、`src/server/header_utils.rs`、`src/server/app.rs`、`src/server/grpc.rs`、`src/server/error.rs`、`src/proxy/*`、`src/config/*` 等新增可配置 Header 白名单、Request ID 生成/镜像/校验/响应头回写、入站 API Key 鉴权，以及 `/workers*`、`/internal/kv_snapshot` 的独立 management key（未配置 fail closed）。peer snapshot 客户端使用同一 management key。未修改 SGLang 引擎，未引入 `751ace139a`。参数、规则、测试与回退说明见 [PRODUCTION_COMPATIBILITY.md](PRODUCTION_COMPATIBILITY.md)；平台适配参考 [production-http-pd](examples/production-http-pd/)。
 
 除上述差异外，初始化迁入的源码文件内容与 `99ad11895c` 一致；未新增来源说明注释或生成标记。
 
@@ -68,15 +68,15 @@ cargo test --locked --test production_compat_pd
 ### 本次迁入与生产兼容验证记录（2026-12-18）
 
 - 环境：WSL Ubuntu 24.04，Rust 1.92.0，debug + release 构建，`--locked`，依赖经 rsproxy 获取；仓库 Python 门禁在本机 Windows 环境执行并与干净 `main` 基线对照。
-- 初始化 + F14/F15/F16 全部完成后执行：
+- 初始化 + F14/F15/F16 + 管理/内部接口安全收口全部完成后执行：
   - `cargo fmt --check` 通过；`cargo metadata --locked --format-version 1` 通过；
-  - `cargo build --locked --bin sgl-router` 通过（dev，2m38s）；`cargo build --locked --release --bin sgl-router` 通过（release，4m32s）；
-  - `cargo test --locked --lib`：1297 passed；
+  - `cargo build --locked --bin sgl-router` 通过（dev）；`cargo build --locked --release --bin sgl-router` 通过（release）；
+  - `cargo test --locked --lib`：1305 passed；
   - `cargo test --locked --test component -- --skip chat_render_parity_matrix`：146 passed（1 filtered：`chat_render_parity_matrix` 依赖本机 HF 模型快照；未跳过时仅该用例因 `no cached model snapshots` 失败）；
-  - `cargo test --locked --test proxy`：271 passed，1 ignored；
+  - `cargo test --locked --test proxy`：274 passed，1 ignored；
   - `cargo test --locked --test tracing --test tracing_pd --test tracing_http --test tracing_sampling --test tracing_decode_admit`：各 1 passed；
-  - `cargo test --locked --test production_compat_pd`：1 passed（1 Router + 2 Mock Prefill + 1 Mock Decode + OTLP Collector 联合验证）；
-  - `python ci/l0_gate.py`：passed（1143 Python files，8 skills，0 errors）；`python tools/build_guide.py --check`：up to date；`python -m unittest discover -s tests -v`：401 tests，8 failures / 61 errors / 57 skipped，与同机干净 `main` 基线失败集合一致（既有环境问题，无新增失败）。
+  - `cargo test --locked --test production_compat_pd`：1 passed（1 Router + 2 Mock Prefill + 1 Mock Decode + OTLP Collector 联合验证；含 management/内部接口鉴权）；
+  - `python ci/l0_gate.py`：passed（1143 Python files，8 skills，0 errors）；`python tools/build_guide.py --check`：up to date；`python -m unittest discover -s tests -v`：401 tests，8 failures / 61 errors / 57 skipped，与本轮未改 Python 前的既有基线计数一致（既有环境问题，无新增失败）。
 - 未验证：真实 SGLang 引擎/真实模型、真实 1P1D 部署、Kubernetes E2E、真实多模态/Tools/Thinking/input_ids 端到端、DCU/HCU 硬件相关验证及上游完整 `tests/e2e` 套件；GitHub Actions 新增检查若处于 `action_required`，需维护者批准后才会实际执行。
 
 ## 5. 后续同步上游

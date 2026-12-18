@@ -120,15 +120,26 @@ async fn access_log_and_record(
         .map(|m| m.as_str().to_owned())
         .unwrap_or_else(|| "unmatched".to_owned());
     // Validate the business request id and mirror x-req-id onto x-request-id
-    // before logging, auth, tracing, routing or worker forwarding.
-    let request_id_prep = crate::server::header_utils::prepare_business_request_id(
-        req.headers_mut(),
-        &ctx.config.server.request_id_headers,
-    );
-    let request_id = match &request_id_prep {
-        Ok(Some(id)) => id.clone(),
-        _ => "-".to_owned(),
-    };
+    // before logging, auth, tracing, routing or worker forwarding. When the
+    // caller supplied no id, mint one with the production SMG shape, put it on
+    // the forwarded request so P/D logs can join, and echo it below.
+    let (request_id, invalid_request_id) =
+        match crate::server::header_utils::prepare_business_request_id(
+            req.headers_mut(),
+            &ctx.config.server.request_id_headers,
+        ) {
+            Ok(Some(id)) => (Some(id), None),
+            Ok(None) => {
+                let id = crate::server::header_utils::generate_request_id(&path);
+                if let Ok(value) = axum::http::HeaderValue::from_str(&id) {
+                    req.headers_mut()
+                        .insert(crate::server::header_utils::COMPAT_REQ_ID_HEADER, value);
+                }
+                (Some(id), None)
+            }
+            Err(error) => (None, Some(error)),
+        };
+    let request_id_log = request_id.as_deref().unwrap_or("-");
     let start = std::time::Instant::now();
 
     ctx.metrics.record_ingress(&route, method_label);
@@ -140,9 +151,9 @@ async fn access_log_and_record(
     } else {
         crate::server::spans::http_span(&method, &path, &route, req.headers())
     };
-    let resp = match request_id_prep {
-        Ok(_) => next.run(req).instrument(span.clone()).await,
-        Err((header, error)) => {
+    let mut resp = match invalid_request_id {
+        None => next.run(req).instrument(span.clone()).await,
+        Some((header, error)) => {
             tracing::warn!(
                 header = %header,
                 reason = %error.reason_for(&header),
@@ -151,6 +162,12 @@ async fn access_log_and_record(
             ApiError::InvalidBusinessRequestId { header, error }.into_response()
         }
     };
+    if let Some(id) = request_id.as_deref() {
+        if let Ok(value) = axum::http::HeaderValue::from_str(id) {
+            resp.headers_mut()
+                .insert(crate::server::header_utils::COMPAT_REQ_ID_HEADER, value);
+        }
+    }
     let status = resp.status();
     crate::server::spans::set_response_status(&span, "http.response.status_code", status.as_u16());
     let trace_ids = crate::server::spans::trace_ids(&span);
@@ -175,7 +192,7 @@ async fn access_log_and_record(
         let log_ctx = resp.extensions().get::<RequestLogContext>();
         tracing::info!(
             pod_id = %pod_id(),
-            request_id = %request_id,
+            request_id = %request_id_log,
             method = %method,
             path = %path,
             status = status.as_u16(),
@@ -404,6 +421,13 @@ pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize)
         .layer(middleware::from_fn_with_state(
             ctx.clone(),
             crate::server::auth::auth_middleware,
+        ))
+        // Worker management and internal topology use their own credential,
+        // fail closed when it is absent, and are never satisfied by the
+        // inference key.
+        .layer(middleware::from_fn_with_state(
+            ctx.clone(),
+            crate::server::auth::management_auth_middleware,
         ))
         // After routing, so MatchedPath is set for every route.
         .layer(middleware::from_fn_with_state(
@@ -805,6 +829,48 @@ mod tests {
         assert!(
             logs.contains("request_id=req-log-1"),
             "business request id must be queryable in the access log:\n{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_id_is_generated_echoed_and_forwarded_when_absent() {
+        let (buf, _guard) = capture_logs();
+        let ctx = Arc::new(AppContext::stub());
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/models")
+            .body(Body::empty())
+            .unwrap();
+        let res = build_router(ctx).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let generated = res
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("generated request id must be echoed");
+        assert!(generated.starts_with("req-"), "{generated}");
+        let logs = captured(&buf);
+        assert!(
+            logs.contains(&format!("request_id={generated}")),
+            "generated id must be the log-correlation key:\n{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_business_request_id_has_no_echoed_id() {
+        let ctx = Arc::new(AppContext::stub());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("x-req-id", "bad id")
+            .body(Body::from("{}"))
+            .unwrap();
+        let res = build_router(ctx).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            res.headers().get("x-request-id").is_none(),
+            "a rejected business id must not mint a replacement that looks correlated"
         );
     }
 

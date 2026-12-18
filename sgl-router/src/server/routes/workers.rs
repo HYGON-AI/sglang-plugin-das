@@ -10,7 +10,7 @@ use crate::workers::control::{
 };
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::http::header::{AUTHORIZATION, IF_MATCH, LOCATION, WWW_AUTHENTICATE};
+use axum::http::header::{IF_MATCH, LOCATION};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -100,17 +100,7 @@ fn control(context: &AppContext) -> Result<&Arc<WorkerControlService>, ApiError>
 }
 
 fn mutation_auth_rejection(context: &AppContext, headers: &HeaderMap) -> Option<Response> {
-    let Some(expected) = context.config.server.worker_management_auth.as_ref() else {
-        return Some(ApiError::from(WorkerControlError::Unavailable).into_response());
-    };
-    if headers.get(AUTHORIZATION) != Some(expected) {
-        let mut response = ApiError::from(WorkerControlError::Unauthorized).into_response();
-        response
-            .headers_mut()
-            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        return Some(response);
-    }
-    None
+    crate::server::auth::management_auth_rejection(&context.config.server, headers)
 }
 
 fn worker_input(
@@ -259,6 +249,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(format!("/workers/{worker_id}"))
+                    .header("authorization", "Bearer test-management-key")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -347,6 +338,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(format!("/workers/{worker_id}"))
+                    .header("authorization", "Bearer test-management-key")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -441,6 +433,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/workers/default/uid")
+                    .header("authorization", "Bearer test-management-key")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -452,7 +445,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_mutations_are_unavailable_without_management_key() {
+    async fn worker_surface_is_unavailable_without_management_key() {
         let mut context = AppContext::stub();
         let registry = Arc::clone(&context.registry);
         let (control, _control_rx) =
@@ -494,7 +487,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(get.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            get.headers()["x-router-error-code"],
+            "worker_control_unavailable"
+        );
         let list = app
             .oneshot(
                 Request::builder()
@@ -504,7 +501,48 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(list.status(), StatusCode::OK);
+        assert_eq!(list.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            list.headers()["x-router-error-code"],
+            "worker_control_unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_reads_require_management_key_and_not_the_inference_key() {
+        let (context, _control, _control_rx) = context_with_control();
+        let app = build_router(context);
+        for (name, value) in [
+            (None, None),
+            (Some("authorization"), Some("Bearer inbound-router-key")),
+        ] {
+            let mut builder = Request::builder().uri("/workers");
+            if let (Some(name), Some(value)) = (name, value) {
+                builder = builder.header(name, value);
+            }
+            let response = app
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response.headers()["x-router-error-code"],
+                "worker_management_unauthorized"
+            );
+            assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        }
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/workers")
+                    .header("authorization", "Bearer test-management-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -636,10 +674,13 @@ mod tests {
 
     #[tokio::test]
     async fn workers_api_is_unavailable_without_control_service() {
-        let response = build_router(Arc::new(AppContext::stub()))
+        let mut context = AppContext::stub();
+        enable_worker_management(&mut context);
+        let response = build_router(Arc::new(context))
             .oneshot(
                 Request::builder()
                     .uri("/workers")
+                    .header("authorization", "Bearer test-management-key")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -678,6 +719,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/workers?mode=unknown")
+                    .header("authorization", "Bearer test-management-key")
                     .body(Body::empty())
                     .unwrap(),
             )

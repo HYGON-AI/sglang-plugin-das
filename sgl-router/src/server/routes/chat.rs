@@ -193,9 +193,19 @@ pub async fn rerank(
 pub(super) async fn serve_http(
     ctx: Arc<AppContext>,
     endpoint: Endpoint,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
+    // Router-internal control headers are set only by dispatch; a client copy
+    // must never survive into P/D. They stay in the built-in forwarding family
+    // because the router itself inserts x-sgl-decode-url after this point.
+    for name in [
+        "x-sgl-decode-url",
+        "x-sgl-messages-stream",
+        "x-data-parallel-rank",
+    ] {
+        headers.remove(name);
+    }
     let start = Instant::now();
     let (request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
     routing.dispatch(&ctx, request, headers, start).await
