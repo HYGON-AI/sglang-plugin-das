@@ -158,7 +158,12 @@ macro_rules! sglang_service {
                 request: Request<proto::GenerateRequest>,
             ) -> RpcResult<Self::GenerateStream> {
                 let (metadata, _, request) = request.into_parts();
-                let headers = metadata.into_headers();
+                let mut headers = metadata.into_headers();
+                let request_id_error = crate::server::header_utils::prepare_business_request_id(
+                    &mut headers,
+                    &self.ctx.config.server.request_id_headers,
+                )
+                .err();
                 let span = crate::server::spans::grpc_span(GENERATE_ROUTE, &headers);
                 let auth_denied = self
                     .ctx
@@ -170,6 +175,9 @@ macro_rules! sglang_service {
                 let call_span = span.clone();
                 let route_headers = headers.clone();
                 let call = async move {
+                    if let Some((header, error)) = request_id_error {
+                        return (Err(ApiError::InvalidBusinessRequestId { header, error }), None);
+                    }
                     if auth_denied {
                         return (Err(ApiError::Unauthorized), None);
                     }

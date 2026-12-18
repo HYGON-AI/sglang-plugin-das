@@ -357,6 +357,9 @@ pub struct ServerConfig {
     /// Extra request headers forwarded to workers on top of the built-in
     /// whitelist, from `--forward-request-headers`.
     pub forward_request_headers: Vec<String>,
+    /// Request-id headers checked (in order) when no `x-req-id` is present,
+    /// from `--request-id-headers`. Defaults to `x-req-id`, `x-request-id`.
+    pub request_id_headers: Vec<String>,
     /// `Authorization` for the router's own requests to workers, from `--worker-api-key`.
     pub worker_auth: Option<HeaderValue>,
     /// `Authorization` required by Worker management mutation endpoints.
@@ -394,6 +397,7 @@ impl Default for ServerConfig {
             termination_grace_secs: None,
             api_key: None,
             forward_request_headers: Vec::new(),
+            request_id_headers: crate::server::header_utils::default_request_id_headers(),
             worker_auth: None,
             worker_management_auth: None,
         }

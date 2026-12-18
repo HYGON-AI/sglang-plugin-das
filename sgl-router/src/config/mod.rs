@@ -61,6 +61,12 @@ impl Config {
             &self.server.forward_request_headers,
         )
         .map_err(|reason| anyhow!("--forward-request-headers: {reason}"))?;
+        ensure!(
+            !self.server.request_id_headers.is_empty(),
+            "--request-id-headers must not be empty"
+        );
+        crate::server::header_utils::parse_request_id_headers(&self.server.request_id_headers)
+            .map_err(|reason| anyhow!("--request-id-headers: {reason}"))?;
         validate_trace_sampler_ratio(self.observability.trace.trace_sampler_ratio)?;
         ensure!(
             self.proxy.request_timeout_secs > 0,

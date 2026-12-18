@@ -86,6 +86,15 @@ pub enum ApiError {
     #[error("invalid or missing API key")]
     Unauthorized,
 
+    /// A business request id (`x-req-id` / configured request-id header) was
+    /// present but too long, contained illegal characters, or had conflicting
+    /// duplicate values.
+    #[error("invalid business request id: {error:?}")]
+    InvalidBusinessRequestId {
+        header: String,
+        error: crate::server::header_utils::BusinessReqIdError,
+    },
+
     #[error("cannot lower this request to /generate: {0}")]
     OpenAiLowering(&'static str),
 
@@ -232,6 +241,7 @@ impl ApiError {
         match self {
             ApiError::BadRequest(_) => ErrorClass::BadRequest,
             ApiError::Unauthorized => ErrorClass::Unauthorized,
+            ApiError::InvalidBusinessRequestId { .. } => ErrorClass::BadRequest,
             ApiError::OpenAiLowering("engine_settings_unknown") => ErrorClass::NoTarget,
             ApiError::OpenAiLowering("generate_serialization") => ErrorClass::Internal,
             ApiError::OpenAiLowering(_) => ErrorClass::BadRequest,
@@ -280,6 +290,7 @@ impl ApiError {
         match self {
             ApiError::BadRequest(_) => "bad_request",
             ApiError::Unauthorized => "unauthorized",
+            ApiError::InvalidBusinessRequestId { .. } => "invalid_business_request_id",
             ApiError::OpenAiLowering(_) => "openai_lowering_failed",
             // Shares `ErrorClass::BadRequest` (and thus the 400) with
             // `BadRequest`, but keeps its own code: an operator rolling a
@@ -321,6 +332,7 @@ impl ApiError {
             ApiError::PrefillFailed { status } => *status,
             ApiError::BadRequest(_)
             | ApiError::Unauthorized
+            | ApiError::InvalidBusinessRequestId { .. }
             | ApiError::SamplingContract { .. }
             | ApiError::OpenAiLowering(_)
             | ApiError::ModelNotFound(_)
@@ -498,6 +510,7 @@ impl ApiError {
             | ApiError::SamplingContract { .. }
             | ApiError::UnsupportedEndpoint { .. }
             | ApiError::WorkerControl(_) => self.to_string(),
+            ApiError::InvalidBusinessRequestId { header, error } => error.reason_for(header),
             ApiError::UpstreamGrpc(status) => status.message().to_string(),
         }
     }
