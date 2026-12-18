@@ -9,7 +9,7 @@ use super::sse::{
 use super::{breaker_outcome, stream_breaker_outcome, BreakerOutcome, Proxy};
 use crate::config::SamplingField;
 use crate::server::error::{router_grpc_status, ApiError};
-use crate::server::header_utils::should_forward_request_header;
+use crate::server::header_utils::should_forward_request_header_with;
 use crate::server::metrics::MediaCounts;
 use crate::workers::Worker;
 use axum::http::header::AUTHORIZATION;
@@ -414,7 +414,9 @@ impl Proxy {
         let mut request = tonic::Request::new(request);
         let mut forwarded = HeaderMap::new();
         for (name, value) in headers {
-            if name != &AUTHORIZATION && should_forward_request_header(name) {
+            if name != &AUTHORIZATION
+                && should_forward_request_header_with(name.as_str(), &self.forward_request_headers)
+            {
                 forwarded.append(name.clone(), value.clone());
             }
         }
