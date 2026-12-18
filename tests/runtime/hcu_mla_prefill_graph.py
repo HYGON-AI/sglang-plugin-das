@@ -28,6 +28,7 @@ class TestHcuMlaGraph(unittest.TestCase):
         with patch('sglang.srt.model_executor.runner_utils.forward_batch.get_forward_batch', return_value=batch), \
                 patch.object(attention, '_chunked_mha_core', side_effect=lambda _, q, k, v, b, gate: q + gate) as core:
             for n in (4, 2, 0):
+                out.fill_(float('nan'))
                 batch.global_num_token_non_padded_cpu = n
                 attention._bcg_chunked_mha(None, x, x, x, x, out)
                 torch.testing.assert_close(out[:n], x[:n] * 2)
