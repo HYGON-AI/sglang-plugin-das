@@ -144,9 +144,11 @@ def compute_logical_to_rank_dispatch_physical_map(
 
     for layer_id in range(num_layers):
         for logical_expert_id in range(num_logical_experts):
-            candidate_physical_expert_ids = N._logical_to_all_physical_raw(
-                logical_to_all_physical_map, layer_id, logical_expert_id
-            )
+            candidate_physical_expert_ids = [
+                expert_id
+                for expert_id in logical_to_all_physical_map[layer_id, logical_expert_id].tolist()
+                if expert_id != -1
+            ]
 
             if dispatch_policy == "locality_fair":
                 choices = _assign_locality_fair_experts(
