@@ -67,6 +67,9 @@
 - [2026-12-08 Qwen4-35B BF16 PLE 主机内存分配](#2026-12-08-qwen4-35b-bf16-ple-主机内存分配)
 - [2026-12-17 Qwen4 正式 checkpoint 移植到 SGLang 1.0.0 发版线](#2026-12-17-qwen4-正式-checkpoint-移植到-sglang-100-发版线)
 
+- [2026-12-17 Qwen3-8B 单卡适配](#2026-12-17-qwen3-8b-单卡适配)
+- [2026-12-17 Qwen3 MoE、双卡与图文回归](#2026-12-17-qwen3-moe双卡与图文回归)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -6680,6 +6683,70 @@ target(s) absent in this SGLang build` 中。已变与已删的 141 个里只有
 参数改名，另加 `further_window_components`）。这四处都没有动：PD 分离、DeepEP、SWA 三条
 路径本轮验证不了，签名之外是否还有属性级的漂移也没有查。
 
+## 2026-12-17 Qwen3-8B 单卡适配
+
+- 基线：Plugin e356301、Adapter 5055932、镜像 SGLang 1.0.0。适配 Qwen3 构造参数与 QK Norm/RoPE；按上游接口保留新版缓存匹配、调度、ForwardBatch 初始化及 ScheduleBatch.copy。同步 FA 内核注册与查询参数、Prefill Graph 回放参数。
+- BW1100 单卡 BF16、TP1、page size 64、Triton、关闭 Prefill Graph，保留 Decode Graph 和前缀缓存。源码调试显式设置 HCU_USE_INSTALLED_NATIVE=1 复用镜像扩展。短请求 4/4，重复 208-token 请求 2/2（第二次缓存 192 token），4 并发共享前缀算术 16/16，随后 /health 200。
+- 首轮遗留（后续见下）：FA3 路径出现过分页内核 VMFault 或重复输出；Triton 开启 Prefill Graph 时重复前缀曾触发 VMFault。以上仅为功能冒烟，不代表正式精度、性能、多卡或全量 CI 通过。
+
+### 同日复验：Qwen3-8B FA3 与 Breakable Prefill Graph
+
+- 1.0 按 `_fa_kernels` 分派。为两种布局绑定 HCU 的 v3 接口，保留其他版本；标准 BSHD 实机验证，BHSD 仅接口测试。
+- 旧 runner 仅设置插件自己的图上下文，上游 RadixAttention 无法据此选择图断点。新版在保留插件上下文的同时进入上游 `_prefill_forward_context`，由上游管理实时请求与有效 token 范围。旧接口分支保留。
+- BW1100 单卡 BF16、TP1、page size 64：先关闭 Prefill Graph 验证 HCU FA，再启用 Prefill/Decode Graph 与 Radix Cache。跟踪记录 `fa_varlen_bshd`；短请求 4/4，重复前缀 2/2（命中 192 token 且图回放开启），4 并发 16/16，64 至 2048 六组边界前后各两次 36/36，健康检查 200，无 VMFault。FA 接口 6 项及图上下文 1 项通过。未覆盖其他模型、多卡、量化、全量 CI，未复测 Triton 开启 Prefill Graph。
+
+## 2026-12-17 Qwen3 MoE、双卡与图文回归
+
+- 首轮验证基于 e356301，临时保留上游共享专家路由，避免向新版 TopKConfig 传入 num_fused_shared_experts。发布分支已通过 #296 更新路由实现，本次集成保留 56d5f06 的路由和测试，不再提交临时绕行。
+- `layers/attention/flashattention_backend.py`：HCU FA3 + FP8 KV 路径无 out 时可能返回 BF16，导致 FP16 o_proj 在 decode 捕获时失败。按量化前的 Q 类型恢复 FP16 输出，不转换 LSE。增加 FA3 分派、图上下文与输出类型回归测试。
+- BW1100 96 GiB，镜像 SGLang 1.0.0，FA3，page size 64。Qwen3-30B-A3B TP1 FP16、Qwen3-32B TP2 BF16 均用 E4M3 KV、默认 scale 1.0；各 13 个基础/前缀/并发和 36 个跨页边界请求通过，Prefill/Decode Graph 开启。Qwen3-VL-4B-Instruct BF16 TP1 15/15，含红蓝纯色图片，运行时未开启 Prefill Graph。三者健康检查 200。FA 接口 7 项、路由定向 2 项通过。
+- 验证范围不含 VL TP4、复杂视觉、其他 MoE 架构、正式精度与性能；不是全量 CI。复现记录在容器 debug/20261217-models。
+- 集成复测：保留 #296 路由后，Qwen3-30B-A3B 使用相同配置重启，基础与并发 13/13、跨页 36/36，健康检查 200。其余模型的结果来自集成前。
+
+## Kimi K2.7 Code：HCU 自动选择 W4A16 MoE
+
+SGLang 1.0 的 TopK 从模型配置计算共享槽，DeepSeek V2 路由只传路由专家数并绑定专家后端。MLA 初始化同步 CP decode 的延迟归约配置。HCU 以 CUDA 平台语义运行时，compressed-tensors 的自动分支可能选择 CUDA Marlin。插件复用上游 Triton 支持判定，仅对 pack-quantized、无输入量化的静态对称 INT4 分组权重（32/128、无 actorder）在 auto 下选择 WNA16 Triton；保留显式选择和原 W4A8 路由。
+
+验证：BW1100 TP2 使用真实前两层权重，显式 Triton 和 auto 均完成加载；运行 compressed_w4a8_int8 的分组路由、未命中回退及 W4A8 选择测试，3 项通过。另在 8×96 GiB BW1100 完成 61 层 TP8 加载、预热和两条对话冒烟验证（FP8 KV、关闭图模式）。未覆盖全模型精度、性能及分布式专家并行。
+
+## Kimi K2.7 全量评测时的 KV 回收兼容
+
+- 复现：连续混合图文与文本请求，分页 decode 申请空间时，旧回收钩子把 `KVDemand` 误作 `EvictParams`，读取 `num_tokens` 失败。
+- 范围：`mem_cache/prefix_protocol.py` 在提供 `evict_pool_shortfalls` 的版本保留原生基类和统一缓存的回收入口及内部遍历，旧版本仍注册原有钩子。需求总量不等于待释放的差额。
+- 验证：在 HCU 容器运行 `python tests/runtime/fix_kv_demand.py -v`，两项通过。模拟可用 64、需求 64 不触发回收，需求 192 仅请求释放 128。旧 `fix_prefix_protocol.py` 运行 6 项有 4 项报错，涉及旧组件构造和旧回收接口；尚未验证旧版、混合池和整套模型精度。
+
+## Kimi K3 的 KDA 状态路由适配
+
+- 复现：双机 PP2 × TP8 加载 INT4 后，在初始化 KDA 时读取已移除的 `mamba_translate_is_fusable` 失败。
+- 范围：`layers/attention/linear/kda_backend.py` 对具有 `state_layer_cache` 的运行时复用原生基类初始化，由原生 router 确定本地层及物理状态索引；保留 HCU handoff 缓冲和旧池访问分支。启动前使用 `HCU_SLIMQUANT=0` 避免两侧同时注册。
+- 验证：`python tests/runtime/fix_kda_state_router.py -v` 两项通过，覆盖旧池访问和模拟路由下的全局层 70 → 本地层 3、状态槽转换。该测试不证明实机数值对齐、图回放、推测解码或多轮对话。
+
+## Kimi K3 / K3.1 INT4 混合精度与缓存布局
+
+- K3 双机 PP2 × TP8，分层 60,33。专家量化检查点的 dense 层保持 BF16；带新版状态路由的 Kimi KDA prefill 即使 gate 为四维也需对原始 beta 做 sigmoid。使用 Triton MoE 和 Triton 线性注意力 prefill，关闭图回放和 radix，非思考模式下三轮中文记忆、加法、英译均正常结束。
+- K3.1 根据 modules_to_not_convert 识别混合投影，加载时只对 Q/K/V 按通道解量化，保留原始 BF16 gate。运行 python tests/runtime/fix_kimi_mixed.py -v 验证专家限定与混合分片，两项通过。该路径以额外显存换取兼容性。
+- HCU Indexer 使用独立投影；DSA 池接受新版构造参数，拒绝未实现的 FP4 索引。K3.1 强制 FP8 KV；当 prefill、decode 同为 hcu_mla 时使用原始 MLA 行宽，避免将拼接行写入带块级 scale 的 DSA 池。其他后端保留原布局。短文本不验证超出 index_topk 的稀疏检索、长上下文精度或性能。
+
+## Prefix Cache 新版 Python 树的 FULL 匹配与回收回归
+
+- 在 HCU 容器执行 `python tests/runtime/fix_prefix_protocol.py -v`。用 TreeSlot 创建真实 Python 树，按新版 evict_until 检验提前停止，并按 KVDemand 检验基础缓存共享池回收；旧接口分支保留。
+- 修复测试构造后，SWA 已回收但 FULL 仍在的 8 token 前缀只匹配 FULL 时命中 0。tree_protocol.py 在新版仅适配 _create_match_validators，普通请求仍调用原生方法；普通、仅 FULL、再普通的命中长度分别为 0、8、0。
+- 修复后 fix_prefix_protocol 6/6、fix_kv_demand 2/2 通过，取代前述四项报错记录。未覆盖 Rust 树、旧版运行时、HiCache 和模型端到端回归。
+
+## 2026-12-18 SGLang 1.0.0 EPLB 静态专家放置兼容
+
+SGLang 1.0.0 的 `expert_location.py` 用 `_compact_candidates` 和 `_nearest_expert_dispatch` 向量化静态分派，移除了 `_logical_to_all_physical_raw`。插件在选择策略前调用该私有函数，导致两种策略都抛出 `AttributeError`。`_compute_logical_to_all_physical_map` 仍负责构建整张映射表。
+
+- `hcu_sglang/eplb/placement.py` 从已转到 CPU 的三维映射中按层和逻辑专家取行，转成列表后仅去掉 `-1`。这保留了 0.5.22 的候选顺序、随机抽取顺序和两种策略的分配规则。
+- `hcu_sglang/eplb/minimax_m31.py` 的预填充统计原先在比较普通 `EXTEND` 时也会访问已删除的 `ForwardMode.SPLIT_PREFILL`。现在仅在枚举提供该成员时额外接受拆分预填充。
+- 对照 1.0.0 参考源码，核对了专家位置辅助函数和元数据、并行配置视图、`ServerArgs` 的静态方法与类方法，以及含可选分支的 22 处 Hook 注册。21 个不同目标均可解析并通过参数绑定。`ep_static_dispatch_policy` 由插件配置提供，未向上游参数对象增写字段。`ExpertLocationDispatchInfo.init_new` 的 Hook 已能接收 `is_draft`，HCU 分支仍忽略该值，上游在值为真时返回空。本次未改动这条分支。
+
+使用 Python 3.12.16 执行 `-m unittest discover -s tests -p test_eplb_placement_v100.py -v`。修复前复现两处缺失符号，修复后 4 项均通过。新测试检查放置入口签名、辅助函数、两层四个 rank 的 `nearest` 和 `locality_fair` 完整输出及新旧枚举。固定输出来自修复前实现配合旧取行语义和 1.0.0 的标量辅助函数，覆盖行内填充、非排序副本、单副本和跨节点选择。另以四组种子、不同拓扑和两种策略对拍 656 份 rank 映射，结果一致。
+
+`tools/build_guide.py` 重建及 `--check`、迁移计划快照检查、`ci/l0_gate.py` 和 `git diff --check` 通过。全量 `-m unittest discover -s tests -v` 从 412 项增至 416 项，前后均有 2 项失败、62 项报错和 64 项跳过，失败及报错用例名单相同。两处既有 AST 快照与 Indexer、SlimQuant 实现不符。缺少 torch、pytest、numpy 分别导致 58、2、1 项报错，另 1 项因沙箱禁止绑定本地端口而报错。
+
+本次使用标准库张量替身和源码契约检查。未验证真实 torch 张量、两个版本的完整运行时加载、设备执行、分布式服务或浏览器渲染。导览由工具生成，脱敏检查按新增内容和导览条目增量进行。
+
 ## 2026-12-17 DeepSeek-V4.1 Flash 1017 的 IFB 和 PD 分离适配
 
 本次在 SGLang 1.0.0、Python 3.12、DTK 26.10 的 HCU 容器中验证 W4A8、EP8 和 DSPARK。
@@ -6767,3 +6834,12 @@ Prefill 运行分层写入修正后的代码，Decode 在修改前已启动，�
 在 `tests/runtime` 目录运行上述两组 CPU 测试，新增短预填充分层与非分层路径的回归后共通过 83 项。
 执行 `python3 -m pytest -q test_dsv41_cp_pool_norm.py test_dsv41_cp_projections.py`，通过 9 项。
 此前 Linux 全量测试有换行、校验清单和 Qwen 测试桩问题，本次未验证全量通过。
+
+### 2026-12-18 与 SGLang 1.0.0 发布分支合并验证
+
+仅当运行时没有 KVStorage 且 PrefillAdder 提供 `_mamba_gap_budget_for_req` 时才注册旧版预填充钩子。
+若存在 KVStorage 或 `init_new` 接收 `iteration_ids`，保留原生初始化，继续注册 HCU 的 MLP 同步方法。
+静态专家放置沿用发布分支过滤 `-1` 的实现，MoE 保留 TopK 后端绑定与 V4.1 的 HashTopK 路由。
+
+合并后在 SGLang 1.0.0 容器运行 83 项定向 CPU 测试及 8 项 KV 回收和前缀匹配测试，均通过。
+本地 EPLB 静态放置回归 4 项通过。上文的设备推理和精度结果来自合并前，本次没有重跑。

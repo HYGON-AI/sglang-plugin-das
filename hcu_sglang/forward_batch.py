@@ -997,8 +997,12 @@ class ForwardBatchMethods:
 def register_hooks():
     if not is_hcu():
         return
+    from inspect import signature
     from hcu_sglang.models.deepseek.current_v4.hcu_backend.forward_batch import ForwardBatch
+    keep_native_init = sglang_has_kv_storage() or "iteration_ids" in signature(
+        ForwardBatch.init_new
+    ).parameters
     for name in ('init_mlp_sync_metadata', 'init_new', 'logical_forward_mode', 'materialize_deferred_device_metadata', 'moe_num_token_non_padded', 'post_forward_mlp_sync_batch', 'prepare_attn_tp_scatter_input', 'prepare_mlp_sync_batch', 'set_local_num_token_non_padded'):
-        if name == 'init_new' and sglang_has_kv_storage():
+        if name == 'init_new' and keep_native_init:
             continue
         setattr(ForwardBatch, name, ForwardBatchMethods.__dict__[name])

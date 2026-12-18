@@ -392,14 +392,24 @@ class TestKeywordPassthrough(unittest.TestCase):
         from hcu_sglang import forward_batch
         from hcu_sglang.models.deepseek.current_v4.hcu_backend import forward_batch as backend
 
-        for has_storage in (True, False):
-            record = type("ForwardBatch", (), {})
-            with device(forward_batch, True), patch.object(
+        class Legacy:
+            @classmethod
+            def init_new(cls, batch):
+                pass
+
+        class Current:
+            @classmethod
+            def init_new(cls, batch, *, iteration_ids=None):
+                pass
+
+        for base, has_storage in ((Current, True), (Current, False), (Legacy, True), (Legacy, False)):
+            record = type("ForwardBatch", (base,), {})
+            with self.subTest(base=base, has_storage=has_storage), device(forward_batch, True), patch.object(
                 forward_batch, "sglang_has_kv_storage", return_value=has_storage
             ), patch.object(backend, "ForwardBatch", record):
                 forward_batch.register_hooks()
-            self.assertEqual("init_new" in vars(record), not has_storage)
-            self.assertIn("init_mlp_sync_metadata", vars(record))
+                self.assertEqual("init_new" in vars(record), base is Legacy and not has_storage)
+                self.assertIn("init_mlp_sync_metadata", vars(record))
 
     def test_kv_storage_keeps_native_prefix_params(self):
         from hcu_sglang.mem_cache import cache_retention, prefix_protocol
