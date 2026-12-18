@@ -1017,6 +1017,12 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         )
         self._dsv4_compact_gather_enabled = self._dsv4_bf16_gather_family == "w4a8"
         configure_bf16_decode_gather(self, _is_hcu)
+        self._dsv4_verify_compact_dedup = (
+            envs.SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP.get()
+            and self._dsv4_bf16_gather_dedup
+            and self._dsv4_bf16_gather_dedup_max_queries >= 18
+            and self.speculative_num_draft_tokens == 6
+        )
         self._compact_verify_gather = None
         if (
             _is_hcu
@@ -3480,6 +3486,41 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 gathered, compact = self._get_dsv4_bf16_flashmla_workspace(
                     slot, num_queries, swa_topk + extra_topk
                 )
+                # At BS12, group=6 alone was slower than group=1. Share by
+                # physical location instead, preserving each query's KV order.
+                if (
+                    self._dsv4_verify_compact_dedup
+                    and target_mode
+                    and not self.is_dspark_draft
+                    and dual
+                    and 18 <= num_queries <= 192
+                    and num_queries % 6 == 0
+                    and num_queries <= self._dsv4_bf16_gather_dedup_max_queries
+                    and (swa_topk, extra_topk) == (128, 512)
+                    and page in (128, 256)
+                ):
+                    swa_state = self._get_dsv4_bf16_gather_dedup_state(
+                        "swa", swa_k_cache
+                    )
+                    extra_state = self._get_dsv4_bf16_gather_dedup_state("extra", extra)
+                    if swa_state is not None and extra_state is not None:
+                        from hcu_sglang.models.deepseek.current_v4.hcu_backend.dsv4_verify_gather import (
+                            gather_verify_dedup,
+                        )
+
+                        return gather_verify_dedup(
+                            self._dsv4_lightop_kvcache_op,
+                            swa_k_cache,
+                            swa_ids,
+                            swa_lens,
+                            swa_state,
+                            extra,
+                            extra_ids,
+                            extra_lens,
+                            extra_state,
+                            gathered,
+                            compact,
+                        )
                 compact_gather(
                     swa_k_cache.view(torch.uint8),
                     swa_ids,
