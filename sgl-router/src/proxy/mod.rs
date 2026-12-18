@@ -11,7 +11,7 @@ pub use abort::AbortOnDrop;
 
 use crate::health::circuit_breaker::CircuitBreaker;
 use crate::server::error::ApiError;
-use crate::server::header_utils::should_forward_request_header;
+use crate::server::header_utils::should_forward_request_header_with;
 use crate::server::metrics::{ClosedConnectionAction, MetricsRegistry};
 use crate::workers::WireProtocol;
 use anyhow::Context;
@@ -146,6 +146,9 @@ pub struct Proxy {
     /// True when inbound `--api-key` is configured: the client's Authorization is
     /// a router credential and must never be forwarded to workers.
     strip_inbound_authorization: bool,
+    /// Operator-configured extra headers forwarded on top of the built-in
+    /// whitelist (`--forward-request-headers`).
+    forward_request_headers: Vec<HeaderName>,
     /// Attached by the app context, which builds the registry after the proxy.
     metrics: Mutex<Option<Arc<MetricsRegistry>>>,
 }
@@ -229,6 +232,7 @@ impl Proxy {
             stream_idle_timeout: None,
             worker_auth: None,
             strip_inbound_authorization: false,
+            forward_request_headers: Vec::new(),
             metrics: Mutex::new(None),
         })
     }
@@ -249,6 +253,12 @@ impl Proxy {
     /// Authorization header to workers.
     pub fn with_inbound_api_key(mut self, enabled: bool) -> Self {
         self.strip_inbound_authorization = enabled;
+        self
+    }
+
+    /// Forward additional headers on top of the built-in whitelist.
+    pub fn with_forward_request_headers(mut self, headers: Vec<HeaderName>) -> Self {
+        self.forward_request_headers = headers;
         self
     }
 
@@ -500,7 +510,7 @@ impl Proxy {
             {
                 continue;
             }
-            if should_forward_request_header(name) {
+            if should_forward_request_header_with(name.as_str(), &self.forward_request_headers) {
                 forwarded.append(name, value.clone());
             }
         }

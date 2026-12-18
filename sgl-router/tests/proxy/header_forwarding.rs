@@ -138,3 +138,196 @@ async fn forwards_whitelisted_headers_strips_others() {
         "router must not forward the inbound Host header to upstream"
     );
 }
+
+fn config_with_forward(forward: &[&str]) -> Config {
+    Config {
+        server: ServerConfig {
+            host: "0".into(),
+            port: 0,
+            forward_request_headers: forward.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        },
+        observability: ObservabilityConfig::default(),
+        model: ModelConfig {
+            aliases: Vec::new(),
+            id: "tiny".into(),
+            tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
+            disable_input_ids_forwarding: false,
+            tokenizer: Default::default(),
+            policy: PolicyKind::RoundRobin,
+            decode_policy: Default::default(),
+            dp_aware: false,
+            dp_rank_policy: Default::default(),
+            decode_dp_rank_policy: None,
+            bucket_config: None,
+            reorg_buckets: None,
+            reorg_admission: Default::default(),
+            circuit_breaker: None,
+            cache_aware: None,
+            sticky: None,
+            affinity: None,
+            fused: None,
+            eligibility: None,
+            sampling_overrides: Default::default(),
+            default_chat_template_kwargs: Default::default(),
+        },
+        discovery: DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
+            urls: vec!["http://placeholder:0".into()],
+        }),
+        proxy: ProxyConfig::default(),
+        router_inflight_load: InflightLoadConfig::default(),
+    }
+}
+
+fn build_ctx(cfg: Config, specs: Vec<WorkerSpec>) -> Arc<AppContext> {
+    let allowlist = sgl_router::server::header_utils::parse_forward_header_allowlist(
+        &cfg.server.forward_request_headers,
+    )
+    .unwrap();
+    let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
+    let registry = Arc::new(WorkerRegistry::default());
+    for spec in specs {
+        let _ = registry.add(spec);
+    }
+    let policies = Arc::new(build_policy_registry(&cfg).unwrap());
+    let proxy = Arc::new(
+        Proxy::new(Duration::from_secs(5))
+            .unwrap()
+            .with_forward_request_headers(allowlist),
+    );
+    Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies))
+}
+
+fn chat_request(headers: &[(&str, &str)]) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "model": "tiny",
+                "messages": [{"role": "user", "content": "hi"}],
+            }))
+            .unwrap(),
+        ))
+        .unwrap()
+}
+
+async fn captured_headers(
+    worker: &crate::common::mock_worker::MockWorker,
+) -> std::collections::HashMap<String, String> {
+    for _ in 0..400 {
+        {
+            let guard = worker.captured.lock().unwrap();
+            if guard.last_body.is_some() {
+                return guard.headers.clone();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("worker captured no request");
+}
+
+#[tokio::test]
+async fn forwards_configured_headers_case_insensitively_and_strips_others() {
+    let worker = crate::common::mock_worker::MockWorker::start(vec![]).await;
+    let cfg = config_with_forward(&["X-Req-Id", "x-session-id", "X-Router-Id"]);
+    let app = build_router(build_ctx(
+        cfg,
+        vec![WorkerSpec {
+            id: WorkerId("w1".into()),
+            url: worker.url.clone(),
+            mode: WorkerMode::Plain,
+            model_ids: vec![ModelId("tiny".into())],
+            ..Default::default()
+        }],
+    ));
+
+    let res = app
+        .oneshot(chat_request(&[
+            ("x-req-id", "req-001"),
+            ("x-session-id", "sess-001"),
+            ("X-Router-ID", "router-001"),
+            ("x-custom-header", "must-not-forward"),
+            ("x-request-id", "rid-001"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    let seen = worker.captured.lock().unwrap();
+    for (name, value) in [
+        ("x-req-id", "req-001"),
+        ("x-session-id", "sess-001"),
+        ("x-router-id", "router-001"),
+        ("x-request-id", "rid-001"),
+    ] {
+        assert_eq!(
+            seen.headers.get(name).map(String::as_str),
+            Some(value),
+            "{name} must be forwarded"
+        );
+    }
+    assert!(
+        !seen.seen.contains("x-custom-header"),
+        "unlisted header must not be forwarded"
+    );
+}
+
+#[tokio::test]
+async fn pd_forwards_configured_headers_to_both_prefill_and_decode() {
+    let prefill = crate::common::mock_worker::MockWorker::start(vec![]).await;
+    let decode = crate::common::mock_worker::MockWorker::start(vec![]).await;
+    let cfg = config_with_forward(&["x-req-id", "x-router-id", "x-session-id"]);
+    let app = build_router(build_ctx(
+        cfg,
+        vec![
+            WorkerSpec {
+                id: WorkerId("p1".into()),
+                url: prefill.url.clone(),
+                mode: WorkerMode::Prefill,
+                model_ids: vec![ModelId("tiny".into())],
+                bootstrap_port: Some(8997),
+                ..Default::default()
+            },
+            WorkerSpec {
+                id: WorkerId("d1".into()),
+                url: decode.url.clone(),
+                mode: WorkerMode::Decode,
+                model_ids: vec![ModelId("tiny".into())],
+                ..Default::default()
+            },
+        ],
+    ));
+
+    let res = app
+        .oneshot(chat_request(&[
+            ("x-req-id", "req-pd"),
+            ("x-router-id", "router-pd"),
+            ("x-session-id", "sess-pd"),
+            ("x-custom-header", "must-not-forward"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+
+    let p_headers = captured_headers(&prefill).await;
+    let d_headers = captured_headers(&decode).await;
+    for name in ["x-req-id", "x-router-id", "x-session-id"] {
+        assert_eq!(
+            p_headers.get(name).map(String::as_str),
+            Some(match name {
+                "x-req-id" => "req-pd",
+                "x-router-id" => "router-pd",
+                _ => "sess-pd",
+            }),
+            "prefill must receive {name}"
+        );
+        assert_eq!(d_headers.get(name), p_headers.get(name), "{name} differs");
+    }
+    assert!(!p_headers.contains_key("x-custom-header"));
+    assert!(!d_headers.contains_key("x-custom-header"));
+}

@@ -372,12 +372,17 @@ fn build_app_context(
     external_kv_indexer_client: Option<Arc<dyn PrefixIndex>>,
 ) -> Result<AppContext> {
     let block_size_oracle = engine_state.block_size_oracle();
+    let forward_request_headers = sgl_router::server::header_utils::parse_forward_header_allowlist(
+        &config.server.forward_request_headers,
+    )
+    .map_err(|reason| anyhow::anyhow!("--forward-request-headers: {reason}"))?;
     let proxy = Arc::new(
         Proxy::new(Duration::from_secs(config.proxy.request_timeout_secs))
             .context("build proxy client")?
             .with_stream_idle_timeout(Duration::from_secs(config.proxy.stream_idle_timeout_secs))
             .with_worker_auth(config.server.worker_auth.clone())
-            .with_inbound_api_key(config.server.api_key.is_some()),
+            .with_inbound_api_key(config.server.api_key.is_some())
+            .with_forward_request_headers(forward_request_headers),
     );
 
     let mut app_context = AppContext::with_router_inflight_load(

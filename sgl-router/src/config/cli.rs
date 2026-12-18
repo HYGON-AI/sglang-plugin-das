@@ -169,6 +169,13 @@ pub struct ServerArgs {
     #[arg(long)]
     pub worker_management_api_key: Option<String>,
 
+    /// Additional request headers forwarded to prefill and decode workers on top
+    /// of the built-in whitelist (authorization, x-request-id, x-correlation-id,
+    /// traceparent, tracestate, x-request-id-*, x-sgl-*, x-sglext-*). Names are
+    /// case-insensitive. Protocol and router control headers are rejected.
+    #[arg(long, num_args = 1..)]
+    pub forward_request_headers: Vec<String>,
+
     /// Upstream timeout in seconds: the whole response of a non-streaming request,
     /// the response headers of a streaming one. SGLang's chat endpoint sends those
     /// headers with the first token, so for streaming chat this bounds time to
@@ -786,6 +793,7 @@ impl Cli {
                 shutdown_drain_secs: self.server.shutdown_drain_secs,
                 termination_grace_secs: self.server.termination_grace_secs,
                 api_key,
+                forward_request_headers: self.server.forward_request_headers,
                 worker_auth,
                 worker_management_auth,
             },
@@ -1665,6 +1673,70 @@ mod tests {
         let auth = c.server.worker_management_auth.unwrap();
         assert_eq!(auth, "Bearer management-secret");
         assert!(auth.is_sensitive());
+    }
+
+    #[test]
+    fn inbound_api_key_maps_redacted_and_rejects_empty() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://10.0.0.1:30000",
+            "--api-key",
+            "inbound-secret",
+        ]))
+        .unwrap();
+        assert!(c.server.api_key.is_some());
+        assert!(c.server.worker_auth.is_none());
+        assert!(c.server.worker_management_auth.is_none());
+        let debug = format!("{:?}", c.server);
+        assert!(!debug.contains("inbound-secret"), "{debug}");
+        let err = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://10.0.0.1:30000",
+            "--api-key",
+            "",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--api-key"), "{err}");
+    }
+
+    #[test]
+    fn forward_request_headers_maps_and_rejects_protected_or_invalid() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://10.0.0.1:30000",
+            "--forward-request-headers",
+            "X-Req-Id",
+            "x-session-id",
+        ]))
+        .unwrap();
+        assert_eq!(
+            c.server.forward_request_headers,
+            vec!["X-Req-Id".to_string(), "x-session-id".to_string()]
+        );
+        for bad in ["Host", "content-type", "x-sgl-decode-url"] {
+            let err = into_config_owned(with_model(&[
+                "--worker-urls",
+                "http://10.0.0.1:30000",
+                "--forward-request-headers",
+                bad,
+            ]))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("--forward-request-headers") && err.contains("cannot be forwarded"),
+                "{bad}: {err}"
+            );
+        }
+        let err = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://10.0.0.1:30000",
+            "--forward-request-headers",
+            "bad:name",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--forward-request-headers"), "{err}");
     }
 
     /// Several values, not just the default: a clamp or a rescale in the

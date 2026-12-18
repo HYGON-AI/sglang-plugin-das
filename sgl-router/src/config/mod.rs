@@ -54,6 +54,13 @@ impl Config {
             validate_bucket_config(bucket_config)?;
         }
         self.model.sampling_overrides.validate()?;
+        if let Some(api_key) = self.server.api_key.as_ref() {
+            ensure!(!api_key.is_empty(), "--api-key must not be empty");
+        }
+        crate::server::header_utils::parse_forward_header_allowlist(
+            &self.server.forward_request_headers,
+        )
+        .map_err(|reason| anyhow!("--forward-request-headers: {reason}"))?;
         validate_trace_sampler_ratio(self.observability.trace.trace_sampler_ratio)?;
         ensure!(
             self.proxy.request_timeout_secs > 0,
