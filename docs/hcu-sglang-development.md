@@ -7523,3 +7523,11 @@ SGLang 1.0.0 使用三维 KV 缓存时，原配方在 EAGLE Verify 图捕获期�
 仅在 `qwen4-35b-a3b-bf16.yaml` 中将 `SGLANG_HCU_QSA_DECODE_IMPL` 默认设为 `native-paged`。显式环境变量和部署配置仍可覆盖默认值。全局默认、其他精度、Prefill 选项和原生算子的适用条件保持不变。不支持原生分页的输入仍沿用既有回退路径。
 
 使用 SGLang 1.0.0 镜像，仅替换插件。BW1000 64G（E5M2 KV）和 BW1100 144G（E4M3 KV）均沿用原 Cookbook 的 TP2、`--mem-fraction-static 0.90` 和 EAGLE 3/1/4，未显式指定 QSA 实现。日志确认每台机器的两个 TP 进程均启用原生分页解码，并完成 Prefill、Verify 和 Draft 图捕获。两种机型各通过 6 个对话用例，批大小 1 和 48 的续写结果均符合预期，正常结束且投机验证计数非零。BW1100 96G 仅检查配方解析，未做实机测试。未验证 PD 分离、全量精度和吞吐。
+
+## DeepSeek V4.1 Flash 1214 的 INT4 Engram 和 P/D 投票
+
+- 将临时兼容模块中的查表逻辑移入 plugin。HCU 上的 `deepseek_v41` 声明 `engram_embed_quant=int4` 时，解码层选用 `Int4Engram`，其他量化格式沿用原实现。无需覆盖 SGLang 安装文件或改动 adapter。
+- 仅支持每个 TP rank 独立持有的 CPU 分片，行宽 256，每 32 个值共用一个 BF16 缩放因子，零点为 8。加载时检查 `weight_packed`、`weight_scale`、`weight_shape` 的类型、形状和完整性。非本分片的行输出零，继续使用 SGLang 的通信路径。
+- Decode 预分配阶段的可选条件可能为 `None`。投票前将其转为布尔值，当前 rank 以 0 参与归约，避免 `int(None)` 异常。
+- SGLang 1.0.0 容器中，`pytest -q tests/runtime/test_engram_int4.py` 通过 4 项，指定 `SGLANG_SOURCE_ROOT` 后 `python -m unittest discover -s tests -p test_pd_kv_storage.py` 通过 26 项。抽取 1214 权重第 1、14 层的首段、中段和尾段，各取 64 行，INT32 和 INT64 索引的 DCU 输出均与 CPU 解包结果逐元素相等。
+- 两个分片在单卡上分别验证。本次未用集成后的 plugin 重启完整模型或复跑多机精度。此前 IFB 与 P/D 分数来自临时兼容模块。

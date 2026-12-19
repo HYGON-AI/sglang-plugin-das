@@ -415,7 +415,10 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         self._init_hyper_connections()
         self.engram = None
         if engram_layout is not None and layer_id in engram_layout.layer_ids:
-            self.engram = Engram(
+            from hcu_sglang.layers.engram import select_engram
+
+            engram_cls = select_engram(config, Engram)
+            self.engram = engram_cls(
                 config,
                 layer_id,
                 engram_layout,
