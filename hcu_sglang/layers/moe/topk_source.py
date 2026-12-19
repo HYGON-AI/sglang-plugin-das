@@ -3511,31 +3511,69 @@ def _post_process_topk_ids(
                 if remap_info is not None
                 else None
             )
+            _static_policy = ep_static_dispatch_policy()
+            use_waterfill = (
+                remap_info is not None
+                and _static_policy == "waterfill"
+                and not getattr(remap_info, "rank_invariant", False)
+                and getattr(remap_info, "partial_logical_to_all_physical_map", None) is not None
+                and getattr(remap_info, "partial_logical_to_all_physical_map_num_valid", None) is not None
+            )
             use_striped = (
                 remap_info is not None
-                and ep_static_dispatch_policy() == "striped"
+                and _static_policy in ("striped", "waterfill")
                 and not getattr(remap_info, "rank_invariant", False)
                 and getattr(remap_info, "partial_logical_to_all_physical_map", None) is not None
             )
-            hip_fused_remap_and_pad = _fused_hip_static_remap_and_pad(
-                topk_ids,
-                topk_weights,
-                phys_map,
-                num_token_non_padded,
-                zero_weights=not _skip_hip_pad_mask,
-                all_physical_map=(
-                    remap_info.partial_logical_to_all_physical_map
-                    if use_striped
-                    else None
-                ),
-                num_valid=(
-                    remap_info.partial_logical_to_all_physical_map_num_valid
-                    if use_striped
-                    else None
-                ),
-                source_rank=int(getattr(remap_info, "source_rank", 0)) if use_striped else 0,
-                stripe_replicas=use_striped,
-            )
+            hip_fused_remap_and_pad = False
+            if use_waterfill:
+                from hcu_sglang.eplb.hip_waterfill_remap import fused_hip_waterfill_remap_and_pad
+                hip_fused_remap_and_pad = fused_hip_waterfill_remap_and_pad(
+                    topk_ids,
+                    topk_weights,
+                    remap_info.partial_logical_to_all_physical_map,
+                    remap_info.partial_logical_to_all_physical_map_num_valid,
+                    num_token_non_padded,
+                    zero_weights=not _skip_hip_pad_mask,
+                    ep_size=int(getattr(remap_info, "ep_size", 0)),
+                    num_physical_experts=int(getattr(remap_info, "num_physical_experts", 0)),
+                    source_rank=int(getattr(remap_info, "source_rank", 0)),
+                )
+            if (
+                not hip_fused_remap_and_pad
+                and use_striped
+                and getattr(remap_info, "partial_logical_to_all_physical_map_num_valid", None) is not None
+            ):
+                from hcu_sglang.eplb.hip_waterfill_remap import fused_hip_striped_remap_and_pad
+                hip_fused_remap_and_pad = fused_hip_striped_remap_and_pad(
+                    topk_ids,
+                    topk_weights,
+                    remap_info.partial_logical_to_all_physical_map,
+                    remap_info.partial_logical_to_all_physical_map_num_valid,
+                    num_token_non_padded,
+                    zero_weights=not _skip_hip_pad_mask,
+                    source_rank=int(getattr(remap_info, "source_rank", 0)),
+                )
+            if not hip_fused_remap_and_pad:
+                hip_fused_remap_and_pad = _fused_hip_static_remap_and_pad(
+                    topk_ids,
+                    topk_weights,
+                    phys_map,
+                    num_token_non_padded,
+                    zero_weights=not _skip_hip_pad_mask,
+                    all_physical_map=(
+                        remap_info.partial_logical_to_all_physical_map
+                        if use_striped
+                        else None
+                    ),
+                    num_valid=(
+                        remap_info.partial_logical_to_all_physical_map_num_valid
+                        if use_striped
+                        else None
+                    ),
+                    source_rank=int(getattr(remap_info, "source_rank", 0)) if use_striped else 0,
+                    stripe_replicas=use_striped,
+                )
     if _is_cuda and not skip_deepep_padded_tokens and not hip_fused_remap_and_pad:
         # LP path: solve LP outside torch.compile (the solver contains an
         # EP all-reduce that can't run inside compiled regions).

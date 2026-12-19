@@ -40,6 +40,7 @@ class ExpertLocationDispatchInfo(N.ExpertLocationDispatchInfo):
     rank_invariant: bool = False
     layer_id: int = 0
     source_rank: int = 0
+    ep_size: int = 0
 
     @classmethod
     def init_new(cls, layer_id: int):
@@ -76,6 +77,7 @@ class ExpertLocationDispatchInfo(N.ExpertLocationDispatchInfo):
             ep_dispatch_algorithm=ep_dispatch_algorithm,
             layer_id=layer_id,
             source_rank=get_parallel().moe_ep_rank,
+            ep_size=expert_location_metadata.ep_size,
             rank_invariant=get_exec().moe.moe_a2a_backend == "none",
             partial_logical_to_rank_dispatch_physical_map=(
                 expert_location_metadata.logical_to_rank_dispatch_physical_map[
@@ -146,7 +148,7 @@ def _topk_ids_logical_to_physical_static(
 
     if (
         info is not None
-        and ep_static_dispatch_policy() == "striped"
+        and ep_static_dispatch_policy() in ("striped", "waterfill")
         and not getattr(info, "rank_invariant", False)
         and getattr(info, "partial_logical_to_all_physical_map", None) is not None
         and topk_ids.ndim >= 1
