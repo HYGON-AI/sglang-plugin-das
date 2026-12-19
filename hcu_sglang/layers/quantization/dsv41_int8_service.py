@@ -69,6 +69,13 @@ class _NativeOps:
 
 
 @lru_cache(maxsize=1)
+def has_native_backend():
+    from importlib.util import find_spec
+
+    return find_spec("sgl_kernel.dsv41_int8") is not None
+
+
+@lru_cache(maxsize=1)
 def backend():
     from sgl_kernel.dsv41_int8 import load_native
 

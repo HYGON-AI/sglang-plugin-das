@@ -64,10 +64,16 @@ def _grouped(x, w, s, groups, rank, *, output_dtype=None, input_quant_args=None,
     if not m or not rank:
         return torch.empty((m, groups, rank), dtype=output_dtype, device=x.device)
     if x.is_cuda and torch.version.hip is not None:
-        from .dsv41_int8_service import project
+        from .dsv41_int8_service import has_native_backend, project
 
-        return project(x, w, s, groups, rank, output_dtype=output_dtype,
-                       input_quant_args=input_quant_args, quantize_output=quantize_output)
+        if has_native_backend() or envs.SGLANG_DSV41_INT8_SERVICE_OPT.get():
+            return project(x, w, s, groups, rank, output_dtype=output_dtype,
+                           input_quant_args=input_quant_args, quantize_output=quantize_output)
+        if input_quant_args is None and not quantize_output:
+            from . import dsv41_int8_native
+
+            if dsv41_int8_native.supported(x, groups, rank, output_dtype):
+                return dsv41_int8_native.project(x, w, s, groups, rank)
     if input_quant_args is not None or quantize_output:
         raise ValueError("Fused INT8 projection requires HIP and SERVICE_OPT=1")
     xf = x.float()

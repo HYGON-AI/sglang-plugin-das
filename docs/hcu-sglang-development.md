@@ -7563,3 +7563,5 @@ SGLang 1.0.0 同镜像隔离测试通过 116 个专项用例及 75 个子用例�
 统一预填充会在 P 进程加载 HCU mHC 边界，设备检测改用 sglang.srt.utils 的 1.0.0 导出。D 进程没有启用该路径。
 
 DSPARK 草稿层在 SGLang 1.0.0 上关闭 `uses_expert_location`，让原生加载器按 EP rank 分配逻辑专家，避免套用主模型的静态专家重排表。旧版继续使用 `_weight_loader_physical`。在安装 1.0.0 的环境中执行 `python3 tests/runtime/dspark_expert_loading_cpu.py` 可验证权重与量化尺度的分片、共享专家及主模型重排。
+
+当前 1.0.0 adapter 缺少 `sgl_kernel.dsv41_int8`。未开启打包服务时，gfx936 上符合形状的 WoA 投影沿用本分支的原生 HIP 内核，其余投影使用原有逐组 INT8 实现。提供新模块的环境继续使用服务入口。`HCU_PLUGIN_RUN_GPU_TESTS=1 python3 tests/runtime/channelwise_int8_native.py` 已验证数值、图回放和双流。
