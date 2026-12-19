@@ -7531,3 +7531,29 @@ SGLang 1.0.0 使用三维 KV 缓存时，原配方在 EAGLE Verify 图捕获期�
 - Decode 预分配阶段的可选条件可能为 `None`。投票前将其转为布尔值，当前 rank 以 0 参与归约，避免 `int(None)` 异常。
 - SGLang 1.0.0 容器中，`pytest -q tests/runtime/test_engram_int4.py` 通过 4 项，指定 `SGLANG_SOURCE_ROOT` 后 `python -m unittest discover -s tests -p test_pd_kv_storage.py` 通过 26 项。抽取 1214 权重第 1、14 层的首段、中段和尾段，各取 64 行，INT32 和 INT64 索引的 DCU 输出均与 CPU 解包结果逐元素相等。
 - 两个分片在单卡上分别验证。本次未用集成后的 plugin 重启完整模型或复跑多机精度。此前 IFB 与 P/D 分数来自临时兼容模块。
+
+## 2026-12-20 SGLang 1.0.0 上的 DeepSeek V4.1 Flash P/D 优化
+
+### 迁移范围
+
+在 `d0e8a17` 上对照本地 `main` 的 `3bdbf7a`，逐项合入以下运行时代码及配套测试，保留 1.0.0 的模型加载、KV 存储和共享专家接口。adapter 不变。
+
+| 来源 | 合入内容 |
+| --- | --- |
+| `a1b135d` | 挑选 DSPARK 分块预填充、P/D 轮询和完成队列相关改动。保留 1.0.0 已有的图捕获回退和原生缓存插入结果复用。 |
+| `63c5dcb` | mHC 预填充投影的 whole-K Triton 路径。 |
+| `ac69725` | CP 解码稀疏 KV 的索引顺序和边界处理。 |
+| `2322db5` | 限制 LayerSplit CP 预填充时稠密 MQA logits 的临时空间。 |
+| `3bdbf7a` | W4A8 投影和 MoE、DSPARK、DeepEP、窗口 KV 传输、NUMA 以及多模态 EPD 依赖。保留上游来源记录及 EPD 示例。 |
+
+### 1.0.0 接口处理
+
+- 保留原有 INT4 Engram 分片选择和 Decode 预分配投票。共享专家路由读取 `num_shared_topk_slots`，视觉路由已追加的共享列不参与路由专家重映射。
+- 沿用 1.0.0 的压缩线性层和草稿 logits 注册入口，分别分派量化输入及词表并行路径，避免重复注册。同版本多模态类型从 `req_types` 和 `multimodal.modality` 导入。
+- 记录变更后的实现哈希，保留历史来源哈希和逆向还原规则。单测按 1.0.0 的原生 mHC 和路由接口构建测试桩。
+
+### 验证边界
+
+在 gfx936 上，小于 4096 行的非空输入避开不支持该形状的 BF16x3。BF16 FlashMLA 同时使用主 KV 和额外 KV 时回退至分块 PyTorch 实现。原生 1.0.0 使用插入返回的节点保护缓存，不重复挂接旧版 SWA checkpoint 回查逻辑。
+
+SGLang 1.0.0 同镜像隔离测试通过 116 个专项用例及 75 个子用例，另有 26 个 P/D KV 存储用例通过。通用单测发现扩散模型 FP8 注册列表预期缺少 requantize_with_max_scale，在原提交 d0e8a17 的同一测试中复现。未验证 EPD 多模态集群、其他芯片及所有可选算子的同输入数值对齐。服务压测与完整题集结果另行记录。
