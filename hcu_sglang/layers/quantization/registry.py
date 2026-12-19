@@ -190,23 +190,30 @@ def around_verify_quantization(original: Callable[..., Any], model_config):
 def around_get_quant_method(
     original: Callable[..., Any], config, layer, *args, **kwargs
 ):
-    """An embedding the INT8 config ignores gets the unquantized method that can embed.
+    """A layer the INT8 config ignores gets the unquantized method its kind can use.
 
-    SGLang's W8A8Int8Config answers UnquantizedLinearMethod for every ignored layer, and
-    VocabParallelEmbedding then refuses it: "The class UnquantizedLinearMethod must
-    implement the 'embedding' method" (model CI run 50323516945: MiMo-V2-Flash-Channel-INT8
-    with --quantization w8a8_int8). Everything else is answered as the config answered it.
+    SGLang's W8A8Int8Config answers UnquantizedLinearMethod for every ignored layer,
+    whatever the layer is (the other configs ask the layer's kind first). On 1.0.0 an
+    embedding then refuses it ("The class UnquantizedLinearMethod must implement the
+    'embedding' method"; model CI run 50323516945: MiMo-V2-Flash-Channel-INT8 with
+    --quantization w8a8_int8), and an attention layer, which asks for its KV scales, calls
+    create_weights(layer) on it and dies (seen on a card, with the CI's own command). A
+    linear layer keeps the config's answer; an embedding gets UnquantizedEmbeddingMethod,
+    as the host gives it when the config has nothing; anything else gets None.
     """
     method = original(config, layer, *args, **kwargs)
+    from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.quantization.unquant import (
         UnquantizedEmbeddingMethod,
         UnquantizedLinearMethod,
     )
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
-    if type(method) is UnquantizedLinearMethod and type(layer) is VocabParallelEmbedding:
+    if type(method) is not UnquantizedLinearMethod or isinstance(layer, LinearBase):
+        return method
+    if isinstance(layer, VocabParallelEmbedding):
         return UnquantizedEmbeddingMethod()
-    return method
+    return None
 
 
 def _select_glm5next_weights(weights, model):
