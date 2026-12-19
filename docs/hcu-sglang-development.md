@@ -7307,3 +7307,11 @@ AROUND Hook 3 项和版本兼容 26 项通过，版本兼容测试在导入时�
 - 调整 DeepSeek 后端选择和分块 MHA 核心：仅在非 CP、非推测的 HCU MLA 可分段预填充图中选择分块 MHA，按回放时实际行数和前缀执行注意力，补零其余输出。保留原有解码、普通预填充及其他后端路径。专家 GEMM 由独立 adapter 仓库处理。
 - 运行 `python tests/runtime/hcu_mla_prefill_graph.py -v`，分支和有效行测试 2/2 通过。Kimi-K2.7-Code INT4 两层 TP8、BF16、FP8 E4M3 KV、page 64，预填充图和解码图捕获通过；23、9300、9370 token 请求均生成 4 token，最后一次命中 9280 token 前缀。两层用例不验证语义。未覆盖 CP、推测解码、全量数据集及其他模型。
 - 完整模型 TP8 复测：保留 131072 上下文配置、8192 分块及预填充和解码图，8 个 TP rank 均记录 Marlin 两阶段 GEMM。默认聊天模板的问候、上下文记忆与算术、Python 函数、8728 token 跨块标记提取均正常停止。未压测最大上下文及 64 并发。
+
+## DeepSeek V4.1 Flash 1214 的 INT4 Engram 和 P/D 投票
+
+- 将临时兼容模块中的查表逻辑移入 plugin。HCU 上的 `deepseek_v41` 声明 `engram_embed_quant=int4` 时，解码层选用 `Int4Engram`，其他量化格式沿用原实现。无需覆盖 SGLang 安装文件或改动 adapter。
+- 仅支持每个 TP rank 独立持有的 CPU 分片，行宽 256，每 32 个值共用一个 BF16 缩放因子，零点为 8。加载时检查 `weight_packed`、`weight_scale`、`weight_shape` 的类型、形状和完整性。非本分片的行输出零，继续使用 SGLang 的通信路径。
+- Decode 预分配阶段的可选条件可能为 `None`。投票前将其转为布尔值，当前 rank 以 0 参与归约，避免 `int(None)` 异常。
+- SGLang 1.0.0 容器中，`pytest -q tests/runtime/test_engram_int4.py` 通过 4 项，指定 `SGLANG_SOURCE_ROOT` 后 `python -m unittest discover -s tests -p test_pd_kv_storage.py` 通过 26 项。抽取 1214 权重第 1、14 层的首段、中段和尾段，各取 64 行，INT32 和 INT64 索引的 DCU 输出均与 CPU 解包结果逐元素相等。
+- 两个分片在单卡上分别验证。本次未用集成后的 plugin 重启完整模型或复跑多机精度。此前 IFB 与 P/D 分数来自临时兼容模块。
