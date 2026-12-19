@@ -7557,3 +7557,5 @@ SGLang 1.0.0 使用三维 KV 缓存时，原配方在 EAGLE Verify 图捕获期�
 在 gfx936 上，小于 4096 行的非空输入避开不支持该形状的 BF16x3。BF16 FlashMLA 同时使用主 KV 和额外 KV 时回退至分块 PyTorch 实现。原生 1.0.0 使用插入返回的节点保护缓存，不重复挂接旧版 SWA checkpoint 回查逻辑。
 
 SGLang 1.0.0 同镜像隔离测试通过 116 个专项用例及 75 个子用例，另有 26 个 P/D KV 存储用例通过。通用单测发现扩散模型 FP8 注册列表预期缺少 requantize_with_max_scale，在原提交 d0e8a17 的同一测试中复现。未验证 EPD 多模态集群、其他芯片及所有可选算子的同输入数值对齐。服务压测与完整题集结果另行记录。
+
+双机首启暴露两个仅在实际服务配置下触发的问题。预填充融合边界按 1.0.0 从 layernorm 导入 RMSNorm 内核。原生模型没有 determine_num_fused_shared_experts 时，沿用 1.0.0 的 get_num_fused_shared_experts 读取加载器选择。静态检查通过，双机结果另记。

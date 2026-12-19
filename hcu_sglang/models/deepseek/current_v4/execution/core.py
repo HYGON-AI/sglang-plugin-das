@@ -2013,7 +2013,12 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
             from hcu_sglang.multimodal.dsv41.cp import model_prepare_cp_inputs
 
             self.prepare_cp_inputs = MethodType(model_prepare_cp_inputs, self)
-        self.determine_num_fused_shared_experts()
+        if hasattr(self, "determine_num_fused_shared_experts"):
+            self.determine_num_fused_shared_experts()
+        else:
+            from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
+
+            self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
