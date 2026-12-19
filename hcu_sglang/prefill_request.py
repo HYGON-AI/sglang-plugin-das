@@ -16,10 +16,15 @@
 # ==============================================================================
 
 from __future__ import annotations
+from typing import TYPE_CHECKING, Mapping, Optional
 from sglang.srt.managers import schedule_batch as N
 from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan as _LegacyStagedPrefetchPlan
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from hcu_sglang.utils.detection import is_hcu
+
+if TYPE_CHECKING:  # the two states upstream's schedule_batch imports for typing only
+    from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
+    from sglang.srt.sampling.custom_logit_processor import PageGuardState
 
 
 _LEGACY_PLAN = [_LegacyStagedPrefetchPlan]
@@ -285,7 +290,7 @@ class Req(N.Req):
         self.retracted_stain = False
 
         self.weight_version_events: N.List[N.WeightVersionEvent] = []
-        self.prefill_weight_versions: Optional[WeightVersionSpans] = None
+        self.prefill_weight_versions: Optional[N.WeightVersionSpans] = None
 
         # Incremental streamining
         self.send_token_offset: int = 0
