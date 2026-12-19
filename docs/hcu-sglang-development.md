@@ -7559,3 +7559,5 @@ SGLang 1.0.0 使用三维 KV 缓存时，原配方在 EAGLE Verify 图捕获期�
 SGLang 1.0.0 同镜像隔离测试通过 116 个专项用例及 75 个子用例，另有 26 个 P/D KV 存储用例通过。通用单测发现扩散模型 FP8 注册列表预期缺少 requantize_with_max_scale，在原提交 d0e8a17 的同一测试中复现。未验证 EPD 多模态集群、其他芯片及所有可选算子的同输入数值对齐。服务压测与完整题集结果另行记录。
 
 双机首启暴露两个仅在实际服务配置下触发的问题。预填充融合边界按 1.0.0 从 layernorm 导入 RMSNorm 内核。原生模型没有 determine_num_fused_shared_experts 时，沿用 1.0.0 的 get_num_fused_shared_experts 读取加载器选择。静态检查通过，双机结果另记。
+
+统一预填充会在 P 进程加载 HCU mHC 边界，设备检测改用 sglang.srt.utils 的 1.0.0 导出。D 进程没有启用该路径。

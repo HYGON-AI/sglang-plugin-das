@@ -16,7 +16,7 @@ from sglang.kernels.ops.layernorm.rmsnorm_fake_quant_amd_gfx95 import (
     rmsnorm_row_chunk,
     row_major_2d,
 )
-from sglang.srt.utils.common import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip
 from hcu_sglang.utils.detection import is_hcu
 
 _is_hip = is_hip() or is_hcu()
