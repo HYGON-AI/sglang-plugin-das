@@ -187,6 +187,28 @@ def around_verify_quantization(original: Callable[..., Any], model_config):
         module.is_hip = original_is_hip
 
 
+def around_get_quant_method(
+    original: Callable[..., Any], config, layer, *args, **kwargs
+):
+    """An embedding the INT8 config ignores gets the unquantized method that can embed.
+
+    SGLang's W8A8Int8Config answers UnquantizedLinearMethod for every ignored layer, and
+    VocabParallelEmbedding then refuses it: "The class UnquantizedLinearMethod must
+    implement the 'embedding' method" (model CI run 50323516945: MiMo-V2-Flash-Channel-INT8
+    with --quantization w8a8_int8). Everything else is answered as the config answered it.
+    """
+    method = original(config, layer, *args, **kwargs)
+    from sglang.srt.layers.quantization.unquant import (
+        UnquantizedEmbeddingMethod,
+        UnquantizedLinearMethod,
+    )
+    from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+    if type(method) is UnquantizedLinearMethod and type(layer) is VocabParallelEmbedding:
+        return UnquantizedEmbeddingMethod()
+    return method
+
+
 def _select_glm5next_weights(weights, model):
     model_types = {(cls.__module__, cls.__name__) for cls in type(model).__mro__}
     if model_types.intersection({
@@ -238,5 +260,10 @@ def register_hooks() -> None:
     HookRegistry.register(
         "sglang.srt.model_loader.loader.DefaultModelLoader._get_all_weights",
         around_get_all_weights,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.layers.quantization.w8a8_int8.W8A8Int8Config.get_quant_method",
+        around_get_quant_method,
         HookType.AROUND,
     )
