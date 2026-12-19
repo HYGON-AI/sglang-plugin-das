@@ -650,7 +650,7 @@
       "target": "hcu_sglang/layers/attention/glm5_next/kpool/indexer.py",
       "source": "python/sglang/srt/layers/attention/glm5_next/kpool/indexer.py",
       "source_sha256": "11b95842a038ae37ae260566f82ef7ab7db67c87cd98d6382a96e32116b87368",
-      "target_sha256": "81d4fd11c0c0bb8885cc112c1dc40ef3679d4d4d34a67fd022b318776469e8a2",
+      "target_sha256": "5249ab64bf371d605b326981283f2b1e540f25cc44affcfea4b48121fef76986",
       "reverse_replacements": [
         [
           "from sglang.srt.environ import envs\nfrom sglang.srt.layers.attention.dsa.kpool_fp8_index import build_pooled_page_table_64\nfrom sglang.srt.layers import deep_gemm_wrapper\n",
@@ -755,6 +755,16 @@
         [
           "            from hcu_sglang.layers.attention.glm5_next.triton_kernel import act_quant\n",
           "            from sglang.srt.layers.attention.glm5_next.triton_kernel import act_quant\n",
+          "once"
+        ],
+        [
+          "        # (2) Run tail/compress on the alt stream while the current stream\n        # prepares the platform-specific query representation and head-gate\n        # weights for paged top-k (INT8 on HCU, FP8 elsewhere). The compressed\n        # index-K cache is INT8 with an FP32 scale on HCU (the kpool kernels\n        # quantize to int8), and lightop's paged logits takes an int8 query for\n        # it whichever of the two schedulings runs; a bf16 query is refused.\n        if enable_dual_stream:\n            current_stream = torch.cuda.current_stream()\n            self.alt_stream.wait_stream(current_stream)\n            if return_indices:\n                if is_hcu():\n                    q_index, q_scale = per_token_quant_int8(query)\n                    weights = self._get_logits_head_gate(x, q_scale)\n                else:\n                    q_index, q_scale = act_quant(query, self.block_size, self.scale_fmt)\n                    weights = self._get_logits_head_gate(x, q_scale)\n",
+          "        # (2) Run tail/compress on the alt stream while the current stream\n        # prepares the platform-specific query representation and head-gate\n        # weights for paged top-k (BF16 on HCU, FP8 elsewhere).\n        if enable_dual_stream:\n            current_stream = torch.cuda.current_stream()\n            self.alt_stream.wait_stream(current_stream)\n            if return_indices:\n                if is_hcu():\n                    q_index = query\n                    weights = self._get_bf16_logits_head_gate(x)\n                else:\n                    q_index, q_scale = act_quant(query, self.block_size, self.scale_fmt)\n                    weights = self._get_logits_head_gate(x, q_scale)\n",
+          "once"
+        ],
+        [
+          "            if is_hcu():\n                if overlap_prefill:\n                    q_index, weights = self._prepare_hcu_prefill_q_and_logits_head_gate(\n                        query, x\n                    )\n                else:\n                    # INT8 for the paged logits, as in the sequential branch below.\n                    q_index, q_scale = per_token_quant_int8(query)\n                    weights = self._get_logits_head_gate(x, q_scale)\n",
+          "            if is_hcu():\n                q_index = query\n                weights = self._get_bf16_logits_head_gate(x)\n                if overlap_prefill:\n                    q_index, weights = self._prepare_hcu_prefill_q_and_logits_head_gate(\n                        query, x\n                    )\n",
           "once"
         ]
       ],
