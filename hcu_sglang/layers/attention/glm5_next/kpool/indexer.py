@@ -56,6 +56,10 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 from hcu_sglang.mem_cache.glm5_index_cache import (
     commit_kpool_write_buffer,
     get_kpool_write_buffer,
@@ -135,6 +139,58 @@ def _ensure_min_heads(x: torch.Tensor) -> torch.Tensor:
         assert 8 % num_heads == 0
         x = x.repeat_interleave(8 // num_heads, dim=1)
     return x
+
+
+@eager_on_graph(True)
+def _bcg_indexer_prefill(
+    indexer: "IndexerKPool",
+    x: torch.Tensor,
+    q_lora: torch.Tensor,
+    positions: torch.Tensor,
+    output: torch.Tensor,
+    layer_id: int,
+) -> None:
+    """The prefill indexer between two captured segments of the breakable prefill graph.
+
+    The plan of a prefill batch, its page tables and its cache destinations change with every batch,
+    and a captured segment keeps the tensors of the batch it was captured with. So only the activations
+    come from the capture arguments: the batch is read from the forward context when this runs,
+    eagerly, and the result is written into ``output``, which the next captured segment reads.
+    """
+    from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
+
+    forward_batch = get_forward_batch()
+    n = forward_batch.extend_num_tokens
+    num_logical = sum(forward_batch.extend_seq_lens_cpu)
+    if n is None or not 0 <= n <= x.shape[0]:
+        raise ValueError(f"Invalid kpool indexer prefill token count: {n}")
+    if n > q_lora.shape[0] or n > positions.shape[0]:
+        raise ValueError("Kpool indexer prefill inputs have inconsistent rows")
+    return_indices = output.shape[0] != 0
+    result = indexer._forward_cuda_impl(
+        x=x[:n],
+        q_lora=q_lora[:n],
+        positions=positions[:n],
+        forward_batch=forward_batch,
+        layer_id=layer_id,
+        return_indices=return_indices,
+    )
+    if not return_indices:
+        return
+    if (
+        result is None
+        or result.ndim != 2
+        or not num_logical <= result.shape[0] <= n
+        or result.shape[1] != output.shape[1]
+    ):
+        raise ValueError(
+            "The prefill indexer of the breakable prefill graph returned an unexpected shape: got "
+            f"{None if result is None else tuple(result.shape)}, expected between {num_logical} "
+            f"and {n} rows of width {output.shape[1]}"
+        )
+    # The following captured attention segment reads this stable padded buffer.
+    output[:num_logical].copy_(result[:num_logical])
+    output[num_logical:].fill_(-1)
 
 
 class IndexerKPool(Indexer):
@@ -1665,6 +1721,40 @@ class IndexerKPool(Indexer):
         )
 
     def forward_cuda(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        return_indices: bool = True,
+    ) -> Optional[torch.Tensor]:
+        # Prefill under the breakable prefill graph runs as an eager break. The
+        # plan and the page tables of a prefill batch change with every request,
+        # and a captured segment keeps the ones of its capture-time batch: on
+        # SGLang 1.0.0 the first replay of GLM-5.3-Flash died in the
+        # short-sequence gather, still on the capture batch's one-row page
+        # table. Like the host's own kpool indexer, run it eagerly between the
+        # segments and bridge the result into a stable buffer for the captured
+        # attention.
+        if is_in_breakable_cuda_graph() and effective_forward_mode(
+            forward_batch
+        ).is_extend_without_speculative():
+            output = torch.empty(
+                (
+                    x.shape[0] if return_indices else 0,
+                    self.index_topk + self.index_kpool - 1,
+                ),
+                dtype=torch.int32,
+                device=x.device,
+            )
+            _bcg_indexer_prefill(self, x, q_lora, positions, output, layer_id)
+            return output if return_indices else None
+        return self._forward_cuda_impl(
+            x, q_lora, positions, forward_batch, layer_id, return_indices
+        )
+
+    def _forward_cuda_impl(
         self,
         x: torch.Tensor,
         q_lora: torch.Tensor,

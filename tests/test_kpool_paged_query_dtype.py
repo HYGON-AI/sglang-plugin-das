@@ -30,6 +30,7 @@ METHODS = (
     "_forward_cuda_target_verify",
     "_get_topk_paged_verify",
     "forward_cuda",
+    "_forward_cuda_impl",
     "_get_topk_paged",
 )
 
@@ -216,6 +217,7 @@ class Scene:
             is_hip=lambda: False,
             is_npu=lambda: False,
             effective_forward_mode=lambda batch: mode,
+            is_in_breakable_cuda_graph=lambda: False,  # a decode batch of the decode graph
             get_is_capture_mode=lambda: dual_stream,
             DUAL_STREAM_TOKEN_THRESHOLD=1024,
             dsa_use_prefill_cp=lambda batch, enabled: False,
@@ -248,7 +250,7 @@ class KPoolPagedQueryTests(unittest.TestCase):
         scene = Scene(kernel, dual_stream)
         namespace = dict(scene.globals)
         exec(methods(), namespace)
-        for name in ("_get_topk_paged_verify", "_get_topk_paged"):
+        for name in ("_get_topk_paged_verify", "_get_topk_paged", "_forward_cuda_impl"):
             setattr(scene.indexer, name, functools.partial(namespace[name], scene.indexer))
         with mock.patch.dict(sys.modules, scene.modules):
             with self.assertRaises(KernelReached):
