@@ -19,6 +19,7 @@
   `tools/build_migration_manifest.py` 生成的迁移清单）
 - 本地路径：[cpu_cache_methods.py](hcu_sglang/mem_cache/cpu_cache_methods.py)，抽取 Tensorcast、HF3FS、SeaweedFS、token-major、multimodal、StorageAttachment、Mamba 和 UnifiedCacheLinkerWrapper 构造方法；保留 Tensorcast 原 SPDX 与 SGLang 版权行。逐定义来源 SHA 见 [CPU 来源合同](tests/contracts/cpu_cache_sources.json)，目标文件 SHA 与接线归属见 [运行时来源合同](tests/contracts/runtime_owned_sources.json)。
 - HYGON 修改：hook 接线与 HCU 适配，见各文件与 docs/migration.md
+- 本地路径：`sgl-router/` 与 `sgl-router/rust/{sglang-processor,sglang-api-types}`——迁入 sgl-router 与共享 Rust crate，固定上游基线 `7b45c744300d009291840da94a548e95303474b0` + PR #56947 head `99ad11895c`；保留源文件 SPDX/版权声明，未含 SGLang 引擎源码；差异与同步方式见 [sgl-router/UPSTREAM.md](sgl-router/UPSTREAM.md)
 - 本轮 DAS 增量路径：`hcu_sglang/layers/attention/glm5_next/`、
   `hcu_sglang/layers/attention/index_topk_share.py`、
   `hcu_sglang/layers/quantization/{kv_cache.py,moe_wna16.py,auto_round.py,quark_w8a8_fp8_moe.py}`、
