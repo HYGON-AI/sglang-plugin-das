@@ -1021,10 +1021,11 @@ def setup_state_kv_args(
                     )
             window = getattr(token_to_kv_pool, "request_window", None)
             if window is not None:
+                from hcu_sglang.disagg.protocol import StateType as HCUStateType
                 from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import window_transfer_buf_infos
 
                 append_state_component(
-                    kv_args, StateType.DSV41_SWA_WINDOW, *window_transfer_buf_infos(window),
+                    kv_args, HCUStateType.DSV41_SWA_WINDOW, *window_transfer_buf_infos(window),
                     data_format=f"dsv41_swa_window_v1/{window.capacity}/{window.state.kv_layout.value}",
                 )
         elif isinstance(token_to_kv_pool, HybridLinearKVPool):
