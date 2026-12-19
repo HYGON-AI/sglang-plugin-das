@@ -1159,7 +1159,9 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
 
     @staticmethod
     def _load_compressed_weight(loader, param, loaded_weight, *args, layer=None, **kwargs):
-        if layer is not None and getattr(layer, "_skip_expert_location", False):
+        if getattr(layer, "_skip_expert_location", False) and getattr(
+            layer, "uses_expert_location", True
+        ):
             loader = layer._weight_loader_physical
         return loader(param, loaded_weight.t().contiguous(), *args, **kwargs)
 
