@@ -1164,8 +1164,12 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
 
     def __init__(self, quant_config, *, use_mega_moe=False):
         if use_mega_moe:
+            from hcu_sglang.layers.moe.mega_moe import get_hcu_mega_moe_runtime
             from sglang.srt.runtime_context import get_disagg
-            if get_disagg().disaggregation_mode != "prefill":
+            if (
+                get_hcu_mega_moe_runtime() != "deep_gemm"
+                and get_disagg().disaggregation_mode != "prefill"
+            ):
                 raise ValueError("HCU compressed-tensors W4A8 MegaMoE is prefill-only")
         self.quant_config = quant_config
         self.use_mega_moe = use_mega_moe

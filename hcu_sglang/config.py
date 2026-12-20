@@ -130,16 +130,51 @@ EP_STATIC_DISPATCH_POLICY_ENV = "HCU_PLUGIN_EP_STATIC_DISPATCH_POLICY"
 
 def ep_static_dispatch_policy():
     value = os.environ.get(EP_STATIC_DISPATCH_POLICY_ENV, "nearest")
-    if value not in ("nearest", "locality_fair"):
+    if value not in ("nearest", "locality_fair", "striped"):
         raise ValueError(f"Invalid static expert dispatch policy: {value!r}")
     return value
 
 
 def configure_ep_static_dispatch_policy(value):
     if value is not None:
-        if value not in ("nearest", "locality_fair"):
+        if value not in ("nearest", "locality_fair", "striped"):
             raise ValueError(f"Invalid static expert dispatch policy: {value!r}")
         os.environ[EP_STATIC_DISPATCH_POLICY_ENV] = value
+
+
+LPLB_LAYERS_ENV = "SGLANG_LPLB_LAYERS"
+
+
+def parse_lplb_layers(spec):
+    if spec is None:
+        return None
+    raw = str(spec).strip()
+    if not raw:
+        return None
+    layers = set()
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if "-" in item:
+            bounds = item.split("-")
+            if len(bounds) != 2:
+                raise ValueError(f"Invalid {LPLB_LAYERS_ENV} range: {item!r}")
+            start = int(bounds[0].strip())
+            end = int(bounds[1].strip())
+            if start < 0 or end < start:
+                raise ValueError(f"Invalid {LPLB_LAYERS_ENV} range: {item!r}")
+            layers.update(range(start, end + 1))
+        else:
+            layer_id = int(item)
+            if layer_id < 0:
+                raise ValueError(f"Invalid {LPLB_LAYERS_ENV} layer id: {item!r}")
+            layers.add(layer_id)
+    return frozenset(layers)
+
+
+def get_lplb_selected_layers():
+    return parse_lplb_layers(os.environ.get(LPLB_LAYERS_ENV))
 
 
 HY3_SP_ENV = "HCU_PLUGIN_HY3_SP"

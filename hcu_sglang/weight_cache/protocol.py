@@ -98,7 +98,7 @@ def check_ipc_quant_support(quant_method, quant_config, *, where, model_arch: st
         role = get_disagg().disaggregation_mode
         if not moe.enable_eplb and (
             (
-                role == "prefill"
+                role in ("prefill", "decode")
                 and moe.moe_a2a_backend == "megamoe"
                 and envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower() == "deep_gemm"
             )
@@ -112,7 +112,7 @@ def check_ipc_quant_support(quant_method, quant_config, *, where, model_arch: st
             return
         raise upstream.UnsupportedQuantForIPCError(
             f"[weight_cache:{where}] DSV4.1 W4A8 IPC requires DeepGEMM MegaMoE "
-            "prefill or DeepGEMM DeepEP low-latency decode with static expert placement."
+            "prefill/decode or DeepGEMM DeepEP low-latency decode with static expert placement."
         )
     upstream.check_ipc_quant_support(quant_method, quant_config, where=where)
 

@@ -72,6 +72,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_OPT_WO_A_TOKEN_MAJOR": (EnvBool, False),
     "SGLANG_HCU_FUSE_INDEX_Q_ROPE_PACK": (EnvBool, False),
     "SGLANG_DSV41_INT8_SERVICE_OPT": (EnvBool, False),
+    "SGLANG_HCU_DSV41_DECODE_GEMM": (EnvBool, False),
     "SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE": (EnvBool, False),
 
     "SGLANG_MOE_C_NATIVE_SORT": (EnvBool, False),

@@ -26,13 +26,13 @@ mega.fp8_mega_moe=native
 sys.modules['deepgemm']=deep;sys.modules['deepgemm.mega']=mega
 expert=types.ModuleType('sglang.srt.eplb.expert_location');expert.get_global_expert_location_metadata=lambda:None
 graph=types.ModuleType('sglang.srt.model_executor.cuda_graph_config');graph.cuda_graph_fully_disabled=lambda:True
-runtime=types.ModuleType('sglang.srt.runtime_context');runtime.get_parallel=lambda:types.SimpleNamespace(moe_ep_group=types.SimpleNamespace(device_group='CPU_peer_EP8'))
+runtime=types.ModuleType('sglang.srt.runtime_context');runtime.get_parallel=lambda:types.SimpleNamespace(moe_ep_group=types.SimpleNamespace(device_group='CPU_peer_EP8'));runtime.process_model_config=lambda:types.SimpleNamespace(hf_config=None);cfg_mod=types.ModuleType('sglang.srt.configs');cfg_mod.__path__=[];sys.modules['sglang.srt.configs']=cfg_mod;mc_mod=types.ModuleType('sglang.srt.configs.model_config');mc_mod.is_glm_moe_dsa=lambda _:False;sys.modules['sglang.srt.configs.model_config']=mc_mod
 for name in ['sglang','sglang.srt','sglang.srt.eplb','sglang.srt.model_executor']:
     module=types.ModuleType(name);module.__path__=[];sys.modules[name]=module
 sys.modules[expert.__name__]=expert;sys.modules[graph.__name__]=graph;sys.modules[runtime.__name__]=runtime
 active={'runtime':'deep_gemm'}
 env=types.SimpleNamespace(SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=types.SimpleNamespace(get=lambda:4096))
-ns={'torch':torch,'_is_hcu':True,'_HCU_MEGA_MOE_RUNTIME_DEEP_GEMM':'deep_gemm','_HCU_MEGA_MOE_RUNTIME_MEGAMOE':'megamoe','envs':env,'get_hcu_mega_moe_runtime':lambda:active['runtime'],'get_exec':lambda:types.SimpleNamespace(moe=types.SimpleNamespace(enable_eplb=False)),'get_dp_global_num_tokens':lambda:None,'is_dsa_enable_prefill_cp':lambda:True,'get_is_capture_mode':lambda:False,'_mega_moe_mma_type':lambda _: 'w4a8','_get_mega_moe_symm_buffer':lambda *args,**kwargs:types.SimpleNamespace(runtime=kwargs['runtime'],quant_mode=kwargs['quant_mode'])}
+ns={'torch':torch,'get_parallel':lambda:types.SimpleNamespace(moe_ep_group=types.SimpleNamespace(device_group='CPU_peer_EP8')),'_dispatch_num_tokens':lambda n,fb:n,'_get_hcu_cuda_graph_max_tokens_per_rank':lambda *a:None,'_is_hcu':True,'_HCU_MEGA_MOE_RUNTIME_DEEP_GEMM':'deep_gemm','_HCU_MEGA_MOE_RUNTIME_MEGAMOE':'megamoe','envs':env,'get_hcu_mega_moe_runtime':lambda:active['runtime'],'get_exec':lambda:types.SimpleNamespace(moe=types.SimpleNamespace(enable_eplb=False)),'get_dp_global_num_tokens':lambda:None,'is_dsa_enable_prefill_cp':lambda:True,'get_is_capture_mode':lambda:False,'_mega_moe_mma_type':lambda _: 'w4a8','_get_mega_moe_symm_buffer':lambda *args,**kwargs:types.SimpleNamespace(runtime=kwargs['runtime'],quant_mode=kwargs['quant_mode'])}
 ns['_run_standalone_hcu_w4a8_mega_moe']=lambda x,*args,**kwargs:torch.full_like(x,5)
 module=ast.Module(body=[ast.ImportFrom(module='__future__',names=[ast.alias(name='annotations')],level=0),*nodes],type_ignores=[])
 exec(compile(ast.fix_missing_locations(module),str(root/'mega_moe.py'),'exec'),ns)
@@ -64,6 +64,23 @@ for choice in ['deep_gemm','megamoe']:
     assert obj._mega_moe_hcu_runtime==choice and obj._mega_moe_weights_built
     cases.append(choice+'_postload_weight_and_scale_layout')
 active['runtime']='deep_gemm'
+graph.cuda_graph_fully_disabled=lambda:False
+for choice in ['deep_gemm','megamoe']:
+    active['runtime']=choice
+    w13=torch.arange(4608,dtype=torch.float32)[None,:,None].expand(1,4608,2560).to(torch.int8).contiguous()
+    w2=torch.zeros((1,5120,1152),dtype=torch.int8)
+    s13=torch.arange(4608,dtype=torch.float32)[None,:];s2=torch.ones((1,5120))
+    obj=types.SimpleNamespace(w13_weight=torch.nn.Parameter(w13.clone(),False),w2_weight=torch.nn.Parameter(w2,False),w13_weight_scale=torch.nn.Parameter(s13.clone(),False),w2_weight_scale=torch.nn.Parameter(s2,False))
+    if choice=='deep_gemm':
+        ns['build_hcu_w4a8_mega_moe_experts_weights'](obj)
+        assert obj._mega_moe_hcu_runtime=='deep_gemm' and obj._mega_moe_weights_built
+        cases.append('deep_gemm_allows_cuda_graph')
+    else:
+        try:ns['build_hcu_w4a8_mega_moe_experts_weights'](obj)
+        except ValueError:cases.append('megamoe_requires_disabled_cuda_graph')
+        else:raise AssertionError('standalone megamoe allowed cuda graph')
+active['runtime']='deep_gemm'
+graph.cuda_graph_fully_disabled=lambda:True
 for shape in [(1,4096,2560),(65,4608,2560)]:
     obj=types.SimpleNamespace(w13_weight=torch.empty(shape,device='meta',dtype=torch.int8),w2_weight=torch.empty((shape[0],5120,1152),device='meta',dtype=torch.int8))
     try:ns['build_hcu_w4a8_mega_moe_experts_weights'](obj)

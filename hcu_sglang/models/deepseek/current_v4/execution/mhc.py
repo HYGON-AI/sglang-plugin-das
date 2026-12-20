@@ -434,6 +434,32 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
                 cfg.rms_eps,
                 cfg.eps,
             )
+    if (
+        _is_hcu
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x_flat.is_contiguous()
+        and hc.fn.dtype == torch.float32
+        and hc.fn.is_contiguous()
+        and cfg.mult == 4
+        and x_flat.shape[1] % 64 == 0
+        and not is_batch_invariant_mode_enabled()
+        and get_bool_env_var("SGLANG_HCU_FUSED_MHC_MIX_STATS", default="true")
+    ):
+        from hcu_sglang.kernels.mhc import (
+            hc_mix_stats_sinkhorn as hcu_hc_mix_stats_sinkhorn,
+        )
+
+        return hcu_hc_mix_stats_sinkhorn(
+            x_flat,
+            hc.fn,
+            hc.scale,
+            hc.base,
+            cfg.mult,
+            cfg.sinkhorn_iters,
+            cfg.rms_eps,
+            cfg.eps,
+        )
     if x.is_cuda and torch.version.cuda is not None:
         # cuBLAS/torch reductions can change order with num_tokens; this kernel
         # keeps the mixing and RMS reductions batch-invariant.
