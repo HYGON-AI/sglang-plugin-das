@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import torch
-from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.multimodal.modality import Modality
 from hcu_sglang.multimodal.dsv41.encoder import num_image_tokens
 
 

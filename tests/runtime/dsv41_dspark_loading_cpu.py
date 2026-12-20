@@ -105,6 +105,7 @@ def registered_runtime(*, mode="decode", enabled=False, lifecycle=False, hcu=Tru
         envs=envs, logger=Mock(), TpModelWorker=type("TpModelWorker", (), {}),
         DeepseekV4ForCausalLMDSpark=NativeDraft,
         is_shared_experts_fusion_disabled=lambda: True,
+        sglang_has_kv_storage=lambda: True,
         parse_dspark_draft_config=lambda **kwargs: draft_config,
         get_dspark_sample_from_anchor=lambda config: False,
         model_parallel_is_initialized=lambda: False,

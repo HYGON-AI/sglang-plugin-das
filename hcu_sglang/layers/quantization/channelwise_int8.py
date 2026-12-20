@@ -64,10 +64,16 @@ def _grouped(x, w, s, groups, rank, *, output_dtype=None, input_quant_args=None,
     if not m or not rank:
         return torch.empty((m, groups, rank), dtype=output_dtype, device=x.device)
     if x.is_cuda and torch.version.hip is not None:
-        from .dsv41_int8_service import project
+        from .dsv41_int8_service import has_native_backend, project
 
-        return project(x, w, s, groups, rank, output_dtype=output_dtype,
-                       input_quant_args=input_quant_args, quantize_output=quantize_output)
+        if has_native_backend() or envs.SGLANG_DSV41_INT8_SERVICE_OPT.get():
+            return project(x, w, s, groups, rank, output_dtype=output_dtype,
+                           input_quant_args=input_quant_args, quantize_output=quantize_output)
+        if input_quant_args is None and not quantize_output:
+            from . import dsv41_int8_native
+
+            if dsv41_int8_native.supported(x, groups, rank, output_dtype):
+                return dsv41_int8_native.project(x, w, s, groups, rank)
     if input_quant_args is not None or quantize_output:
         raise ValueError("Fused INT8 projection requires HIP and SERVICE_OPT=1")
     xf = x.float()
@@ -259,7 +265,13 @@ def around_step_bias(original, head, prev_tokens, *, hidden_states, state):
                   head.markov_w2.weight_scale[start:end], output_dtype=dtype), state
 
 
-def around_draft_lm_logits(original, model, x_post_hc):
+def around_draft_lm_logits(original, model, x_post_hc, *, vp_padded_rows=None):
+    if getattr(model, "draft_lm_head_vp", None) is not None:
+        from hcu_sglang.speculative_vp.dspark import around_compute_base_logits_post_hc
+
+        return around_compute_base_logits_post_hc(
+            original, model, x_post_hc, vp_padded_rows=vp_padded_rows
+        )
     from .channelwise_fp8 import ChannelwiseFp8Method
     method = getattr(model.lm_head, "quant_method", None)
     if not model._use_fp32_lm_head or not isinstance(method, ChannelwiseFp8Method):

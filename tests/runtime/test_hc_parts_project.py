@@ -23,7 +23,7 @@ def _weights(k=K, mix=24):
 
 
 def _hc(parts=None):
-    cfg = SimpleNamespace(mult=4, sinkhorn_iters=20, rms_eps=1e-6, eps=1e-8)
+    cfg = SimpleNamespace(cp_prefill=False, mult=4, sinkhorn_iters=20, rms_eps=1e-6, eps=1e-8)
     return SimpleNamespace(
         cfg=cfg,
         tf32_parts=parts if parts is not None else _weights(),

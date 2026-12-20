@@ -32,6 +32,7 @@ import numpy as np
 import torch
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
+from hcu_sglang.disagg.protocol import StateType as HCUStateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
     is_health_check_req,
@@ -3158,7 +3159,7 @@ class SchedulerDisaggregationPrefillMixin:
                     StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
                     StateType.SWA_RING: _swa_ring_payload,
                     StateType.DSV4_REQUEST_STATE: _request_state_payload,
-                    StateType.DSV41_SWA_WINDOW: _request_row_payload,
+                    HCUStateType.DSV41_SWA_WINDOW: _request_row_payload,
                     StateType.REQUEST_ROW: _request_row_payload,
                     StateType.BLOCK_SCALE: _full_kv_pages_payload,
                     StateType.BLOCK_SCALE_SWA: _swa_payload,

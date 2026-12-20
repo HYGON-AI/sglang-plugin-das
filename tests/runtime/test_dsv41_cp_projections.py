@@ -113,6 +113,9 @@ def test_compressor_gathers_one_payload(ratio, local_rows, keep, expect_local):
                             encoder_swa_compress_rows=keep)
     with envs.SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION.override(True), patch.object(
         backend, "get_parallel", return_value=SimpleNamespace(attn_cp_size=cp_size, attn_cp_rank=rank)
+    ), patch(
+        "hcu_sglang.models.deepseek.current_v4.hcu_backend.compat.is_dsa_prefill_cp_round_robin_split",
+        return_value=False,
     ), patch.object(backend, "cp_materialize_global_token_order", side_effect=gather):
         backend.DeepseekV4AttnBackend._forward_low_ratio_sources_cp(
             owner, layer=layer, x=x[rank::cp_size], q_lora=None, positions=None,

@@ -74,6 +74,12 @@ def backend():
 
     return _NativeOps(load_native())
 
+
+def has_native_backend():
+    from importlib.util import find_spec
+
+    return find_spec("sgl_kernel.dsv41_int8") is not None
+
 load_native = backend
 _load = backend
 _lock = threading.RLock()

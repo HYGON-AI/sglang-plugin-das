@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from enum import Enum
 import functools
+import importlib.util
 import os
 from pathlib import Path
 from types import SimpleNamespace as S
@@ -52,17 +53,24 @@ def fixture(*, rank=0, stage=0, tp_rank=0, tp_size=1, metadata=True,
         get_global_expert_location_metadata=lambda: location,
         uses_per_rank_fused_shared_slots=lambda: False,
         _maybe_copy_weight_view_before_h2d=lambda value: value,
+        _weight_layout_method=lambda layer: layer.quant_method,
         _is_hip=False, _is_cpu=False)
     for name in ("KTEPWrapperMethod", "UnquantizedFusedMoEMethod", "Fp8MoEMethod",
                  "ModelOptNvFp4FusedMoEMethod", "CompressedTensorsMxInt4MoE"):
         namespace[name] = type(name, (), {})
-    official = Path(os.environ["SGLANG_OFFICIAL_ROOT"])
-    path = official / "python/sglang/srt/layers/moe/fused_moe_triton/layer.py"
+    official = os.environ.get("SGLANG_OFFICIAL_ROOT")
+    package = (Path(official) / "python/sglang" if official else
+               Path(importlib.util.find_spec("sglang").origin).parent)
+    path = package / "srt/layers/moe/fused_moe_triton/layer.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     enum = next(n for n in tree.body if getattr(n, "name", None) == "FusedMoeWeightScaleSupported")
     exec(compile(ast.Module(body=[enum], type_ignores=[]), str(path), "exec"), namespace)
-    native = selected_class(path, "FusedMoE", {
-        "weight_loader", "_weight_loader_physical", "_weight_loader_impl",
+    modern = any(isinstance(n, ast.FunctionDef) and n.name == "_weight_loader_expert_ids"
+                 for n in ast.walk(tree))
+    helpers = ({"_weight_loader_expert_ids", "_local_routed_expert_ids"} if modern
+               else {"_weight_loader_physical"})
+    native = selected_class(path, "FusedMoE", helpers | {
+        "weight_loader", "_weight_loader_impl",
         "_map_global_expert_id_to_local_expert_id", "_load_gguf_weight",
         "_load_model_weight_or_group_weight_scale", "_load_per_channel_weight_scale",
         "_load_w13", "_load_w2", "_load_single_value",
@@ -75,6 +83,8 @@ def fixture(*, rank=0, stage=0, tp_rank=0, tp_size=1, metadata=True,
     for name in vars(native):
         if callable(getattr(native, name)):
             setattr(layer, name, getattr(native, name).__get__(layer))
+    if modern:
+        layer.uses_expert_location = not draft
     layer._expert_storage_rank = rank
     layer._num_local_routed = 16
     layer._num_global_routed = 128
@@ -93,6 +103,7 @@ def fixture(*, rank=0, stage=0, tp_rank=0, tp_size=1, metadata=True,
     layer.use_flashinfer_trtllm_moe = False
     layer.use_padded_loading = False
     layer.use_presharded_weights = False
+    layer._maybe_load_bf16_shared_expert_as_fp4 = Mock(return_value=False)
     layer._maybe_load_fp8_shared_expert_as_fp4 = Mock(return_value=False)
     original = Mock(wraps=layer.weight_loader)
     quant.create_weights(layer, 128 + shared if global_experts else 16 + shared,
@@ -127,7 +138,8 @@ def load_expert(f, expert, *, positional=False):
                                     shard_id=role, expert_id=expert)
 
 
-@unittest.skipUnless(os.environ.get("SGLANG_OFFICIAL_ROOT"), "requires official 0.5.22 source")
+@unittest.skipUnless(os.environ.get("SGLANG_OFFICIAL_ROOT") or importlib.util.find_spec("sglang"),
+                     "requires SGLang source")
 class ExpertLoadingTests(unittest.TestCase):
     def assert_expert(self, f, expert, local):
         for role in ("w1", "w3", "w2"):
@@ -176,6 +188,8 @@ class ExpertLoadingTests(unittest.TestCase):
         load_expert(f, 7)
         self.assert_expert(f, 7, 7)
         f.layer._skip_expert_location = False
+        if hasattr(f.layer, 'uses_expert_location'):
+            f.layer.uses_expert_location = True
         load_expert(f, 88)
         self.assert_expert(f, 88, 7)
         self.assertEqual(len(f.location.calls), 6)
@@ -185,7 +199,7 @@ class ExpertLoadingTests(unittest.TestCase):
         load_expert(f, 7)
         self.assertTrue(all(torch.all(p == -1) for p in f.layer.parameters()))
         self.assertEqual(f.location.calls, [])
-        self.assertEqual(f.original.call_count, 0)
+        self.assertEqual(f.original.call_count, 6 if hasattr(f.layer, 'uses_expert_location') else 0)
 
     def test_absent_metadata_has_same_result(self):
         for draft in (False, True):

@@ -372,7 +372,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         use_bf16x3 = (
             envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.get() <= rows <= 65536
             and (
-                not unified
+                (not x.is_cuda and not unified)
                 or rows == 0
                 or rows >= 4096
                 or get_gcn_arch(x.device.index).split(":", 1)[0] == "gfx938"

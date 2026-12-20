@@ -13,7 +13,9 @@
         {
           "source": "_unpack_nope_fp8_rope_bf16_parts",
           "owned": "_unpack_nope_fp8_rope_bf16_parts",
-          "ast_sha256": "72f1fe7a192226707950498c769fc2d233691e0618ccbeb8adc16e63e71d7dfc"
+          "ast_sha256": "72f1fe7a192226707950498c769fc2d233691e0618ccbeb8adc16e63e71d7dfc",
+          "owned_ast_sha256": "6a48183ef93d24152d96846cd21f8782eb1cfbc77c825fb77f4469303416775a",
+          "adaptation": "Accept paged BF16 KV alongside packed FP8 for DeepSeek V4.1 decode (3bdbf7a)."
         },
         {
           "source": "_accumulate_cache_tiles",
@@ -28,7 +30,9 @@
         {
           "source": "flash_mla_with_kvcache_entrypoint",
           "owned": "flash_mla_with_kvcache_entrypoint",
-          "ast_sha256": "87534e04b3fdfe135f7ba25de6e01eea490bb7eaf0a7652b31baaf4dc57ca102"
+          "ast_sha256": "87534e04b3fdfe135f7ba25de6e01eea490bb7eaf0a7652b31baaf4dc57ca102",
+          "owned_ast_sha256": "d1ded829ba70b4bd4221ba2808f881e6b6b6cc551d20a590e0469851f55d4918",
+          "adaptation": "Use the tiled reference path for gfx936 BF16 decode with extra KV, which the installed FlashMLA kernel rejects."
         }
       ]
     },

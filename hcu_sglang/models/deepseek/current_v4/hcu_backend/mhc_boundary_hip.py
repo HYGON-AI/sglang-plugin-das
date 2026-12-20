@@ -10,7 +10,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from sglang.kernels.jit.utils import cache_once, load_jit
-from sglang.kernels.ops.quantization.rmsnorm_fake_quant_amd_gfx95 import (
+from sglang.kernels.ops.layernorm.rmsnorm_fake_quant_amd_gfx95 import (
     Fp8GridActivation,
     Mxfp8Activation,
     rmsnorm_fake_quant_row,
@@ -18,7 +18,7 @@ from sglang.kernels.ops.quantization.rmsnorm_fake_quant_amd_gfx95 import (
     row_major_2d,
 )
 from sglang.srt.environ import envs
-from sglang.srt.utils.common import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip
 from hcu_sglang.utils.detection import is_hcu
 
 _is_hip = is_hip() or is_hcu()

@@ -1176,7 +1176,11 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
 
     @staticmethod
     def _load_compressed_weight(loader, param, loaded_weight, *args, layer=None, **kwargs):
-        if layer is not None and getattr(layer, "_skip_expert_location", False):
+        if (
+            layer is not None
+            and getattr(layer, "_skip_expert_location", False)
+            and getattr(layer, "uses_expert_location", True)
+        ):
             draft_map = getattr(layer, "_draft_logical_to_all_physical_map", None)
             if draft_map is not None and "expert_id" in kwargs:
                 transposed = loaded_weight.t().contiguous()

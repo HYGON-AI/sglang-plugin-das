@@ -135,7 +135,7 @@ class DecodeOptimizations(unittest.TestCase):
         )
         with modules(**deps):
             for path, names in cases:
-                ns = selected(path, ["register_hooks", *names], __package__="decode_vp_test", is_hcu=lambda: True)
+                ns = selected(path, ["register_hooks", *names], __package__="decode_vp_test", os=os, is_hcu=lambda: True)
                 ns.register_hooks()
         contract = json.loads((ROOT / "tests/contracts/hcu_source_alignment_targets.json").read_text())
         self.assertFalse({target for target, _, _ in registrations} - set(contract["expected_hook_targets"]))

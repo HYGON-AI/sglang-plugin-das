@@ -1403,8 +1403,12 @@
       "target": "hcu_sglang/mem_cache/cp_cache_layer_split/transfer.py",
       "source": "python/sglang/srt/mem_cache/cp_cache_layer_split/transfer.py",
       "source_sha256": "5eb6b333d33fc6c629c25c68aad1513d96cf83ed172b0cd234744f5bdfa98216",
-      "target_sha256": "100d947f4a87afb98bd5c70209ae9f6acadaa4a1ddee4f09a177b69603c05cf1",
+      "target_sha256": "7342692ca5835f00a14b1edd107bdf200d70e5c4f21dc6f4ef11ce9d5f6f8b09",
       "reverse_replacements": [
+        [
+          "from hcu_sglang.disagg.protocol import StateType",
+          "from sglang.srt.disaggregation.base.conn import StateType"
+        ],
         [
           "def window_transfer_buf_infos(window):\n    \"\"\"One PD item is a whole request ring, including its position tags.\n\n    Exclude the zero/sink page. The destination's request slot can differ\n    from the source's; both use the same page-aligned ring capacity.\n    \"\"\"\n    data_ptrs, data_lens, item_lens = [], [], []\n    pages_per_slot = window.capacity // window.page_size\n    for buf in window.state.kv_buffer:\n        item_bytes = pages_per_slot * buf[0].nbytes\n        data_ptrs.append(buf.data_ptr())\n        data_lens.append(window.num_slots * item_bytes)\n        item_lens.append(item_bytes)\n    for tags in window.tags:\n        item_bytes = window.capacity * tags.element_size()\n        data_ptrs.append(tags.data_ptr())\n        data_lens.append(window.num_slots * item_bytes)\n        item_lens.append(item_bytes)\n    return data_ptrs, data_lens, item_lens\n\n\n",
           ""

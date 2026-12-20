@@ -651,8 +651,9 @@ class DecodeContracts(unittest.TestCase):
         )
         postprocess = selected(
             "hcu_sglang/layers/moe/topk_source.py",
-            ["_post_process_topk_ids", "_mask_topk_ids_padded_region",
-             "_zero_topk_weights_padded_region", "remap_topk_for_per_rank_shared_slots"],
+            ["_post_process_topk_ids", "_padded_row_mask", "_mask_topk_ids_padded_region",
+             "_zero_topk_weights_padded_region", "remap_topk_for_per_rank_shared_slots",
+             "fused_shared_expert_weight", "is_routed_scaling_factor_fused_in_topk"],
             _is_cuda=False, _is_hip=True, _is_hcu=True, _is_npu=False,
             _use_aiter=False, _skip_hip_pad_mask=False, _use_deepgemm_moe=False,
             _is_mori_das_backend=lambda backend: False,
@@ -701,7 +702,7 @@ class DecodeContracts(unittest.TestCase):
         for shared in (0, 1):
             with self.subTest(shared=shared):
                 config = S(
-                    top_k=2 + shared, num_fused_shared_experts=shared, renormalize=True,
+                    top_k=2 + shared, num_shared_topk_slots=shared, renormalize=True,
                     routed_scaling_factor=2.0, apply_routed_scaling_factor_on_output=True,
                     fused_shared_experts_scaling_factor=None,
                 )
@@ -752,7 +753,7 @@ class DecodeContracts(unittest.TestCase):
 
         postprocess = selected(
             "hcu_sglang/layers/moe/topk_source.py",
-            ["_post_process_topk_ids", "_mask_topk_ids_padded_region",
+            ["_post_process_topk_ids", "_padded_row_mask", "_mask_topk_ids_padded_region",
              "_zero_topk_weights_padded_region"],
             _is_cuda=False, _is_hip=False, _is_hcu=True, _is_npu=False,
             _use_aiter=False, _use_deepgemm_moe=False,
@@ -780,7 +781,7 @@ class DecodeContracts(unittest.TestCase):
             _mask_topk_ids_padded_region=postprocess._mask_topk_ids_padded_region,
             _zero_topk_weights_padded_region=postprocess._zero_topk_weights_padded_region,
         )
-        config = S(top_k=1, num_fused_shared_experts=0, renormalize=False,
+        config = S(top_k=1, num_shared_topk_slots=0, renormalize=False,
                    routed_scaling_factor=1.0, apply_routed_scaling_factor_on_output=False,
                    fused_shared_experts_scaling_factor=None)
         hidden = torch.zeros(3, 4)
