@@ -36,12 +36,19 @@ def method(tree, cls, name):
     raise AssertionError("no %s.%s" % (cls, name))
 
 
+def first_function(source):
+    """The first function of ``source``."""
+    return ast.parse(source).body[0]
+
+
 def parameters(node):
     """(name, default) of every named parameter but ``self``, in order, plus whether **kwargs is taken."""
     args = node.args
     assert not args.posonlyargs and args.vararg is None, node.name
+    # the AST hangs the defaults off the last positional parameters
+    positional = list(zip(args.args, [None] * (len(args.args) - len(args.defaults)) + list(args.defaults)))
     pairs = [(arg.arg, ast.dump(default) if default is not None else None)
-             for arg, default in zip(args.args, args.defaults)][1:]
+             for arg, default in positional[1:]]
     pairs += [(arg.arg, ast.dump(default) if default is not None else None)
               for arg, default in zip(args.kwonlyargs, args.kw_defaults)]
     return pairs, args.kwarg is not None
@@ -93,6 +100,25 @@ def aliased_names(tree, cls):
         for item in ast.walk(node)
         if isinstance(item, ast.Attribute) and isinstance(item.value, ast.Name) and item.value.id == "N"
     }
+
+
+class ParameterReadingTests(unittest.TestCase):
+    """``parameters`` against signatures it will meet, without an upstream tree."""
+
+    def test_defaults_belong_to_the_last_parameters(self):
+        pairs, takes_kwargs = parameters(first_function("def f(self, a, b=1, *, c, d=2, **kw): pass"))
+        self.assertEqual(pairs, [("a", None), ("b", "Constant(value=1)"), ("c", None), ("d", "Constant(value=2)")])
+        self.assertTrue(takes_kwargs)
+
+    def test_a_signature_without_defaults_is_not_read_as_empty(self):
+        self.assertEqual(parameters(first_function("def f(self, a, b): pass")), ([("a", None), ("b", None)], False))
+
+    def test_a_renamed_or_dropped_trailing_parameter_is_seen(self):
+        upstream, _ = parameters(first_function("def f(self, a, b=None): pass"))
+        renamed, _ = parameters(first_function("def f(self, a, c=None): pass"))
+        dropped, _ = parameters(first_function("def f(self, a): pass"))
+        self.assertNotEqual(renamed, upstream)
+        self.assertNotEqual(dropped, upstream)
 
 
 class ReqReplacementTests(unittest.TestCase):
