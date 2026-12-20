@@ -17,12 +17,6 @@ _HIPBLASLT_UNSUPPORTED_FP8_SHAPES: set[tuple] = set()
 _FP8_PER_TOKEN_PER_TENSOR_IMPL = fp8_per_token_per_tensor_impl()
 
 
-def _in_graph_capture():
-    # Asked on an HCU host only; without a visible device the answer is False
-    # and CUDA is not touched.
-    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-
-
 def _lightop_supported(qinput, weight, x_scale, weight_scale, input_2d_shape,
                        output_shape, bias, input_dtype):
     if (
@@ -138,8 +132,11 @@ def _apply_fallback_scaled_mm(
         qinput.dtype,
         input_dtype,
     )
+    # The answer is False on a host without a visible device, which then never
+    # reaches the capture query.
     use_triton_fallback = _is_hcu and (
-        hip_shape_key in _HIPBLASLT_UNSUPPORTED_FP8_SHAPES or _in_graph_capture()
+        hip_shape_key in _HIPBLASLT_UNSUPPORTED_FP8_SHAPES
+        or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
     )
     if not use_triton_fallback:
         try:
