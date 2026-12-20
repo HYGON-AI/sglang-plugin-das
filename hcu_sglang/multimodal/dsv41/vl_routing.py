@@ -45,6 +45,17 @@ def _scale_fused_shared_weights(weights, num_fused_shared_experts, scaling_facto
     return weights
 
 
+def _num_shared_topk_slots(config) -> int:
+    # Newer TopKConfig carries the shared-slot count as num_shared_topk_slots;
+    # legacy configs (and SimpleNamespace test doubles) still expose it as
+    # num_fused_shared_experts. Prefer the new field, fall back without
+    # masking a present-but-zero new field.
+    slots = getattr(config, "num_shared_topk_slots", None)
+    if slots is None:
+        return getattr(config, "num_fused_shared_experts", 0) or 0
+    return slots
+
+
 def vision_topk(
     moe,
     logits,
@@ -53,7 +64,7 @@ def vision_topk(
     expert_location_dispatch_info=None,
 ):
     config = moe.topk.topk_config
-    num_fused_shared_experts = config.num_shared_topk_slots
+    num_fused_shared_experts = _num_shared_topk_slots(config)
     use_mega_moe = get_moe_a2a_backend().is_megamoe()
     if num_fused_shared_experts and not use_mega_moe:
         # This path bypasses _post_process_topk_ids, which appends the per-rank slots.
@@ -223,11 +234,11 @@ def _finish_vision_topk(
         )
         if (
             use_mega_moe
-            and config.num_shared_topk_slots
+            and _num_shared_topk_slots(config)
             and config.apply_routed_scaling_factor_on_output
         ):
             # MegaMoE applies no post-expert scale when it is already in top-k.
-            weights[:, -config.num_shared_topk_slots :] = 1.0
+            weights[:, -_num_shared_topk_slots(config) :] = 1.0
         if recorder_ids is not None:
             get_global_expert_distribution_recorder().on_select_experts(
                 topk_ids=recorder_ids
@@ -235,13 +246,13 @@ def _finish_vision_topk(
     else:
         weights = _scale_fused_shared_weights(
             weights,
-            config.num_shared_topk_slots,
+            _num_shared_topk_slots(config),
             config.fused_shared_experts_scaling_factor,
         )
     # Shared-slot remapping can overwrite padded weights; mask last so idle
     # and partially padded DP ranks never dispatch a phantom shared expert.
     if num_token_non_padded is not None and (
-        not padded_rows_masked or (use_mega_moe and config.num_shared_topk_slots)
+        not padded_rows_masked or (use_mega_moe and _num_shared_topk_slots(config))
     ):
         _mask_topk_ids_padded_region(indices, num_token_non_padded)
         _zero_topk_weights_padded_region(weights, num_token_non_padded)
