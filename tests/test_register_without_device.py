@@ -21,7 +21,8 @@ from unittest.mock import patch
 import hcu_sglang
 
 _IMPORT = builtins.__import__
-_BEFORE_THE_DEVICE_QUESTION = ["hook_guard", "qwen4 defaults", "aiter compat", "qwen36 defaults", "register_envs"]
+_BEFORE_THE_DEVICE_QUESTION = [
+    "hook_guard", "qwen4 defaults", "glm53 defaults", "aiter compat", "qwen36 defaults", "register_envs"]
 
 
 class _ReachedRegistrations(Exception):
@@ -44,12 +45,19 @@ def _register(done, visible, environment=None):
             raise _ReachedRegistrations(name)
         return _IMPORT(name, globals, locals, fromlist, level)
 
-    guard = _stand_in("hcu_sglang.hook_guard", install=lambda: done.append("hook_guard"))
+    def register_once(callback, *, guard_targets):
+        """What the real register_once does once its guard is in place: run the callback."""
+        done.append("hook_guard" if guard_targets else "hook guard, targets unguarded")
+        callback()
+
+    guard = _stand_in("hcu_sglang.hook_guard", register_once=register_once)
     modules = {
         # ``from hcu_sglang import hook_guard`` reads the package attribute, not sys.modules
         "hcu_sglang.hook_guard": guard,
         "hcu_sglang.serve_defaults": _stand_in(
-            "hcu_sglang.serve_defaults", apply_qwen4_serve_defaults=lambda: done.append("qwen4 defaults")),
+            "hcu_sglang.serve_defaults",
+            apply_qwen4_serve_defaults=lambda: done.append("qwen4 defaults"),
+            apply_glm53_serve_defaults=lambda: done.append("glm53 defaults")),
         "hcu_sglang.compat.aiter": _stand_in(
             "hcu_sglang.compat.aiter", install_aiter_compat=lambda: done.append("aiter compat")),
         "hcu_sglang.environ": _stand_in(
