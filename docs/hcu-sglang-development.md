@@ -7895,3 +7895,52 @@ SGLang 1.0.0 使用三维 KV 缓存时，原配方在 EAGLE Verify 图捕获期�
 仅在 `qwen4-35b-a3b-bf16.yaml` 中将 `SGLANG_HCU_QSA_DECODE_IMPL` 默认设为 `native-paged`。显式环境变量和部署配置仍可覆盖默认值。全局默认、其他精度、Prefill 选项和原生算子的适用条件保持不变。不支持原生分页的输入仍沿用既有回退路径。
 
 使用 SGLang 1.0.0 镜像，仅替换插件。BW1000 64G（E5M2 KV）和 BW1100 144G（E4M3 KV）均沿用原 Cookbook 的 TP2、`--mem-fraction-static 0.90` 和 EAGLE 3/1/4，未显式指定 QSA 实现。日志确认每台机器的两个 TP 进程均启用原生分页解码，并完成 Prefill、Verify 和 Draft 图捕获。两种机型各通过 6 个对话用例，批大小 1 和 48 的续写结果均符合预期，正常结束且投机验证计数非零。BW1100 96G 仅检查配方解析，未做实机测试。未验证 PD 分离、全量精度和吞吐。
+
+## 2026-12-20 SGLang 1.0.0 适配自 `release/sglang_v1.0.0` 挑入 main
+
+main 自 12-09 起只追 sglang 1.0.0，但 1.0.0 的适配 MR（#290–#327）此前都落在
+`release/sglang_v1.0.0` 上。本次周度同步按线上顺序把 27 个内容 MR 挑入
+`chore/weekly-sync-20261220`：#296 没有合并提交，按三笔原始提交挑；其余 PR 的
+合并提交里带手工处置（#312 的两次合并就改了 `forward_batch.py` 与
+`release_shapes_cpu.py`），只有 squash 提交是完整单元，按 squash 挑。线专属的
+线卡与版本钉（#222、#278）和导览重建（#298）不挑，导览在批末重建。
+
+冲突都落在 main 自有改动与 1.0.0 重建副本的交叠处，逐处处置记在各提交的
+`conflict:` 行：
+
+- `hcu_sglang/layers/moe/topk_source.py`（#296 × #299）：以 1.0.0 重建版为底，
+  把 main 的 mega gate 辅助函数与 `shared_experts_already_appended` 逻辑叠回去；
+  #299 代码里 3 处 `TopKConfig.num_fused_shared_experts` 改为
+  `num_shared_topk_slots`。
+- `hcu_sglang/prefill_graph_runner.py`（#305 × #299）：#305 删掉了插件自带的
+  `can_replay_locally` 等六个方法副本；#299 的「DeepSeek V4.1 多模态 prefill 不走
+  图回放」规则改写为同名 override，其余情况转交宿主规则。
+- `hcu_sglang/layers/quantization/unquantized_aiter.py`（#304 × #272）：取 #304
+  的专家并行形式（MoE-C 配置缺失时回退 Triton、传 `expert_map`），把 main 的
+  gfx936 VERIFY 路由段叠回去；`qwen4_verify.py` 跟随属性改名。
+- `hcu_sglang/multimodal_gen/loader/`（#323 × #272）：FLUX.2 FP8 权重加载取 #323
+  的 weights-iterator 形式（同一作者对 1.0.0 的移植），随之去掉旧钩子式实现的
+  模块注册与 `tests/runtime/flux2_fp8_weights.py`。
+- `hcu_sglang/mem_cache/cp_cache_layer_split/transfer.py`（#312 × #303/#317）：
+  保留 main 的 `DSV41_SWA_WINDOW` 分支，`pd_hidden`/`request_row` 改为按值比较，
+  并刷新 `runtime_owned_sources.json` 的目标哈希（回放声明的替换后得到上游源
+  哈希）。
+- `hcu_sglang/layers/quantization/fp8_fallback.py`（#301 × #272）：两边加的是同一
+  个「图捕获期间直接走 Triton GEMM」判断，取 #301 的内联写法（其单测按该写法
+  注入名字空间），去掉 main 的等价辅助函数。
+- `tests/test_register_without_device.py`（#306 × #313/#301）：#306 的替身改为
+  `hook_guard.register_once`，并预期 GLM-5.3 serve defaults 这一步。
+- `tests/runtime/fix_pd_official_host.py`：#304 带来与 main（经 #272）逐字相同的
+  三个 deferred-replay 用例，去掉 main 侧的重复份。
+- 其余是两边各自新增的并集（`hcu_sglang/__init__.py`、`docs/configuration.md`、
+  `hcu_source_alignment_targets.json`）或取等价的一侧。
+
+本机离线验证：pyflakes 对 main 的新增未定义名逐条核过（宿主命名空间复制、
+注解名与 dtype 字符串误报三类，均与线上同一文件一致）；L0 通过；导览重建；
+本机 unittest 由 main 的 453 通过变为 652 通过，没有合并引入的失败，余下 8 个
+红项在 `release/sglang_v1.0.0` 自身的导出树上同样失败（缺 sglang 宿主或
+aiter）。GPU 各层（L1/L1.5/L1.6）本机没有跑，由 MR 的 CI 承担。
+
+没有跟进的已知项：`hcu_sglang/multimodal/dsv41/vl_routing.py` 仍读
+`TopKConfig.num_fused_shared_experts`，SGLang 1.0.0 的 `TopKConfig` 没有这个属性
+（线上同样如此）；DeepSeek V4.1 视觉 MoE 路由走到那里会报 `AttributeError`。
