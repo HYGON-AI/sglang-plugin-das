@@ -65,29 +65,6 @@ class OfficialHostSchedulerDefaults(unittest.TestCase):
         self.assertIn("_external_kv_abort_rids", source)
         self.assertIn("_external_kv_cleanup_rids", source)
 
-    def test_init_disaggregation_sets_every_member_the_host_sets_in_every_mode(self):
-        # The replacement of Scheduler.init_disaggregation must establish what the host
-        # establishes before its mode branches: the scheduler core reads those members in
-        # every mode. upstream v1.0.0 request_lists() reads disagg_prefill_transfer_queue;
-        # release 1.0.0 (2026-12-16): the scheduler died at its first idle iteration.
-        def unconditional(fn):
-            names = set()
-            for stmt in ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0].body:
-                if isinstance(stmt, ast.Assign):
-                    for target in stmt.targets:
-                        if (
-                            isinstance(target, ast.Attribute)
-                            and isinstance(target.value, ast.Name)
-                            and target.value.id == "self"
-                        ):
-                            names.add(target.attr)
-            return names
-
-        host = unconditional(native.Scheduler.init_disaggregation)
-        self.assertIn("disagg_prefill_transfer_queue", host)
-        self.assertLessEqual(host, unconditional(SC.init_disaggregation))
-
-
     def test_missing_deferred_replay_gets_a_no_op_default(self):
         had = hasattr(native.Scheduler, "_process_deferred_reqs")
         saved = getattr(native.Scheduler, "_process_deferred_reqs", None)
@@ -142,6 +119,28 @@ class OfficialHostSchedulerDefaults(unittest.TestCase):
                 native.Scheduler._process_deferred_reqs = saved
             elif hasattr(native.Scheduler, "_process_deferred_reqs"):
                 delattr(native.Scheduler, "_process_deferred_reqs")
+
+    def test_init_disaggregation_sets_every_member_the_host_sets_in_every_mode(self):
+        # The replacement of Scheduler.init_disaggregation must establish what the host
+        # establishes before its mode branches: the scheduler core reads those members in
+        # every mode. upstream v1.0.0 request_lists() reads disagg_prefill_transfer_queue;
+        # release 1.0.0 (2026-12-16): the scheduler died at its first idle iteration.
+        def unconditional(fn):
+            names = set()
+            for stmt in ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0].body:
+                if isinstance(stmt, ast.Assign):
+                    for target in stmt.targets:
+                        if (
+                            isinstance(target, ast.Attribute)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id == "self"
+                        ):
+                            names.add(target.attr)
+            return names
+
+        host = unconditional(native.Scheduler.init_disaggregation)
+        self.assertIn("disagg_prefill_transfer_queue", host)
+        self.assertLessEqual(host, unconditional(SC.init_disaggregation))
 
 
 class ReceiverMetadataFiltering(unittest.TestCase):

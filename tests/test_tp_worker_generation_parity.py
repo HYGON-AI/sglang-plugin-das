@@ -37,14 +37,19 @@ def method(path, cls, name):
     raise AssertionError("%s has no %s.%s" % (path, cls, name))
 
 
+def first_function(source):
+    """The first function of ``source``."""
+    return ast.parse(source).body[0]
+
+
 def parameters(node, skip_self):
     """(name, default) of every named parameter in order, plus whether **kwargs is taken."""
     args = node.args
     assert not args.posonlyargs and args.vararg is None, node.name
+    # the AST hangs the defaults off the last positional parameters
+    positional = list(zip(args.args, [None] * (len(args.args) - len(args.defaults)) + list(args.defaults)))
     pairs = [(arg.arg, ast.dump(default) if default is not None else None)
-             for arg, default in zip(args.args, args.defaults)]
-    if skip_self:
-        pairs = pairs[1:]
+             for arg, default in positional[1 if skip_self else 0:]]
     pairs += [(arg.arg, ast.dump(default) if default is not None else None)
               for arg, default in zip(args.kwonlyargs, args.kw_defaults)]
     return pairs, args.kwarg is not None
@@ -60,6 +65,28 @@ def init_new_keywords(node):
             found.update(kw.arg for kw in call.keywords)
     assert found, "no ForwardBatch.init_new call in %s" % node.name
     return found
+
+
+class ParameterReadingTests(unittest.TestCase):
+    """``parameters`` against signatures it will meet, without an upstream tree."""
+
+    def test_defaults_belong_to_the_last_parameters(self):
+        pairs, takes_kwargs = parameters(first_function("def f(self, a, b=1, *, c, d=2, **kw): pass"), skip_self=True)
+        self.assertEqual(pairs, [("a", None), ("b", "Constant(value=1)"), ("c", None), ("d", "Constant(value=2)")])
+        self.assertTrue(takes_kwargs)
+
+    def test_the_first_parameter_stays_unless_self_is_skipped(self):
+        pairs, _ = parameters(first_function("def f(original, self, a, b=None): pass"), skip_self=False)
+        self.assertEqual(pairs, [("original", None), ("self", None), ("a", None), ("b", "Constant(value=None)")])
+
+    def test_a_signature_without_defaults_is_not_read_as_empty(self):
+        self.assertEqual(parameters(first_function("def f(self, a, b): pass"), skip_self=True),
+                         ([("a", None), ("b", None)], False))
+
+    def test_a_renamed_trailing_parameter_is_seen(self):
+        upstream, _ = parameters(first_function("def f(self, a, b=None): pass"), skip_self=True)
+        renamed, _ = parameters(first_function("def f(self, a, c=None): pass"), skip_self=True)
+        self.assertNotEqual(renamed, upstream)
 
 
 class WorkerGenerationCopyTests(unittest.TestCase):

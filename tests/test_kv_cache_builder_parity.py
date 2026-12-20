@@ -30,14 +30,34 @@ def function(path, name):
     raise AssertionError("%s has no function %s" % (path, name))
 
 
-def keyword_parameters(path, name):
+def first_function(source):
+    """The first function of ``source``."""
+    return ast.parse(source).body[0]
+
+
+def keyword_parameters(node):
     """(name, default) of the regular parameters, plus whether **kwargs is taken."""
-    args = function(path, name).args
-    assert not args.posonlyargs and args.vararg is None, name
-    defaults = [None] * (len(args.kwonlyargs + args.args) - len(args.kw_defaults + args.defaults))
+    args = node.args
+    assert not args.posonlyargs and args.vararg is None, node.name
+    # the AST hangs the positional defaults off the last positional parameters
+    defaults = [None] * (len(args.args) - len(args.defaults)) + list(args.defaults)
     pairs = [(arg.arg, ast.dump(default) if default is not None else None)
-             for arg, default in zip(args.kwonlyargs + args.args, args.kw_defaults + args.defaults)]
+             for arg, default in zip(args.kwonlyargs + args.args, args.kw_defaults + defaults)]
     return pairs, args.kwarg is not None
+
+
+class ParameterReadingTests(unittest.TestCase):
+    """``keyword_parameters`` against signatures it will meet, without an upstream tree."""
+
+    def test_defaults_belong_to_the_last_positional_parameters(self):
+        pairs, takes_kwargs = keyword_parameters(first_function("def f(a, b=1, *, c, d=2, **kw): pass"))
+        self.assertEqual(pairs, [("c", None), ("d", "Constant(value=2)"), ("a", None), ("b", "Constant(value=1)")])
+        self.assertTrue(takes_kwargs)
+
+    def test_a_renamed_trailing_parameter_is_seen(self):
+        upstream, _ = keyword_parameters(first_function("def f(*, a, b=None): pass"))
+        renamed, _ = keyword_parameters(first_function("def f(*, a, c=None): pass"))
+        self.assertNotEqual(renamed, upstream)
 
 
 class KVCacheBuilderCopyTests(unittest.TestCase):
@@ -49,8 +69,8 @@ class KVCacheBuilderCopyTests(unittest.TestCase):
         cls.upstream = Path(next(iter(spec.submodule_search_locations))) / "srt" / "mem_cache" / "kv_cache_builder.py"
 
     def test_copy_accepts_every_keyword_the_upstream_builder_takes(self):
-        upstream, _ = keyword_parameters(self.upstream, "build_kv_cache")
-        ours, takes_kwargs = keyword_parameters(COPY, "build_kv_cache")
+        upstream, _ = keyword_parameters(function(self.upstream, "build_kv_cache"))
+        ours, takes_kwargs = keyword_parameters(function(COPY, "build_kv_cache"))
         self.assertFalse(takes_kwargs, "the copy names its parameters: a new upstream keyword must be seen here")
         # the upstream parameters come first, same names, same order, same defaults; then the HCU additions
         self.assertEqual(ours[: len(upstream)], upstream,
