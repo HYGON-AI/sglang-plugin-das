@@ -7534,3 +7534,4 @@ SGLang 1.0.0 使用三维 KV 缓存时，原配方在 EAGLE Verify 图捕获期�
 - 验证：同一份用例打到修复前的线头（`daa6769b`），带卡两条红（调用了 ASM；回放数值对不上），修复树上 5 条全过；分发用例在修复树上 9 条全过；本机 L0 passed（1182 py）。修复树上 N=4096、K∈{64,128,192,256,320,384,448,512,768,1664}、M=1..256 的扫描全部无错。TP8 单层随机权重玩具（`--load-format dummy`）换成修复树后，6 个批次（含 17→20 token 的补齐批）回放与 eager 逐位相同、logits 全部有限，而修复前 17 token 批的 logits 为 NaN。
 - 代价：N=4096、K=192 时 64–256 token 的批由 ASM 换成 Triton，每次调用慢约 0.05 ms（0.08 对 0.03）；2048 token 起 Triton 更快；解码批不变。
 - 未验证：整机真实模型 17–32 token 请求的端到端复验（等空节点）。
+- 补记（2026-12-20）：本笔没有更新 `tests/contracts/runtime_owned_sources.json`，`quant_ops.py` 的目标哈希与声明的增量都对不上，`tests/test_runtime_owned_sources.py` 在本线为红（2 failed，本笔之前 4 passed）。已把新增的辅助函数与规则块登记为两条反向替换并刷新目标哈希，回放后得到上游源哈希。
