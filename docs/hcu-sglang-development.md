@@ -8004,3 +8004,15 @@ torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24
 性能数据仅覆盖单提示词、两个种子的 B1 请求。未验证 B2 端到端并发、Graph、
 与 LTX Transformer 优化叠加、其他拓扑、长时间稳定性及主观画质。
 其他模型未接入或进行 HCU 验收。
+
+
+## 2026-12-19 不完整 256 K tile 的批不再经 LightOp 分发进 smooth ASM
+
+承接 Hy3-Channel-INT8-w8a8 在 SGLang 1.0.0 上 TP8 的模型 CI：提示为 17 或 31 个 token 的请求输出乱码，16 个 token 的请求正常，服务端无报错。与中英文、图回放和分词无关。
+
+- 原因：TP8 下每个 rank 的共享专家 down 投影是 N=4096、K=192（1536 / 8）。多于 16 token 的批经 LightOp 公共分发（`lightop/gemmopt.py::gemm_w8a8_smooth` 的 `m > 16` 分支）不看 K，一律交给 smooth ASM 内核 `gemm_w8a8_smooth_asm`；该内核在 K 不是完整 256 tile 时算错，出错范围随 N 变化：N=4096 和 3072 时 17–32 token 整批非有限值，N=2048 到 64 token，N=1536 到 96，N=1024 到 128；K=384（一个半 tile）在 N 不超过 2048 时同样出错；K 是 256 整倍数时全部正确。17→20、31→32 的补齐批正落在其中。证据：CI 镜像 `sglang:1.0.0-ubuntu22.04-dtk2610-py3.12-20261218-2204`（LightOp 0.6.0）单卡直调包装的两轮 K×M×N 扫描；TP8 单层随机权重玩具在 17→20 token 的批上复现非有限 logits。
+- 修改：`hcu_sglang/layers/quantization/quant_ops.py::triton_scaled_mm` 在 HCU 上对 K 不是 256 整倍数、多于 16 token 的二维批直接调用 LightOp 自己的 Triton 内核（`lightop._lmslim_native.layers.gemm.int8_utils.matmul_int8`，即其分发器拒绝形状时的回退），有 bias 时同公共接口相加；与 `SGLANG_HCU_W8A8_USE_LIGHTOP` 的取值无关，与插件自己直调 ASM 的“完整 K tile”规则一致。16 token 及以下的批不经过该内核，路径不变。内核本身的缺陷在 LightOp，需另转 LightOp 组。
+- 回归：`tests/runtime/quant_ops_gpu.py` 新增两条——(N=4096, K=192, 17/20/24/32 token)、K=320/448、N=2048/1024/1536 的出错点与图回放重放，断言不调用 ASM、输出有限且对浮点参考一致，并保留 K=512 仍走 ASM 的对照；`tests/runtime/quant_ops_dispatch.py` 新增两条分发用例，`test_tuned_configuration_bias_partial_k_and_large_m_preserve_triton` 的部分 K 变体改为断言直接走 Triton 内核。
+- 验证：同一份用例打到修复前的线头（`daa6769b`），带卡两条红（调用了 ASM；回放数值对不上），修复树上 5 条全过；分发用例在修复树上 9 条全过；本机 L0 passed（1182 py）。修复树上 N=4096、K∈{64,128,192,256,320,384,448,512,768,1664}、M=1..256 的扫描全部无错。TP8 单层随机权重玩具（`--load-format dummy`）换成修复树后，6 个批次（含 17→20 token 的补齐批）回放与 eager 逐位相同、logits 全部有限，而修复前 17 token 批的 logits 为 NaN。
+- 代价：N=4096、K=192 时 64–256 token 的批由 ASM 换成 Triton，每次调用慢约 0.05 ms（0.08 对 0.03）；2048 token 起 Triton 更快；解码批不变。
+- 未验证：整机真实模型 17–32 token 请求的端到端复验（等空节点）。
