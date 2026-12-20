@@ -92,5 +92,16 @@ class SmoothAsmDispatchTests(unittest.TestCase):
             if kernel is not None:kernel.assert_not_called()
             self.assertIs(triton.call_args.args[0],a)
 
+    def test_dsv41_prefill_opt_in_runs_before_the_incomplete_k_tile_rule(self):
+        a,b,sa,sb=self.args(m=20,k=192);out=torch.zeros(20,128,dtype=torch.bfloat16)
+        for eligible in (True,False):
+            kernel=Mock(return_value=out);prefill=Mock(return_value='prefill' if eligible else None)
+            with patch.object(C,'_is_hcu',True),patch.object(C,'_lightop_triton_int8_mm',return_value=kernel),patch.object(C,'_dsv41_prefill_scaled_mm',prefill),patch.object(O,'gemm_w8a8_smooth_asm',side_effect=AssertionError('asm')),patch.object(C.quant_ops,'triton_scaled_mm',return_value='dispatcher') as triton:
+                result=C.triton_scaled_mm(a,b,sa,sb,torch.bfloat16,dsv41_prefill=True)
+            if eligible:self.assertEqual(result,'prefill')
+            else:self.assertIs(result,out)
+            prefill.assert_called_once_with(a,b,sa,sb,torch.bfloat16,None,None)
+            self.assertEqual(kernel.call_count,0 if eligible else 1);triton.assert_not_called()
+
 
 if __name__=='__main__':unittest.main()

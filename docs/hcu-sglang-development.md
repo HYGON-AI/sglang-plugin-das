@@ -7900,11 +7900,12 @@ SGLang 1.0.0 使用三维 KV 缓存时，原配方在 EAGLE Verify 图捕获期�
 ## 2026-12-20 SGLang 1.0.0 适配自 `release/sglang_v1.0.0` 挑入 main
 
 main 自 12-09 起只追 sglang 1.0.0，但 1.0.0 的适配 MR（#290–#327）此前都落在
-`release/sglang_v1.0.0` 上。本次周度同步按线上顺序把 27 个内容 MR 挑入
+`release/sglang_v1.0.0` 上。本次周度同步按线上顺序把 28 个内容 MR 挑入
 `chore/weekly-sync-20261220`：#296 没有合并提交，按三笔原始提交挑；其余 PR 的
 合并提交里带手工处置（#312 的两次合并就改了 `forward_batch.py` 与
 `release_shapes_cpu.py`），只有 squash 提交是完整单元，按 squash 挑。线专属的
-线卡与版本钉（#222、#278）和导览重建（#298）不挑，导览在批末重建。
+线卡与版本钉（#222、#278）和导览重建（#298）不挑，导览在批末重建。#329 在首批
+挑完后才合入线上（线头 `daa6769b` → `5eb440b0`），随后按同口径补挑。
 
 冲突都落在 main 自有改动与 1.0.0 重建副本的交叠处，逐处处置记在各提交的
 `conflict:` 行：
@@ -7933,6 +7934,11 @@ main 自 12-09 起只追 sglang 1.0.0，但 1.0.0 的适配 MR（#290–#327）�
   `hook_guard.register_once`，并预期 GLM-5.3 serve defaults 这一步。
 - `tests/runtime/fix_pd_official_host.py`：#304 带来与 main（经 #272）逐字相同的
   三个 deferred-replay 用例，去掉 main 侧的重复份。
+- `hcu_sglang/layers/quantization/quant_ops.py`（#329 × #299）：#329 的辅助函数
+  `_lightop_triton_int8_mm` 与 main 自有的 `_dsv41_prefill_*` 并存；不完整 K tile
+  规则块放在 `dsv41_prefill` 显式入口之后、公共分发之前，显式入口的行为不变。
+  `runtime_owned_sources.json` 把这两段登记为插件增量并刷新目标哈希（1.0.0 线上
+  这份清单没有随 #329 更新，`tests/test_runtime_owned_sources.py` 在线上是红的）。
 - 其余是两边各自新增的并集（`hcu_sglang/__init__.py`、`docs/configuration.md`、
   `hcu_source_alignment_targets.json`）或取等价的一侧。
 
@@ -7941,6 +7947,11 @@ main 自 12-09 起只追 sglang 1.0.0，但 1.0.0 的适配 MR（#290–#327）�
 本机 unittest 由 main 的 453 通过变为 652 通过，没有合并引入的失败，余下 8 个
 红项在 `release/sglang_v1.0.0` 自身的导出树上同样失败（缺 sglang 宿主或
 aiter）。GPU 各层（L1/L1.5/L1.6）本机没有跑，由 MR 的 CI 承担。
+
+补挑 #329 后，分发用例 `tests/runtime/quant_ops_dispatch.py` 以桩替身顶替 lightop 与
+宿主 environ 运行：分支 10 条全过（线上线头的同一份 9 条全过），补挑前的分支跑新
+用例 4 条报错；owned 清单回放后得到上游源哈希。另加一条用例钉住合并处的先后顺序
+（`dsv41_prefill` 显式入口在不完整 K tile 规则之前）。带卡用例本机没有跑。
 
 没有跟进的已知项：`hcu_sglang/multimodal/dsv41/vl_routing.py` 仍读
 `TopKConfig.num_fused_shared_experts`，SGLang 1.0.0 的 `TopKConfig` 没有这个属性
