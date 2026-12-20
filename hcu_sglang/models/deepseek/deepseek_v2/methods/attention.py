@@ -419,6 +419,7 @@ def forward_absorb_prepare(
 
     fuse_bmm_attention = (
         self.q_lora_rank is not None
+        and hasattr(self, "_eager_bmm_attention")
         and self._can_fuse_bmm_into_attention(forward_batch)
     )
     # --dcp-replicate-q-proj: project full-head Q locally from pre-gathered

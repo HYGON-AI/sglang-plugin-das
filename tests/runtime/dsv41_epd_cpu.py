@@ -466,7 +466,8 @@ class EpdCpuTests(unittest.TestCase):
                          get_disagg=lambda: disagg, get_parallel=lambda: parallel,
                          is_dsa_prefill_cp_round_robin_split=lambda: True,
                          wo_a_fp8_gemm_enabled=lambda cfg: False,
-                         get_moe_a2a_backend=lambda: S(is_none=lambda: False, is_deepep=lambda: True),
+                         get_moe_a2a_backend=lambda: S(is_none=lambda: False, is_deepep=lambda: True,
+                                                       is_megamoe=lambda: False),
                          SimpleNamespace=S, ViT=lambda cfg: torch.nn.Identity(), Aligner=lambda cfg: torch.nn.Identity(),
                          LazyValue=lambda fn: fn, DeepseekV4Model=Body, add_prefix=lambda name, prefix: name,
                          ParallelLMHead=lambda *args, **kw: torch.nn.Identity(), channelwise_int8=S(enabled=lambda *args: False),
@@ -512,8 +513,18 @@ class EpdCpuTests(unittest.TestCase):
         self.assertTrue(supports_topology())
         with patch.dict(namespace, is_dsa_prefill_cp_round_robin_split=lambda: False):
             self.assertFalse(supports_topology())
-        with patch.dict(namespace, get_moe_a2a_backend=lambda: S(is_deepep=lambda: False)):
-            self.assertFalse(supports_topology())
+        for name in ("none", "deepep", "megamoe", "other"):
+            backend = S(is_none=lambda: name == "none", is_deepep=lambda: name == "deepep",
+                        is_megamoe=lambda: name == "megamoe")
+            with self.subTest(backend=name), patch.dict(namespace, get_moe_a2a_backend=lambda: backend):
+                self.assertEqual(supports_topology(), name != "other")
+                if name != "other":
+                    config = S(model_type="deepseek_v41", encoder_only=False, language_only=False,
+                               vision_n_layers=1, image_token_id=9, hidden_size=4, vocab_size=16,
+                               tie_word_embeddings=False, q_lora_rank=2)
+                    owner = Host(config)
+                    self.assertIsNotNone(owner.vision)
+                    self.assertEqual(owner.model.engram_hasher.image_token_id, 9)
         pp.world_size = 2
         self.assertFalse(supports_topology())
         pp.world_size = parallel.attn_cp_size = 1

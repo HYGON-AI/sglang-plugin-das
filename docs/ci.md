@@ -21,6 +21,52 @@ python3 -m unittest discover -s tests -v
 
 新增文档除执行 L0 外，还要人工/工具核对标题锚点、图文、HTML 导览和当前/规划标注。修改 Skill 后使用维护环境的 Skill validator 核对 frontmatter 与元信息；这些额外工具不成为本库的运行依赖。
 
+### `tests/runtime/` 脚本的调用方式
+
+上面两条命令按默认文件名模式只收集 `test*.py`。`tests/runtime/` 下这样的文件有 31 个，其余 272 个不在其内，要按下表逐个处理（截至 2026-12-12）。调用方式按文件自身判断，不维护名单；工作目录是仓库根，运行环境按 [安装与启用](installation.md) 准备。
+
+| 形态 | 判断方法 | 调用 |
+|---|---|---|
+| 带入口 | 文件里有 `if __name__ == '__main__'`（236 个） | `python3 tests/runtime/<脚本>.py` |
+| pytest 式 | 没有入口，文件里有 `import pytest`、`def test_*` 或 `class Test*`（27 个） | `python3 -m pytest -q tests/runtime/<脚本>.py` |
+| 辅助模块 | 既没有入口也没有用例（9 个） | 不单独运行，被其它脚本导入 |
+
+GPU 用例有的要显式打开：37 个脚本（`*_gpu.py` 的 57 个里有 19 个）读 `HCU_PLUGIN_RUN_GPU_TESTS`，不设为 `1` 时这部分 GPU 用例整类跳过，摘要里的 skipped 不代表跑过。
+
+**单机可跑、但不能当普通脚本直接调用的 17 个。** 直接调用会缺参数退出、因 world size 不对失败，或因开关没开而失败、跳过：
+
+| 脚本 | 调用方式 |
+|---|---|
+| `expert_recording_gloo.py` | `torchrun --nproc-per-node=<2 或 8> tests/runtime/expert_recording_gloo.py --output-dir <新目录>`；`--backend` 取 `gloo`（默认，CPU）或 `nccl`（每个 rank 一张卡） |
+| `graph_setup_gloo.py` | `torchrun --nproc-per-node=4 tests/runtime/graph_setup_gloo.py --output-dir <新目录>` |
+| `prefill_sync_gloo.py` | `torchrun --nproc-per-node=4 tests/runtime/prefill_sync_gloo.py --output-dir <新目录>` |
+| `bootstrap_vote.py` | `python3 tests/runtime/bootstrap_vote.py <新目录>`（脚本自己起 4 个 gloo 进程） |
+| `pd_hidden_capture_consensus.py` | `python3 tests/runtime/pd_hidden_capture_consensus.py <新目录> <仓库根>/hcu_sglang/disagg/hidden_capture_consensus.py`（自己起 2 个 gloo 进程） |
+| `dense_mqa_output_dispatch.py` | `python3 tests/runtime/dense_mqa_output_dispatch.py <backend 源文件> <输出 json>`，源文件里含 `_hcu_dense_fp4_mqa_logits` |
+| `dense_mqa_output_native.py` | `python3 tests/runtime/dense_mqa_output_native.py <仓库根> <输出 json>` |
+| `qwen4_verify_pages_gpu.py` | `python3 tests/runtime/qwen4_verify_pages_gpu.py --output <json>` |
+| `qwen4_decode_grid_verify.py` | `python3 tests/runtime/qwen4_decode_grid_verify.py --suite <smoke、graph、chain 或 full> --output <json>` |
+| `compressed_fp8.py`、`compressed_fp8_gpu.py`、`minimax_fused_qkv_gpu.py`、`minimax_speculative_gpu.py` | `SGLANG_USE_LIGHTOP_CHANNEL_FP8=1`（默认关）；`minimax_speculative_gpu.py` 另需 `HCU_PLUGIN_RUN_GPU_TESTS=1` |
+| `current_linear_gpu.py` | `SGLANG_USE_LEGACY_FUSED_RMS_QUANT=1`（默认关，`hcu_sglang/layers/current_linear.py` 在导入时读） |
+| `minimax_prefill_indexer_gpu.py`、`minimax_fp8_gpu.py` | `HCU_PLUGIN_RUN_GPU_TESTS=1 HCU_M3_REFERENCE=<含 python/sglang/kernels/ops/attention/minimax_sparse/ 的 sglang 源码树根>` |
+| `jit_overlay_contract.py` | `SGLANG_HCU_JIT_OVERLAY=1`（默认关） |
+
+**opt-in 的 12 个。** 缺下表的条件跑不了，逐脚本回归默认不含这一组；需要时按条件单独跑，缺条件的轮次按第 4 节记 pending 并写明解除条件：
+
+| 脚本 | 需要的条件 |
+|---|---|
+| `logits_gather_gpu.py` | 8 张卡：`HCU_PLUGIN_RUN_GPU_TESTS=1 HCU_PLUGIN_TEST_OUTPUT_DIR=<新目录> torchrun --nproc-per-node=8 tests/runtime/logits_gather_gpu.py` |
+| `norm_collectives_gpu.py` | 8 张卡：`torchrun --nproc-per-node=8 tests/runtime/norm_collectives_gpu.py`（脚本断言 world size 为 8） |
+| `qwen_tp2_gluon_quant_gpu.py` | 2 张卡：`torchrun --standalone --nproc-per-node=2 tests/runtime/qwen_tp2_gluon_quant_gpu.py`（gloo 进程组之外另建一个 nccl 组） |
+| `qwen4_gate8_graph.py` | `torchrun --nproc-per-node=<N>`，每个 rank 一张卡；用的是 `hcu_sglang/kernels/communication/qwen4_hc/gfx936/` 下的集合通信内核 |
+| `dsv41_encoder_cpu.py` | `SGLANG_ENCODER_OFFICIAL_ROOT=<DSV4.1 官方源码树根>`（脚本读其下的 `python/sglang/srt`） |
+| `dsv41_epd_cpu.py`、`prefill_swa_checkpoint_cpu.py` | `SGLANG_EPD_OFFICIAL_ROOT=<DSV4.1 官方源码树根>` |
+| `dsv41_mhc_lifecycle_cpu.py` | `SGLANG_MHC_OFFICIAL_ROOT=<DSV4.1 官方源码树根>` |
+| `rust_events_native.py` | `--config <json>`（文件里的 `env` 键是环境变量表）加 `--output <路径>`；配置样例仓内没有 |
+| `window_tree_rust.py` | `--config <json>` 加 `--output <路径>`；配置样例仓内没有 |
+| `sparse_prefill_query_capacity.py` | 三个位置参数 `<被测源码根> <mode> <输出 json>` |
+| `distributed_backend.py` | 与运行组合相关：`test_child_process_inherits_backend_without_importing_torch`（`:83`）断言子进程导入 `hcu_sglang.config` 时不带起 torch，adapter 激活时不成立（2026-12-11 在「官方 + adapter + plugin」组合下实测 13 项里红这 1 项） |
+
 ## 2. 自动化接入现状
 
 GitHub Actions 已配置以下 workflow（配置文件存在不等于真实触发已验证）：

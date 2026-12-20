@@ -170,9 +170,17 @@ def test_scheduler_public_prepare_reaches_gather_hook_on_idle_rank():
 
 
 def test_idle_public_init_and_padding_materialize_three_axis_positions():
+    import typing
     from dataclasses import fields, MISSING
     from hcu_sglang import prefill_graph_sync as P, forward_batch as F
     from hcu_sglang.models.deepseek.current_v4.hcu_backend.forward_batch import ForwardBatch
+    # init_new forwards skip_extend_logits_and_sample and extend_next_prompt_tokens
+    # to the constructor; register_hooks() adds those fields to the class, this
+    # test installs the pieces it calls itself, so add the fields the same way.
+    F._ensure_dataclass_fields(ForwardBatch, {
+        'skip_extend_logits_and_sample': (bool, False),
+        'extend_next_prompt_tokens': (typing.Optional[tuple[typing.Optional[int], ...]], None),
+    })
     values = {f.name:None for f in fields(P.ScheduleBatch)
         if f.default is MISSING and f.default_factory is MISSING}
     empty = torch.empty(0,dtype=torch.long)

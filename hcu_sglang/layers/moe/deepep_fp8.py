@@ -768,6 +768,7 @@ def around_ep_init(original, layer, *args, **kwargs):
             layer.dispatcher.set_quant_config({
                 **(getattr(layer.dispatcher, "quant_config", None) or {}),
                 "hcu_w8a8_int8_dispatch": True,
+                "normal_expert_alignment": 256,
                 "dispatcher_output_dtype": "int8",
                 "normal_dispatcher_output_dtype": "int8",
                 "low_latency_dispatcher_output_dtype": "int8",
