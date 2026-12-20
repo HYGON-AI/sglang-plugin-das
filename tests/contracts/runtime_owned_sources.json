@@ -1294,6 +1294,16 @@
           ""
         ],
         [
+          "    return matmul_int8\n\ndef triton_scaled_mm(",
+          "    return matmul_int8\n\n\ndef triton_scaled_mm(",
+          "once"
+        ],
+        [
+          "                pass\n\n\n    # For a batch wider than 16 tokens",
+          "                pass\n\n    # For a batch wider than 16 tokens",
+          "once"
+        ],
+        [
           "import torch\nfrom sglang.srt.environ import envs\n",
           "import torch\n"
         ],

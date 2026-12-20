@@ -7535,6 +7535,7 @@ SGLang 1.0.0 使用三维 KV 缓存时，原配方在 EAGLE Verify 图捕获期�
 - 代价：N=4096、K=192 时 64–256 token 的批由 ASM 换成 Triton，每次调用慢约 0.05 ms（0.08 对 0.03）；2048 token 起 Triton 更快；解码批不变。
 - 未验证：整机真实模型 17–32 token 请求的端到端复验（等空节点）。
 - 补记（2026-12-20）：本笔没有更新 `tests/contracts/runtime_owned_sources.json`，`quant_ops.py` 的目标哈希与声明的增量都对不上，`tests/test_runtime_owned_sources.py` 在本线为红（2 failed，本笔之前 4 passed）。已把新增的辅助函数与规则块登记为两条反向替换并刷新目标哈希，回放后得到上游源哈希。
+- 补记二（2026-12-20）：#333（`be511398`）合入后同一行再次对不上。它把 `_dsv41_prefill_arch` 接在 `_lightop_triton_int8_mm` 后面，中间只隔一个空行（上游源文件是两个），又在 `if dsv41_prefill:` 分支后多留一个空行；登记的 4 条增量删得掉它加的四个块，但这两处空行位移没有登记，声明的目标哈希也不是该文件的哈希。线头在 LF 导出上是 2 failed / 3 passed（127 个子用例），其余 63 行都过。在它的 4 条之后补两条空行增量（各 `once`），并按合并后的文件重算目标哈希；这一行 14 条增量回放后得到上游源哈希。
 
 ## DeepSeek V4.1 Flash 1214 的 INT4 Engram 和 P/D 投票
 
