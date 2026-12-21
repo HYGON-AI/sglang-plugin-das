@@ -125,25 +125,25 @@ __global__ __launch_bounds__(256) void fused_waterfill_remap_pad_kernel(
         int nv = num_valid[lid];
         const int32_t* row_map = all_map + lid * all_map_stride0;
         int pid0 = row_map[0];
-        if (nv <= 1) {
+        // Overflow experts keep the single-replica sentinel. Count their
+        // first replica's load before balancing the tracked experts.
+        uint32_t slot = nv > 1 ? atomicAdd(&s_rep_num, 1u) : MAX_REP;
+        if (slot >= MAX_REP) {
             s_single_pid[lid] = static_cast<int16_t>(pid0);
             int rk = fast_div_epr(pid0, inv_epr, experts_per_rank);
             if (rk >= 0 && rk < ep_size) {
                 atomicAdd(&s_rank_load[rk], static_cast<int32_t>(cnt));
             }
         } else {
-            uint32_t slot = atomicAdd(&s_rep_num, 1u);
-            if (slot < MAX_REP) {
-                int n = nv < MAX_COPIES ? nv : MAX_COPIES;
-                s_rep_lids[slot] = static_cast<uint16_t>(lid);
-                s_rep_nv[slot] = static_cast<uint8_t>(n);
-                s_rep_slot[lid] = static_cast<uint16_t>(slot);
-                s_emitted[slot] = 0;
-                for (int j = 0; j < n; ++j) {
-                    int pid = row_map[j];
-                    s_rep_pids[slot][j] = static_cast<int16_t>(pid);
-                    s_rep_ranks[slot][j] = static_cast<int8_t>(fast_div_epr(pid, inv_epr, experts_per_rank));
-                }
+            int n = nv < MAX_COPIES ? nv : MAX_COPIES;
+            s_rep_lids[slot] = static_cast<uint16_t>(lid);
+            s_rep_nv[slot] = static_cast<uint8_t>(n);
+            s_rep_slot[lid] = static_cast<uint16_t>(slot);
+            s_emitted[slot] = 0;
+            for (int j = 0; j < n; ++j) {
+                int pid = row_map[j];
+                s_rep_pids[slot][j] = static_cast<int16_t>(pid);
+                s_rep_ranks[slot][j] = static_cast<int8_t>(fast_div_epr(pid, inv_epr, experts_per_rank));
             }
         }
     }
