@@ -8294,3 +8294,11 @@ Decode 仅处理普通解码和目标验证。移除相应开关并重启服务�
     - **BW1101（`gfx938`，144 GiB，纯净 CSB 路径）**：96 组配置（4 模型 × BF16/Block-FP8 × TP1/TP2/DP2/PP2/MTP/K32），CSB NIAH `840/840`（100%），Native `790/792`，250K TTFT 加速最高 **1.47×**（Qwen3.6-35B-A3B FP8 `TP=1`，`21.15s → 14.35s`）与 **1.32×**（Qwen3.6/3.8-27B FP8 `PP=2`）。
     - **BW1000（`gfx936`，64 GiB，配套 64 GiB 套件与 MoE 重排修复下采集）**：80 组配置（4 模型 × BF16/Channel-INT8 W8A8 × TP1/TP2/DP2/PP2/MTP/K32），NIAH **`1,136/1,136`（100.00%）**，Channel-INT8 下 250K TTFT 加速最高 **10.72×**（Qwen3.5-35B-A3B `PP=2`，`191.43s → 17.86s`；双并发 `250k_c2` 最高 **10.76×**）与 **2.27×**（Qwen3.8-27B `DP=2/TP=1`，`122.03s → 53.76s`）；BF16 最高 **6.09×**（Qwen3.6-35B-A3B `PP=2`）。
 - 未验证项：目标宿主 `sglang==1.0.0` 容器内全量 `full-unit-tests` 与带 `ci-hcu` 标签的自托管 HCU CI 回归待维护者触发验证；BW1000 64 GiB 非注意力显存分块补丁已拆分至独立 PR 另行评审。
+
+## 2026-12-20 GLM-5.3 Channel W4A8 的 DeepEP 默认 runner
+
+2026-12-18 CI F 组未指定 MoE runner 时，DeepEP 保留了 `auto`，量化分发落入仅支持标准分发和 EP=1 的 Triton 路径。现在 `server_args_hooks.py` 在 SGLang 1.0.0 完成 A2A 解析后、草稿模型继承默认值和运行时初始化前，通过参数声明将匹配的 `auto` 解析为 `deep_gemm`。显式 runner 和非 DeepEP 的 TP8 路径保持原行为。
+
+识别复用 `serve_defaults.py` 中的主模型类型、层数、隐藏维度、专家数和 compressed-tensors 量化组检查。优先读取 `hf_config`，缺少量化信息时读取模型目录的 `config.json`。仅对 HCU 上的 GLM-5.3 Channel INT4 权重和动态 token INT8 激活启用。量化方法选择和 Triton 的 EP=1 限制均未改动。
+
+本地 CPU 回归覆盖配置来源、字符串与枚举、显式选择、设备及模型排除条件，并验证分发构造出 `HCUW4A8Int8DeepEPMoEMethod`。隔离运行官方解析和初始化函数，确认草稿默认继承及显式值保留。GLM 运行时、启动默认值、钩子与工具契约用例通过，工具契约使用本地对象准备测试引用。额外源码快照检查仍有基线已有的 `quant_ops.py` 哈希差异。未在 HCU 实机运行 F 组或验证生成精度。
