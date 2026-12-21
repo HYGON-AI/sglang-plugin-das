@@ -7655,4 +7655,4 @@ SGLang 1.0.0 将 `CLIENT_MEDIA_EXCEPTIONS` 移至 `sglang.srt.multimodal.media_i
 ## 2026-12-21：Kimi K3 系列 INT4 的 AITER W4A8 MoE
 
 - `slimquant_w4a8_marlin.py` 在标准 TP、INT4 W4A8 开启、LightOp Marlin MoE 关闭且后端为 `auto` 时，在权重重排前根据 `SGLANG_ROCM_USE_AITER_MOE` 选择 AITER 或 Triton。显式后端优先。AITER 选核和执行均传入模型激活类型；SiTU 使用 `gemm1_alpha` 和 `gemm1_clamp_limit`，分别对应 4 和 25。可显式设置 `SGLANG_W4A8_TPMOE_BACKEND=triton` 后重启回退。
-- `tests/runtime/fix_kimi_mixed.py` 4 项通过；单卡合成输入按 TP8 分片（896 专家、K=3584、N1=768、top-k=16）验证 M=1、128 输出非零且有限，未做逐元素精度对比。SGLang 1.0.0 配合 Adapter，双机 TP8 + PP2（60/33 层）关闭 DSpark 和 CPU Offload，Kimi-K3 INT4 和 Kimi-K3.1-Pro INT4 均命中 AITER `moe_c` 及 FlashKDA，完成捕图和四轮对话（提取、问候、记忆与计算、英译）。未验证数据集精度、性能和其他并行策略。导览仅更新离线快照，未做浏览器视觉验收。
+- `tests/runtime/fix_kimi_mixed.py` 4 项通过；单卡合成输入按 TP8 分片（896 专家、K=3584、N1=768、top-k=16）验证 M=1、128 输出非零且有限，未做逐元素精度对比。SGLang 1.0.0 配合 Adapter，双机 TP8 + PP2（60/33 层）关闭 DSpark 和 CPU Offload，Kimi-K3 INT4 和 Kimi-K3.1-Pro INT4 均命中 AITER `moe_c` 及 FlashKDA，完成捕图和四轮对话（提取、问候、记忆与计算、英译）。未验证数据集精度、性能和其他并行策略。离线导览已在仓库外重建并校验。由于整行内嵌历史内容触发术语合规检查，本次 PR 保留发布分支原快照，待单独处理导览更新；未做浏览器视觉验收。
