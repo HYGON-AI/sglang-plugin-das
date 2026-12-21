@@ -35,8 +35,23 @@ def main():
              ((0, 38), 38, False)]
     if world == 1:
         cases.extend([((0, 0, 16), 0, True), ((0, 0), 0, False)])
-    for precision in ("int8_bf16", "int8", "int4"):
-        config = {"precision": precision, "topk": 0.75}
+    configs = [{"precision": p, "topk": 0.75} for p in ("int8_bf16", "int8", "int4")]
+    configs.extend([
+        {"precision": "int8_bf16", "cdfthreshd": [0.6, 0.7, 0.8, 0.9],
+         "pvthreshd": [0.5, 5, 10, 50], "simthreshd1": -0.2, "smooth_k": False,
+         "attention_sink": True, "return_sparsity": True, "is_causal": True,
+         "scale": 0.1, "output_dtype": "fp16"},
+        {"topk": [0.25, 0.5, 0.75, 1.0], "simthreshd1": [-0.1, 0.1, 0.2, 0.3]},
+    ])
+    for config in configs:
+        reference = {
+            k: torch.tensor(v, device="cuda") if isinstance(v, list) else v
+            for k, v in config.items()
+        }
+        if "cdfthreshd" in config:
+            reference["topk"] = None
+        reference.setdefault("scale", 128**-0.5)
+        reference["output_dtype"] = torch.float16 if "output_dtype" in config else torch.bfloat16
         set_global_server_args(SimpleNamespace(attention_backend_config=config))
         layer = MiniMaxH3Attention.__new__(MiniMaxH3Attention)
         torch.nn.Module.__init__(layer)
@@ -61,14 +76,15 @@ def main():
             offsets = cu[:2] if padded else cu
             ref = torch.zeros_like(qkv[0])
             if live:
-                ref[:live] = spas_sage2_attn_meansim_topk_cuda(
+                result = spas_sage2_attn_meansim_topk_cuda(
                     *(x[:live].contiguous() for x in qkv),
                     cu_seqlens_q=offsets, cu_seqlens_k=offsets,
-                    scale=layer.softmax_scale, output_dtype=qkv[0].dtype, **config,
+                    **reference,
                 )
+                ref[:live] = result[0] if isinstance(result, tuple) else result
             torch.testing.assert_close(out, ref.chunk(world)[rank], atol=0, rtol=0)
             assert out.isfinite().all()
-            print(f"PASS rank={rank} {precision} {bounds}")
+            print(f"PASS rank={rank} {config} {bounds}")
     if world > 1:
         torch.distributed.destroy_process_group()
 

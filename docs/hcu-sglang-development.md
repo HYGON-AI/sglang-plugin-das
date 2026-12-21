@@ -7940,3 +7940,18 @@ torchrun --standalone --nproc-per-node=2 tests/integration/sparge_h3.py
 验证：选择与 Sage 回归 17 项通过。gfx936 上通过实际 H3 attention core 调用，比对同输入直接调用 DAS 算子，BF16、4 heads、D=128、scale=128^-0.5、非因果、topk=0.75；单卡 int8/int8_bf16/int4 共 15 项逐元素一致，覆盖非连续输入、尾部 padding、多段含空段、短序列、全 padding 和零 token。`_qattn` SHA256 `14c8b24ee0a4a137cc58d93bb92fd3d57dbbad3a15d399dd463587dc5fde5135`。未验证整模型生成、相对 dense 的质量与性能、图捕获或 FP8。
 
 双卡 Ulysses（ring_degree=1）同三种精度各测尾 padding、含空段多段、短序列，9 组 × 2 ranks 全部与完整序列直接调用后的对应分片逐元素一致。镜像初始化存在 Unbundle Objects Z_DATA_ERROR 日志，未阻断上述测试。
+
+### 配置扩展（基于 5c149fd）
+
+官方构造器只接受标量 topk，且无法在选择 CDF 时关闭默认 topk。Plugin 的 `sparge_config.py` 统一校验参数，`rocm_sparge_attn.py` 保留官方四维 forward 的 dense 回退与三维 packed 入口。配置在创建实现时读取，不修改共享配置。推荐 JSON；多后端共享时把 Sparge 参数全部放进 `sparge_attn` 子对象，存在该子对象时不合并外层配置。未知的 Sparge 字段报错。
+
+```bash
+--component-attention-backends transformer=sparge_attn \
+--attention-backend-config '{"precision":"int8_bf16","cdfthreshd":0.85,"smooth_k":true,"simthreshd1":-0.1,"pvthreshd":50,"attention_sink":false,"return_sparsity":false}'
+```
+
+- `topk` 与 `cdfthreshd` 均为 (0,1]，必须且只能激活一个；只填 CDF 自动关闭默认 Top-K。两者及 `simthreshd1`、`pvthreshd` 支持标量或逐头数组。数组长度按当前 TP 分片的 Ulysses 交换前头数填写，或按交换后本地头数填写（各 rank 复用相同数组）。首次调用时校验长度并缓存设备向量。
+- `smooth_k` 默认 true，`attention_sink`、`return_sparsity` 默认 false；默认阈值见示例。稀疏率为本 rank 每次实际算子调用的 INFO 日志，不改变返回结构；统计会增加同步，测速时关闭。
+- `is_causal`、`scale` 默认跟随模型，覆盖会改变语义。`output_dtype` 默认 `query.dtype`，也可选 fp16/float16 或 bf16/bfloat16；仅指定算子输出，交还框架时恢复输入 dtype。`tensor_layout` 仅 NHD，offsets 由框架提供，不开放 mask 和 dropout。
+
+同上镜像、硬件、源码与验证命令，新增 CDF、逐头参数、显式 scale/causal、FP16 算子输出和稀疏率用例。单测 20 项通过，单卡 25 项、双卡 Ulysses 15 组 × 2 ranks 与 DAS 直调逐元素一致。另用官方 JSON 解析器验证四维 Top-K 和嵌套 CDF 两例，确认 INFO 输出。未验证整模型质量、性能、图捕获、TP 多卡或 FP8。
