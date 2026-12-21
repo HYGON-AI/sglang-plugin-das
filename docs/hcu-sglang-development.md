@@ -7663,3 +7663,20 @@ SGLang 1.0.0 将 `CLIENT_MEDIA_EXCEPTIONS` 移至 `sglang.srt.multimodal.media_i
 - `dp_reduce_scatter_etp` 在小消息和布局不匹配时都将 all-reduce 的返回值传给 `dp_scatter`。当通信后端返回新张量时，原输入仍是当前分片。保留原有阈值和两条 reduce-scatter 路径。
 - 在 gfx938 上运行配方、PLE 和 QSA 原生解码测试，58 项通过。新增用例覆盖默认值、显式覆盖、原地归约和返回新张量的归约。另以 BF16 TP8 单卡形状和 E4M3 KV 验证 decode、target verify 捕图及重放，结果与参考计算一致。
 - 此前在 SGLang 1.0.0 镜像上显式选择 native-paged 后，FP8 和 INT8 的 TP4 服务均完成捕图。W4A8 在四个 DP rank 各运行三次相同的中等上下文请求，仅应用两处归约修复后通过数从 6/12 提高到 12/12。当前分支未重跑整模，未验证 BF16 八卡服务、BW1000 上的 hipBLAS 分配失败、数据集精度或性能。
+
+## 2026-12-21 HYV4 在 SGLang 1.0 上使用交错 Prefill CP
+
+基于 `release/sglang_v1.0.0` 的 `1530e3c`。HYV4 专用的模型检查已通过时，宿主的 `handle_context_parallelism` 仍会在 HIP 上拒绝 HYV4。通过同名解析钩子复用已有的拓扑和原生 attn_sink 校验，在宿主函数副本中扩展对应的架构判断。保留原函数的并行度检查和策略初始化。未匹配的模型、未启用 CP 的请求和无法识别的宿主判断沿用原处理逻辑。
+
+面向 SGLang 1.0，HYV4 参数解析不再设置 `SGLANG_ENABLE_CP_V2`。HCU 公共的 `enable_cp_v2()` 直接返回 True，实际分片仍取决于已初始化的 CP 策略、批次类型和各副本的 token 数。此变更影响所有调用该函数的 HCU 模型，不再兼容依赖旧开关关闭此路径的宿主。未改动 GLM 和 DeepSeek 的独立开关读取逻辑。
+
+验证配置使用 HY4-preview Channel INT4 W4A8、gfx938、TP8/EP8/CP8、interleave、dense TP1、DeepEP auto、DSA flashmla_sparse/flashmla_kv、E4M3 KV、NEXTN 3/1/4、关闭 Prefill 图、显存比例 0.80、解码图最大批量 16。模型有 `swiglu_limit=10.0`，默认 LightOp Marlin 路径在权重后处理时报错。启动前设置下列变量，使两种 DeepEP 模式共用 HIPC 权重布局。插件默认值保持不变。
+
+```bash
+export SGLANG_USE_W4A8_CONTIGUOUS_HIPC=1
+export SGLANG_USE_W4A8_MASKED_HIPC=1
+```
+
+在 gfx938 上使用 SGLang 1.0.0 和本次运行时代码启动成功。健康检查返回 200，中文多轮和英文算术共 3 个回答正确。GSM8K 测试集前 200 题使用零样本对话、关闭思考、温度 0、top_p 1、最大输出 4096 token、并发 16，答对 193 题（96.5%），全部正常结束。另一节点的早期临时版本同题答对 192 题，跨节点对比不能证明单项改动提升了精度。
+
+`test_hyv4_prefill_cp.py` 6 项通过。实机 `fix_core_forward_cp.py` 13 项通过、1 项跳过，`prefill_sync_cpu.py` 2 项通过、4 项失败。无卡容器中，前者基线失败 10 项、候选失败 9 项，后者均为相同的 4 项失败。unittest 从 810 项增至 811 项，均有相同的 1 项 Diffusion FP8 失败、2 项 HY4 SlimQuant 错误和 56 项跳过。

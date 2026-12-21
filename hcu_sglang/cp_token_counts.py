@@ -25,9 +25,7 @@ def enable_cp_v2() -> bool:
     from hcu_sglang.utils.detection import is_hcu as is_hcu
 
     if is_hcu():
-        from sglang.srt.environ import envs
-
-        return bool(envs.SGLANG_ENABLE_CP_V2.get())
+        return True
     return not (is_npu() or is_musa())
 
 
