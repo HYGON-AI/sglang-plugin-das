@@ -54,6 +54,18 @@ def apply_qwen36_serve_defaults() -> None:
         logger.info("Applied HCU Qwen3.6 serve defaults: %s", ", ".join(defaults))
 
 
+class _DecodeGemmMode(EnvStr):
+    def parse(self, value: str) -> str:
+        value = value.strip().lower()
+        if value in ("blas", "hybrid"):
+            return value
+        if value in ("0", "false", "no", "n"):
+            return "blas"
+        if value in ("1", "true", "yes", "y", "blas+triton", "blas+手写"):
+            return "hybrid"
+        raise ValueError("expected blas or hybrid")
+
+
 _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_KDA_USE_TILELANG_VERIFY": (EnvBool, False),
     "SGLANG_KDA_REPLAYSSM_DEFER_COMMIT": (EnvBool, False),
@@ -68,7 +80,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_OPT_WO_A_TOKEN_MAJOR": (EnvBool, True),
     "SGLANG_HCU_FUSE_INDEX_Q_ROPE_PACK": (EnvBool, False),
     "SGLANG_DSV41_INT8_SERVICE_OPT": (EnvBool, False),
-    "SGLANG_HCU_DSV41_DECODE_GEMM": (EnvBool, False),
+    "SGLANG_HCU_DSV41_DECODE_GEMM": (_DecodeGemmMode, "blas"),
     "SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE": (EnvBool, False),
     "SGLANG_OPT_USE_MINIMAX_ROUTER_GEMV": (EnvBool, False),
     "SGLANG_MINIMAX_ROUTER_GEMV_BLOCK_K": (EnvInt, 256),

@@ -20,7 +20,7 @@ def _enabled(x):
     return (
         not torch.compiler.is_compiling()
         and x.is_cuda
-        and envs.SGLANG_HCU_DSV41_DECODE_GEMM.get()
+        and envs.SGLANG_HCU_DSV41_DECODE_GEMM.get() == "hybrid"
         and not torch.is_autocast_enabled()
         and torch.cuda.current_device() == x.device.index
         and _supported(x.device)
@@ -47,8 +47,12 @@ def try_scaled_mm(x, w, xs, ws):
         return None
     m, k = x.shape
     n = w.shape[0]
-    config = INT8.get((m, n, k))
-    if config is None:
+    shape = (m, n, k)
+    from . import dsv41_gemm_specializations as tuned
+
+    specialized = shape in tuned.PANEL or shape in tuned.SPLIT
+    config = INT8.get(shape)
+    if not specialized and config is None:
         return None
     if not (_valid(x, x.device, torch.int8) and _valid(w, x.device, torch.int8)):
         return None
@@ -59,7 +63,9 @@ def try_scaled_mm(x, w, xs, ws):
         return None
     from .dsv41_gemm_kernels import scaled_mm
 
-    result = scaled_mm(x, w, xs, ws, config)
+    result = tuned.scaled(x, w, xs, ws) if specialized else scaled_mm(x, w, xs, ws, config)
+    if result is None:
+        return None
     _warmed.add(key)
     return result
 
@@ -81,15 +87,24 @@ def try_linear(x, w, *, fp32_output=False):
     key = (x.device, "fp32" if fp32_output else "bf16", m, n, k)
     if not _can_launch(key):
         return None
+    from . import dsv41_gemm_specializations as tuned
     from .dsv41_gemm_kernels import linear
 
-    result = linear(x.view(m, k), w, config, fp32_output=fp32_output)
+    option = tuned.ROUTE.get((m, n, k)) if fp32_output else None
+    result = (
+        tuned.router(x, w, option)
+        if option
+        else linear(x.view(m, k), w, config, fp32_output=fp32_output)
+    )
     _warmed.add(key)
     return result.view(*x.shape[:-1], n)
 
 
 def try_markov(q, packed, xs, ws, layout):
-    if not _enabled(q) or q.shape != (20, 1, 256) or q.stride() != (256, 256, 1):
+    if not _enabled(q) or q.ndim != 3 or q.shape[0] not in (20, 32):
+        return None
+    m = q.shape[0]
+    if q.shape != (m, 1, 256) or q.stride() != (256, 256, 1):
         return None
     if layout != (101, 1280, 327680, 256, False):
         return None
@@ -97,9 +112,9 @@ def try_markov(q, packed, xs, ws, layout):
         return None
     if not (_valid(xs, q.device, torch.float32) and _valid(ws, q.device, torch.float32)):
         return None
-    if packed.numel() != 129280 * 256 or xs.shape != (20, 1, 1) or ws.numel() != 129280:
+    if packed.numel() != 129280 * 256 or xs.shape != (m, 1, 1) or ws.numel() != 129280:
         return None
-    key = (q.device, "markov", 20, 129280, 256)
+    key = (q.device, "markov", m, 129280, 256)
     if not _can_launch(key):
         return None
     from .dsv41_gemm_kernels import markov
