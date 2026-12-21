@@ -1,6 +1,7 @@
 """HIP mHC sublayer boundary: hc_post + collapse + mixing statistics, with the
 reduce + sinkhorn launched alone or hosted by the layer's next RMSNorm (HcCoefficients)."""
 
+import os
 from typing import Optional, Tuple, Union
 
 import torch
@@ -21,7 +22,7 @@ from hcu_sglang.utils.detection import is_hcu
 
 _is_hip = is_hip() or is_hcu()
 # CDNA has no tf32: the mixing dot runs in ieee fp32 (the CUDA kernel uses tf32x3)
-_HC_MIX_DOT_PRECISION = "ieee"
+_HC_MIX_DOT_PRECISION = os.environ.get("SGLANG_HCU_MHC_MIX_DOT_PRECISION", "tf32")
 
 # a CTA owns every HC copy of its tile: a row's fp32 operation order depends on (H, HC), not on M
 _HC_BOUNDARY_BLOCK_M = 16
