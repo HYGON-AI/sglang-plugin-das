@@ -102,11 +102,17 @@ def test_reexec_uses_original_launch_once(tmp_path, checkpoint, monkeypatch):
     monkeypatch.setattr(sys, "argv", original[1:])
     monkeypatch.setattr(sys, "orig_argv", original, raising=False)
     calls = []
-    monkeypatch.setattr(os, "execve", lambda exe, argv, env: calls.append((argv, env)))
-    assert apply_qwen4_serve_defaults()[FLAG] == "1"
-    (argv, env), = calls
-    assert argv == original and env[FLAG] == "1"
-    os.environ.update(env)
+
+    def record_exec(executable, argv, env):
+        calls.append((executable, argv, env[FLAG], env[recipes.REEXEC_MARKER]))
+
+    monkeypatch.setattr(os, "execve", record_exec)
+    applied = apply_qwen4_serve_defaults()
+    assert applied[FLAG] == "1"
+    assert calls == [(sys.executable, original, "1", str(os.getpid()))]
+    for key, value in applied.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv(recipes.REEXEC_MARKER, str(os.getpid()))
     assert apply_qwen4_serve_defaults() == {}
     assert len(calls) == 1
 
