@@ -706,7 +706,8 @@ def _run_mega_routed(
             else None
         )
         dispatch_info = (
-            None if getattr(moe.experts, "_skip_expert_location", False)
+            getattr(moe.experts, "_draft_dispatch_info", None)
+            if getattr(moe.experts, "_skip_expert_location", False)
             else ExpertLocationDispatchInfo.init_new(layer_id=moe.layer_id)
         )
         from hcu_sglang.multimodal.dsv41.vl_routing import batch_uses_vl_routing

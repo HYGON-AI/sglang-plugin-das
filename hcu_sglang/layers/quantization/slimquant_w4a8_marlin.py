@@ -1137,6 +1137,17 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
     @staticmethod
     def _load_compressed_weight(loader, param, loaded_weight, *args, layer=None, **kwargs):
         if layer is not None and getattr(layer, "_skip_expert_location", False):
+            draft_map = getattr(layer, "_draft_logical_to_all_physical_map", None)
+            if draft_map is not None and "expert_id" in kwargs:
+                transposed = loaded_weight.t().contiguous()
+                eid = int(kwargs["expert_id"])
+                for pid in draft_map[eid]:
+                    if pid < 0:
+                        break
+                    kw = dict(kwargs)
+                    kw["expert_id"] = int(pid)
+                    layer._weight_loader_physical(param, transposed, *args, **kw)
+                return
             loader = layer._weight_loader_physical
         return loader(param, loaded_weight.t().contiguous(), *args, **kwargs)
 
