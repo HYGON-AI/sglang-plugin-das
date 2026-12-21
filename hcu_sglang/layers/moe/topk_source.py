@@ -282,6 +282,129 @@ _use_lightop_sqrtsoftplus_v41_gate = (
 )
 
 
+def _lightop_moe_fused_gate_validated(
+    num_experts: int,
+    num_expert_group: int,
+    topk_group: int,
+    topk: int,
+    num_fused_shared_experts: int,
+) -> bool:
+    """Mirror the launch guard of LightOp ``moe_fused_gate`` (csrc/moe_fused_gate.cu).
+
+    LightOp counts the shared slots inside ``topk`` and only launches a
+    configuration it has validated; anything else raises before the launch.
+    """
+    if not all(isinstance(v, int) for v in (num_experts, num_expert_group, topk_group, topk)):
+        return False
+    if num_experts <= 0 or num_expert_group <= 0 or num_experts % num_expert_group != 0:
+        return False
+    if topk_group <= 0 or topk_group > num_expert_group:
+        return False
+    if not (
+        topk > 0
+        and 0 <= num_fused_shared_experts < topk
+        and topk - num_fused_shared_experts
+        <= (num_experts // num_expert_group) * topk_group
+    ):
+        return False
+    single_group = (
+        num_experts in (128, 160, 192, 256, 288, 384, 512)
+        and num_expert_group == 1
+        and topk_group == 1
+        and topk in (7, 8, 14, 22)
+    )
+    two_groups_254 = (
+        num_experts == 254
+        and num_expert_group == 2
+        and topk in (7, 14)
+        and num_fused_shared_experts == 2
+    )
+    single_group_896 = (
+        num_experts == 896
+        and num_expert_group == 1
+        and topk_group == 1
+        and topk == 16
+        and num_fused_shared_experts == 0
+    )
+    grouped = topk <= num_expert_group * 4 and (
+        (num_experts == 128 and num_expert_group == 4)
+        or (num_experts == 256 and num_expert_group == 8)
+        or (
+            num_experts == 384
+            and topk >= 2
+            and num_fused_shared_experts == 0
+            and num_expert_group in (4, 8, 16)
+        )
+    )
+    return single_group or two_groups_254 or single_group_896 or grouped
+
+
+def _lightop_moe_fused_gate_with_shared(
+    gating_output: torch.Tensor,
+    correction_bias: torch.Tensor,
+    num_expert_group: int,
+    topk_group: int,
+    topk: int,
+    num_fused_shared_experts: int,
+    routed_scaling_factor: Optional[float],
+    apply_routed_scaling_factor_on_output: bool,
+    gate: Callable[..., tuple[torch.Tensor, torch.Tensor]],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Call ``gate``; append the shared columns here when LightOp cannot emit them.
+
+    Eight routed experts plus one shared slot (``topk=9, shared=1``) has no
+    validated LightOp configuration: LightOp raises instead of falling back.
+    The same experts routed alone (``topk=8, shared=0``) are validated, so
+    route those and append the shared columns the way the CUDA router above
+    does. When neither shape is validated, pass the call through unchanged so
+    LightOp reports the configuration it rejected.
+    """
+    num_experts = gating_output.shape[1]
+    routed_topk = topk - num_fused_shared_experts
+    split = (
+        num_fused_shared_experts > 0
+        and not _lightop_moe_fused_gate_validated(
+            num_experts, num_expert_group, topk_group, topk, num_fused_shared_experts
+        )
+        and _lightop_moe_fused_gate_validated(
+            num_experts, num_expert_group, topk_group, routed_topk, 0
+        )
+    )
+    if not split:
+        return gate(
+            gating_output,
+            correction_bias,
+            num_expert_group,
+            topk_group,
+            topk,
+            num_fused_shared_experts,
+            routed_scaling_factor,
+            apply_routed_scaling_factor_on_output,
+        )
+    topk_weights, topk_ids = gate(
+        gating_output,
+        correction_bias,
+        num_expert_group,
+        topk_group,
+        routed_topk,
+        0,
+        routed_scaling_factor,
+        apply_routed_scaling_factor_on_output,
+    )
+    # ID = num_experts (first shared slot); the routed weights carry the factor
+    # exactly when asked to, so the shared slot cancels any later scaling.
+    topk_ids = F.pad(topk_ids, (0, num_fused_shared_experts), value=num_experts)
+    topk_weights = F.pad(
+        topk_weights,
+        (0, num_fused_shared_experts),
+        value=fused_shared_expert_weight(
+            routed_scaling_factor=routed_scaling_factor,
+            fused_in_topk=bool(apply_routed_scaling_factor_on_output),
+        ),
+    )
+    return topk_weights, topk_ids
+
+
 def moe_fused_gate_hcu(
     gating_output: torch.Tensor,
     correction_bias: torch.Tensor,
@@ -2939,7 +3062,9 @@ def biased_grouped_topk_gpu(
     elif _use_lightop or (
         envs.SGLANG_LIGHTOP_TOPK.get() and renormalize and not dynamic_bias
     ):
-        topk_weights, topk_ids = torch.ops.sglang.hcu_moe_fused_gate(
+        # LightOp already returns HCU expert IDs in its runtime layout. Applying
+        # the generic EPLB remap here a second time breaks MiMo routing.
+        return _lightop_moe_fused_gate_with_shared(
             gating_output,
             correction_bias,
             num_expert_group,
@@ -2948,10 +3073,8 @@ def biased_grouped_topk_gpu(
             num_fused_shared_experts,
             routed_scaling_factor,
             apply_routed_scaling_factor_on_output,
+            gate=torch.ops.sglang.hcu_moe_fused_gate,
         )
-        # LightOp already returns HCU expert IDs in its runtime layout. Applying
-        # the generic EPLB remap here a second time breaks MiMo routing.
-        return topk_weights, topk_ids
     else:
         num_experts = gating_output.shape[1]
         # The JIT triton router (single fused kernel: scoring + bias + topk +

@@ -7694,3 +7694,12 @@ SGLang 1.0.0 在 PP 首段只向目标 Attn-DP 副本广播工作请求。原接
 - `MMReceiverBase._process_waiting_requests` 仅对两维均需通信的副本，在执行期间通过带引用计数和 `finally` 还原的轻量分派上下文将针对复合副本 CPU 组的 `torch.distributed.all_reduce` 依次转发到 Attn-TP 与 CP 两个现有 CPU 组，不依赖运行时源码反编译，兼容前序 Hook 包装，也不新建进程组。
 - `tests/test_epd_mm_receiver.py` 的无外部依赖回归用例默认覆盖全拓扑放置、三维混合两阶段 `all_gather_object` 与 `all_reduce`、前序 Hook 兼容、非目标组透传以及异常还原；令 `SGLANG_SOURCE_ROOT` 指向官方 1.0.0 解包目录时，额外执行全部官方接收器与 Encoder 释放端到端测试（8 项全通过）。
 - 本地 L0、已有相关 CPU 测试 66 项、窗口传输及预填充准入测试 9 项、Python 语法和差异空白检查通过。离线导览在忽略目录重建并校验，保留仓库原快照。旧版 `tests/runtime/dsv41_epd_cpu.py` 固定的源码哈希与本次解包版本不同，未改动校验或计入通过项。未覆盖真实跨机集合通信、传输、整模生成、精度或性能。
+
+## 2026-12-22 LightOp 融合路由未校验的共享槽由插件补齐
+
+基于 `release/sglang_v1.0.0` 的 `b4701bee`。#337 让带共享专家融合的模型把「8 个路由专家 + 1 个共享槽」以 `topk=9, shared=1` 交给 LightOp 的 `moe_fused_gate`。LightOp 把共享槽计入 `topk`，单组路由只校验了 `topk ∈ {7, 8, 14, 22}`，其余配置在内核启动前直接报 `unsupported configuration`，不再回退。模型 CI 12-21 轮（run 50821365185）里 GLM-5、5.1、5.2、5.3 的 TP8 行和 GLM-4.7 TP8 行共 6 行都在预填充图捕获的预热里停在这里，其中 GLM-4.7 一行在 12-18 轮是通过的。
+
+`hcu_sglang/layers/moe/topk_source.py` 新增 `_lightop_moe_fused_gate_validated`，按 LightOp `csrc/moe_fused_gate.cu` 的启动检查逐条镜像校验集；新增 `_lightop_moe_fused_gate_with_shared`，`biased_grouped_topk_gpu` 的 LightOp 分支改经它调用。请求的形状未校验、而去掉共享槽的形状已校验时，只让 LightOp 选路由专家（`topk=8, shared=0`），共享列由插件补上：专家编号取 `num_experts`，权重取 `fused_shared_expert_weight`，与同文件 CUDA 分支的做法一致，输出宽度不变。两个形状都未校验时原样调用，仍由 LightOp 报出它拒绝的配置。已校验的形状（含 `topk=8, shared=1`）行为不变。
+
+- `tests/test_lightop_fused_gate_shared.py` 不依赖卡：校验表 21 组对照 LightOp 的检查；256 / 160 专家的 `topk=9, shared=1` 只发一次 `topk=8, shared=0` 的调用并补一列；共享权重在缩放因子两种约定下的取值；两个共享槽；已校验形状原样透传；64 专家保持原调用；源码结构上 GPU 路由函数不再直接调 `hcu_moe_fused_gate`。线头上这 7 项全部报错（函数不存在），修改后 7 项通过；#337 的 `tests/test_deepseek_mla_routing.py` 3 项仍通过。
+- 未在卡上运行 HCU 推理，未验证生成精度。LightOp 日后补上 `topk=9, shared=1` 的校验配置时，本改动的分流仍然成立，只是多一次插件侧补列。
