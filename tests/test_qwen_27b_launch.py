@@ -16,12 +16,12 @@ FLAG = "SGLANG_USE_CAUSAL_CONV1D"
 
 
 @pytest.fixture
-def checkpoint(tmp_path, monkeypatch):
+def checkpoint(monkeypatch):
     detection = ModuleType("hcu_sglang.utils.detection")
     detection.is_hcu = lambda: True
     monkeypatch.setitem(sys.modules, detection.__name__, detection)
-    monkeypatch.delenv(FLAG, raising=False)
-    monkeypatch.delenv("HCU_CONFIG", raising=False)
+    # The launcher writes defaults into os.environ when re-exec is disabled.
+    monkeypatch.setattr(os, "environ", {})
     return {
         "model_type": "qwen3_5",
         "text_config": {
@@ -101,15 +101,12 @@ def test_reexec_uses_original_launch_once(tmp_path, checkpoint, monkeypatch):
     original = [sys.executable, "/bin/sglang", *args]
     monkeypatch.setattr(sys, "argv", original[1:])
     monkeypatch.setattr(sys, "orig_argv", original, raising=False)
-    monkeypatch.delenv(recipes.REEXEC_MARKER, raising=False)
     calls = []
     monkeypatch.setattr(os, "execve", lambda exe, argv, env: calls.append((argv, env)))
     assert apply_qwen4_serve_defaults()[FLAG] == "1"
     (argv, env), = calls
     assert argv == original and env[FLAG] == "1"
-    for key, value in env.items():
-        if key not in os.environ:
-            monkeypatch.setenv(key, value)
+    os.environ.update(env)
     assert apply_qwen4_serve_defaults() == {}
     assert len(calls) == 1
 
