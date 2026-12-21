@@ -78,7 +78,7 @@ cargo test --locked --test production_compat_pd
   - `cargo test --locked --test tracing --test tracing_pd --test tracing_http --test tracing_sampling --test tracing_decode_admit`：各 1 passed；
   - `cargo test --locked --test production_compat_pd`：1 passed（1 Router + 2 Mock Prefill + 1 Mock Decode + OTLP Collector 联合验证；含 management/内部接口鉴权）；
   - `python ci/l0_gate.py`：passed（1143 Python files，8 skills，0 errors）；`python tools/build_guide.py --check`：up to date；`python -m unittest discover -s tests -v`：401 tests，8 failures / 61 errors / 57 skipped，与本轮未改 Python 前的既有基线计数一致（既有环境问题，无新增失败）。
-- 未验证：真实 SGLang 引擎/真实模型、真实 1P1D 部署、Kubernetes E2E、真实多模态/Tools/Thinking/input_ids 端到端、DCU/HCU 硬件相关验证及上游完整 `tests/e2e` 套件；GitHub Actions 新增检查若处于 `action_required`，需维护者批准后才会实际执行。
+- 未验证：真实 SGLang 引擎/真实模型、真实 1P1D 部署、Kubernetes E2E、真实多模态/Tools/Thinking/input_ids 端到端、HCU 硬件相关验证及上游完整 `tests/e2e` 套件；GitHub Actions 新增检查若处于 `action_required`，需维护者批准后才会实际执行。
 
 ## 5. 后续同步上游
 

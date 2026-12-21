@@ -130,7 +130,7 @@ sgl-router \
 - 参考部署：`examples/production-http-pd/router.yaml` 离线 YAML 解析通过（5 个对象：ServiceAccount/Role/RoleBinding/Service/Deployment），未部署；
 - `python ci/l0_gate.py`：passed（1143 Python files，8 skills，0 errors）；`python tools/build_guide.py --check`：up to date；`python -m unittest discover -s tests -v`：401 tests，8 failures / 61 errors / 57 skipped，与本轮未改 Python 前的既有基线计数一致（既有环境问题，无新增失败）。
 
-未验证：真实 SGLang 引擎与真实模型、真实 1P1D 部署、Kubernetes E2E、真实多模态/Tools/Thinking/input_ids 端到端、真实 KV events、DCU/HCU 硬件相关验证；上游完整 `tests/e2e` 套件。GitHub Actions 中新增检查若仍处于 `action_required`，需维护者批准后才会实际执行。
+未验证：真实 SGLang 引擎与真实模型、真实 1P1D 部署、Kubernetes E2E、真实多模态/Tools/Thinking/input_ids 端到端、真实 KV events、HCU 硬件相关验证；上游完整 `tests/e2e` 套件。GitHub Actions 中新增检查若仍处于 `action_required`，需维护者批准后才会实际执行。
 
 ## 8. 参考与复用来源
 
