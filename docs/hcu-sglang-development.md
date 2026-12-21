@@ -8770,3 +8770,14 @@ Hy3-Channel-INT8-w8a8 在 BW1000（64 GiB，`gfx936`）启用 TP8DP8 + `--deepep
 - 插件分支已基于 `upstream/release/sglang_v0.5.22`（`2987e69`，含 PR #347 `376b994`）重放全部 5 笔本地提交（保留 PR #347 的 verify dedup / candidate TopK / EPLB waterfill 及本地 draft static EPLB、mHC `tf32`、hybrid GEMM、DeepGEMM FP4 与 AITER PR #60 gather）。
 - `SGLANG_DSV41_SWIGLU_QUANT_BACKEND`（`lightop` / `aiter`，默认 `lightop`）：迁移 LightOp PR #261（`c7a7524a`）多波 `d=2304` SwiGLU INT8 量化算子至 `aiter-das`（`module_dsv4_swiglu_quant`），通过 `hcu_sglang/layers/moe/swiglu_quant_backend.py` 保留 `lightop` 路径。
 - 迁移 LightOp PR #261 + `lightop-mhc-c7a7524a.patch`（`packed120::hc_boundary_v8_18` 与 `sinkhorn_int8_gfx938_q11`）至 `aiter-das`（`module_dsv4_mhc_gfx938`），插件内 `mhc.py` 与 `mhc_boundary_hip.py` 直接路由至 `aiter.ops.dsv4_mhc_gfx938`（不保留 `lightop` mHC 路径），由 `SGLANG_HCU_DSV41_MHC_BLOCK32`、`SGLANG_HCU_LIGHTOP_MHC_BOUNDARY`、`SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN` 与 `SGLANG_HCU_MHC_PACK120` 控制。
+
+## 2026-12-21 EPD 多模态接收器按注意力副本同步
+
+SGLang 1.0.0 在 PP 首段只向目标 Attn-DP 副本广播工作请求。原接收器使用整个 TP 组同步启动错误、等待状态和失败信息，会等待未收到请求的副本。它还会把全 TP 人数传给 Encoder，导致 Mooncake 的完成计数或 ZMQ 的注册地址数量无法按预期达到阈值。
+
+`hcu_sglang/disaggregation.py` 注册 `disagg/encoder_receiver.py` 中的两个 Hook，目标同步到 `tests/contracts/hcu_source_alignment_targets.json`。仅在调度器使用 Mooncake 或 ZMQ-to-Scheduler 且 Attn-DP 大于 1 时改变通信范围。保留原 TP rank、线程名和动态端口分配。Tokenizer、纯 TP 和 CP 与 TP 共享通信组的路径保持原行为。
+
+- `MMReceiverBase.__init__` 完成后，接收人数取 Attn-TP 宽度乘以 CP 宽度。CP 为 1 时用 Attn-TP 组，只有 CP 跨多个 rank 时用 CP 组。两者均大于 1 时，先沿 Attn-TP 收集对象，再沿 CP 收集并按原 rank 顺序展开。
+- `MMReceiverBase._process_waiting_requests` 仅对两维均需通信的副本，在执行期间通过带引用计数和 `finally` 还原的轻量分派上下文将针对复合副本 CPU 组的 `torch.distributed.all_reduce` 依次转发到 Attn-TP 与 CP 两个现有 CPU 组，不依赖运行时源码反编译，兼容前序 Hook 包装，也不新建进程组。
+- `tests/test_epd_mm_receiver.py` 的无外部依赖回归用例默认覆盖全拓扑放置、三维混合两阶段 `all_gather_object` 与 `all_reduce`、前序 Hook 兼容、非目标组透传以及异常还原；令 `SGLANG_SOURCE_ROOT` 指向官方 1.0.0 解包目录时，额外执行全部官方接收器与 Encoder 释放端到端测试（8 项全通过）。
+- 本地 L0、已有相关 CPU 测试 66 项、窗口传输及预填充准入测试 9 项、Python 语法和差异空白检查通过。离线导览在忽略目录重建并校验，保留仓库原快照。旧版 `tests/runtime/dsv41_epd_cpu.py` 固定的源码哈希与本次解包版本不同，未改动校验或计入通过项。未覆盖真实跨机集合通信、传输、整模生成、精度或性能。
