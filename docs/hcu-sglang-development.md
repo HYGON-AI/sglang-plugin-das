@@ -7955,3 +7955,9 @@ torchrun --standalone --nproc-per-node=2 tests/integration/sparge_h3.py
 - `is_causal`、`scale` 默认跟随模型，覆盖会改变语义。`output_dtype` 默认 `query.dtype`，也可选 fp16/float16 或 bf16/bfloat16；仅指定算子输出，交还框架时恢复输入 dtype。`tensor_layout` 仅 NHD，offsets 由框架提供，不开放 mask 和 dropout。
 
 同上镜像、硬件、源码与验证命令，新增 CDF、逐头参数、显式 scale/causal、FP16 算子输出和稀疏率用例。单测 20 项通过，单卡 25 项、双卡 Ulysses 15 组 × 2 ranks 与 DAS 直调逐元素一致。另用官方 JSON 解析器验证四维 Top-K 和嵌套 CDF 两例，确认 INFO 输出。未验证整模型质量、性能、图捕获、TP 多卡或 FP8。
+
+### 2026-12-21 MiniMax H3 TeaCache 放行 SPARGE_ATTN
+
+在 Plugin `6d8abca` 上，T2VA 使用 `transformer=sparge_attn`、`topk=0.5`、`precision=int8_bf16` 和 `enable_teacache=true` 时，DiT forward 进入 `around_spectrum_requested` 被旧白名单拒绝。仅补充 SPARGE_ATTN，保持未知后端拒绝、PDD 检查及 SOL_ATTN 专属 dense_steps 刷新逻辑不变。
+
+在 1221 基础镜像中使用安装的 SGLang 和 Adapter，以 Plugin 源码根目录为 PYTHONPATH，运行 `HIP_VISIBLE_DEVICES=1 python -m pytest -q -p no:cacheprovider tests/test_minimax_h3_teacache.py tests/test_diffusion_sparge_backend.py`，17 项通过。新增用例使用真实 forward context 检查 sp_ws=1/8 的准入、步号和未知后端拒绝，非实际八卡执行。此前隐藏设备并使用本地上游源码时，收集阶段因 norm_infer 导入失败。未重打镜像或验证组合出片。
