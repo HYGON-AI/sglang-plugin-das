@@ -176,5 +176,6 @@ spec:
       volumes:
         - name: model
           hostPath:
-            path: /work2/ai_data/models
+            # Replace with the model directory available on the target node(s).
+            path: __MODEL_HOST_PATH__
             type: Directory

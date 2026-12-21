@@ -22,6 +22,7 @@ It captures the production SMG-compatible shape:
 | `__MODEL_ID__` | model id clients send, e.g. `glm53-flash` |
 | `__MODEL_LABEL__` | value for the router Pod's `model` label |
 | `__TOKENIZER_PATH__` | local `tokenizer.json` path or HF repo id |
+| `__MODEL_HOST_PATH__` | host directory containing the model/tokenizer, present on the target node(s) |
 | `__PREFILL_APP__` | prefill Service/Pod `app` label |
 | `__DECODE_APP__` | decode master `app` label |
 | `__ROUTER_API_KEY__` | inbound business API key (use a Secret) |
