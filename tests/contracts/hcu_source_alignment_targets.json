@@ -183,6 +183,7 @@
     "sglang.srt.disaggregation.mooncake.conn.MooncakeKVManager.maybe_send_extra",
     "sglang.srt.disaggregation.mooncake.conn.MooncakeKVManager.pop_pd_hidden_done",
     "sglang.srt.disaggregation.mooncake.conn.MooncakeKVManager.pop_pd_hidden_request_done",
+    "sglang.srt.disaggregation.mooncake.conn.MooncakeKVManager.register_buffer_to_engine",
     "sglang.srt.disaggregation.mooncake.conn.MooncakeKVManager.send_kvcache",
     "sglang.srt.disaggregation.mooncake.conn.MooncakeKVManager.send_kvcache_slice",
     "sglang.srt.disaggregation.mooncake.conn.MooncakeKVManager.start_decode_thread",
