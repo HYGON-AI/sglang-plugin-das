@@ -8763,3 +8763,12 @@ BW1100 另通过安装后的插件 wheel 和 MiniMax-H3 注意力核心的合成
 单测 `tests/runtime/test_dsv41_decode_gemm.py` 的 11 项通过。两节点各 16 张 gfx938 64CU，DP32、EP32、DSpark 5、单卡 BS32、最大并发 1024、静态显存比例 0.85，使用共享 Engram，关闭 Weight Cache。主模型与草稿模型均完成图捕获。使用原版 TX 客户端、fake prefill、输入参数 110K（实际 111596）、目标输出 512、其他输出 1024、模拟接受长度 3.7。三次目标请求的步耗时均值为 81.283 ms。该值仅记录本次组合测试，未做同环境纯 BLAS 对照。未验证 72CU、真实文本精度或新构建的 wheel。
 
 上述 TX 数据在模块和内核改名前采集。改名后复核分派单测和 Triton 入口名称，未重新执行整模性能测试。
+
+## 2026-12-22 · DeepSeek V4.1 FP4 Paged MQA Logits 与 Gather 双后端切换
+
+为对齐 `lightop` 最近两笔优化迁移（`8e7a8eb1` 与 `391a6b76`），插件保留原 `lightop` 路径并通过环境变量支持切换新后端：
+
+- `SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND`（`lightop` / `deepgemm`，默认 `lightop`）：控制 DSV4.1 FP4 paged MQA logits decode indexer 路由至 `lightop` 或 `deepgemm-das`；`candidate_block_table` 场景保持在 `lightop`。
+- `SGLANG_DSV4_HCU_BF16_GATHER_BACKEND`（`lightop` / `aiter`，默认 `lightop`）：控制 DSV4 FP8→BF16 paged KV gather/upconvert 路由至 `lightop` 或 `aiter-das`（按需惰性导入 `aiter.ops.dsv4_gather_upconvert`）。
+
+单测 `tests/runtime/test_dsv41_dual_backends.py`（3 项）与 `ci/l0_gate.py` 均通过。

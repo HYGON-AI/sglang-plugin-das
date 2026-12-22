@@ -1010,9 +1010,16 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             and get_disagg().disaggregation_mode == 'decode'
             and envs.SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER.get()
         ):
-            from lightop.kvcache import dsv4_gather_upconvert_compact_k_cache_paged
+            if getattr(self, "_dsv4_compact_gather_fn", None) is not None:
+                self._compact_verify_gather = self._dsv4_compact_gather_fn
+            elif envs.SGLANG_DSV4_HCU_BF16_GATHER_BACKEND.get().strip().lower() == "aiter":
+                from aiter.ops.dsv4_gather_upconvert import dsv4_gather_upconvert_compact_k_cache_paged
 
-            self._compact_verify_gather = dsv4_gather_upconvert_compact_k_cache_paged
+                self._compact_verify_gather = dsv4_gather_upconvert_compact_k_cache_paged
+            else:
+                from lightop.kvcache import dsv4_gather_upconvert_compact_k_cache_paged
+
+                self._compact_verify_gather = dsv4_gather_upconvert_compact_k_cache_paged
         self._dsv4_query_reuse_zero_lengths = (
             torch.zeros(64, dtype=torch.int32, device=self.device)
             if self._dsv4_compact_gather_enabled
@@ -3377,11 +3384,15 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         extra_topk = 0 if extra_indices is None else extra_indices.shape[-1]
 
         if self._dsv4_lightop_bf16_gather:
-            import lightop.kvcache as lightop_kvcache
-
-            compact_gather = getattr(
-                lightop_kvcache, "dsv4_gather_upconvert_compact_k_cache_paged", None
-            )
+            compact_gather = getattr(self, "_dsv4_compact_gather_fn", None)
+            if compact_gather is None:
+                if getattr(self, "_dsv4_bf16_gather_backend", "lightop") == "aiter":
+                    from aiter.ops import dsv4_gather_upconvert as gather_mod
+                else:
+                    import lightop.kvcache as gather_mod
+                compact_gather = getattr(
+                    gather_mod, "dsv4_gather_upconvert_compact_k_cache_paged", None
+                )
             common = (
                 swa_k_cache.is_cuda
                 and swa_k_cache.shape[1] == 256

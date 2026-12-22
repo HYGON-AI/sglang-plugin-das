@@ -266,6 +266,8 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_MEGA_MHC_OPT": (EnvBool, True),
     "SGLANG_HCU_HC_MIX_STATS_OPT": (EnvBool, True),
     "SGLANG_USE_LIGHTOP_PAGED_MQA_LOGITS_FP4": (EnvBool, True),
+    "SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND": (EnvStr, "lightop"),
+    "SGLANG_DSV4_HCU_BF16_GATHER_BACKEND": (EnvStr, "lightop"),
     "SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER": (EnvBool, True),
     "SGLANG_USE_LIGHTOP_DSV41_CANDIDATE_BLOCKS": (EnvBool, True),
     "SGLANG_HCU_OPT_INDEXER_PREP": (EnvBool, True),

@@ -116,9 +116,16 @@ def configure_bf16_decode_gather(backend, is_hcu):
     )
     enabled = flash.get() and (flash.is_set() or decode_default)
     native = lightop.get() and (lightop.is_set() or (decode_default and enabled))
+    gather_backend = envs.SGLANG_DSV4_HCU_BF16_GATHER_BACKEND.get().strip().lower()
+    if gather_backend not in ("lightop", "aiter"):
+        raise ValueError(
+            f"Invalid SGLANG_DSV4_HCU_BF16_GATHER_BACKEND={gather_backend!r} (expected lightop or aiter)"
+        )
+    backend._dsv4_bf16_gather_backend = gather_backend
     backend._dsv4_bf16_flashmla_decode = enabled
     backend._dsv4_lightop_bf16_gather = native
     backend._dsv4_lightop_kvcache_op = None
+    backend._dsv4_compact_gather_fn = None
     backend._dsv4_bf16_flashmla_workspaces = {}
     dedup_env = envs.SGLANG_DSV4_HCU_BF16_GATHER_DEDUP
     dedup_explicit = dedup_env.is_set()
@@ -139,30 +146,55 @@ def configure_bf16_decode_gather(backend, is_hcu):
     if pool.is_bf16_attention_kv_cache:
         logger.warning("DSV4 attention KV cache is already BF16")
     if native:
-        try:
-            from lightop import op
-        except (ImportError, OSError):
-            op = None
-        required = ("dsv4_gather_upconvert_k_cache_paged", "dsv4_gather_upconvert_dual_k_cache_paged")
-        missing = [name for name in required if not callable(getattr(op, name, None))]
-        if missing and lightop.is_set():
-            raise RuntimeError(f"Requested LightOp gather is missing {', '.join(missing)}")
-        if missing:
-            if dedup_explicit and backend._dsv4_bf16_gather_dedup:
-                raise RuntimeError(f"SGLANG_DSV4_HCU_BF16_GATHER_DEDUP=1 requires LightOp ops; missing {', '.join(missing)}")
-            logger.warning("LightOp lacks %s, using Triton for DSV4 gather", ", ".join(missing))
-            backend._dsv4_lightop_bf16_gather = False
-            backend._dsv4_bf16_gather_dedup = False
-        else:
+        compact_fn = None
+        if gather_backend == "aiter":
+            try:
+                from aiter.ops import dsv4_gather_upconvert as op
+                compact_fn = getattr(op, "dsv4_gather_upconvert_compact_k_cache_paged", None)
+            except (ImportError, OSError):
+                op = None
+            required = ("dsv4_gather_upconvert_k_cache_paged", "dsv4_gather_upconvert_dual_k_cache_paged")
+            missing = [name for name in required if not callable(getattr(op, name, None))]
+            if missing:
+                raise RuntimeError(f"SGLANG_DSV4_HCU_BF16_GATHER_BACKEND=aiter requires aiter.ops.dsv4_gather_upconvert ops; missing {', '.join(missing)}")
             dedup_ops = ("dsv4_gather_upconvert_dedup_k_cache_paged", "dsv4_gather_upconvert_dual_dedup_k_cache_paged")
             missing_dedup = [name for name in dedup_ops if not callable(getattr(op, name, None))]
             if missing_dedup:
                 if dedup_explicit and backend._dsv4_bf16_gather_dedup:
-                    raise RuntimeError(f"SGLANG_DSV4_HCU_BF16_GATHER_DEDUP=1 requires LightOp ops; missing {', '.join(missing_dedup)}")
-                logger.warning("LightOp lacks %s; DSV4 BF16 gather dedup disabled", ", ".join(missing_dedup))
+                    raise RuntimeError(f"SGLANG_DSV4_HCU_BF16_GATHER_DEDUP=1 requires aiter ops; missing {', '.join(missing_dedup)}")
+                logger.warning("aiter lacks %s; DSV4 BF16 gather dedup disabled", ", ".join(missing_dedup))
                 backend._dsv4_bf16_gather_dedup = False
             backend._dsv4_lightop_kvcache_op = op
-    provider = ("LightOp dedup" if backend._dsv4_bf16_gather_dedup else "LightOp") if backend._dsv4_lightop_bf16_gather else "Triton"
+            backend._dsv4_compact_gather_fn = compact_fn
+        else:
+            try:
+                from lightop import op
+                from lightop import kvcache as lo_kvcache
+                compact_fn = getattr(lo_kvcache, "dsv4_gather_upconvert_compact_k_cache_paged", None)
+            except (ImportError, OSError):
+                op = None
+            required = ("dsv4_gather_upconvert_k_cache_paged", "dsv4_gather_upconvert_dual_k_cache_paged")
+            missing = [name for name in required if not callable(getattr(op, name, None))]
+            if missing and lightop.is_set():
+                raise RuntimeError(f"Requested LightOp gather is missing {', '.join(missing)}")
+            if missing:
+                if dedup_explicit and backend._dsv4_bf16_gather_dedup:
+                    raise RuntimeError(f"SGLANG_DSV4_HCU_BF16_GATHER_DEDUP=1 requires LightOp ops; missing {', '.join(missing)}")
+                logger.warning("LightOp lacks %s, using Triton for DSV4 gather", ", ".join(missing))
+                backend._dsv4_lightop_bf16_gather = False
+                backend._dsv4_bf16_gather_dedup = False
+            else:
+                dedup_ops = ("dsv4_gather_upconvert_dedup_k_cache_paged", "dsv4_gather_upconvert_dual_dedup_k_cache_paged")
+                missing_dedup = [name for name in dedup_ops if not callable(getattr(op, name, None))]
+                if missing_dedup:
+                    if dedup_explicit and backend._dsv4_bf16_gather_dedup:
+                        raise RuntimeError(f"SGLANG_DSV4_HCU_BF16_GATHER_DEDUP=1 requires LightOp ops; missing {', '.join(missing_dedup)}")
+                    logger.warning("LightOp lacks %s; DSV4 BF16 gather dedup disabled", ", ".join(missing_dedup))
+                    backend._dsv4_bf16_gather_dedup = False
+                backend._dsv4_lightop_kvcache_op = op
+                backend._dsv4_compact_gather_fn = compact_fn
+    label = "aiter" if gather_backend == "aiter" else "LightOp"
+    provider = (f"{label} dedup" if backend._dsv4_bf16_gather_dedup else label) if backend._dsv4_lightop_bf16_gather else "Triton"
     logger.info("Enabled DSV4 %s FP8 KV gather/upconvert for BF16 FlashMLA", provider)
 
 
