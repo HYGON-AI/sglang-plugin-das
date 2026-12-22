@@ -88,10 +88,6 @@ class TestDsv41DualBackends(unittest.TestCase):
 
     def test_gather_backend_aiter_and_invalid(self):
         fake_aiter = types.SimpleNamespace(
-            dsv4_gather_upconvert_k_cache_paged=MagicMock(),
-            dsv4_gather_upconvert_dual_k_cache_paged=MagicMock(),
-            dsv4_gather_upconvert_dedup_k_cache_paged=MagicMock(),
-            dsv4_gather_upconvert_dual_dedup_k_cache_paged=MagicMock(),
             dsv4_gather_upconvert_compact_k_cache_paged=MagicMock(),
         )
         fake_ops_pkg = types.SimpleNamespace(dsv4_gather_upconvert=fake_aiter)
@@ -99,19 +95,143 @@ class TestDsv41DualBackends(unittest.TestCase):
         with (
             patch.dict(os.environ, {"SGLANG_DSV4_HCU_BF16_GATHER_BACKEND": "aiter"}),
             patch.dict(sys.modules, {"aiter.ops": fake_ops_pkg, "aiter.ops.dsv4_gather_upconvert": fake_aiter}),
+            self.assertNoLogs("hcu_sglang.models.deepseek.current_v4.flat_kv_dequant", level="WARNING"),
         ):
             configure_bf16_decode_gather(backend, True)
         self.assertEqual(backend._dsv4_bf16_gather_backend, "aiter")
         self.assertIs(backend._dsv4_lightop_kvcache_op, fake_aiter)
+        self.assertFalse(backend._dsv4_bf16_gather_dedup)
         self.assertIs(
             backend._dsv4_compact_gather_fn,
             fake_aiter.dsv4_gather_upconvert_compact_k_cache_paged,
         )
 
+        missing_compact = types.SimpleNamespace()
+        missing_pkg = types.SimpleNamespace(dsv4_gather_upconvert=missing_compact)
+        with (
+            patch.dict(os.environ, {"SGLANG_DSV4_HCU_BF16_GATHER_BACKEND": "aiter"}),
+            patch.dict(sys.modules, {"aiter.ops": missing_pkg, "aiter.ops.dsv4_gather_upconvert": missing_compact}),
+        ):
+            with self.assertRaises(RuntimeError):
+                configure_bf16_decode_gather(_Backend(), True)
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "SGLANG_DSV4_HCU_BF16_GATHER_BACKEND": "aiter",
+                    "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP": "1",
+                },
+            ),
+            patch.dict(sys.modules, {"aiter.ops": fake_ops_pkg, "aiter.ops.dsv4_gather_upconvert": fake_aiter}),
+        ):
+            with self.assertRaises(RuntimeError):
+                configure_bf16_decode_gather(_Backend(), True)
+
         backend_bad = _Backend()
         with patch.dict(os.environ, {"SGLANG_DSV4_HCU_BF16_GATHER_BACKEND": "bad"}):
             with self.assertRaises(ValueError):
                 configure_bf16_decode_gather(backend_bad, True)
+
+    def test_gather_compact_routing_single_and_dual(self):
+        import torch
+        from hcu_sglang.models.deepseek.current_v4 import backend as v4_backend
+        from hcu_sglang.models.deepseek.current_v4.hcu_backend import backend as hcu_backend
+
+        def make_fake_runner(use_hcu):
+            compact_fn = MagicMock()
+            fake_op = types.SimpleNamespace(dsv4_gather_upconvert_compact_k_cache_paged=compact_fn)
+            runner = types.SimpleNamespace(
+                _dsv4_lightop_bf16_gather=True,
+                _dsv4_compact_gather_enabled=True,
+                _dsv4_lightop_kvcache_op=fake_op,
+                _dsv4_compact_gather_fn=compact_fn,
+                _dsv4_bf16_gather_backend="aiter",
+                _dsv4_query_reuse_zero_lengths=torch.zeros(4096, dtype=torch.int32),
+                is_dspark_draft=False,
+                _get_dsv4_bf16_flashmla_workspace=lambda slot, q, k: (
+                    torch.empty((q, k, 1, 512), dtype=torch.bfloat16),
+                    torch.empty((q, 1, k), dtype=torch.int32),
+                ),
+                _get_combined_topk_lengths=lambda sk, ek, sl, el: sl + el,
+            )
+            return runner, compact_fn
+
+        swa_cache = types.SimpleNamespace(
+            is_cuda=True, ndim=4, shape=(2, 256, 1, 584), device=torch.device("cpu"),
+            view=lambda dtype: "swa_u8",
+        )
+        extra_cache = types.SimpleNamespace(
+            is_cuda=True, ndim=4, shape=(2, 128, 1, 584), device=torch.device("cpu"),
+            view=lambda dtype: "extra_u8",
+        )
+        swa_idx = torch.zeros((160, 1, 128), dtype=torch.int32)
+        swa_len = torch.full((160,), 128, dtype=torch.int32)
+        extra_idx = torch.zeros((160, 1, 512), dtype=torch.int32)
+        extra_len = torch.full((160,), 512, dtype=torch.int32)
+
+        for label, fn in (
+            ("current_v4", v4_backend._prepare_dsv4_bf16_flashmla_inputs),
+            ("hcu_backend", hcu_backend.DeepseekV4AttnBackend._prepare_dsv4_bf16_flashmla_inputs),
+        ):
+            runner, compact_fn = make_fake_runner(label == "hcu_backend")
+            res_single = fn(
+                runner,
+                swa_k_cache=swa_cache,
+                swa_indices=swa_idx,
+                swa_topk_lengths=swa_len,
+                extra_k_cache=None,
+                extra_indices=None,
+                extra_topk_lengths=None,
+            )
+            self.assertIsNone(res_single[3])
+            compact_fn.assert_called_once()
+            args, kwargs = compact_fn.call_args
+            self.assertEqual(args[4].shape, (160, 0))
+            self.assertEqual(args[5].numel(), 160)
+            self.assertEqual(args[8], 256)
+            self.assertEqual(kwargs["reuse_group"], 1)
+
+            compact_fn.reset_mock()
+            res_dual = fn(
+                runner,
+                swa_k_cache=swa_cache,
+                swa_indices=swa_idx,
+                swa_topk_lengths=swa_len,
+                extra_k_cache=extra_cache,
+                extra_indices=extra_idx,
+                extra_topk_lengths=extra_len,
+            )
+            self.assertIsNone(res_dual[3])
+            self.assertTrue(torch.equal(res_dual[2], swa_len + extra_len))
+            compact_fn.assert_called_once()
+            args, kwargs = compact_fn.call_args
+            self.assertEqual(args[8], 128)
+            self.assertEqual(kwargs["reuse_group"], 1)
+
+        runner, compact_fn = make_fake_runner(True)
+        runner._get_combined_topk_lengths = MagicMock(
+            side_effect=AssertionError("should not combine lengths for aiter_single")
+        )
+        res_try = hcu_backend.DeepseekV4AttnBackend._try_prepare_dsv4_w4a8_bf16_inputs(
+            runner,
+            swa_k_cache=swa_cache,
+            swa_indices=swa_idx,
+            swa_topk_lengths=swa_len,
+            extra_k_cache=None,
+            extra_indices=None,
+            extra_topk_lengths=None,
+            logical_forward_mode=None,
+        )
+        self.assertIsNotNone(res_try)
+        self.assertTrue(torch.equal(res_try[2], swa_len))
+        self.assertIsNone(res_try[3])
+        runner._get_combined_topk_lengths.assert_not_called()
+        compact_fn.assert_called_once()
+        args, kwargs = compact_fn.call_args
+        self.assertEqual(args[4].shape, (160, 0))
+        self.assertEqual(args[8], 256)
+        self.assertEqual(kwargs["reuse_group"], 1)
 
 
 if __name__ == "__main__":
