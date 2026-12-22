@@ -20,8 +20,7 @@ if TYPE_CHECKING:
 
 def _set_linear_k_and_scale(buf, loc, index_k, index_k_scale):
     loc = loc.to(torch.int64)
-    num_pages, buf_numel_per_page = buf.shape
-    del num_pages
+    _, buf_numel_per_page = buf.shape
     (num_tokens_to_write,) = loc.shape
     num_index_k, index_head_dim = index_k.shape
     if index_k_scale.ndim == 1:
@@ -44,7 +43,7 @@ def _set_linear_k_and_scale(buf, loc, index_k, index_k_scale):
         fp8_dtype = torch.float8_e4m3fn
     assert index_k.dtype == fp8_dtype
     assert index_k_scale.dtype == torch.float32
-    assert buf.is_contiguous()
+    buf_page_stride = dsa_index_k_cache._page_stride(buf)
     assert loc.is_contiguous()
     assert index_k.is_contiguous()
     assert index_k_scale.is_contiguous()
@@ -56,7 +55,7 @@ def _set_linear_k_and_scale(buf, loc, index_k, index_k_scale):
         index_k_scale,
         index_k.stride(0),
         PAGE_SIZE=64,
-        BUF_NUMEL_PER_PAGE=buf_numel_per_page,
+        BUF_PAGE_STRIDE=buf_page_stride,
         NUM_K_ELEMS_PER_TOKEN=index_head_dim,
         S_OFFSET_NBYTES_IN_PAGE=64 * index_head_dim,
         PRESHUFFLE_TILE=0,
@@ -67,10 +66,8 @@ class IndexKeyCache:
     def __init__(self, pool: DSATokenToKVPool, index_buf_size: int):
         self.pool = pool
         self._hcu_linear_fp8_index_cache = (
-            type(self) is IndexKeyCache
-            and is_hcu_native_fp8_supported()
+            is_hcu_native_fp8_supported()
             and getattr(pool, "index_k_cache_mode", None) is IndexKCacheMode.FP8_SCALED
-            and not getattr(pool, "layer_shard_enabled", False)
             and getattr(pool, "index_page_size", None) == 64
             and pool.page_size % 64 == 0
             and getattr(pool, "index_kpool", None) == 1
@@ -131,7 +128,11 @@ class IndexKeyCache:
         if tgt_loc.numel() == 0:
             return
 
-        page_size = self._storage_page_size
+        page_size = (
+            self.pool.index_page_size
+            if self._hcu_linear_fp8_index_cache
+            else self._storage_page_size
+        )
         tgt_loc_flat = tgt_loc.view(-1).long()
         src_loc_flat = src_loc.view(-1).long()
         tgt_page = tgt_loc_flat // page_size
@@ -148,6 +149,8 @@ class IndexKeyCache:
         for index_k in self.buffer:
             if index_k.shape[0] == 0:
                 continue
+            if self._hcu_linear_fp8_index_cache:
+                index_k = self._kernel_view(index_k)
             k_view = index_k[:, :k_bytes_per_page].view(
                 -1, page_size, k_bytes_per_token
             )
