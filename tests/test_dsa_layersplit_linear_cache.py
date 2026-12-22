@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib.util
+import inspect
 import os
 import sys
 import unittest
@@ -98,9 +99,9 @@ class LinearIndexCacheTests(unittest.TestCase):
             ("_get_k_and_s_triton_kernel", self.read),
         ):
             kernel = MagicMock()
-            kernel.__getitem__.return_value = create_autospec(
-                getattr(self.ops, name), side_effect=impl
-            )
+            fn = getattr(self.ops, name)
+            kernel.arg_names = list(inspect.signature(fn).parameters)
+            kernel.__getitem__.return_value = create_autospec(fn, side_effect=impl)
             self.stack.enter_context(patch.object(self.ops, name, kernel))
         self.get = self.stack.enter_context(patch.object(self.ops.GetKAndS, "execute"))
         self.put = self.stack.enter_context(patch.object(self.ops.SetKAndS, "execute"))
@@ -109,11 +110,17 @@ class LinearIndexCacheTests(unittest.TestCase):
         )
 
     def write(self, buf, scales, loc, k, s, stride, **params):
+        names = self.ops._set_k_and_s_triton_kernel.arg_names
+        page_arg = (
+            {"BUF_PAGE_STRIDE": buf.stride(0)}
+            if "BUF_PAGE_STRIDE" in names
+            else {"BUF_NUMEL_PER_PAGE": PAGE_BYTES}
+        )
         self.assertEqual(
             params,
             {
                 "PAGE_SIZE": 64,
-                "BUF_PAGE_STRIDE": buf.stride(0),
+                **page_arg,
                 "NUM_K_ELEMS_PER_TOKEN": 128,
                 "S_OFFSET_NBYTES_IN_PAGE": 8192,
                 "PRESHUFFLE_TILE": 0,
@@ -126,7 +133,11 @@ class LinearIndexCacheTests(unittest.TestCase):
         scales[pages, 2048 + offsets] = s.flatten()
 
     def read(self, *, buf_ptr, page_indices_ptr, k_out_ptr, s_out_ptr, **params):
-        self.assertEqual(params["buf_page_stride"], buf_ptr.stride(0))
+        names = self.ops._get_k_and_s_triton_kernel.arg_names
+        if "buf_page_stride" in names:
+            self.assertEqual(params["buf_page_stride"], buf_ptr.stride(0))
+        else:
+            self.assertTrue(buf_ptr.is_contiguous())
         self.assertEqual((params["page_size"], params["s_offset_in_page"]), (64, 8192))
         self.assertEqual(buf_ptr.shape[1], PAGE_BYTES)
         rows = buf_ptr[page_indices_ptr.flatten()]
@@ -221,6 +232,10 @@ class LinearIndexCacheTests(unittest.TestCase):
         storage = torch.zeros(3, PAGE_BYTES + 16, dtype=torch.uint8)
         buf = storage[:, :PAGE_BYTES]
         k, s = inputs(2)
+        if "BUF_PAGE_STRIDE" not in self.ops._set_k_and_s_triton_kernel.arg_names:
+            with self.assertRaises(AssertionError):
+                self.base._set_linear_k_and_scale(buf, torch.tensor([63, 128]), k, s[:, None])
+            return
         self.base._set_linear_k_and_scale(buf, torch.tensor([63, 128]), k, s[:, None])
         self.assertTrue(torch.equal(buf[2, :128], k[1].view(torch.uint8)))
         self.assertEqual(buf[2, 8192:].view(torch.float32)[0], s[1])
@@ -230,6 +245,55 @@ class LinearIndexCacheTests(unittest.TestCase):
         keys, scales = self.gather(cache, 0, torch.tensor([[0, 2]]), 65)
         self.assertTrue(torch.equal(keys[63:], k.view(torch.uint8)))
         self.assertTrue(torch.equal(scales[63:], s))
+
+    def test_writer_without_host_page_stride(self):
+        def legacy(*args, BUF_NUMEL_PER_PAGE, **kwargs):
+            pass
+
+        kernel = MagicMock()
+        host = NS(_is_fp8_fnuz=False, _set_k_and_s_triton_kernel=kernel)
+        launch = kernel.__getitem__.return_value
+        loc = torch.tensor([0])
+        k, s = inputs(1)
+        padded = torch.empty(2, PAGE_BYTES + 16, dtype=torch.uint8)[:, :PAGE_BYTES]
+        old, new = "BUF_NUMEL_PER_PAGE", "BUF_PAGE_STRIDE"
+        self.stack.enter_context(patch.object(self.base, "dsa_index_k_cache", host))
+        for names, signature, expected in (
+            ([new], legacy, new),
+            ([old], self.write, old),
+            ([old, new], legacy, new),
+            (None, legacy, old),
+            (None, self.write, new),
+        ):
+            with self.subTest(names=names, signature=signature.__name__):
+                kernel.arg_names = names
+                kernel.__signature__ = inspect.signature(signature)
+                layouts = [(padded[:1], PAGE_BYTES), (padded.contiguous(), PAGE_BYTES)]
+                if expected == old:
+                    launch.reset_mock()
+                    with self.assertRaises(AssertionError):
+                        self.base._set_linear_k_and_scale(padded, loc, k, s)
+                    launch.assert_not_called()
+                else:
+                    layouts.append((padded, PAGE_BYTES + 16))
+                for buf, stride in layouts:
+                    launch.reset_mock()
+                    self.base._set_linear_k_and_scale(buf, loc, k, s)
+                    launch.assert_called_once()
+                    params = launch.call_args.kwargs
+                    self.assertEqual(params[expected], stride)
+                    self.assertNotIn(new if expected == old else old, params)
+
+    def test_invalid_page_strides(self):
+        kernel = self.ops._set_k_and_s_triton_kernel
+        for name in ("BUF_PAGE_STRIDE", "BUF_NUMEL_PER_PAGE"):
+            kernel.arg_names = [name]
+            for strides in ((PAGE_BYTES * 2, 2), (PAGE_BYTES - 4, 1), (PAGE_BYTES + 2, 1)):
+                with self.subTest(name=name, strides=strides):
+                    buf = torch.empty_strided((2, PAGE_BYTES), strides, dtype=torch.uint8)
+                    with self.assertRaises(AssertionError):
+                        self.base._set_linear_k_and_scale(buf, torch.tensor([0]), *inputs(1))
+                    kernel.__getitem__.assert_not_called()
 
     def test_compact_history_and_current_writes(self):
         self.stack.enter_context(
