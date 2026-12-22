@@ -36,19 +36,29 @@ def kimi_checkpoint(tmp_path, monkeypatch):
     return ["serve", "--model-path", str(tmp_path), "--tp-size", "8"]
 
 
+def _capture_kimi_options(monkeypatch, defaults):
+    calls = []
+
+    def capture(env, argv):
+        calls.append({name: env[name] for name in defaults})
+
+    monkeypatch.setattr(recipes, "_reexec", capture)
+    return calls
+
+
 def test_kimi_operator_defaults_and_overrides(kimi_checkpoint, monkeypatch):
     defaults = dict.fromkeys(("SGLANG_USE_LIGHTOP", "SGLANG_USE_OPT_CAT",
                               "SGLANG_USE_MARLIN_W4A16_MOE", "SGLANG_ROCM_USE_AITER_MOE"), "1")
     for key in defaults:
         monkeypatch.delenv(key, raising=False)
-    seen = {}
-    monkeypatch.setattr(recipes, "_reexec", lambda env, argv: seen.update(env))
+    calls = _capture_kimi_options(monkeypatch, defaults)
     monkeypatch.setattr(recipes, "_operator_config", lambda: {})
     assert recipes.apply(argv=kimi_checkpoint) == defaults
+    assert calls == [defaults]
     monkeypatch.setenv("SGLANG_USE_MARLIN_W4A16_MOE", "0")
     monkeypatch.setattr(recipes, "_operator_config", lambda: {"SGLANG_USE_OPT_CAT": "0"})
     recipes.apply(argv=kimi_checkpoint)
-    assert seen["SGLANG_USE_MARLIN_W4A16_MOE"] == seen["SGLANG_USE_OPT_CAT"] == "0"
+    assert calls == [defaults, dict(defaults, SGLANG_USE_MARLIN_W4A16_MOE="0", SGLANG_USE_OPT_CAT="0")]
 
 
 @pytest.mark.parametrize("extra", [["--tp=4"], ["--pp", "2"], ["--ep-size=8"],
@@ -93,12 +103,12 @@ def test_kimi_k3_pp_recipe(tmp_path, monkeypatch, model, arch, key):
     for name in defaults:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(recipes, "_operator_config", lambda: {})
-    seen = {}
-    monkeypatch.setattr(recipes, "_reexec", lambda env, argv: seen.update(env))
+    calls = _capture_kimi_options(monkeypatch, defaults)
     assert recipes.apply(argv=argv) == defaults
+    assert calls == [defaults]
     monkeypatch.setenv("SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE", "1")
     recipes.apply(argv=argv)
-    assert seen["SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE"] == "1"
+    assert calls == [defaults, dict(defaults, SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE="1")]
     for option in ("--pp=1", "--tp=16", "--quantization=fp8", "--linear-attn-prefill-backend=triton"):
         assert recipes.apply(argv=argv + [option]) == {}
     cfg[key]["quant_method"] = "slimquant_w8a8"
