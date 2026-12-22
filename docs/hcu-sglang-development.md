@@ -16,6 +16,7 @@
 - [2026-12-11 MiniMax 多 tokenizer worker 初始化插件](#2026-12-11-minimax-多-tokenizer-worker-初始化插件)
 - [2026-12-12 MiniMax HiSparse 的 FP8 验证尾部寻址](#2026-12-12-minimax-hisparse-的-fp8-验证尾部寻址)
 - [2026-12-22 MiniMax M3.1请求策略与有界校验错误](#2026-12-22-minimax-m31请求策略与有界校验错误)
+- [2026-12-22 MiniMax M3.1 DSpark eager预热准入](#2026-12-22-minimax-m31-dspark-eager预热准入)
 - [2026-12-22 MiniMax W4A8 的 Mori EP](#2026-12-22-minimax-w4a8-的-mori-ep)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -2832,6 +2833,20 @@ Mooncake KV。切换按头换入可以减少一次缺页时无关头的数据搬
 在真实 Mooncake 链路上，固定模型、缓存条件和请求序列，分别验证默认窗口与短窗口。
 两组均完成确定性回复回归和定长请求。短窗口下每轮接受的 token 减少，逐请求生成速度下降，
 因此默认保留原验证宽度。其他可选宽度只完成组件回归。合并后的完整插件还需全量精度评估。
+
+## 2026-12-22 MiniMax M3.1 DSpark eager预热准入
+
+EagerRunner不保证提供 `capture_bs`；仅依赖 `decode_cuda_graph_captured` 会误入
+图预热并触发AttributeError。已有warmup Hook改为仅在runner提供非空捕获批次时执行。
+保留原模型、HIP、decode、draft及verify形状准入、完整图预热范围和数值不一致时报错。
+不修改接受token、输出、上游文件或adapter；新增CPU反例覆盖eager、空捕获与图路径。
+
+维护使用 `hcu-plugin-dev`，基于SGLang 0.5.23发布线单独整理；模型名称为技术准入条件，
+不扩大到未经验证的模型。运行时模块保持既有候选字节，改动仅整理入口、测试与公开文档。
+
+检查范围为各修复CPU契约、Router回归、导览freshness、L0及同环境全仓基线对照。
+全仓基线仍有失败/依赖错误；逐分支对照记录实际结果，不宣称完整CI全绿。
+没有重新执行GPU数值、Graph、模型/PD服务、精度或性能验证，发布前需补目标环境检查。
 
 ## 2026-12-22 MiniMax M3.1请求策略与有界校验错误
 
