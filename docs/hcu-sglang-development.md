@@ -1933,7 +1933,9 @@ Object V5 可执行，V6 无法解析 kernel 符号。该版本组合的 DeepEP 
 
 在 `qwen4_exp.register_hooks` 接入 `qwen_sparse_kv_extraction_compact_triton`。普通三维 KV 用 `unsqueeze(2)` 构造单槽页视图，复用 `qsa_kv.py` 中的 HCU FA 紧凑收集内核。该内核先从 `cu_k` 读取行数，整块超出范围时提前退出，部分有效的尾块仍使用掩码。设置 `zero_fill_cols` 时交回宿主写零。
 
-在 gfx938 上执行 `python -m pytest tests/runtime/qwen4_qsa_kv.py -k compact_kv_block_boundaries`。紧凑与补零两组 FP8 到 BF16 用例均通过，覆盖空行、16 列边界和 TopK=33。未测整模或性能。
+在 gfx938 上执行 `python -m pytest tests/runtime/qwen4_qsa_kv.py -k compact_kv_block_boundaries`。原有紧凑与补零两组 E4M3FN 到 BF16 用例均通过，覆盖空行、16 列边界和 TopK=33。未测整模或性能。
+
+新增 E5M2 到 BF16 的同组边界测试。两种输入类型均按有效长度 0、1、15、16、17、33 比对宿主输出，分别覆盖紧凑布局和补零至 48 列的回退路径。新增用例尚未在实卡执行。
 
 ## 附录：布局、操作方式与汇总
 
