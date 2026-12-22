@@ -18,13 +18,13 @@ from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from .sparge_config import parse_sparge_config
 
 
-class RocmSpargeAttentionBackend(SpargeAttentionBackend):
+class HcuSpargeAttentionBackend(SpargeAttentionBackend):
     @staticmethod
     def get_impl_cls():
-        return RocmSpargeAttentionImpl
+        return HcuSpargeAttentionImpl
 
 
-class RocmSpargeAttentionImpl(SpargeAttentionImpl):
+class HcuSpargeAttentionImpl(SpargeAttentionImpl):
     def __init__(
         self, num_heads, head_size, softmax_scale, causal=False, num_kv_heads=None,
         prefix="", packed_trailing_padding=False, **kwargs,

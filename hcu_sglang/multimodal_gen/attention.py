@@ -88,12 +88,12 @@ def _sage_forward_varlen(
 
 def _hcu_sparge_backend() -> str:
     try:
-        from .rocm_sparge_attn import RocmSpargeAttentionBackend
+        from .hcu_sparge_attn import HcuSpargeAttentionBackend
     except ModuleNotFoundError as exc:
         if exc.name != "spas_sage_attn":
             raise
         raise ImportError("HCU sparge_attn requires the sparge-attn-das wheel") from exc
-    return f"{RocmSpargeAttentionBackend.__module__}.RocmSpargeAttentionBackend"
+    return f"{HcuSpargeAttentionBackend.__module__}.HcuSpargeAttentionBackend"
 
 
 def around_cuda_backend_selection(

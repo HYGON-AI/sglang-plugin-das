@@ -7925,7 +7925,7 @@ SGLang 1.0.0 与 Uvicorn 0.58.0 使用同一份 GLM-5.3-Flash-W4A8-INT4 检查�
 
 ## 2026-12-21 MiniMax H3 的 Sparge Top-K packed attention
 
-基线：官方 `168f85b`、Adapter `c47f26e`、Plugin `ea15bee`、sparge-attn-das `4520870`。原先 gfx936 进入 CUDA capability 检查报 `found 9.3`，且官方 Sparge 只实现四维 forward。现在 `attention.py` 的 CUDA/ROCm 选择 Hook 仅在 HCU 显式选择 SPARGE_ATTN 时加载 `rocm_sparge_attn.py`。Adapter 的 HcuDiffusionPlatform 经 super 命中 CUDA Hook，FA2 仍选 Adapter。新实现继承官方四维逻辑和 topk 校验，三维自注意力共用 int32 offsets，按 H3 契约裁尾、回填零。Ulysses 通信仍由官方负责。不支持 Ring。
+基线：官方 `168f85b`、Adapter `c47f26e`、Plugin `ea15bee`、sparge-attn-das `4520870`。原先 gfx936 进入 CUDA capability 检查报 `found 9.3`，且官方 Sparge 只实现四维 forward。现在 `attention.py` 的 CUDA/ROCm 选择 Hook 仅在 HCU 显式选择 SPARGE_ATTN 时加载 `hcu_sparge_attn.py`。Adapter 的 HcuDiffusionPlatform 经 super 命中 CUDA Hook，FA2 仍选 Adapter。新实现继承官方四维逻辑和 topk 校验，三维自注意力共用 int32 offsets，按 H3 契约裁尾、回填零。Ulysses 通信仍由官方负责。不支持 Ring。
 
 启用：`--component-attention-backends transformer=sparge_attn --attention-backend-config '{"topk":0.5,"precision":"int8_bf16"}'`。默认 topk=0.5、precision=int8。需安装支持 precision 和 cu_seqlens_q/k 的 DAS wheel，不是 CUDA 同名包。INT4 单段 KV 上限 65536；int8_fp8 仅 gfx938/gfx92a。
 
@@ -7943,7 +7943,7 @@ torchrun --standalone --nproc-per-node=2 tests/integration/sparge_h3.py
 
 ### 配置扩展（基于 5c149fd）
 
-官方构造器只接受标量 topk，且无法在选择 CDF 时关闭默认 topk。Plugin 的 `sparge_config.py` 统一校验参数，`rocm_sparge_attn.py` 保留官方四维 forward 的 dense 回退与三维 packed 入口。配置在创建实现时读取，不修改共享配置。推荐 JSON；多后端共享时把 Sparge 参数全部放进 `sparge_attn` 子对象，存在该子对象时不合并外层配置。未知的 Sparge 字段报错。
+官方构造器只接受标量 topk，且无法在选择 CDF 时关闭默认 topk。Plugin 的 `sparge_config.py` 统一校验参数，`hcu_sparge_attn.py` 保留官方四维 forward 的 dense 回退与三维 packed 入口。配置在创建实现时读取，不修改共享配置。推荐 JSON；多后端共享时把 Sparge 参数全部放进 `sparge_attn` 子对象，存在该子对象时不合并外层配置。未知的 Sparge 字段报错。
 
 ```bash
 --component-attention-backends transformer=sparge_attn \
@@ -7961,3 +7961,7 @@ torchrun --standalone --nproc-per-node=2 tests/integration/sparge_h3.py
 在 Plugin `6d8abca` 上，T2VA 使用 `transformer=sparge_attn`、`topk=0.5`、`precision=int8_bf16` 和 `enable_teacache=true` 时，DiT forward 进入 `around_spectrum_requested` 被旧白名单拒绝。仅补充 SPARGE_ATTN，保持未知后端拒绝、PDD 检查及 SOL_ATTN 专属 dense_steps 刷新逻辑不变。
 
 在 1221 基础镜像中使用安装的 SGLang 和 Adapter，以 Plugin 源码根目录为 PYTHONPATH，运行 `HIP_VISIBLE_DEVICES=1 python -m pytest -q -p no:cacheprovider tests/test_minimax_h3_teacache.py tests/test_diffusion_sparge_backend.py`，17 项通过。新增用例使用真实 forward context 检查 sp_ws=1/8 的准入、步号和未知后端拒绝，非实际八卡执行。此前隐藏设备并使用本地上游源码时，收集阶段因 norm_infer 导入失败。未重打镜像或验证组合出片。
+
+### 2026-12-22 SpargeAttention 后端命名
+
+将 HCU 专用实现移至 `hcu_sparge_attn.py`，同步更新 `attention.py` 的导入与动态路径。`transformer=sparge_attn` 配置和计算逻辑不变。已验证动态加载 `HcuSpargeAttentionBackend` 并解析到 `HcuSpargeAttentionImpl`；Sparge、Sage 和 TeaCache 回归通过 33 项测试及 27 项子测试。未重跑端到端生成或浏览器验收。
