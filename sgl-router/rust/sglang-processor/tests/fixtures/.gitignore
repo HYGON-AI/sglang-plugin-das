@@ -1,0 +1,8 @@
+# Media fixtures the quality gate cannot scan as binary: Git keeps their
+# `<name>.hex` twins, the tests decode them (UPSTREAM.md section 3, item 9).
+# The generator scripts still write these files; keep them out of Git.
+mm_parity/images/*.webp
+mm_parity/images/*.bmp
+mm_parity/videos/*.webm
+mm_parity/videos/*.mp4
+audio_parity/*.f32le

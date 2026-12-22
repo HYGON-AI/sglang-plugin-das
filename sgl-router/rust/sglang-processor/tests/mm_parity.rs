@@ -5,6 +5,8 @@
 
 #![cfg(feature = "mm")]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use std::collections::HashMap;
@@ -105,7 +107,7 @@ impl TextEncoder for Timestamps {
 
 fn fixture_bytes(dir: &str, names: &Value) -> Vec<Vec<u8>> {
     (names.as_array().unwrap().iter())
-        .map(|name| std::fs::read(fixtures().join(dir).join(name.as_str().unwrap())).unwrap())
+        .map(|name| common::media(&fixtures().join(dir).join(name.as_str().unwrap())))
         .collect()
 }
 

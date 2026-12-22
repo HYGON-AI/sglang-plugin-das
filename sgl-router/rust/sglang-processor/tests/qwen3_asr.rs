@@ -2,6 +2,8 @@
 
 #![cfg(feature = "mm")]
 
+mod common;
+
 use sglang_processor::MmProcessor;
 use sglang_processor::dynamo_multimodal::{
     audio::decode::DecodeLimits,
@@ -100,7 +102,9 @@ fn wav_uses_the_shared_family_and_expands_the_prompt() {
     let padding = reference["padding_value"].as_f64().unwrap();
     let max_limit = reference["max_abs_error"].as_f64().unwrap();
     let rms_limit = reference["rms_error"].as_f64().unwrap();
-    let reference_bytes = include_bytes!("fixtures/audio_parity/qwen3-asr-0.6b.features.f32le");
+    let reference_bytes = common::decode_hex(include_str!(
+        "fixtures/audio_parity/qwen3-asr-0.6b.features.f32le.hex"
+    ));
     let reference_features: Vec<_> = reference_bytes
         .chunks_exact(4)
         .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
