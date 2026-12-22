@@ -244,6 +244,8 @@
     "sglang.srt.distributed.parallel_state.init_model_parallel_group",
     "sglang.srt.distributed.parallel_state.init_world_group",
     "sglang.srt.distributed.parallel_state.initialize_model_parallel",
+    "sglang.srt.entrypoints.http_server._setup_and_run_http_server",
+    "sglang.srt.entrypoints.openai.serving_chat.OpenAIServingChat._validate_request",
     "sglang.srt.eplb.eplb_manager.update_expert_location_with_recovery",
     "sglang.srt.eplb.expert_distribution._ExpertDistributionRecorderReal._on_forward_pass_end",
     "sglang.srt.eplb.expert_distribution._SinglePassGatherer.init_new",
