@@ -91,6 +91,16 @@
 
 - [2026-12-18 DSA backend Q8KV8 env 1.0.0 兼容](#2026-12-18-dsa-backend-q8kv8-env-100-兼容)
 
+- [2026-12-21 HCU current_dsa Indexer 禁用 CUDA 专属融合路径](#2026-12-21-hcu-current_dsa-indexer-禁用-cuda-专属融合路径)
+
+- [2026-12-22 GLM-5.3-Flash 整数量化的 DeepEP runner](#2026-12-22-glm-53-flash-整数量化的-deepep-runner)
+
+- [2026-12-22 采样惩罚与投机验证](#2026-12-22-采样惩罚与投机验证)
+
+- [2026-12-22 HCU LayerSplit 线性 FP8 Index-K 缓存读写对齐](#2026-12-22-hcu-layersplit-线性-fp8-index-k-缓存读写对齐)
+
+- [2026-12-22 Qwen4 共享专家输入精度](#2026-12-22-qwen4-共享专家输入精度)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 - [2026-12-15 LTX-2.3 VAE 空间分块并行解码](#2026-12-15-ltx-23-vae-空间分块并行解码)
 
@@ -8110,3 +8120,75 @@ torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24
 
 本地生成并校验离线导览，按主分支近期 PR 的做法保留现有 `architecture.html` 快照，
 整仓导览随独立维护更新。
+
+`hcu_sglang/recipes.py` 识别 K3 的 `compression_config` 和 K3.1 的 `quantization_config`。`hcu_sglang/launch_configs/kimi-k3-w4a8.yaml` 要求 gfx938、对应架构、93 层 896 专家、BF16、SlimQuant W4A8 权重、`slimquant_w4a8_marlin`、TP8 PP2 EP1、自动 MoE runner 和 FlashKDA 预填充。默认开启 KDA HCU 算子与 INT4 W4A8，关闭 Lightop W4A8 Marlin MoE；显式环境变量优先。异构节点分层仍由部署端设置，不写入模型配方。
+
+`tests/test_recipe_apply_dryrun.py` 补充两种配置、手动覆盖及不匹配场景，相关四个测试文件通过 66 项和 21 个子测试。SGLang 1.0.0 双机 60/33 分层，未启用 DSpark 或 CPU Offload；每个模型两节点的 16 个 rank 均有 AITER `moe_c` 和 FlashKDA 预填充日志。每个模型四轮对话正常结束，回答分别与精简前记录一致。未验证全量精度、吞吐或其他拓扑。
+
+## 2026-12-22 GLM-5.3-Flash 整数量化的 DeepEP runner
+
+单机 IFB 使用 EAGLE 和 DeepEP auto 时，原来的 runner 声明仅覆盖非 Flash 的通道 W4A8。Flash 的 `slimquant_w4a8` 和 `w8a8_int8` 都在检查 `config_groups` 前完成识别，HCU 启动默认开启 `SGLANG_USE_DEEPGEMM_MOE`。原来的主模型和草稿 runner 仍为 `auto`，普通 INT8 和 SlimQuant 混合 INT8 专家均无法通过 `deepgemm_int8.requested()`，可能回到上游已弃用的 masked 或 contiguous 分支。
+
+- `serve_defaults.py` 和 `server_args_hooks.py` 对这两种 Flash 量化在 HCU DeepEP 下声明 `deep_gemm`，保留明确指定的其他 runner 和显式关闭的环境开关。SGLang 1.0.0 的 `field_order.py` 只定义构造参数顺序。`pipeline.py` 先执行 `handle_a2a_moe`，再由投机解码钩子调用 `_speculative_moe_runner_default` 继承主模型配置。草稿显式为 `auto` 且使用 DeepEP 时单独解析。
+- EAGLE 构造和捕图时切换当前 MoE 后端，INT8 从 `get_moe_runner_backend()` 和 `get_moe_a2a_backend()` 取值。SlimQuant 的 INT4 专家根据 HCU、DeepGEMM 环境开关和 DeepEP A2A 选择 HIPC，不检查 runner。保留启动前的 `HCU_SLIMQUANT=0`。若检查点用 `ignore` 排除整个 NextN 层，`models/glm5_next/nextn.py` 会使用 BF16，需另核实该分支。
+- `tests/test_glm53_serve_defaults.py` 用无分组的两种配置和 TP8、DP1、Attn-DP8、EP8、EAGLE 5/1/6 参数复现修复前 runner 仍为 `auto`。修复后验证层初始化和两种分发格式，模拟通信与计算内核。指定 `SGLANG_SOURCE_ROOT` 指向 1.0.0 解包根目录后，使用上游默认值函数、运行时初始化、草稿上下文、getter 和 W8A8 类。GLM5 相关 CPU 测试 64 项通过，另用上游声明与视图验证 12 组配置组合。
+- 本地 L0、Python 语法、差异空白和临时目录导览校验通过。两套 Python 环境分别发现 595 和 726 项测试，报错 83 和 36 项，报错用例与各自基线一致。后者从本机缓存加载 PyTorch，仍缺 SGLang、Triton、AITER 等依赖，沙箱也禁止本机端口绑定。未读取线上检查点，未验证 HCU 算子 ABI、实际 NextN 层类型、捕图、换输入重放、精度或性能。
+- 补充修复 Flash INT8 的压缩检查点识别。SGLang 1.0.0 允许显式 `--quantization w8a8_int8` 搭配 `compressed-tensors` 或 `compressed_tensors`。启动默认值和 DeepEP runner 共用量化判断，缺少分组时接受该参数，分组中权重或输入激活明确为浮点或非 8 位时不按 INT8 处理。测试模型路径统一使用 `/models/`。
+- 修复前两种压缩写法各有一例未开启默认开关、一例主 runner 停在 `auto`。修复后覆盖未指定方法、原生 INT8 和两种压缩写法各自有无分组的组合，检查环境开关、主模型与草稿 runner 和 `deepgemm_int8.requested()`，另验证 FP8 分组保留原有默认值和 runner。两套 Python 3.12 环境加载本机缓存的 PyTorch 并指定 1.0.0 源码后，GLM5 CPU 测试各通过 65 项。此次修改的两个 Python 文件通过 Ruff，已有的 `server_args_hooks.py` 仍有导入顺序、类型导入和重复定义告警。未做实机验证。
+
+## 2026-12-22 GLM 单组 LightOp 门控的共享专家列
+
+GLM-4.7、GLM-5、GLM-5.1 和 GLM-5.2 的 FP8 / INT8 配置启用融合共享专家时，对照 LightOp 的 `csrc/moe_fused_gate.cu`，160 和 256 个专家的单组门控支持 8 列，传入含 1 个共享专家的 9 列会被拒绝；8 组、每次选 4 组的 DeepSeek-R1 可以直接传入 9 列。
+
+- `hcu_sglang/layers/moe/topk_source.py` 保留 #337 的 `top_k_for_gate`。两个 LightOp 开关共用 `biased_grouped_topk_gpu` 的拆分条件。仅当开启归一化、分组数和选组数均为 1、专家数为 128、160、192、256、288、384 或 512、有共享列、路由宽度属于 7、8、14、22 且总宽度不在此集合时拆分。算子始终归一化，因此全局开启 LightOp 且 `renormalize=False` 时仍按原宽度调用，不支持的配置保留原报错。
+- GLM 以 8 个路由专家、0 个共享专家调用门控，再补共享列。共享 ID 从物理路由专家数起逐列递增。256 个逻辑专家加 8 个冗余专家时，首个共享 ID 为 264。原生 LightOp 和 HIP JIT 输出的共享 ID 也按冗余数量平移。路由权重已乘系数时共享权重为 1，否则取系数倒数。标准 EP 的共享系数仍只在后处理乘一次。
+- `select_experts` 不再推断门控是否拆分。`_post_process_topk_ids` 根据输出宽度识别共享列，采集、EPLB 求解、映射和记录只接收路由列。HIP/HCU 映射后合回共享列，普通路径将补齐行 ID 全部置 0，DeepEP 跳过补齐 token 时将整行置为 `-1` 并输出 `int64`。保留 MegaMoE 及显式预追加入口，按 rank 分配的共享槽仍由后处理追加。
+- 修复前在 CPU 上复现了 JIT 和 DeepSeek-R1 原生输出的静态映射越界、冗余专家与多共享列 ID 错误、DeepEP 共享列漏掩码及关闭归一化时的错误拆分。修复后，Python 3.12 加载本机缓存的 PyTorch 2.15.0，`tests/test_lightop_moe_fused_gate.py` 12 项和 `test_deepseek_mla_routing.py` 3 项通过。测试执行实际分派与后处理，模拟设备门控和 EPLB，覆盖静态及负载感知路径。
+- L0、Ruff（`E9,F63,F7,F82`）、语法和空白检查通过。Ruff 默认规则的 168 条诊断与修补前一致。全量发现 736 项，跳过 110 项，44 项报错与同环境干净基线逐项一致，涉及缺少运行时依赖和本地测试端口绑定受限。离线导览在临时目录重建并校验，仓库快照未改。未核验容器中的 LightOp 二进制、实卡调用、图重放、分布式通信、整模精度或性能，六条 CI 尚未重跑。
+
+## 2026-12-22 SGLang 1.0.0 HiSparse TopK、分离式发送与验证阶段换入修复
+
+- `current_dsa/dsa_topk_backend.py` 在 HiSparse 或原生算子开关开启时调用 1.0.0 的 `fast_topk`，透传 `row_starts` 并返回索引。普通路径仍使用 `fast_topk_v2`。三个 HiSparse 缓存传输头文件统一用 `kDLGPU` 校验设备。
+- `disagg/kv_storage.py` 在非压缩的推测解码传输中核对两端层号。仅当发送分片只有主模型层、接收端另有 draft 层时，去掉本次发送的设备端 draft 索引，保留主机索引和原生层配对。若本端持有 draft，仍传递设备索引。
+- `current_dsa/backend.py` 在阶段选择和 HiSparse 换入时使用 `effective_forward_mode`。MLP 同步暂时把模式改为 `EXTEND` 时，原始 `TARGET_VERIFY` 仍调用 `swap_in_selected_pages`，避免 2048 个页地址被映成零；同时当 MLP 同步补齐 `q` 行数超过 `num_reqs * num_steps` 时，仅截取有效行送入换入并在换入后补回 `-1` 对齐行数，避免 `view` 崩溃或行数失配。
+- CPU 回归用 Python 3.12 和 SGLang 1.0.0 解包源码运行 `test_dsa_topk_backend_hisparse.py`、`test_hisparse_pd.py`，13 项通过。覆盖 TopK 接口与回退、三份头文件、发送钩子注册与原生分发、有无 draft、普通及压缩路径、异常透传以及 MLP 同步补齐前后的验证阶段换入。换入反例修复前调用 0 次，修复后调用 1 次并核对注意力实际收到的页表。
+- 已有 8 卡端到端实测中，双端均加载修复。GLM-5.3 W4A8 PD + HiSparse 使用 P 端 CP4 + LayerSplit、D 端 Attn-DP4 + EP4，`top_k=2048`、设备缓冲 4096、主机比 2。输入 33、3185、5484、5485、5837 tokens 的 5 条样本均无缓存命中，全部回答正确。3 条超过 4096 tokens 的请求在 4 个 rank 的 `target_verify` CUDA Graph 重放中均触发冷换入（`skip_io=False`）。P 端 `around_send_kvcache` 发送成功 20/20，无 HTTP 500。本次本地未重跑实机，未测吞吐性能与全量 benchmark。
+
+## 2026-12-22 采样惩罚与投机验证
+
+HCU 插件在 SGLang 1.0.0 的采样接口上实现 [上游 #52035](https://github.com/sgl-project/sglang/pull/52035) 的提交计数和 [上游 #52054](https://github.com/sgl-project/sglang/pull/52054) 的逐位置惩罚语义。上游新版已移除 `sampling.penaltylib`，缺少该包时跳过本组注册。随上游采样框架升级应移除此兼容实现。
+
+- `sampling_penalties.py` 在构建采样批次时接管支持算法的非零惩罚。调度器只重排请求记录，采样端在首次使用或批次变化时建立设备计数表。重新入批时从已有输出恢复。普通采样沿用 `sampling.py` 的 Sampler Hook 并提交采样结果，避免从调度端滞后的输出或提示词末尾重复计数。
+- EAGLE 系列和 NGRAM 逐行计算从根之后到当前节点的历史。已提交的根不再计入，兄弟路径相互隔离。先减去频次和出现惩罚，按最短生成长度屏蔽停止符，再根据正负号缩放重复词的 logits。只按接受索引和有效长度写回采样结果，包含本轮 bonus。已有 GLM 策略包装仍委托原函数，新增包装只提交一次。DFLASH 和 DSPARK 共用链式计算，带惩罚时不走跳过 logits 调整的快速路径。Hook 目标和组合登记见合约及 `hook_guard.py`。
+
+以下为同步前的验证记录（旧证据，不外推）。整模验证基于 `release/sglang_v1.0.0@1aae0e0`，推送前同步至 `570ff1f`。采样相关代码、测试及合约与同步前相同。
+
+- 在 BW1100 96G 双卡、SGLang 1.0.0、adapter `c47f26` 上使用 Qwen3.5-35B-A3B BF16、TP2、FP8 E5M2 KV。EAGLE 步数 3、topk 1、验证宽度 4。固定输入按相同生成前缀比较候选与未出现参考 ID 的 logprob 差，容差 0.001。基线 presence 有 642/3744 处超差，frequency 有 1430/3744 处。带图修复版分别为 0/3744 和 0/3354，分母随输出分歧而变化。重复惩罚的 206 个可比位置均符合缩放公式。最短生成长度 2、3、4、5、7、10 的停止位置全部正确。关闭 EAGLE 后也验证了上述四项。
+- CPU 与 BW1100 上分别用官方 1.0.1 的 PyTorch 计数和验证逻辑作对照，FP32、BF16 随机链和分叉树的 860160 个 logits 及计数均相同。两种设备均通过原生 SamplingBatchInfo 构造、合并、筛选、Hook 分发及链式调整检查。7 项新增回归覆盖历史重放、重复 ID、拒绝分支、最短长度、异常恢复和 GLM 策略组合。
+- 两份独立临时源码树都补了空的 tests 包入口以免第三方同名包遮蔽。HCU 镜像下全量 unittest 基线 857 项、修复版 864 项，各跳过 59 项，均仅 diffusion FP8 默认注册列表断言失败。未修改该模块。尚未跑 NGRAM、DFLASH、DSPARK、EAGLE3 或 STANDALONE 的整模服务，未测大批量显存和吞吐。PyTorch 验证路径会按验证行和词表宽度分配临时张量。五路请求拆分预填充时观察到零惩罚对照也可能存在 logits 差异，具体原因待查。
+- CI 配置服务验证后补充了无效 ID 的长度过滤、最后一个带惩罚请求退出时的状态清理和 Hook 配对声明。最终代码用重启后的相同镜像再跑，关闭 prefill 图并将 decode 图批次上限设为 8。presence、frequency、repetition 三组超差分别为 0/3744、0/3354、0/206，最短长度 6 组均符合预期，确定性短问正常返回 8。原 CI 的八种编程语言问题按原参数并发重放 4 次，未改分支全部返回八行，带图修复版有 3 次返回八行，1 次在 8192 token 截断且正文为空。随机回答仍可能反复计数，未复跑 CI 判重器。
+
+## 2026-12-22 HCU LayerSplit 线性 FP8 Index-K 缓存读写对齐
+
+在 HCU 上启用 `index_kpool=1` 的原生 FP8 Index-K 缓存时，LightOp 融合写入按行连续布局写入缓存；常规 `IndexKeyCache` 通过 `_hcu_linear_fp8_index_cache` 显式走线性读取 `GetKAndS.triton`。但开启 `--enable-dsa-cache-layer-split` 后，缓存类为子类 `LayerSplitIndexKeyCache` 且 `layer_shard_enabled=True`，原判断将其排除，导致 Prefill 读取回退到 `GetKAndS.execute` 并在默认 preshuffle 门控开启时按 16×16 交错格式误读，超过 `index_topk` 窗口的长上下文推理出现回答异常与复读。同时 `_set_linear_k_and_scale` 仍向 SGLang 1.0.0 的 `_set_k_and_s_triton_kernel` 传递旧参数名 `BUF_NUMEL_PER_PAGE`，与 1.0.0 实际签名 `BUF_PAGE_STRIDE` 不匹配。
+
+- `hcu_sglang/mem_cache/dsa_index_key_cache.py`：移除 `_hcu_linear_fp8_index_cache` 对 `type(self) is IndexKeyCache` 与 `not layer_shard_enabled` 的排除条件，使 `LayerSplitIndexKeyCache` 在 `index_kpool=1` 的原生 FP8 场景下共用线性读取 `GetKAndS.triton` 与 `PRESHUFFLE_TILE=0` 线性写入；`_set_linear_k_and_scale` 在插件内计算页步长，按写入内核签名选择页参数；`IndexKeyCache.move` 在线性缓存下按 `index_page_size` 与 `_kernel_view` 移动 token。不影响 `index_kpool=4`（Flash FP8 KPool）、INT8、BF16 及 Decode LightOp 路径，不新增或修改环境变量默认值。
+- `hcu_sglang/mem_cache/dsa_cache_layer_split.py`：`LayerSplitIndexKeyCache` 显式保留 `_storage_page_size = self.pool.page_size` 以维持 owner buffer、remote scratch、broadcast 与 CPU 卸载的物理页宽不变，新增 `_index_page_view` 在读写、镜像拷贝与备用写入视图处对齐 `index_page_size`。
+- `tests/test_dsa_layersplit_linear_cache.py`：指定官方 1.0.0 源码根目录后，在模拟 preshuffle 门控开启的环境下验证普通与 LayerSplit 线性读写命中、owner 镜像、compact 广播、跨页移动、CPU 卸载恢复、带行间填充的 `BUF_PAGE_STRIDE` 写入，以及 `kpool=4` FP8/INT8/BF16 非目标路径，5/5 通过（修复前基线反向复现 9 项断言失败与 4 项签名错误）。注：线上生产建池由 `dsa_page.py` 约束为 `page_size == 64 * index_kpool`，128/256 页宽仅在缓存组件层验证。
+- 实机常规 PD 回归（单机 8 卡分 4 卡 CP4 + LayerSplit Prefill 与 4 卡常规 DP4EP4 Decode，默认 preshuffle 门控开启，叠加已有 CP 切分修复）：33 / 3185 / 5484 / 5485 token 四条测试请求全部 `stop` 且精准答对（`cached_tokens=0`，5484/5485 分别生成 75/72 token，四个 Prefill rank 均命中 `LayerSplitIndexKeyCache` 的线性 `GetKAndS.triton` 分支，修复前同配置 5484/5485 均复读至长度上限）。
+- 本地 `python3 ci/l0_gate.py`、Ruff 0.12.1、已有 DSA/cache 单测（45 tests，2 skipped，另补跑 MQA 调度 3/3）、Python 语法检查及 `git diff --check` 均通过。尚未覆盖全量数据集精度评测与性能基准对比。
+
+PR #369 评审修复。较早的宿主缺少私有函数 `_page_stride`，线性写入会抛出 `AttributeError`。插件现在检查页内连续性，单页取页宽，多页取实际行步长，并要求步长不小于页宽且按 4 字节对齐。写入时优先读取 Triton 内核的 `arg_names`，缺失时用 `inspect.signature`。仅声明 `BUF_NUMEL_PER_PAGE` 的旧接口要求缓冲区连续，传入每页元素数。其余接口传入 `BUF_PAGE_STRIDE`，允许行间填充。
+
+本次在指定的 1.0.0 参考源码上运行 CPU 回归，模拟宿主缺少该函数和新旧内核签名。修复前 5 个子用例复现异常，修复后 `tests/test_dsa_layersplit_linear_cache.py` 7/7 通过，覆盖单页、连续多页、行间填充、页内不连续、页重叠与步长未对齐。`ci/l0_gate.py`、Ruff 0.17.8、`py_compile` 和 `git diff --check` 均通过。本次未在旧宿主或真实设备上运行内核，上述实机结果来自此前验证。
+
+## 2026-12-22 Qwen4 共享专家输入精度
+
+Qwen3.8 Flash Next Mixed W4A8 在 compact prefill 开启本地路由和
+`SGLANG_QWEN4_ROUTED_INT8` 时，用 INT8 反量化后的激活调用了独立共享专家和
+门控。路由专家需要的预量化输入不能替代这一路的原始 BF16 激活。
+
+- 在 `models/qwen/qwen4_exp.py` 的 `around_dp_gather` 中，对存在独立共享专家的本地 INT8 路径，将原始激活和 TopK 权重、索引放入同一次分组 Gatherv。共享专家使用聚合结果，路由专家使用聚合后按 token 量化的 codes/scales。未改变无共享专家、非本地路由和关闭 INT8 时的行为。
+- `tests/test_qwen4_shared_gather.py` 覆盖不等长分片、共享输入、路由次序和预量化数据的单次交接。旧实现传输 INT8，修复后传输 BF16。
+- 2026-12-22，SGLang 1.0.0、DTK 26.10、64 GiB HCU 四卡，TP4、注意力 DP4、EP4、EAGLE、FP8 E5M2 KV。原始 dashhub-303 请求及四组路由复测 13/13 正确。16 个同模板校验码样本从 13/16 提升到 16/16，四个不同长度的并发请求均正确。未修改探针。该小样本不代表全量精度。
+- 独立共享专家路径的激活从每元素 1 字节及每行一个 scale 增至每元素 2 字节，各 rank 对聚合后的激活执行量化。尚未评估长上下文吞吐、PD 和其他架构。
