@@ -8050,3 +8050,7 @@ torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24
 新增 Qwen 27B 启动配方。识别 BF16 和逐通道 FP8、INT8 的稠密模型，在导入线性注意力模块前提供 `SGLANG_USE_AITER_LINEAR_ATTN=1`。保留配置文件和显式环境的优先级，不改动计算内核。
 
 在 SGLang 1.0.0 环境中运行 92 项配方及启动测试，全部通过。另对照 9 份 27B 配置和 1 份 35B 配置，检查默认值及显式覆盖。在 gfx936 双卡上合并 27B 三项设置后，Qwen3.6 BF16 的 3 个问答和 MTP 计数通过。未改动的主线也存在多模态接口导入错误，无法据此确认所有算子注册成功。测试将 Mamba 池上限设为 48，最大并发设为 8。未验证完整精度和性能。
+
+## 2026-12-22 MiniMax-H3 FA2 直接读取 QKV 视图
+
+`HcuFlashAttention2Impl.forward_varlen` 默认沿用连续化处理。设置 `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FA2_STRIDED_QKV=1` 后，gfx938 上符合条件的 BF16 推理可直接使用 Ulysses 交换后的 QKV 视图。8 卡 5 秒 50 步验证中，rank 0 四个采样步的目标复制从 600 次降至 0 次，成片逐字节一致。10 秒和 15 秒仅验证了单算子输出。
