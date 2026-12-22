@@ -12,7 +12,9 @@ from hcu_sglang import recipes
 from hcu_sglang.serve_defaults import apply_qwen4_serve_defaults
 
 
+KV_LAYOUT = "SGLANG_KV_LAYOUT_HCU_FA"
 EXPECTED_SOURCES = {
+    KV_LAYOUT: "auto",
     "SGLANG_USE_CAUSAL_CONV1D": "default",
     "SGLANG_USE_AITER_LINEAR_ATTN": "default",
 }
@@ -130,3 +132,19 @@ def test_conflicting_or_incomplete_groups(tmp_path, checkpoint):
     del checkpoint["quantization_config"]
     checkpoint["compression_config"]["config_groups"]["bad"] = None
     assert not launch(tmp_path, checkpoint)
+
+
+@pytest.mark.parametrize("extra", [
+    ["--attention-backend", "triton"], ["--disaggregation-mode=prefill"],
+    ["--disaggregation-mode", "decode"], ["--decode-attention-backend=triton"],
+    ["--prefill-attention-backend", "triton"],
+])
+def test_layout_requires_fa3_ifb(tmp_path, checkpoint, extra):
+    assert KV_LAYOUT not in launch(tmp_path, checkpoint, *extra)
+    assert KV_LAYOUT not in os.environ
+
+
+def test_layout_does_not_select_fa3(tmp_path, checkpoint):
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    assert KV_LAYOUT not in apply_qwen4_serve_defaults(["serve", str(tmp_path)])
+    assert KV_LAYOUT not in os.environ

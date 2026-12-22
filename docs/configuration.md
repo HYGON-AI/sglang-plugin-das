@@ -125,9 +125,9 @@ Diffusion 注册器默认增加 fallback Hook，`stock` 下不增加。与 SRT �
 
 ### 当前 HCU FA KV 布局默认值
 
-`SGLANG_KV_LAYOUT_HCU_FA` 保持公司主线默认 `false`：未设置、显式 `0` 或 `false` 时使用官方布局，只有显式 `1` 或 `true` 才启用 HCU FA 布局。环境字段、KV 池、FA 读取和 Mooncake 传输的默认判断保持一致；传输标志在导入时读取，修改配置需要重启进程。
+`SGLANG_KV_LAYOUT_HCU_FA` 的全局默认值仍为 `false`。启动配方解析后，未设置、`0` 或 `false` 使用官方布局，`1` 或 `true` 启用 HCU FA 布局。环境字段、KV 池、FA 读取和 Mooncake 传输的默认判断保持一致；传输标志在导入时读取，修改配置需要重启进程。
 
-该开关只选择缓存布局，不负责选择 FA 后端，也不按模型自动开启。需要 HCU 布局的 HY3 已验证配方应显式设置 `SGLANG_KV_LAYOUT_HCU_FA=1`，并单独选择 `HCU_FA_IMPL=vendor`。本次只恢复默认行为，没有重新验证完整模型或 PD 跨节点传输。
+该开关只选择缓存布局。下文的 Qwen 27B 单实例 FA3 配方会自动补值。需要 HCU 布局的 HY3 已验证配方应显式设置 `SGLANG_KV_LAYOUT_HCU_FA=1`，并单独选择 `HCU_FA_IMPL=vendor`。跨节点传输需要两端采用相同的缓存布局。
 
 ## 3. 新增配置的设计检查
 
@@ -476,6 +476,11 @@ V4.1 的 gfx938 HC4 / hidden 5120 CP 路径在 mHC combine 后对 BF16 行使用
 在 HCU 上，配方默认设置 `SGLANG_USE_CAUSAL_CONV1D=1`。GDN 在加载时选择
 HCU 的 causal convolution 实现。导入失败时沿用原有的 Triton 回退路径。
 启动前设置 `SGLANG_USE_CAUSAL_CONV1D=0` 可关闭该选择。
+
+在 HCU 上，单实例启动显式指定 `--attention-backend fa3` 且没有单独指定预填充或
+解码后端时，配方自动设置 `SGLANG_KV_LAYOUT_HCU_FA=1`。该值在 KV 池、FA 和传输模块
+加载前生效。P/D 分离部署或其他后端不自动设置此值。启动前设置
+`SGLANG_KV_LAYOUT_HCU_FA=0` 可使用官方布局。
 
 在 HCU 上，配方默认设置 `SGLANG_USE_AITER_LINEAR_ATTN=1`。预填充、解码和投机验证
 在加载对应模块时读取该开关。启动前设置 `SGLANG_USE_AITER_LINEAR_ATTN=0`
