@@ -8397,3 +8397,19 @@ SGLang 1.0.0 将 `MatchResult.swa_host_hit_length` 替换为多窗口映射 `win
 - 将仓库根目录和含 `sglang/` 的 1.0.0 源码目录加入 `PYTHONPATH`，用 Python 3.12 和 CPU PyTorch 运行 `python3.12 tests/runtime/test_dsa_cp_interleave.py -v`，10 项通过。覆盖 CP8 的 1、4、7、8、9、30、31、32、33 个 token、多请求 `[3, 5, 23]`、草稿、解码、目标验证、CP-v2，以及超过 2048 行的压缩、查询计划和 MLA。31 个 token 时，rank 0 得到 `[1, 9, 17, 25]`，rank 7 得到 `[8, 16, 24]`，末行补齐为 `-1`。
 - 使用官方 CP-v2 补齐函数验证 31 个 token 时每个 rank 有 8 行物理输入。修补前在 32 个 token 时复现了压缩计划访问第 32 行、K 和门控分数仅有 4 行的越界。修补后开启 `SGLANG_DSA_KPOOL_DEBUG_BOUNDS=1`，在 32 和 2056 个 token 下分别验证策略未激活和模型覆盖策略元数据两条路径，压缩输入均只收集一次，写入边界检查通过。
 - L0 和 `git diff --check` 通过。隔离设备相关的导入后，既有测试通过 100 项，跳过 2 项多卡测试。额外的全仓测试有 35 项环境依赖错误，和干净基线的报错用例一致。本地用模拟集合通信和设备算子检查分支命中、数据顺序与行数，尚未验证双机实卡通信、缓存写回、整模精度、图重放和性能。
+
+## 2026-12-21 GLM-5.3 主模型与 NextN 的 Prefill CP 行对齐
+
+在 `b4701bee` 上用 SGLang 1.0.0 源码和 CPU 张量复现了 44 token 提示词的错位。44 个 token、CP4 时，模型保留 44 行 Q，Indexer 的 `ks` 只有 11 行。`current_dsa/indexer.py` 的 `_get_topk_ragged` 按这 11 行回填，余下 33 行保持为 `-1`。修复后每个 rank 按 `rank::4` 取 11 行，Q 与缓存长度数组都补到 12 行。合并四个 rank 的有效 TopK 后覆盖原始 44 行。
+
+修改前全仓检索了 CP 开关、批次激活、轮转切分、行数补齐、NextN 方法及其导入别名，对照官方源码逐条核对了调用方。
+
+- 官方 `environ.py` 已移除 `SGLANG_ENABLE_CP_V2`。`cp_token_counts.py` 对 HCU 已生效的 `InterleaveCPStrategy` 使用官方 `is_glm_moe_dsa`，只匹配 `GlmMoeDsaForCausalLM` 和 `GlmMoeDsaForCausalLMNextN`，不要求旧开关。W4A8 与 FP8 共用判断，使用这两个架构名的其他版本也走同一分支。`cp_runtime.py` 保留策略的 `can_apply` 和 DP 全零否决，排除同步时临时改成 EXTEND 的解码、空闲、草稿扩展和目标验证。
+- 官方 `models/glm4_moe.py` 中主模型继承 DeepSeekV2 前向。`EagerRunner._execute_extend` 先准备 CP 元数据，再初始化注意力后端。`_execute_extend_cp` 通过 `cp_shard_model_inputs` 一次切分嵌入、位置、输入 ID 和等长的草稿隐藏状态。主模型的 `deepseek_v2/hooks/model.py` 只加首层 KV 预取。退出上下文时恢复共享批次状态。
+- `dsa_utils.py` 对普通 GLM 的 interleave 直接复用批次的 `is_cp_active`，即使长度整除也不能单独切元数据。`current_dsa/cp_helpers.py` 已直接导出该函数。`backend.py` 依同一策略切请求、展开长度、`ks/ke` 和请求索引，同时对无缓存前缀的 `TopkTransformMethod.RAGGED` 路径（`flashmla_sparse`、`triton_sparse_mla`、`flashmla_sparse_q8`）在 `bs_idx_cpu` 过滤掉部分请求时一律生成并应用 `ragged_fresh_kv_rows`，避免非 KPool 普通 GLM 合批时过滤后的 `topk_indices_offset` 与完整拼接 KV 错位跨请求读错行。`pad_dsa_cache_seqlens` 经 `cal_padded_tokens` 读取 `per_rank_actual_token`，无需再改补齐算法。
+- `models/deepseek/deepseek_nextn/methods/model.py` 在策略激活时跳过旧式隐藏状态和位置切分，以及对应的手动收集。可发布的 TopK 由 `IndexTopKShareState.update` 收集一次。仅恢复策略而保留原 NextN 前向的对照中，解码层收到 3 行，预期为 12 行。保留 MoE gate 和 DeepSeekV4 也会引用的私有开关。
+- PR #349 的 Glm5Next 仍在模型内建立旧式 `ContextParallelMetadata`，保留按物理行切分、草稿限制、KPool 和 MLA 收集。DeepSeekV2、V3、V3.2、V4、HYV4、MiniMax 和 Muse 的开关策略不变。`forward_batch.py` 沿用策略的 MoE 有效行数及补齐逻辑，只有 Zigzag 使用同步的 DP 分片计数。LayerSplit 的层归属、草稿暂存区与 KV 预取、HiCache 写回确认均未修改。
+
+将仓库根目录和官方 1.0.0 解包目录加入 `PYTHONPATH`，在装有 CPU PyTorch 的 Python 3.12 环境运行 `python3.12 -m unittest tests.runtime.test_glm53_cp_active_alignment tests.runtime.test_dsa_cp_interleave`。新增 8 项和既有 10 项通过。覆盖 CP4 和 CP8 全部 rank，单请求 33、43、44、45、48、64、3185 个 token，合批 `[3, 40]`、`[3, 5, 36]` 与 `[7, 1, 40]` 的 RAGGED 鲜 KV 行归属校验，以及普通 GLM 和 Flash 的 NextN 切分次数。测试执行实际策略、元数据生成、Indexer 回填与 `forward_extend` 代码，用 CPU 替代设备算子、解码层及集合通信。
+
+本地 L0、语法和差异空白检查通过。扩展检查包括隔离设备依赖后运行的 CPU 测试。`tests/runtime/cleanup_cp_utils_cpu.py` 的配置用例在干净基线和本次改动上均失败，测试传入服务参数，当前实现读取环境配置。缺少设备库、完整框架依赖及本地通信权限的用例未完成。目标 8 卡 HCU 节点仍需用 W4A8 和 FP8 核对 44 token 与边界长度生成、各 rank 有效 TopK、多请求合批、NextN 通信、LayerSplit 和 HiCache 读写、图重放、端到端精度与性能。
