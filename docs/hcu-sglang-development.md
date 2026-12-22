@@ -103,6 +103,8 @@
 
 - [2026-12-22 MiniMax W4A8 的 Mori EP](#2026-12-22-minimax-w4a8-的-mori-ep)
 
+- [2026-12-23 Qwen3.5/3.6/3.8 跨平台 CSB 稀疏预填充注意力接入](#2026-12-23-qwen353638-跨平台-csb-稀疏预填充注意力接入)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 - [2026-12-15 LTX-2.3 VAE 空间分块并行解码](#2026-12-15-ltx-23-vae-空间分块并行解码)
 
@@ -8274,3 +8276,21 @@ Decode 仅处理普通解码和目标验证。移除相应开关并重启服务�
 25 项 CPU 测试通过，覆盖分片和空 rank、路由加权、调用配对、流等待、行数门限、
 异常和回退。测试模拟了通信、设备流和原生算子。
 本次集成未重新执行多卡数值、图回放、模型生成和端到端性能验证。
+
+## 2026-12-23 Qwen3.5/3.6/3.8 跨平台 CSB 稀疏预填充注意力接入
+
+引入默认关闭、严格限定于注意力层的 **CSB（Coarse Semantic Blocks）** 稀疏预填充注意力包 `hcu_sglang/layers/attention/csb/`（算法源自论文 [*Coarse Semantic Blocks for Efficient Training-Free Sparse Attention*](https://arxiv.org/abs/2611.04313)），支持海光 BW1101（`gfx938`）与 BW1000（`gfx936`），并保留一键回退原生 Dense FA3 基线能力（详细文档、跨模块共存约定与完整 SGLang `1.0.0` 预热 A/B 汇总见 [csb-sparse-attention.md](csb-sparse-attention.md)）。
+
+- 修改：
+  - 新增 `hcu_sglang/layers/attention/csb/{__init__,config,qwen3_5,runtime,fa_shim}.py` 与最小化 vendored `hcu_sglang/layers/attention/csb/_semblo/`（6 个核心模块 + `__init__.py`，BSD-3-Clause，许可证落盘至 `licenses/semblo.LICENSE` 并登记于 `THIRD_PARTY_NOTICES.md`）。
+  - 在 `hcu_sglang/__init__.py` 接入 `csb.register_hooks()`；未设置 `HCU_CSB_ENABLE=1` / `CSB_ENABLED=1` 时立即返回，零 `torch`/`triton`/`sglang` 导入、零 Hook 注册、零性能影响。
+  - `qwen3_5.py` 通过 `HookRegistry` 注册 `HookType.AFTER` 至 `Qwen3_5{Moe,}For{ConditionalGeneration,CausalLM}.__init__`，幂等挂载 `CSBLayerRuntime` 至所有 `Qwen3_5AttentionDecoderLayer`；与 `hisparse`（DSA / MiniMax M3.1）目标模型严格正交、不叠链，与 `models/qwen/qwen3_5.py` 的 `AROUND` 钩子安全共存。
+  - `runtime.py` 针对 SGLang `1.0.0` `mrope.py` 临时 `cos_sin_cache.to(dtype)` 覆盖导致的 Decode HIP Graph UAF/VMFault，在 `CSBLayerRuntime.attach` 固定 `_pinned_cos_sin_cache` 并通过 `_call_orig_rotary_safe` 的 `try/finally` 恢复原始 `fp32` 缓存引用。
+  - `fa_shim.py` 仅提供包内自包含的 HCU FlashAttention varlen/paged-KV 适配（`hcu_flash_attn_varlen_func`）与 64 KB LDS 安全 Decode 核，**不对** Linear、MoE、Dense MLP、GDN 或 `hcu_adapter` 私有函数打热补丁（BW1000 64 GiB 非注意力显存分块/W8A16 线性层拆分至后续独立 PR，Channel-INT8 MoE 原地重排由 `adapter-das#417` 承接）。
+- 回归：新增纯 Python 离线单测 `tests/test_csb_attention.py`（8 项测试，覆盖 `python3 -S` 冷导入安全、环境变量默认/别名/有限浮点与边界校验、禁用零注册与启用幂等注册、BW1000/BW1101 架构识别、`forward_prepare_cuda_fused` / `cos_sin_cache` 恢复与纯注意力无非注意力热补丁断言、`_semblo` AST/导入/许可头合规检查），并登记至 `tests/hosted_unit_tests.py`。
+- 验证：
+  - 离线门禁：本机 Python 3.12 通过 `ci/l0_gate.py`、`tools/build_guide.py --check`、`PYTHONPATH=tests python3 -m unittest hosted_unit_tests -v`、`tests/test_csb_attention.py`（8/8）与 `python3 -S` 冷导入；`sglang:1.0.0.dev0-20261222-2204` 容器内全量 843 项 `unittest discover` 中 CSB 相关 0 失败/0 报错。
+  - SGLang `1.0.0` 全量双平台预热 A/B 矩阵（`sglang:1.0.0.dev0-20261222-2204`，Python 3.12.12 + PyTorch `2.13.0+dtk2610` + `hcu-adapter`，共 **176 组配置**，2K 旁路 `176/176` 100%，CSB NIAH **`1,432/1,432` 100.00%**，详见 [csb-sparse-attention.md](csb-sparse-attention.md)）：
+    - **BW1101（`gfx938`，144 GiB，纯净 CSB 路径）**：96 组配置（4 模型 × BF16/Block-FP8 × TP1/TP2/DP2/PP2/MTP/K32），CSB NIAH `840/840`（100%），Native `790/792`，250K TTFT 加速最高 **1.47×**（Qwen3.6-35B-A3B FP8 `TP=1`，`21.15s → 14.35s`）与 **1.32×**（Qwen3.6/3.8-27B FP8 `PP=2`）。
+    - **BW1000（`gfx936`，64 GiB，配套 64 GiB 套件与 MoE 重排修复下采集）**：80 组配置（4 模型 × BF16/Channel-INT8 W8A8 × TP1/TP2/DP2/PP2/MTP/K32），NIAH **`1,136/1,136`（100.00%）**，Channel-INT8 下 250K TTFT 加速最高 **10.72×**（Qwen3.5-35B-A3B `PP=2`，`191.43s → 17.86s`；双并发 `250k_c2` 最高 **10.76×**）与 **2.27×**（Qwen3.8-27B `DP=2/TP=1`，`122.03s → 53.76s`）；BF16 最高 **6.09×**（Qwen3.6-35B-A3B `PP=2`）。
+- 未验证项：目标宿主 `sglang==1.0.0` 容器内全量 `full-unit-tests` 与带 `ci-hcu` 标签的自托管 HCU CI 回归待维护者触发验证；BW1000 64 GiB 非注意力显存分块补丁已拆分至独立 PR 另行评审。
