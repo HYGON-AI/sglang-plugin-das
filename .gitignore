@@ -27,6 +27,7 @@ coverage.xml
 /artifacts/
 /outputs/
 /runs/
+/reports/
 /upstream_watch/
 *.log
 *.prof

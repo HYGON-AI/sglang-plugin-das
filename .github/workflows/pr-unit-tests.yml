@@ -1,0 +1,170 @@
+name: PR Unit Tests
+
+# PR 代码只在只读的测试 job 中执行；写权限仅授予不检出 PR 代码的 report job。
+# 测试不随 PR 更新自动运行；添加 ci-hcu 标签后同时运行托管子集与自托管全量单测。
+on:
+  pull_request_target:
+    branches:
+      - main
+      - 'release/**'
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-unit-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  resolve-image:
+    name: 解析全量测试镜像
+    if: github.event.action == 'labeled' && github.event.label.name == 'ci-hcu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.read.outputs.image }}
+    steps:
+      - name: 检出基线 pyproject.toml
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
+
+      - name: 按包版本解析 SGLang 镜像
+        id: read
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          [[ "$version" =~ ^[0-9A-Za-z._+-]+$ ]] || { echo "::error::非法包版本: '$version'"; exit 1; }
+          image="10.16.1.152:5000/hcu/base_env/sglang:${version}-latest"
+          echo "全量测试镜像: $image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+  unit-tests:
+    name: 单元测试
+    if: github.event.label.name == 'ci-hcu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: 拉取 PR 代码
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          persist-credentials: false
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安装测试依赖
+        run: python -m pip install 'unittest-xml-reporting==4.0.0' 'PyYAML==6.0.4'
+
+      - name: 运行托管环境单元测试并输出 JUnit XML
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tests
+        run: |
+          mkdir -p reports
+          python -m xmlrunner hosted_unit_tests --output-file reports/junit.xml --verbose
+
+      - name: 上传 JUnit XML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-xml-hosted
+          path: reports/junit.xml
+          if-no-files-found: error
+
+  full-unit-tests:
+    name: 全量单元测试
+    if: github.event.action == 'labeled' && github.event.label.name == 'ci-hcu'
+    needs: resolve-image
+    runs-on: hygon-build
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    container:
+      image: ${{ needs.resolve-image.outputs.image }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PIP_INDEX_URL: ${{ vars.PIP_INDEX_URL }}
+      PIP_TRUSTED_HOST: ${{ vars.PIP_TRUSTED_HOST }}
+    steps:
+      - name: 拉取 PR 代码
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          persist-credentials: false
+
+      - name: 安装 JUnit 测试依赖
+        run: python3 -m pip install --disable-pip-version-check 'unittest-xml-reporting==4.0.0' pytest 'PyYAML>=6' meteorjson
+
+      - name: 运行全量单元测试并输出 JUnit XML
+        run: |
+          mkdir -p reports
+          python3 -m xmlrunner discover -s tests -v --output-file reports/junit.xml
+
+      - name: 上传全量 JUnit XML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-xml-full
+          path: reports/junit.xml
+          if-no-files-found: error
+
+  report-hosted:
+    name: 发布托管子集结果
+    needs: unit-tests
+    if: always() && github.event.label.name == 'ci-hcu' && (needs.unit-tests.result == 'success' || needs.unit-tests.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      pull-requests: write
+    steps:
+      - name: 下载 JUnit XML
+        uses: actions/download-artifact@v4
+        with:
+          name: junit-xml-hosted
+          path: reports
+
+      - name: 发布测试结果到 PR
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: reports/*.xml
+          comment_title: PR 测试结果（托管子集）
+          check_name: 单元测试结果
+
+  report-full:
+    name: 发布全量测试结果
+    needs: full-unit-tests
+    if: always() && github.event.label.name == 'ci-hcu' && (needs.full-unit-tests.result == 'success' || needs.full-unit-tests.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      pull-requests: write
+    steps:
+      - name: 下载 JUnit XML
+        uses: actions/download-artifact@v4
+        with:
+          name: junit-xml-full
+          path: reports
+
+      - name: 发布全量测试结果到 PR
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: reports/*.xml
+          comment_title: PR 测试结果（全量）
+          check_name: 全量单元测试结果
