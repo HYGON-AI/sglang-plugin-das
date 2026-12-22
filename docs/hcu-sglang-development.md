@@ -8085,3 +8085,13 @@ torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24
 - 回归：新增 `tests/test_hcu_host_pool_ptrs.py`（5 项离线单测，覆盖宿主委托、模拟非同址偏移、错误码/空指针拒退回及非 HCU/未注册保原值），并按 `docs/ci.md` 登记至 `tests/hosted_unit_tests.py`。
 - 验证：在 BW100（64 CU，gfx936）与 BW150（80 CU，gfx936）两套环境（Python 3.10.12、PyTorch 2.11.0+dtk2604、Triton 3.6.0+dtk2604、SGLang 0.5.18+dtk2604）通过 `python3 ci/l0_gate.py` 与 `tests/test_hcu_host_pool_ptrs.py`（5/5）；两机单卡对 13 层转置 K/V 主机缓冲执行 `cudaHostRegister(ptr, nbytes, 2)`，直调 HIP 与委托宿主转换均 13/13 通过，Triton 设备解引用读回一致，模拟 `+4 GiB` 偏移一致，注册与注销均返回 0。本地运行 `python3 tools/build_guide.py` 及 `--check` 通过，按主分支近期 PR 处理保留 `architecture.html` 原快照。
 - 验证范围：同源主机指针表转换修复已在真实非同址映射部署环境中解决 `Virtual Memory Fault` 报错；本 PR 另在 BW100、BW150 实卡与离线单测中完整覆盖了 `make_kernel_ptr_table` / `kernel_accessible_host_ptr` 委托、`hipHostGetDevicePointer` 直调、13 层转置切片设备解引用读回、非同址偏移映射及错误码/空指针拒绝回退。合入前 `sglang 1.0.0` 全量容器单测由 PR 的 `ci-hcu` CI 覆盖。
+
+## MiniMax-H3-Image FP32 参考图 padding 融合
+
+`SGLANG_HCU_MINIMAX_H3_IMAGE_REFERENCE_PADDING=1` 在单张 gfx936 的 2048×2048、
+6 步、单输出 `quality=exact` 编辑请求中，将两种 FP32 特征图的空间反射和时间补零
+合在一次写入。参考图 FP32 编码继续调用原有卷积。其余形状沿用原 padding，移除
+变量可回退。
+
+本地生成并校验离线导览，按主分支近期 PR 的做法保留现有 `architecture.html` 快照，
+整仓导览随独立维护更新。
