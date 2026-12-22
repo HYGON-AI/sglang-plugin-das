@@ -12,7 +12,12 @@ from hcu_sglang import recipes
 from hcu_sglang.serve_defaults import apply_qwen4_serve_defaults
 
 
-FLAG = "SGLANG_USE_CAUSAL_CONV1D"
+KV_LAYOUT = "SGLANG_KV_LAYOUT_HCU_FA"
+EXPECTED_SOURCES = {
+    KV_LAYOUT: "auto",
+    "SGLANG_USE_CAUSAL_CONV1D": "default",
+    "SGLANG_USE_AITER_LINEAR_ATTN": "default",
+}
 
 
 @pytest.fixture
@@ -54,21 +59,23 @@ def channel(kind):
     (None, None), ("quantization_config", "float"), ("compression_config", "float"),
     ("quantization_config", "int"), ("compression_config", "int"),
 ])
-def test_27b_defaults(tmp_path, checkpoint, field, kind, capsys):
+@pytest.mark.parametrize("flag", EXPECTED_SOURCES)
+def test_27b_defaults(tmp_path, checkpoint, field, kind, capsys, flag):
     if field:
         checkpoint[field] = channel(kind)
-    assert launch(tmp_path, checkpoint)[FLAG] == "1"
-    assert os.environ[FLAG] == "1"
-    assert f"{FLAG}=1(default)" in capsys.readouterr().err
+    assert launch(tmp_path, checkpoint)[flag] == "1"
+    assert os.environ[flag] == "1"
+    assert f"{flag}=1({EXPECTED_SOURCES[flag]})" in capsys.readouterr().err
     assert launch(tmp_path, checkpoint) == {}
 
 
-def test_27b_override(tmp_path, checkpoint, monkeypatch):
-    monkeypatch.setattr(recipes, "_operator_config", lambda: {FLAG: "0"})
-    assert launch(tmp_path, checkpoint)[FLAG] == "0"
-    monkeypatch.setattr(recipes, "_operator_config", lambda: {FLAG: "1"})
-    assert FLAG not in launch(tmp_path, checkpoint)
-    assert os.environ[FLAG] == "0"
+@pytest.mark.parametrize("flag", EXPECTED_SOURCES)
+def test_27b_override(tmp_path, checkpoint, monkeypatch, flag):
+    monkeypatch.setattr(recipes, "_operator_config", lambda: {flag: "0"})
+    assert launch(tmp_path, checkpoint)[flag] == "0"
+    monkeypatch.setattr(recipes, "_operator_config", lambda: {flag: "1"})
+    assert flag not in launch(tmp_path, checkpoint)
+    assert os.environ[flag] == "0"
 
 
 @pytest.mark.parametrize("changes", [
@@ -95,7 +102,8 @@ def test_no_hcu(tmp_path, checkpoint, monkeypatch):
     assert not launch(tmp_path, checkpoint)
 
 
-def test_reexec_uses_original_launch_once(tmp_path, checkpoint, monkeypatch):
+@pytest.mark.parametrize("flag", EXPECTED_SOURCES)
+def test_reexec_uses_original_launch_once(tmp_path, checkpoint, monkeypatch, flag):
     (tmp_path / "config.json").write_text(json.dumps(checkpoint))
     args = ["serve", "--model=" + str(tmp_path), "--attention-backend", "fa3"]
     original = [sys.executable, "/bin/sglang", *args]
@@ -104,11 +112,11 @@ def test_reexec_uses_original_launch_once(tmp_path, checkpoint, monkeypatch):
     calls = []
 
     def record_exec(executable, argv, env):
-        calls.append((executable, argv, env[FLAG], env[recipes.REEXEC_MARKER]))
+        calls.append((executable, argv, env[flag], env[recipes.REEXEC_MARKER]))
 
     monkeypatch.setattr(os, "execve", record_exec)
     applied = apply_qwen4_serve_defaults()
-    assert applied[FLAG] == "1"
+    assert applied[flag] == "1"
     assert calls == [(sys.executable, original, "1", str(os.getpid()))]
     for key, value in applied.items():
         monkeypatch.setenv(key, value)
@@ -124,3 +132,19 @@ def test_conflicting_or_incomplete_groups(tmp_path, checkpoint):
     del checkpoint["quantization_config"]
     checkpoint["compression_config"]["config_groups"]["bad"] = None
     assert not launch(tmp_path, checkpoint)
+
+
+@pytest.mark.parametrize("extra", [
+    ["--attention-backend", "triton"], ["--disaggregation-mode=prefill"],
+    ["--disaggregation-mode", "decode"], ["--decode-attention-backend=triton"],
+    ["--prefill-attention-backend", "triton"],
+])
+def test_layout_requires_fa3_ifb(tmp_path, checkpoint, extra):
+    assert KV_LAYOUT not in launch(tmp_path, checkpoint, *extra)
+    assert KV_LAYOUT not in os.environ
+
+
+def test_layout_does_not_select_fa3(tmp_path, checkpoint):
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
+    assert KV_LAYOUT not in apply_qwen4_serve_defaults(["serve", str(tmp_path)])
+    assert KV_LAYOUT not in os.environ

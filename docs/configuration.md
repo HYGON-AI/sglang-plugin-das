@@ -125,9 +125,9 @@ Diffusion 注册器默认增加 fallback Hook，`stock` 下不增加。与 SRT �
 
 ### 当前 HCU FA KV 布局默认值
 
-`SGLANG_KV_LAYOUT_HCU_FA` 保持公司主线默认 `false`：未设置、显式 `0` 或 `false` 时使用官方布局，只有显式 `1` 或 `true` 才启用 HCU FA 布局。环境字段、KV 池、FA 读取和 Mooncake 传输的默认判断保持一致；传输标志在导入时读取，修改配置需要重启进程。
+`SGLANG_KV_LAYOUT_HCU_FA` 的全局默认值仍为 `false`。启动配方解析后，未设置、`0` 或 `false` 使用官方布局，`1` 或 `true` 启用 HCU FA 布局。环境字段、KV 池、FA 读取和 Mooncake 传输的默认判断保持一致；传输标志在导入时读取，修改配置需要重启进程。
 
-该开关只选择缓存布局，不负责选择 FA 后端，也不按模型自动开启。需要 HCU 布局的 HY3 已验证配方应显式设置 `SGLANG_KV_LAYOUT_HCU_FA=1`，并单独选择 `HCU_FA_IMPL=vendor`。本次只恢复默认行为，没有重新验证完整模型或 PD 跨节点传输。
+该开关只选择缓存布局。下文的 Qwen 27B 单实例 FA3 配方会自动补值。需要 HCU 布局的 HY3 已验证配方应显式设置 `SGLANG_KV_LAYOUT_HCU_FA=1`，并单独选择 `HCU_FA_IMPL=vendor`。跨节点传输需要两端采用相同的缓存布局。
 
 ## 3. 新增配置的设计检查
 
@@ -464,6 +464,27 @@ V4.1 的 gfx938 HC4 / hidden 5120 CP 路径在 mHC combine 后对 BF16 行使用
 核对各 rank 的 CPU 亲和性及内存策略。保留 `SGLANG_PLE_PIN_MEMORY` 默认值
 `auto`，使 INT8 表优先尝试锁页分配。设为 `off` 会跳过该尝试，仍会尝试注册
 主机内存并映射到设备。
+
+## Qwen3.5、3.6、3.8 的 27B 启动配方
+
+启动器根据本地 `config.json` 识别 `qwen3_5` 的 27B 稠密模型。文本模型为
+`qwen3_5_text`，层数为 64，隐藏维度为 5120，前馈中间维度为 17408。
+`qwen3-27b.yaml` 支持 BF16，以及计算精度为 BF16、权重按通道量化、
+激活按 token 动态量化的 compressed-tensors FP8 和 INT8 权重。
+配方读取 `quantization_config` 或 `compression_config`。两者冲突时跳过。
+
+在 HCU 上，配方默认设置 `SGLANG_USE_CAUSAL_CONV1D=1`。GDN 在加载时选择
+HCU 的 causal convolution 实现。导入失败时沿用原有的 Triton 回退路径。
+启动前设置 `SGLANG_USE_CAUSAL_CONV1D=0` 可关闭该选择。
+
+在 HCU 上，单实例启动显式指定 `--attention-backend fa3` 且没有单独指定预填充或
+解码后端时，配方自动设置 `SGLANG_KV_LAYOUT_HCU_FA=1`。该值在 KV 池、FA 和传输模块
+加载前生效。P/D 分离部署或其他后端不自动设置此值。启动前设置
+`SGLANG_KV_LAYOUT_HCU_FA=0` 可使用官方布局。
+
+在 HCU 上，配方默认设置 `SGLANG_USE_AITER_LINEAR_ATTN=1`。预填充、解码和投机验证
+在加载对应模块时读取该开关。启动前设置 `SGLANG_USE_AITER_LINEAR_ATTN=0`
+可恢复原有选择。
 
 ## Qwen3.8 和 Qwen4 的其他精度配方
 
