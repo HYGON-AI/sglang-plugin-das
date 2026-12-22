@@ -76,7 +76,21 @@ class HiSparseTopKTests(unittest.TestCase):
                 "row_starts": starts,
             },
         )
-        self.kernel.assert_called_once_with(self.score, starts, result, self.lengths)
+        # The upstream wrapper materializes a None row_starts default into
+        # zeros before reaching the kernel (documented "defaults to zeros").
+        self.kernel.assert_called_once()
+        kernel_args = self.kernel.call_args.args
+        self.assertIs(kernel_args[0], self.score)
+        self.assertIs(kernel_args[2], result)
+        self.assertIs(kernel_args[3], self.lengths)
+        if starts is None:
+            self.assertTrue(torch.equal(
+                kernel_args[1],
+                torch.zeros(self.score.size(0), dtype=torch.int32,
+                            device=self.score.device),
+            ))
+        else:
+            self.assertIs(kernel_args[1], starts)
         self.assertIs(result, self.kernel.call_args.args[2])
         self.assertEqual(result.shape, (2, 2048))
         self.assertEqual(result.dtype, torch.int32)
