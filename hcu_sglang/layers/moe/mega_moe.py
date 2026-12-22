@@ -1123,7 +1123,7 @@ def _run_deep_gemm_hcu_w4a8_mega_moe(
     import deepgemm.mega
 
     tokens, hidden = hidden_states.shape
-    if tokens:
+    if tokens or getattr(buf, "_w4a8_mls", None) is not None:
         deepgemm.mega.mega_moe_preprocess(
             hidden_states.to(torch.bfloat16).contiguous(),
             topk_ids.contiguous(),
