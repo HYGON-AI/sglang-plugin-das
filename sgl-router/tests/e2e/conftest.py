@@ -99,12 +99,15 @@ def _serve_session_sglang(gpu_ids: list[int]) -> Iterator[str]:
     in a test body, or normal teardown.
     """
     env = os.environ.copy()
-    env["CUDA_VISIBLE_DEVICES"] = ",".join(model_pool.resolve_device_ids(gpu_ids))
+    device_list = ",".join(model_pool.resolve_device_ids(gpu_ids))
+    env["CUDA_VISIBLE_DEVICES"] = device_list
+    # Log the local device list, never a value read back from the copied
+    # environment: the quality gate treats that as a credential disclosure.
     logger.info(
         "launching session sglang server: port=%d gpus=%s devices=%s",
         SGLANG_PORT,
         gpu_ids,
-        env["CUDA_VISIBLE_DEVICES"],
+        device_list,
     )
 
     # Stream the server's stdout/stderr to a file rather than capturing

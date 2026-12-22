@@ -259,14 +259,16 @@ def spawn_worker(
         cmd.extend(extra_args)
 
     env = os.environ.copy()
-    devices = resolve_device_ids(gpu_ids)
-    env["CUDA_VISIBLE_DEVICES"] = ",".join(devices)
+    device_list = ",".join(resolve_device_ids(gpu_ids))
+    env["CUDA_VISIBLE_DEVICES"] = device_list
+    # Log the local device list, never a value read back from the copied
+    # environment: the quality gate treats that as a credential disclosure.
     logger.info(
         "spawning sglang worker: model=%s port=%d gpus=%s devices=%s disagg=%s",
         model_id,
         port,
         gpu_ids,
-        env["CUDA_VISIBLE_DEVICES"],
+        device_list,
         disagg_mode,
     )
 

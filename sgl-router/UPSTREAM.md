@@ -39,6 +39,7 @@
 5. **未纳入内容**：本地构建用的 `.cargo/config.toml`、`vendor/`、`target/`、日志、wheel、`.so` 等不进入 Git；`rust/` 原 workspace 清单中与本仓无关的成员和 `sglang-radix-tree` 排除项未迁入。
 6. **自研生产兼容功能（F14/F15/F16）**：在 `src/server/auth.rs`、`src/server/header_utils.rs`、`src/server/app.rs`、`src/server/grpc.rs`、`src/server/error.rs`、`src/proxy/*`、`src/config/*` 等新增可配置 Header 白名单、Request ID 生成/镜像/校验/响应头回写、入站 API Key 鉴权，以及 `/workers*`、`/internal/kv_snapshot` 的独立 management key（未配置 fail closed）。peer snapshot 客户端使用同一 management key。未修改 SGLang 引擎，未引入 `751ace139a`。参数、规则、测试与回退说明见 [PRODUCTION_COMPATIBILITY.md](PRODUCTION_COMPATIBILITY.md)；平台适配参考 [production-http-pd](examples/production-http-pd/)。
 7. **Parity fixture 的 CI 安全转义**：`rust/sglang-processor/tests/fixtures/openai_parity/deepseek-v4.1-flash.json` 与 `deepseek-v4-flash-0731.json` 的上游原文含 raw U+FFFD 和 C1 控制字符；为通过仓库质量门禁，将这些字符改为等价的 JSON `\uXXXX` 转义。解码后的 JSON 值与上游逐值一致（已用 `json.loads` 前后比较），不改变测试语义。上游原始字节仍是唯一内容来源。
+8. **e2e 启动日志不回读环境副本**：`tests/e2e/conftest.py` 与 `tests/e2e/infra/model_pool.py` 记录设备列表时改用局部变量 `device_list`，不再从 `os.environ.copy()` 的副本里回读 `env["CUDA_VISIBLE_DEVICES"]`。仓库质量门禁把「引用整份环境副本的日志语句」判为凭证泄露（`CREDENTIAL_DISCLOSURE`）。两处日志输出的是同一字符串，`Popen(env=env)` 与设备分配逻辑不变。
 
 除上述差异外，初始化迁入的源码文件内容与 `99ad11895c` 一致；未新增来源说明注释或生成标记。
 
