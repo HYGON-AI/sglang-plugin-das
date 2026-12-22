@@ -73,6 +73,9 @@ def register_hooks(registry=None) -> None:
 
     minimax_h3_quant_loader.register_hooks(registry)
     minimax_h3_modulation.register_hooks(registry)
+    from hcu_sglang.multimodal_gen import minimax_h3_image_dit
+
+    minimax_h3_image_dit.register_hooks(registry)
 
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -83,6 +86,9 @@ def register_hooks(registry=None) -> None:
         minimax_h3_teacache.register_hooks(registry, HookType)
 
     from hcu_sglang.multimodal_gen import minimax_h3_vae
+    from hcu_sglang.multimodal_gen import minimax_h3_image_padding
+
+    minimax_h3_image_padding.register_hooks(registry)
 
     HookRegistry.register(
         "sglang.multimodal_gen.configs.sample.minimax_h3."

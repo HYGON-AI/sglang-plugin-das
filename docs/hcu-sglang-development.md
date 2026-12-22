@@ -3533,6 +3533,16 @@ None，保留旧调用；新增 `hcu_diffusion` 入口向实际 worker 的独立
 模型配方、性能与支持范围以 adapter-das 的 `docs/image-dtk2610.md` §8 为准；
 详细步骤、原图哈希、逐轮日志留在部署目录的 `artifacts/minimax-h3-image-20261114`。
 
+### MiniMax-H3-Image 单卡 VAE 解码分批
+
+SGLang v1.0.0 的 `MiniMaxH3ImageVAE._run_tile_tasks` 已支持 `tile_batch`。原生
+fast path 打开时按自己的批大小调度。设置 `SGLANG_HCU_MINIMAX_H3_IMAGE_VAE_TILE_BATCH_8=1`
+后，在单张 gfx936 上将单输出 2048×2048 的 BF16 输出解码设为每批 8 tile，继续用上游
+切块、拼接及逐 tile 回退。参考图编码走原路径。移除变量可回退。
+
+本地生成并校验离线导览，按主分支近期 PR 的做法保留现有 `architecture.html` 快照，
+整仓导览随独立维护更新。
+
 ## 2026-11-16 H3 主分支同步与入口兼容
 
 同步主仓 H3 INT8/完整与压缩 AdaLN 支持，保留原生图片的 keyword-only
@@ -3544,6 +3554,17 @@ ROCm/AITER 后端选择 Hook 仅向实际 ROCm 平台注册，HCU OOT 不加载�
 新增双入口与其他 Hook 共存的旧实现失败反例，注册与 rotary 专项、
 结构/导览及当前组合模型的实际结果随本 PR 验证说明提供；历史 INT8
 设备结果仍只属于其原版本，不将同步主分支视为重新验收所有配方。
+
+### MiniMax-H3-Image DiT BF16 投影
+
+单张 gfx936、2048×2048、6 步、单输出、`quality=exact` 的 eager 请求可分别设置
+`SGLANG_HCU_MINIMAX_H3_IMAGE_CONTIGUOUS_FFN=1` 使用 SGLang 原生连续 SwiGLU 输出，
+以及 `SGLANG_HCU_MINIMAX_H3_IMAGE_BF16_GEMM=1` 通过 adapter-das 的 DTK provider
+执行已调过的 FFN gate/up 和 QKV BF16 形状。两项均默认关闭。缺少 provider、形状
+不匹配或关闭相应变量时使用原路径。
+
+本地生成并校验离线导览，按主分支近期 PR 的做法保留现有 `architecture.html` 快照，
+整仓导览随独立维护更新。
 
 ## 2026-11-12 扩散加载 utils 接口分阶段迁移
 
@@ -8051,6 +8072,41 @@ torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24
 
 在 SGLang 1.0.0 环境中运行 92 项配方及启动测试，全部通过。另对照 9 份 27B 配置和 1 份 35B 配置，检查默认值及显式覆盖。在 gfx936 双卡上合并 27B 三项设置后，Qwen3.6 BF16 的 3 个问答和 MTP 计数通过。未改动的主线也存在多模态接口导入错误，无法据此确认所有算子注册成功。测试将 Mamba 池上限设为 48，最大并发设为 8。未验证完整精度和性能。
 
+## 2026-12-21 为 Qwen 27B 的 FA3 单实例启用 HCU KV 布局
+
+仅为 Qwen 27B 的 BF16 和逐通道 FP8、INT8 单实例 FA3 启动自动设置 `SGLANG_KV_LAYOUT_HCU_FA=1`。未指定 FA3、分开指定预填充或解码后端、P/D 分离时都跳过。保留配置文件和显式环境的优先级，公共 KV 布局默认值不变。
+
+在 SGLang 1.0.0 环境中运行 98 项配方及启动测试，全部通过。另对照 9 份 27B 配置和 1 份 35B 配置，检查默认值及显式覆盖。在 gfx936 双卡上合并 27B 三项设置后，Qwen3.6 BF16 的 3 个问答和 MTP 计数通过。未改动的主线也存在多模态接口导入错误，无法据此确认所有算子注册成功。测试将 Mamba 池上限设为 48，最大并发设为 8。未验证跨节点传输、完整精度和性能。
+
+## 2026-12-22 QSA 预填充按单序列最大压缩块数跳过冗余聚集、打分与 Top-K
+
+当 `Qwen Sparse Attention` 预填充批次内最长单条序列的压缩块数不超过 `block_topk` 时，每行可见压缩块必定全部入选；此前路径仍会在 `after_metadata` 拼接 `compressed_locs`（或构造分页计划），并在每层执行 `index_select`、`Multi-Query Attention` 打分、`Top-K` 与块展开。
+
+- 修改：`hcu_sglang/models/qwen/qsa_order.py` 新增 `_expand_complete_ordered_history`（含 CPU 回退），按插件既有 `around_expand_blocks` 降序规则直接展开完整历史；`hcu_sglang/models/qwen/qsa.py` 新增 `CompletePrefillPlan` 与 `IndexerMetadata.hcu_complete_prefill`，在非图捕获且 `max(lengths) // ratio <= meta.block_topk` 时跳过 `compressed_locs` 与分页计划，并在 `around_prefill_inputs` 透传 `CompletePrefillInputs`；`hcu_sglang/models/qwen/qsa_tp_rows.py` 新增 `CompletePrefillInputs`（移除 `from __future__ import annotations` 避免 Python 3.10 下 `test_pd_trace_tuning` 独立 `exec_module` 加载时 `dataclass` 解析延迟注解失败），在 `around_select_prefill_tokens` 校验契约后直调降序展开，不匹配时回退原路径。复用 `qwen4_exp.py` 既有 3 个 Hook，不改变每层缓存写入。
+- 回归：新增 `tests/test_qsa_complete_prefill.py`（沿用独立加载方式，验证短路、契约不匹配回退及 CPU/GPU 与 `around_expand_blocks` 的 `rtol=0, atol=0` 对拍），并按 `docs/ci.md` 登记至 `tests/hosted_unit_tests.py`。
+- 验证：在 BW100（64 CU，gfx936）与 BW150（80 CU，gfx936）两套环境（Python 3.10.12、PyTorch 2.11.0+dtk2604、Triton 3.6.0+dtk2604、SGLang 0.5.18+dtk2604）通过 `python3 ci/l0_gate.py` 与定向单测 `test_pd_trace_tuning + test_qsa_complete_prefill + test_qsa_fused_select`（30/30）；全量发现失败与错误清单与干净基线逐项一致（零新增回归）。单层预填充预热 A/B（12 组 shape × 双机，20 预热 + 100 对 CUDA Event）24/24 点位 `rtol=0, atol=0`，中位加速比 BW100 为 2.87×–6.94×、BW150 为 2.40×–5.97×。TP4 确定性贪心同序对照（插件 `around_expand_blocks` 完整打分 vs 本 PR 降序展开，20 请求 / 2,560 位置）实现 0 ID 差异、0.0 `logprob` 最大差；跨正序/降序混用会产生 1,661/2,560 差异，故本改动严格绑定插件降序契约。在 SGLang 0.5.18 TP4 隔离服务（11 点）上未观测到全点位单调一致的端到端提速（主表吞吐变动 `-5.12% ~ +9.52%`，`4096 c=4` 未命中且三轮 `-2.70% / +4.05% / +3.78%`），不将单层倍率外推为端到端吞吐收益。本地运行 `python3 tools/build_guide.py` 及 `--check` 通过，按主分支近期 PR 处理保留 `architecture.html` 原快照。
+- 验证范围：BW100、BW150 单层算子 24/24 数值等价与加速比、边界分派、30/30 定向单测及 TP4 降序同序确定性贪心均已完成实测；目标宿主 `sglang==1.0.0` 下的全量容器单测与完整插件装载回归（含 `2051/2052` 边界）将通过 `ci-hcu` CI 及 `1.0.0` 环境进一步覆盖。
+
+## 2026-12-22 MHATokenToKVPoolHostHCU 层指针表改用设备可访问地址
+
+来源于真实非 `Shared Virtual Memory`（`hipHostGetDevicePointer(host_ptr) != host_ptr`）部署宿主机启用 `Hierarchical KV Cache`（`--hicache-mem-layout layout_hcu`）时触发的设备端 `Virtual Memory Fault`：设备端全层传输核函数按 `void**` 解引用显存指针表中的裸主机虚拟地址会触发页错误，同源指针表转换修复已在现场解决该报错，本 PR 将同构修复同步补齐至插件仓自有的 `MHATokenToKVPoolHostHCU`。
+
+- 原因：`hcu_sglang/mem_cache/hcu_host_pool.py` 在 `MHATokenToKVPoolHostHCU.__init__` 构造 `self.k_data_ptrs` 与 `self.v_data_ptrs`（`torch.uint64` 设备张量）时，直接写入了 `[tensor.data_ptr() for tensor in self.k_data_refs / self.v_data_refs]`，在同址映射宿主机上被 `host_ptr == dev_ptr` 掩盖，在非同址映射宿主机上触发设备页错误。
+- 修改：`hcu_sglang/mem_cache/hcu_host_pool.py` 新增 `_make_host_ptr_table`、`_kernel_accessible_host_ptr` 与 `_host_pointer_runtime`，优先委托宿主 `sglang.srt.mem_cache.pool_host.common.make_kernel_ptr_table` / `kernel_accessible_host_ptr`，缺失时在 HCU 且已注册主机内存且目标设备为 `cuda` 场景调用 `hipHostGetDevicePointer` 转换（返回非零错误码或空指针时直接抛出 `RuntimeError`，不静默回退裸地址）；非 HCU 或未注册主机内存场景保持原行为；主机侧对齐检查与缓冲区信息接口不变。宿主仓自有主机池类的同构修复归属宿主仓，不在本 PR 范围。
+- 回归：新增 `tests/test_hcu_host_pool_ptrs.py`（5 项离线单测，覆盖宿主委托、模拟非同址偏移、错误码/空指针拒退回及非 HCU/未注册保原值），并按 `docs/ci.md` 登记至 `tests/hosted_unit_tests.py`。
+- 验证：在 BW100（64 CU，gfx936）与 BW150（80 CU，gfx936）两套环境（Python 3.10.12、PyTorch 2.11.0+dtk2604、Triton 3.6.0+dtk2604、SGLang 0.5.18+dtk2604）通过 `python3 ci/l0_gate.py` 与 `tests/test_hcu_host_pool_ptrs.py`（5/5）；两机单卡对 13 层转置 K/V 主机缓冲执行 `cudaHostRegister(ptr, nbytes, 2)`，直调 HIP 与委托宿主转换均 13/13 通过，Triton 设备解引用读回一致，模拟 `+4 GiB` 偏移一致，注册与注销均返回 0。本地运行 `python3 tools/build_guide.py` 及 `--check` 通过，按主分支近期 PR 处理保留 `architecture.html` 原快照。
+- 验证范围：同源主机指针表转换修复已在真实非同址映射部署环境中解决 `Virtual Memory Fault` 报错；本 PR 另在 BW100、BW150 实卡与离线单测中完整覆盖了 `make_kernel_ptr_table` / `kernel_accessible_host_ptr` 委托、`hipHostGetDevicePointer` 直调、13 层转置切片设备解引用读回、非同址偏移映射及错误码/空指针拒绝回退。合入前 `sglang 1.0.0` 全量容器单测由 PR 的 `ci-hcu` CI 覆盖。
+
 ## 2026-12-22 MiniMax-H3 FA2 直接读取 QKV 视图
 
 `HcuFlashAttention2Impl.forward_varlen` 默认沿用连续化处理。设置 `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FA2_STRIDED_QKV=1` 后，gfx938 上符合条件的 BF16 推理可直接使用 Ulysses 交换后的 QKV 视图。8 卡 5 秒 50 步验证中，rank 0 四个采样步的目标复制从 600 次降至 0 次，成片逐字节一致。10 秒和 15 秒仅验证了单算子输出。
+
+## MiniMax-H3-Image FP32 参考图 padding 融合
+
+`SGLANG_HCU_MINIMAX_H3_IMAGE_REFERENCE_PADDING=1` 在单张 gfx936 的 2048×2048、
+6 步、单输出 `quality=exact` 编辑请求中，将两种 FP32 特征图的空间反射和时间补零
+合在一次写入。参考图 FP32 编码继续调用原有卷积。其余形状沿用原 padding，移除
+变量可回退。
+
+本地生成并校验离线导览，按主分支近期 PR 的做法保留现有 `architecture.html` 快照，
+整仓导览随独立维护更新。

@@ -6,7 +6,8 @@ from importlib.util import find_spec
 
 _REGISTER = (
     "wan_sla", "loader.integration", "platform", "config_compat",
-    "profiling", "attention", "minimax_h3", "qknorm_rope", "runtime.layers.quantization.fp8",
+    "profiling", "attention", "minimax_h3", "minimax_h3_image_tiles",
+    "qknorm_rope", "runtime.layers.quantization.fp8",
     "runtime.layers.attention.local_attention", "ltx_vae",
     "flux2_fusion_hooks", "flux2_vae_fusion_hooks",
 )
