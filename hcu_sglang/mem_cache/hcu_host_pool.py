@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+from functools import cache
 import inspect
 from typing import Any, Callable, Sequence
 
@@ -11,6 +13,72 @@ from hcu_sglang.compat.aiter import install_aiter_compat
 from hcu_sglang.utils.detection import is_hcu
 
 install_aiter_compat()
+
+
+@cache
+def _host_pointer_runtime():
+    from sglang.srt.distributed.device_communicators.cuda_wrapper import (
+        find_loaded_library,
+    )
+
+    path = find_loaded_library("libgalaxyhip") or find_loaded_library("libamdhip64")
+    if path is None:
+        raise RuntimeError("HIP runtime is not loaded in the current process")
+    lib = ctypes.CDLL(path)
+    lib.hipHostGetDevicePointer.restype = ctypes.c_int
+    lib.hipHostGetDevicePointer.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+        ctypes.c_uint,
+    ]
+    return lib
+
+
+def _hip_host_get_device_pointer(host_ptr: int) -> int:
+    device_ptr = ctypes.c_void_p()
+    err = _host_pointer_runtime().hipHostGetDevicePointer(
+        ctypes.byref(device_ptr), ctypes.c_void_p(host_ptr), ctypes.c_uint(0)
+    )
+    if err != 0 or not device_ptr.value:
+        raise RuntimeError(
+            f"hipHostGetDevicePointer failed (rc={err}) for host ptr={host_ptr:#x}"
+        )
+    return int(device_ptr.value)
+
+
+def _kernel_accessible_host_ptr(tensor: torch.Tensor) -> int:
+    if not is_hcu() or tensor.is_cuda:
+        return tensor.data_ptr()
+    from sglang.srt.mem_cache.pool_host import common as host_common
+
+    translate = getattr(host_common, "kernel_accessible_host_ptr", None)
+    if translate is not None:
+        return int(translate(tensor))
+    return _hip_host_get_device_pointer(tensor.data_ptr())
+
+
+def _make_host_ptr_table(
+    tensors: Sequence[torch.Tensor],
+    target_device: Any,
+    *,
+    host_memory_registered: bool,
+) -> torch.Tensor:
+    from sglang.srt.mem_cache.pool_host import common as host_common
+
+    make_table = getattr(host_common, "make_kernel_ptr_table", None)
+    if make_table is not None:
+        return make_table(
+            list(tensors),
+            target_device,
+            host_memory_registered=host_memory_registered,
+        )
+    device = torch.device(target_device)
+    pointers = (
+        [_kernel_accessible_host_ptr(tensor) for tensor in tensors]
+        if host_memory_registered and device.type == "cuda"
+        else [tensor.data_ptr() for tensor in tensors]
+    )
+    return torch.tensor(pointers, dtype=torch.uint64, device=device)
 
 
 def _host_base():
@@ -66,15 +134,15 @@ class MHATokenToKVPoolHostHCU(_host_base()):
         v_by_layer = self.v_buffer.transpose(0, 1)
         self.k_data_refs = [k_by_layer[index] for index in range(self.layer_num)]
         self.v_data_refs = [v_by_layer[index] for index in range(self.layer_num)]
-        self.k_data_ptrs = torch.tensor(
-            [tensor.data_ptr() for tensor in self.k_data_refs],
-            dtype=torch.uint64,
-            device=self.device_pool.device,
+        self.k_data_ptrs = _make_host_ptr_table(
+            self.k_data_refs,
+            self.device_pool.device,
+            host_memory_registered=self.pin_memory,
         )
-        self.v_data_ptrs = torch.tensor(
-            [tensor.data_ptr() for tensor in self.v_data_refs],
-            dtype=torch.uint64,
-            device=self.device_pool.device,
+        self.v_data_ptrs = _make_host_ptr_table(
+            self.v_data_refs,
+            self.device_pool.device,
+            host_memory_registered=self.pin_memory,
         )
 
     def get_size_per_token(self) -> int:

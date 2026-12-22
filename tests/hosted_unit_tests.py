@@ -40,6 +40,7 @@ HOSTED_TEST_MODULES = (
     "test_glm53_hcu_gemm_optional",
     "test_glm53_serve_defaults",
     "test_glm5_review_regressions",
+    "test_hcu_host_pool_ptrs",
     "test_hcu_mla_page_size",
     "test_hcu_runtime",
     "test_hook_guard",
