@@ -4,6 +4,19 @@ import torch.nn.functional as F
 from hcu_sglang.utils.detection import get_gcn_arch
 
 
+def _supported_weight(head, shape):
+    tp_size = getattr(head, "tp_size", 1)
+    if tp_size == 1:
+        return shape == (248320, 2048)
+    return (
+        tp_size == 4
+        and shape == (62080, 2048)
+        and getattr(head, "org_vocab_size", None) == 248320
+        and getattr(head, "num_embeddings_padded", None) == 248320
+        and getattr(head, "num_embeddings_per_partition", None) == shape[0]
+    )
+
+
 def around_compute_lm_head(original, self, hidden_states, lm_head, embedding_bias=None):
     from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 
@@ -24,7 +37,7 @@ def around_compute_lm_head(original, self, hidden_states, lm_head, embedding_bia
         weight = getattr(lm_head, "weight", None)
         if (
             isinstance(weight, torch.Tensor)
-            and weight.shape == (248320, 2048)
+            and _supported_weight(lm_head, weight.shape)
             and weight.dtype == x.dtype
             and weight.device == x.device
             and weight.is_contiguous()

@@ -28,13 +28,22 @@ def test_cpu_fallback():
     assert lm_head.around_compute_lm_head(lambda *a: a, *args) == args
 
 
+@pytest.fixture(scope="module", params=[1, 4])
+def tp_size(request):
+    return request.param
+
+
 @pytest.fixture(scope="module", params=[torch.bfloat16, torch.float16])
-def head(request):
+def head(request, tp_size):
     if not torch.cuda.is_available() or lm_head.get_gcn_arch(0).split(":")[0] != "gfx938":
         pytest.skip("requires gfx938")
     generator = torch.Generator(device="cuda").manual_seed(17)
-    weight = torch.randn(248320, 2048, device="cuda", dtype=request.param, generator=generator)
-    return SimpleNamespace(weight=weight, quant_method=None)
+    rows = 248320 // tp_size
+    weight = torch.randn(rows, 2048, device="cuda", dtype=request.param, generator=generator)
+    return SimpleNamespace(
+        weight=weight, quant_method=None, tp_size=tp_size, org_vocab_size=248320,
+        num_embeddings_padded=248320, num_embeddings_per_partition=rows,
+    )
 
 
 def test_logits_and_replay(head, monkeypatch):
@@ -82,7 +91,10 @@ def test_fallbacks(head, monkeypatch):
         assert result == args
 
     check(SimpleNamespace(weight=head.weight[:128]))
-    check(SimpleNamespace(weight=head.weight, apply_lora=True))
+    check(SimpleNamespace(**vars(head), apply_lora=True))
+    if head.tp_size == 4:
+        check(SimpleNamespace(weight=head.weight))
+        check(SimpleNamespace(**{**vars(head), "num_embeddings_padded": 248576}))
     check(head, object())
     proc.use_fp32_lm_head = True
     check(head)
