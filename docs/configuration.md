@@ -51,6 +51,24 @@ set +a
 
 本仓 `hcu_sglang` 已包含来源插件的配置开关和 `hcu` 入口；具体以当前代码为准，不假定存在统一的 `HCU_DISABLE_OPS` 或额外配置服务。
 
+### FLUX.2 Klein 9B 的 FP8 FlashAttention
+
+在加载插件的服务进程启动前设置开关，重启后生效。
+
+```bash
+export SGLANG_HCU_FLUX2_FP8_FA=1
+```
+
+加载 E4M3FN 权重，保留 `--attention-backend torch_sdpa` 和 `--enable-torch-compile false`。
+开关默认关闭，取消变量或设为 `0` 即恢复原路径。仅对单卡 gfx938、单图、无掩码、
+512 个文本 token 和 4096 个图像 token 的 Klein 9B eager 前向启用。
+其他形状、BF16 权重和其他后端继续使用原路径。
+
+双流和单流首次命中时分别打印 `FLUX.2 double stream fused QKV + FP8 FA active`
+和 `FLUX.2 single stream fused QKV + FP8 FA active`。融合算子对 Q、K 做 RMSNorm 和 RoPE，
+将三路激活以单位缩放转换到 FP8 E4M3FN。现有 FlashAttention 库读取 FP8 并返回 BF16。
+需要支持该输入输出组合的海光 flash-attn 构建。FP8 会改变 BF16 注意力的数值结果。
+
 ### Diffusion 在线 FP8 权重粒度
 
 ```bash
@@ -124,9 +142,9 @@ Diffusion 注册器默认增加 fallback Hook，`stock` 下不增加。与 SRT �
 
 ### 当前 HCU FA KV 布局默认值
 
-`SGLANG_KV_LAYOUT_HCU_FA` 保持公司主线默认 `false`：未设置、显式 `0` 或 `false` 时使用官方布局，只有显式 `1` 或 `true` 才启用 HCU FA 布局。环境字段、KV 池、FA 读取和 Mooncake 传输的默认判断保持一致；传输标志在导入时读取，修改配置需要重启进程。
+`SGLANG_KV_LAYOUT_HCU_FA` 的全局默认值仍为 `false`。启动配方解析后，未设置、`0` 或 `false` 使用官方布局，`1` 或 `true` 启用 HCU FA 布局。环境字段、KV 池、FA 读取和 Mooncake 传输的默认判断保持一致；传输标志在导入时读取，修改配置需要重启进程。
 
-该开关只选择缓存布局，不负责选择 FA 后端，也不按模型自动开启。需要 HCU 布局的 HY3 已验证配方应显式设置 `SGLANG_KV_LAYOUT_HCU_FA=1`，并单独选择 `HCU_FA_IMPL=vendor`。本次只恢复默认行为，没有重新验证完整模型或 PD 跨节点传输。
+该开关只选择缓存布局。下文的 Qwen 27B 单实例 FA3 配方会自动补值。需要 HCU 布局的 HY3 已验证配方应显式设置 `SGLANG_KV_LAYOUT_HCU_FA=1`，并单独选择 `HCU_FA_IMPL=vendor`。跨节点传输需要两端采用相同的缓存布局。
 
 ## 3. 新增配置的设计检查
 
@@ -396,6 +414,27 @@ NUMA 两项和 AITER AG 在固定上游已默认开启，PLE inplace SiLU 已默
 `auto`，使 INT8 表优先尝试锁页分配。设为 `off` 会跳过该尝试，仍会尝试注册
 主机内存并映射到设备。
 
+## Qwen3.5、3.6、3.8 的 27B 启动配方
+
+启动器根据本地 `config.json` 识别 `qwen3_5` 的 27B 稠密模型。文本模型为
+`qwen3_5_text`，层数为 64，隐藏维度为 5120，前馈中间维度为 17408。
+`qwen3-27b.yaml` 支持 BF16，以及计算精度为 BF16、权重按通道量化、
+激活按 token 动态量化的 compressed-tensors FP8 和 INT8 权重。
+配方读取 `quantization_config` 或 `compression_config`。两者冲突时跳过。
+
+在 HCU 上，配方默认设置 `SGLANG_USE_AITER_LINEAR_ATTN=1`。预填充、解码和投机验证
+在加载对应模块时读取该开关。启动前设置 `SGLANG_USE_AITER_LINEAR_ATTN=0`
+可恢复原有选择。
+
+在 HCU 上，配方默认设置 `SGLANG_USE_CAUSAL_CONV1D=1`。GDN 在加载时选择
+HCU 的 causal convolution 实现。导入失败时沿用原有的 Triton 回退路径。
+启动前设置 `SGLANG_USE_CAUSAL_CONV1D=0` 可关闭该选择。
+
+在 HCU 上，单实例启动显式指定 `--attention-backend fa3` 且没有单独指定预填充或
+解码后端时，配方自动设置 `SGLANG_KV_LAYOUT_HCU_FA=1`。该值在 KV 池、FA 和传输模块
+加载前生效。P/D 分离部署或其他后端不自动设置此值。启动前设置
+`SGLANG_KV_LAYOUT_HCU_FA=0` 可使用官方布局。
+
 ## Qwen3.8 和 Qwen4 的其他精度配方
 
 `hcu_sglang/recipes.py` 从本地配置读取模型类型、文本维度、精度和量化分组。
@@ -423,6 +462,12 @@ NUMA 两项和 AITER AG 在固定上游已默认开启，PLE inplace SiLU 已默
 `SGLANG_PLE_PIN_MEMORY=off` 都会跳过自动补值。仅在外部配置中启用 offload
 的调用方仍可手动设置 HSA 变量。GTT 不足时原有的普通内存注册回退仍然有效，
 此时可能再次使用 USERPTR。
+
+对满足上述条件且 `HSA_USERPTR_FOR_PAGED_MEM=0` 的启动，配方在重新执行进程前补入
+`PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:1024`。这项设置对进程内的
+PyTorch 锁页内存分配都生效。日志里可核对 `pinned_max_round_threshold_mb:1024(auto)`。
+如需调整阈值，请在启动前指定完整的 `PYTORCH_ALLOC_CONF`。已有分配器设置会原样保留，
+包括通过 `PYTORCH_CUDA_ALLOC_CONF` 或 `PYTORCH_HIP_ALLOC_CONF` 指定的配置。
 
 ### 通用配置
 

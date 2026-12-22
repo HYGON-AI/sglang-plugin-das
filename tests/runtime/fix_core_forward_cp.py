@@ -38,28 +38,26 @@ class PublicCpAndForwardMetadataTests(unittest.TestCase):
             seq_lens=torch.tensor([2]), out_cache_loc=torch.tensor([0, 1]),
             seq_lens_sum=2, orig_seq_lens=torch.tensor([2]))
 
-    def test_hcu_public_cp_predicate_requires_strategy(self):
+    def test_hcu_public_cp_predicate_respects_opt_in(self):
         batch = S(forward_mode=ForwardMode.EXTEND, input_ids=torch.arange(8),
                   global_cp_num_tokens_cpu=[4, 4])
         strategy = Mock(spec=C.C.ZigzagCPStrategy)
         strategy.can_apply.return_value = True
-        with patch.object(C.C, 'get_cp_strategy', return_value=None):
+        with patch.dict(os.environ, {'SGLANG_ENABLE_CP_V2': 'false'}), \
+             patch.object(C.C, 'get_cp_strategy', return_value=strategy):
             self.assertFalse(C.C.is_cp_active(batch))
-        with patch.object(C.C, 'get_cp_strategy', return_value=strategy):
+        strategy.can_apply.assert_not_called()
+        with patch.dict(os.environ, {'SGLANG_ENABLE_CP_V2': 'true'}), \
+             patch.object(C.C, 'get_cp_strategy', return_value=strategy):
             self.assertTrue(C.C.is_cp_active(batch))
-        strategy.can_apply.assert_called_once_with(8, batch)
-
-    def test_strategy_only_host_does_not_read_removed_cp_switch(self):
-        with patch("hcu_sglang.utils.detection.is_hcu", return_value=True), \
-             patch("sglang.srt.environ.envs.SGLANG_ENABLE_CP_V2.get", side_effect=AssertionError):
-            self.assertTrue(C.enable_cp_v2())
 
     def test_non_cp_peer_veto_is_shared_before_model_partition(self):
         batch = S(forward_mode=ForwardMode.EXTEND, input_ids=torch.arange(8),
                   global_cp_num_tokens_cpu=[0, 0])
         strategy = Mock(spec=C.C.ZigzagCPStrategy)
         strategy.can_apply.return_value = True
-        with patch.object(C.C, 'get_cp_strategy', return_value=strategy):
+        with patch.dict(os.environ, {'SGLANG_ENABLE_CP_V2': 'true'}), \
+             patch.object(C.C, 'get_cp_strategy', return_value=strategy):
             self.assertFalse(C.C.is_cp_active(batch))
         strategy.can_apply.assert_not_called()
 

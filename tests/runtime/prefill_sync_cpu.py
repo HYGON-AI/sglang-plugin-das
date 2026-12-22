@@ -63,8 +63,7 @@ class PrefillSyncCpuTests(unittest.TestCase):
         self.assertEqual(C.normalize_dp_cp_token_counts([8,0],[4,0]),[4,0])
         self.assertEqual(C.normalize_dp_cp_token_counts([8,5],[4,0]),[0,0])
         with self.assertRaises(ValueError):C.normalize_dp_cp_token_counts([1],[])
-        with patch.object(C,'get_parallel',return_value=S(enable_cp_tp_group_sharing=False)),patch.object(C,'get_cp_strategy',return_value=None):
-            self.assertEqual(C.get_cp_v2_physical_token_count(num_tokens=8,extend_seq_lens=[3,5],cp_size=2),0)
+        with patch.object(C,'get_parallel',return_value=S(enable_cp_tp_group_sharing=False)),patch.dict(os.environ,{'SGLANG_ENABLE_CP_V2':'0'}):self.assertEqual(C.get_cp_v2_physical_token_count(num_tokens=8,extend_seq_lens=[3,5],cp_size=2),0)
 
     def test_non_hcu_wrappers_preserve_effective_original(self):
         from hcu_sglang import prefill_graph_sync as O
