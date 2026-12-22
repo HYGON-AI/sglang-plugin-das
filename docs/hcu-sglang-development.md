@@ -8082,3 +8082,6 @@ torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24
 6 步、单输出 `quality=exact` 编辑请求中，将两种 FP32 特征图的空间反射和时间补零
 合在一次写入。参考图 FP32 编码继续调用原有卷积。其余形状沿用原 padding，移除
 变量可回退。
+
+本地生成并校验离线导览，按主分支近期 PR 的做法保留现有 `architecture.html` 快照，
+整仓导览随独立维护更新。
