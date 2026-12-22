@@ -26,7 +26,7 @@ _HC_MIX_DOT_PRECISION = "ieee"
 # a CTA owns every HC copy of its tile: a row's fp32 operation order depends on (H, HC), not on M
 _HC_BOUNDARY_BLOCK_M = 16
 _HC_BOUNDARY_BLOCK_K = 64
-_HC_BOUNDARY_NUM_WARPS = 2
+_HC_BOUNDARY_NUM_WARPS = 4
 _HC_BOUNDARY_NUM_STAGES = 1
 # the reduce + sinkhorn row uses the norm kernel's warp count whether hosted there or launched alone
 _HC_SINKHORN_NUM_WARPS = 4

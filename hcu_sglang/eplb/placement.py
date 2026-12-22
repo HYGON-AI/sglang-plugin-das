@@ -22,7 +22,7 @@ import torch
 from sglang.srt.eplb import expert_location as N
 from sglang.srt.arg_groups import parallel_hook as P
 from hcu_sglang.utils.detection import is_hcu
-from hcu_sglang.config import ep_static_dispatch_policy, configure_ep_static_dispatch_policy
+from hcu_sglang.config import ep_static_dispatch_policy, configure_ep_static_dispatch_policy, get_lplb_selected_layers
 
 
 def static_dispatch_policy():
@@ -119,7 +119,7 @@ def compute_logical_to_rank_dispatch_physical_map(
 
     r = random.Random(seed)
     dispatch_policy = static_dispatch_policy()
-    if dispatch_policy not in ("nearest", "locality_fair"):
+    if dispatch_policy not in ("nearest", "locality_fair", "striped", "waterfill"):
         raise ValueError(f"Unknown static expert dispatch policy: {dispatch_policy}")
 
     device = logical_to_all_physical_map.device
@@ -148,7 +148,7 @@ def compute_logical_to_rank_dispatch_physical_map(
                 logical_to_all_physical_map, layer_id, logical_expert_id
             )
 
-            if dispatch_policy == "locality_fair":
+            if dispatch_policy in ("locality_fair", "striped", "waterfill"):
                 choices = _assign_locality_fair_experts(
                     candidate_physical_expert_ids=candidate_physical_expert_ids,
                     ep_size=ep_size,
@@ -327,7 +327,7 @@ def _around(implementation):
 
 def after_cli(result, parser):
     if is_hcu() and "--ep-static-dispatch-policy" not in parser._option_string_actions:
-        parser.add_argument("--ep-static-dispatch-policy", dest="hcu_plugin_ep_static_dispatch_policy", choices=("nearest", "locality_fair"), default=None, help="Choose nearest or locality-fair static replica placement.")
+        parser.add_argument("--ep-static-dispatch-policy", dest="hcu_plugin_ep_static_dispatch_policy", choices=("nearest", "locality_fair", "striped", "waterfill"), default=None, help="Choose nearest or locality-fair static replica placement.")
     return result
 
 
@@ -338,7 +338,9 @@ def before_seed(cls, args):
 
 def around_validation(original, server_args):
     result = original(server_args)
-    if is_hcu() and ep_static_dispatch_policy() != "nearest" and P.resolving_view(server_args).ep_dispatch_algorithm != "static":
+    algo = P.resolving_view(server_args).ep_dispatch_algorithm
+    hybrid_static = algo in ("lp", "load_aware") and get_lplb_selected_layers() is not None
+    if is_hcu() and ep_static_dispatch_policy() != "nearest" and algo != "static" and not hybrid_static:
         raise ValueError("locality_fair replica policy requires static expert dispatch")
     return result
 

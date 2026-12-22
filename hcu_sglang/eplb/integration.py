@@ -84,7 +84,12 @@ def init_lplb_solvers(*, model_config: ModelConfig) -> None:
             metadata.logical_to_all_physical_map.shape[-1],
             static_max_copies,
         )
+    from hcu_sglang.config import get_lplb_selected_layers
+
+    selected_layers = get_lplb_selected_layers()
     for lid in range(metadata.num_layers):
+        if selected_layers is not None and lid not in selected_layers:
+            continue
         static_probabilities = None
         if static_mass is not None:
             replica_map = metadata.logical_to_all_physical_map[lid]
@@ -118,7 +123,7 @@ def init_lplb_solvers(*, model_config: ModelConfig) -> None:
         metadata.num_layers,
     )
     if dispatch_algorithm == "load_aware":
-        counts = sorted({get_global_lplb_solver(lid).num_replicated for lid in range(metadata.num_layers)})
+        counts = sorted({s.num_replicated for lid in range(metadata.num_layers) if (s := get_global_lplb_solver(lid)) is not None})
         logger.info("Load-aware replicated logical experts per layer: %s", counts)
 
 

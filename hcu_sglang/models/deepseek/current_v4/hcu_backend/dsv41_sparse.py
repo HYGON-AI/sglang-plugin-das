@@ -152,9 +152,15 @@ class DeepseekV41Compressor(nn.Module):
             if compress_ratio > 1:
                 self.wgate = nn.Linear(hidden_size, head_dim, bias=False, dtype=torch.bfloat16)
 
+    def _project_ratio_one(self, x):
+        from hcu_sglang.layers.quantization.dsv41_decode_gemm import try_linear
+
+        result = try_linear(x, self.wkv.weight)
+        return self.wkv(x) if result is None else result
+
     def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if self.compress_ratio == 1:
-            return (self.wkv(x), None)
+            return (self._project_ratio_one(x), None)
         if self.use_fused_gate:
             fused = self.project_fused(x)
             head_dim = fused.shape[-1] // 2
@@ -170,7 +176,7 @@ class DeepseekV41Compressor(nn.Module):
         it again. The separate-weight layout keeps its existing two GEMMs.
         """
         if self.compress_ratio == 1:
-            return self.wkv(x)
+            return self._project_ratio_one(x)
         if self.use_fused_gate:
             return self.project_fused(x)
         kv, score = self.project(x)

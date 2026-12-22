@@ -19,6 +19,29 @@ def diffusion_fp8_weight_scale():
     return "per_channel" if value == "auto" else value
 
 
+LTX_VAE_TILE_PARALLEL_ENV = "HCU_PLUGIN_LTX_VAE_TILE_PARALLEL"
+LTX_VAE_TILE_SIZE_ENV = "HCU_PLUGIN_LTX_VAE_TILE_SIZE"
+LTX_VAE_TILE_STRIDE_ENV = "HCU_PLUGIN_LTX_VAE_TILE_STRIDE"
+
+
+def ltx_vae_tiles():
+    enabled = os.environ.get(LTX_VAE_TILE_PARALLEL_ENV, "0").strip().lower()
+    if enabled in {"0", "false", "no", "off"}:
+        return None
+    if enabled not in {"1", "true", "yes", "on"}:
+        raise ValueError(f"{LTX_VAE_TILE_PARALLEL_ENV}: invalid boolean {enabled!r}")
+    values = []
+    for key, default in ((LTX_VAE_TILE_SIZE_ENV, "384"), (LTX_VAE_TILE_STRIDE_ENV, "320")):
+        raw = os.environ.get(key, default).strip()
+        if not raw.isdecimal() or int(raw) <= 0 or int(raw) % 32:
+            raise ValueError(f"{key} must be a positive multiple of 32, got {raw!r}")
+        values.append(int(raw))
+    tile, stride = values
+    if stride >= tile:
+        raise ValueError(f"{LTX_VAE_TILE_STRIDE_ENV} must be smaller than {LTX_VAE_TILE_SIZE_ENV}")
+    return tile, stride
+
+
 MINIMAX_OPT_ENV = "HCU_PLUGIN_MINIMAX_OPT"
 
 
@@ -84,16 +107,51 @@ EP_STATIC_DISPATCH_POLICY_ENV = "HCU_PLUGIN_EP_STATIC_DISPATCH_POLICY"
 
 def ep_static_dispatch_policy():
     value = os.environ.get(EP_STATIC_DISPATCH_POLICY_ENV, "nearest")
-    if value not in ("nearest", "locality_fair"):
+    if value not in ("nearest", "locality_fair", "striped", "waterfill"):
         raise ValueError(f"Invalid static expert dispatch policy: {value!r}")
     return value
 
 
 def configure_ep_static_dispatch_policy(value):
     if value is not None:
-        if value not in ("nearest", "locality_fair"):
+        if value not in ("nearest", "locality_fair", "striped", "waterfill"):
             raise ValueError(f"Invalid static expert dispatch policy: {value!r}")
         os.environ[EP_STATIC_DISPATCH_POLICY_ENV] = value
+
+
+LPLB_LAYERS_ENV = "SGLANG_LPLB_LAYERS"
+
+
+def parse_lplb_layers(spec):
+    if spec is None:
+        return None
+    raw = str(spec).strip()
+    if not raw:
+        return None
+    layers = set()
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if "-" in item:
+            bounds = item.split("-")
+            if len(bounds) != 2:
+                raise ValueError(f"Invalid {LPLB_LAYERS_ENV} range: {item!r}")
+            start = int(bounds[0].strip())
+            end = int(bounds[1].strip())
+            if start < 0 or end < start:
+                raise ValueError(f"Invalid {LPLB_LAYERS_ENV} range: {item!r}")
+            layers.update(range(start, end + 1))
+        else:
+            layer_id = int(item)
+            if layer_id < 0:
+                raise ValueError(f"Invalid {LPLB_LAYERS_ENV} layer id: {item!r}")
+            layers.add(layer_id)
+    return frozenset(layers)
+
+
+def get_lplb_selected_layers():
+    return parse_lplb_layers(os.environ.get(LPLB_LAYERS_ENV))
 
 
 HY3_SP_ENV = "HCU_PLUGIN_HY3_SP"
@@ -162,3 +220,17 @@ def generic_legacy_cp_mode(config):
     if not _legacy_cp_configured(config):
         return "in-seq-split"
     return {"zigzag": "in-seq-split", "interleave": "round-robin-split"}[config.cp_strategy]
+
+
+LTX_POINTWISE_ENV = "HCU_PLUGIN_LTX_POINTWISE"
+LTX_ADALN_ENV = "HCU_PLUGIN_LTX_ADALN_POST_PROJECTION"
+
+
+def ltx_transformer_options():
+    result = []
+    for name in (LTX_POINTWISE_ENV, LTX_ADALN_ENV):
+        value = os.environ.get(name, "0").strip().lower()
+        if value not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
+            raise ValueError(f"{name}: invalid boolean {value!r}")
+        result.append(value in {"1", "true", "yes", "on"})
+    return tuple(result)

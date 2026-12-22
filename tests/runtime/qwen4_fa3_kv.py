@@ -4,8 +4,27 @@ import torch
 from hcu_sglang.layers.attention.flashattention_interface import flash_attn_with_kvcache
 
 
+def _on_e5m2_platform():
+    # The FA wheel's PA E5M2 path is built for gfx928 and gfx936 only; on
+    # other arches the two small-query cases below raise
+    # "PA E5M2 requires gfx928 or gfx936". The [12] case does not hit that
+    # gate and passes on gfx938, so it stays in the run everywhere.
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
+    return arch.startswith(("gfx928", "gfx936"))
+
+
+_off_e5m2_platform = pytest.mark.skipif(
+    torch.cuda.is_available() and not _on_e5m2_platform(),
+    reason="PA E5M2 requires gfx928 or gfx936",
+)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
-@pytest.mark.parametrize("query_len", [1, 4, 12])
+@pytest.mark.parametrize("query_len", [
+    pytest.param(1, marks=_off_e5m2_platform),
+    pytest.param(4, marks=_off_e5m2_platform),
+    12,
+])
 def test_qwen4_e5m2_hcu_fa_matches_math_with_live_graph_inputs(query_len):
     torch.manual_seed(135 + query_len)
     batch, heads, kv_heads, dim, page, max_len = 2, 24, 2, 256, 64, 513

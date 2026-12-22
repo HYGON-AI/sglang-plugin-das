@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import importlib
 import logging
+import os
 from typing import Any, Callable
 
 import torch
@@ -205,6 +206,16 @@ def around_vision_flash3_init(
         vision._is_cuda = previous_is_cuda
 
 
+def around_try_small_copy(
+    original: Callable[..., bool], dsts: Any, srcs: Any
+) -> bool:
+    if is_hcu() and os.environ.get(
+        "SGLANG_HCU_DISABLE_TRITON_SMALL_COPY", "1"
+    ).strip().lower() not in ("0", "false", "no", "off"):
+        return False
+    return original(dsts, srcs)
+
+
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -233,5 +244,10 @@ def register_hooks() -> None:
     HookRegistry.register(
         "sglang.srt.layers.attention.vision.VisionFlash3Attention.__init__",
         around_vision_flash3_init,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.kernels.ops.memory.small_copy.try_small_copy",
+        around_try_small_copy,
         HookType.AROUND,
     )

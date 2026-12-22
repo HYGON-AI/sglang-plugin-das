@@ -6,6 +6,9 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 ## 时间索引
 
+- [2026-12-17 DSV41 Decode GEMM](#2026-12-17-dsv41-decode-gemm)
+- [2026-12-14 GLM 0.5.22 启动兼容修复（LightOp RoPE、BMM 融合保护与 SlimQuant W4A8 共享专家分离）](#2026-12-14-glm-0522-启动兼容修复lightop-ropebmm-融合保护与-slimquant-w4a8-共享专家分离)
+- [2026-12-15 LTX-2.3 VAE 空间分块并行解码](#2026-12-15-ltx-23-vae-空间分块并行解码)
 - [2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载](#2026-12-13-minimax-h3-teacache-兼容-dit-逐层卸载)
 - [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
 - [2026-12-12 MiniMax-H3 多卡 TeaCache](#2026-12-12-minimax-h3-多卡-teacache)
@@ -78,6 +81,16 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-14 GLM 0.5.22 启动兼容修复（LightOp RoPE、BMM 融合保护与 SlimQuant W4A8 共享专家分离）
+
+SGLang `0.5.22` 2026-12-13 镜像对比测试中，GLM 系列模型暴露三处可复用的插件启动兼容问题：
+
+1. `hcu_sglang/layers/rotary.py` 的 `configure_glm_rope_cache` 此前无条件将 GLM `cos_sin_cache` 转为 `bfloat16`；当启动命令未显式设置 `SGLANG_HCU_USE_LIGHTOP_ROPE=1` 时会回退到仅接受 `float32` 缓存的宿主 TVM JIT `rope.cuh`，在 GLM-5 / 5.1 / 5.2 FP8/INT8 捕获阶段触发 `Dtype value [bfloat16] not in the allowed options: [float32]`。现改为在 HCU 上对 BF16 GLM DSA（`DeepseekV2AttentionMLA` 与 `Indexer`）默认挂载 `lightop.rotary_embedding_fuse`（除非用户显式设置 `SGLANG_HCU_USE_LIGHTOP_ROPE=0`），并仅在启用 LightOp RoPE 或 `_hcu_glm53_fp8_aot_fallback` 时才将 `cos_sin_cache` 转为 `layer.dtype`，保留显式关闭时回退宿主 FP32 RoPE 的安全性。
+2. `hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py` 的 `forward_absorb_prepare` 在判断是否进入 `fuse_bmm_attention` 融合分支时未检查宿主实例是否具备 `_eager_bmm_attention`（SGLang `0.5.22` 底座无此方法），导致未禁用 prefill CUDA Graph 的 GLM-5.3 W4A8 在捕获阶段报 `AttributeError: 'DeepseekV2AttentionMLA' object has no attribute '_eager_bmm_attention'`（DASHub Bug `#230`）。现于 `fuse_bmm_attention` 条件中补齐 `hasattr(self, "_eager_bmm_attention")` 保护，覆盖所有 MLA 架构 GLM 模型（GLM-5 / 5.1 / 5.2 / 5.3）及 DeepSeek V3/V3.2。
+3. `hcu_sglang/layers/quantization/compressed_w4a8.py` 的 `shared_experts_fusion_disable_reason` 此前仅针对 `compressed_tensors` 关闭共享专家融合；而实测核对（集群节点 `/public/opendas/DL_DATA/llm-models/GLM-5-Channel-INT4-w4a8`、`GLM-5.1-Channel-INT4-w4a8`、`GLM-5.2-Channel-INT4-w4a8`）确认 `slimquant_w4a8` 检查点同样将路由专家存为打包 INT4（`I8 [2048, 3072]` / `[6144, 1024]`），将 `shared_experts` 存为 W8A8 INT8（`I8 [2048, 6144]` / `[6144, 2048]`）。TP8 `ep_size=1` 下若开启融合，会把 W8A8 共享专家塞入 INT4 `FusedMoE`（`3072` / `128`），在权重加载阶段即触发 `3072 vs 6144`、`128 vs 256` 维度不匹配。现扩展 `shared_experts_fusion_disable_reason` 对 HCU 上 `slimquant_w4a8` / `slimquant_w4a8_marlin` 同样禁用共享专家融合。
+
+修改范围：`hcu_sglang/layers/rotary.py`、`hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py`、`hcu_sglang/layers/quantization/compressed_w4a8.py`、`docs/hcu-sglang-development.md` 及同步生成的导览快照。本地运行 `ci/l0_gate.py`、`tools/build_guide.py --check`、`py_compile`、`ruff check`、`git diff --check`。真实 HCU 节点起服与 nightly 冒烟验证待合入后上卡复验。
 
 ## 2026-12-11 BF16 NN 权重预排布作用范围修复
 
@@ -7090,6 +7103,220 @@ rank 和预分配输出，跳过进程组和整模加载。每个 BF16 分片形
 每个进程写入首、中、末三行，改变两次索引顺序后 Graph 回放均与预期逐位一致。
 未重启线上服务，未验证整模生成、吞吐和秒级停顿是否消失。
 
+
+## 2026-12-09 LTX 0.5.22 Transformer 优化
+
+### 基线与范围
+
+目标为 `release/sglang_v0.5.22`，main 需单独验证。
+实际服务组合使用验证镜像内的 adapter `72d250`；另行检查的 adapter release
+`060260abc6b0` 未作为通过的运行组合。
+来源为已实测的优化容器；2026-12-09 已只读复核身份、镜像、入口、
+模型与视频哈希。来源 SGLang 0.5.22、Cache-DiT 1.5.1，身份、版本和 24 项
+计算/门控定义指纹见 [来源合同](../tests/contracts/ltx_transformer_reference.json)。
+本节记录最初的迁入验证，[发布分支复验](#2026-12-14-ltx-23-发布分支集成与回归)单独列出。
+
+本 PR 只迁移六类逐元素融合、BF16 中间舍入保护、AdaLN 投影后压缩和对应接线。
+不迁移 VAE 并行、few-step、BCG、RoPE cache、QKV/GEMM 候选或实验诊断控制。
+
+### 方法与包装所有权
+
+0.5.22 的 head gate 与 masked residual 在方法体内，缺少独立入口。
+`ltx_methods.py` 保存来源的 Attention.forward、TransformerBlock.forward 与三个
+辅助函数，方法体与实测源码逐项 AST 一致；对原生方法的差异仅为 head-gate 一处
+和 masked-residual 两处融合调用。保留框架原生类、构造器、子模块、权重及 descriptor。
+源码声明保留，无整棵 fork 动态导入、运行时源码 eval/字符串替换或社区文件写回。
+
+仅在有当前 LTX pointwise scope 时进入私有绑定的方法；关闭或无 scope 时调用捕获的
+当前有效基线。原生方法 AST 指纹不符或携带未知闭包时拒绝，避免覆盖未审查的适配。
+私有 namespace 从原函数当前 globals 构造，复用 native RoPE、attention、通信与
+已有 modulate/Ada9 Hook；新 helper 只在私有 namespace 内绑定，不修改公共 globals。
+方法 REPLACE 在既有 AROUND 内执行，保留 config_compat 的 attention 输出连续化包装。
+源式、归约、索引、布局和中间舍入不改变；不宣称整个 PR 为纯搬移。
+
+AdaLN 资格从真实 denoising stage kwargs 传入，ContextVar 隔离每次 model forward。
+完整 video/audio 投影仍执行，随后 clone 首行释放大存储；scheduler、prompt/cross
+attention 条件及其他 AdaLN 模块保持原路径。退出与异常恢复作用域。
+TP RMSNorm 的统计和原通信器不变，仅融合最后逐元素表达式。
+
+### 检查与状态
+
+CPU 专项 14 项在本机 Torch 2.2.2 和镜像 Torch 2.13.0 中均通过，覆盖 24 项来源
+AST 指纹、独立 BF16 eager 数学、编译参数/签名验证/错误回退/OOM、资格/存储、
+作用域、私有绑定与 TP 统计。CPU compiler stub 不代表 HIP 编译。
+命令：`python3 -m unittest discover -s tests -p 'test_ltx_transformer.py' -v`。
+共享配置/加载/布局回归本机通过 13 项；现有注意力 CPU 回归在镜像通过 5 项。
+本机旧 Torch 缺少 `torch.library.custom_op`，该 5 项仅以镜像结果为准。
+
+实际镜像 SHA `094394255c4d`，SGLang 0.5.22，原生 LTX 模型源码 SHA `a16dfaa7d052`，
+Torch `2.13.0+dtk2610.2612041716.g00a6d0`，Triton
+`3.7.0+dtk2610.torch2130.2612061705.g7d892e`，Cache-DiT 1.5.1，HCU gfx938。
+PR 源码安装在独立目录，未覆盖全局框架、adapter 或原容器源码；实际导入的 6 个
+修改后运行时文件与本地候选逐文件 SHA256 一致。
+
+正式组合加载的 8 个目标均已应用，Attention 保留既有 AROUND 包装。
+[两 rank 数值脚本](../tests/runtime/ltx_transformer_tp2.py) 用真实 HIP/Inductor、
+B1/B2 独立输入和真实 AllReduce 验证：每 rank 14 个叶子/压缩用例逐位一致，
+TP norm 的原生与优化各调用一次 AllReduce，结果逐位一致；无 fallback、unsupported
+或 disabled 签名。该脚本临时替换 norm 的通信 globals 并恢复，不等于整模 TP 构造。
+
+整模验证使用原生 LTX-2.3 双阶段 T2V，TP2、DP1、SP1、CFG1、resident、
+Torch SDPA、30 步 + 原生阶段二 3 步，Cache-DiT 关闭，仅两张卡、两个 rank。
+两组均完成 512×320 的 25 帧（请求 17 帧后由框架调整）和 1920×1088 的 121 帧视频，
+24 fps，双声道 48 kHz 音频。产物可完整解码，抽查 1080p 中间帧画面正常。
+六类融合在两个 rank 实际执行，首次签名逐位校验均通过，服务日志无编译 fallback。
+AdaLN 在两个 rank 的阶段一和阶段二均有压缩命中。当时另启用现已移除的投影诊断完成小尺寸
+全流程，未触发非均匀投影异常；独立同输入诊断记录了真实投影展开逐位相等。
+
+预热小尺寸 B1 两次服务端推理时间：基线 14.184/14.310 秒，PR 1 为
+17.500/17.351 秒，均值耗时增加约 22.3%。首个 1080p 请求为 190.366/185.587 秒，
+PR 1 包含新形状编译，单次记录不能宣称稳定加速。两者报告峰值显存同为 77514 MiB。
+默认开关保持关闭。1080p 重复预热结果见[性能记录](#2026-12-10-ltx-pr-1-1080p-tp2-预热性能)。
+
+### 验证边界与已保留故障
+
+- 初轮 B2 两组均在文本连接器负向分支报 `IndexError: too many indices for tensor
+  of dimension 3`。后续补回历史 N06 前置兼容修复，已通过下节限定的 TP2 B2 功能复验；
+  初轮失败日志继续保留，不能把本次结果外推为其他尺寸的吞吐/容量结论。
+- 固定 API seed 的重复基线视频哈希不同。独立诊断插件在同一 model 实例、克隆输入和重置 RNG 初态下，
+  先关闭两个优化作用域运行两次有效基线，再恢复作用域运行候选；原配置基线本身也不逐位
+  重复。此 lane 的整模逐位等价仍未通过，不能以视频相似或临时扩大容差替代。
+- 另行关闭 flash/efficient/cuDNN SDP、启用 math SDP 的诊断也未恢复基线逐位重复性。
+  两个诊断各有两阶段 × 两 rank 的 4 份对拍记录，均为 `baseline_not_repeatable`。
+  这不能定位到某个 attention 内核，也不能排除其他状态或算子问题；不替代原配置验收。
+- 镜像默认自动平台选择未通过；本轮使用公开配置
+  `SGLANG_DIFFUSION_PLATFORM_OVERRIDE=rocm`，同时保留 `HCU_ADAPTER_HOST=sglang`
+  和 `SGLANG_PLUGINS=hcu`。adapter release `060260abc6b0` 的平台 entry point 指向
+  未导出的 `hcu_diffusion_platform_plugin`；未把该组合记作通过，也未修改 adapter。
+- 缓存准备期间曾显式指定旧 LTX-2 VAE 路径，覆盖 native variant 标记，使 AdaLN 合理地
+  拒绝启用。已停止自有服务并保留无效运行记录；移除全部组件路径覆盖后重跑两组，
+  本节整模数据仅引用修正后的运行。模型缓存来自只读参考容器，历史运行结果不作当前成绩。
+- 未覆盖外层 compile、Graph、SP>1、其他卡型、图像条件和跨镜像版本的优化路径；这些
+  不适用分支应保留有效基线。main/v1.0.0 分支尚未以本轮数据验收，需单独同步及验证。
+
+本轮四个有效自有验证服务均已退出，选用两张卡显存各恢复为 2 MiB；未停止其他作业。
+
+
+## 2026-12-09 LTX B2 负向 mask 兼容修复
+
+### 来源与根因
+
+对照同日已从参考容器只读取得、SHA256 为 `978e5b44e641` 的优化启动器，
+其中 `normalize` / `connector` 在调用原生 `LTX2TextConnectorStage.forward` 前，
+将 `[B,1,L]` 负向 attention mask squeeze 为 `[B,L]`，并处理 list 中各项。
+此前 N06 适配台账也记录了此项。PR 1 只迁入逐元素/AdaLN 优化，遗漏了这项共同前置
+兼容条件，因而两组均进入未修复的负向 connector 消费者，不能据此判定旧容器也失败。
+
+消费者用 `hidden_states[i, binary_attn_mask[i].bool(), :]` 选择有效 token。
+当 mask 为 `[B,1,L]` 时，取样本后的 bool mask 仍为 `[1,L]`，无法作为序列维的
+一维索引，出现 `IndexError: too many indices for tensor of dimension 3`。
+原消费者只处理了二维及 `[B,1,1,L]` 四维 mask，没有处理该三维共享 mask。
+
+### 修改与验证边界
+
+在现有 `config_compat` 增加 `before_ltx_text_connector`，通过公共 BEFORE Hook
+在原生 connector 之前按历史表达式归一化。既有 AFTER Hook 负责后续全有效 mask
+省略，发生在原报错之后，不能代替此修复。目标已在唯一目标合同内，无新增目标。
+该兼容修复独立于两个 PR 1 优化开关，使关闭优化的基线和优化候选共用同一前置行为。
+不改变负提示词内容、不同请求的 mask 行、数值、dtype、设备或其他形状，保留有效原调用。
+不修改官方 SGLang，不另建 PR，也不改参考容器。
+
+本机 Torch CPU 回归新增 7 项，覆盖修复前真实张量索引异常、修复后有效 token 选择、
+不同请求、list/None/additive 值、B1/其他形状、幂等与 BEFORE 注册及开关独立性，
+并校验 `normalize` 与参考启动器 AST 指纹一致；与原 14 项专项合跑通过 21 项。
+恢复 SSH 后实时读回共享目录中的原启动器，SHA256 与参考快照完全一致，确认
+旧 `normalize` 表达式仍在。验证容器内生产端 `TextEncodingStage` 源码 SHA256 为
+`b72b1ce8a4dc`，通用 `align_negative_batch_dim` 将二维张量视作无显式 batch 维，
+对共享 `[1,L]` mask 做 unsqueeze/repeat 后成为 `[B,1,L]`。连接器 stage 与消费者
+源码 SHA256 分别为 `82baac8cce5e`、`a3b293501942`；均未写回框架文件。
+
+镜像内新增 7 项和原专项 14 项 CPU 回归均通过。部署前校验并备份旧 `config_compat`，
+仅更新隔离安装目录这一文件，7 个候选运行时文件 SHA256 与本地源码一致。
+通过独立、显式选中的诊断插件记录 stage 输入和原生 `LTX2TextConnectors.forward`
+输入，生产插件与诊断分别保留，诊断不进入 PR 运行时代码。
+
+原生 LTX-2.3 两阶段 T2V，Torch SDPA，TP2/DP1/SP1/CFG1、resident、Cache-DiT 关闭，
+仅两张卡、两个 rank。请求 512×320、17 帧（框架调整到 25）、24 fps，30 步 + 阶段二 3 步；
+同 prompt、共享空负提示词、不同 seed。基线和优化版各执行 B1 一次，再执行两轮 B2。
+两组调度均为 requests/outputs `1/1, 2/2, 2/2`，8 个 B2 请求全部完成，
+不是把并发请求串行化为 B1。连同 B1 共 10 条视频均完整解码：512×320、25 帧、24 fps，
+双声道 48 kHz 音频，无非有限音频样本。
+
+每组、每 rank 都实测两次 `[2,1,1024]` 的负向 stage 输入，原生正/负 connector
+输入四次均为 `[2,1024]`，证明 BEFORE 在原消费者之前生效。优化版六类融合均有真实
+签名校验命中，编译 fallback 为零。独立测试中的不同 mask 行保持性没有被此共享
+负提示词的服务用例替代；不同负提示词 GPU 合批仍受现有兼容规则限制。
+
+B2 首轮服务端批次时间为基线 18.538 秒、优化版 130.918 秒，后者包含新形状首次编译；
+第二轮分别为 17.390 和 19.060 秒。只接受 B2 功能修复，不据两轮数据宣称性能提升。
+原整模逐位重复性与小尺寸性能回退限制继续保留，1080p B2 容量尚未验证。
+两组自有服务均已退出，选用两张卡显存各回到 2 MiB。未停止其他作业。
+
+
+## 2026-12-10 验收范围限定为 1080p
+
+本次生成质量、容量与性能验证聚焦 1080p 档，
+沿用已实测的原生对齐尺寸 1920×1088；512×320 的性能回退只保留历史观察，
+不再作为该使用场景的发布阻塞。两卡、两个 rank 的资源限制继续有效。
+
+需区分现有证据范围：原同输入模型内两次基线/一次候选诊断仅在 512×320 上执行。
+尚无 1080p 基线自身重复运行的对应对照，不把小尺寸的重复性结论外推为已证实的
+1080p 缺陷。已有 1080p 基线与优化各一条，都是 121 帧、24 fps；解码 RGB 比较
+没有完全一致的帧，平均通道绝对差 2.587/255，PSNR 35.475 dB，仅为该对样本的
+描述值，不设临时阈值据此判定画质或数学等价通过。
+
+已检查第 60 帧的缩小并排预览：主体、构图、夕阳和海面大体一致，没有从该抽帧
+发现明显结构性异常。未完成完整播放/时序质量验收，不能据单帧或像素指标断言
+不存在闪烁、运动变化或画质损失。后续需在 1080p 上建立基线重复波动参照、
+对照候选的画面与时间连续性。既有小尺寸 B2 通过
+只作为兼容修复回归；1080p B2 容量仍未验证。
+
+
+## 2026-12-10 LTX PR 1 1080p TP2 预热性能
+
+在 release/sglang_v0.5.22 的同一候选中，仅切换
+`HCU_PLUGIN_LTX_POINTWISE` 与 `HCU_PLUGIN_LTX_ADALN_POST_PROJECTION`，
+关闭为有效基线、开启为优化组。两组共用 B2 mask 兼容修复，均关闭投影诊断。
+性能测试使用 7 个运行时文件的
+SHA256 标识，各阶段前后均一致；原生 LTX 模型 SHA256 为 `a16dfaa7d052`。
+
+镜像 `094394255c4d`，SGLang 0.5.22、Torch `2.13.0+dtk2610.2612041716.g00a6d0`、
+Triton `3.7.0+dtk2610.torch2130.2612061705.g7d892e`、adapter `72d250`；
+BW1101 96G / gfx938 两卡，TP2/DP1/SP1/CFG1，最多两个 rank。
+原生 LTX-2.3 双阶段 T2V、1920×1088、121 帧、24 fps、30+3 步、Torch SDPA、
+resident、文本编码器 CPU offload，Cache-DiT 与诊断插件关闭。
+两组统一 `PYTORCH_ALLOC_CONF=expandable_segments:True`，预先在实际两张设备的
+allocator snapshot 确认生效，没有改变 VAE tile 参数。
+
+按 A1 基线 → B 优化 → A2 基线测量，每次启动排除一条完整 1080p 预热。
+每组正式 B1 请求 4 条，固定 prompt、seed 2000–2003 配对，无离群值剔除；
+保留已有磁盘编译缓存，属于预热性能。主指标为 API `inference_time_s`。
+
+| 模式 | 样本数 | 均值 / 秒 | 中位数 / 秒 | 样本标准差 / 秒 | 最小–最大 / 秒 |
+|---|---:|---:|---:|---:|---:|
+| 关闭 PR 1 优化 | 4 | 186.555 | 186.285 | 0.596 | 186.202–187.447 |
+| 开启 PR 1 优化 | 4 | 143.148 | 142.906 | 0.755 | 142.571–144.209 |
+
+本组均值耗时下降 23.27%，均值比 1.303×；
+A1/A2 基线均值漂移 +0.35%。客户端提交至完成的
+均值为 190.055/146.978 秒。
+正式请求新增签名编译验证及 fallback 均为 0；优化预热中六类融合和 AdaLN
+压缩实际命中。模型配置/权重共 50 文件有内容 SHA256，阶段前后元数据无变化。
+11/11 条视频（含 3 条预热）逐帧解码通过，尺寸、帧数、帧率与双声道 48 kHz
+音频均符合预期，音频样本有限；这不替代整模数学/画质/时序等价结论。
+
+默认 allocator 的先行基线在预热后的首条请求 VAE 解码时 OOM，申请 15.25 GiB
+时仅余 12.07 GiB，另有 17.25 GiB reserved but unallocated。API 停留 queued，
+没有正式计时，失败记录保留；两组统一 allocator 后以新 run-id 从头测量。
+本次有效证据包标识为 `run_20261210_1080p_aba_expandable`，包含完整启动 argv/
+受控环境、模型/源码指纹、逐请求结果、编译命中、遥测、解码结果及原始日志。
+[来源合同](../tests/contracts/ltx_transformer_reference.json)记录全部正式计时、源码指纹和证据包摘要。权重、视频和原始日志不入 Git。
+
+结论仅覆盖该镜像、两卡、单 prompt、4 个配对 seed、B1 与 1080p 对齐尺寸。
+不外推 1080p B2、SP>1、Graph、main/v1.0.0 或所有提示词；小尺寸回退和此前
+整模重复性未证明的边界继续保留。自有服务全部退出，验证端口关闭，两张卡
+恢复空闲；未停止其他作业。本轮只补性能证据，没有改变生产运行时代码。
+
 ## 2026-12-07 MiniMax-M3 分批迁入：01-compat
 
 保留实际调用参数和 HCU IDLE 返回；RMS/Gemma 同时覆盖 CUDA 语义入口；CP1 不进入 CP 分支。保留上游 Qwen norm 融合及已有 TopK padding 实现。
@@ -8199,6 +8426,33 @@ Spectrum 为 −46.1% 至 −47.6%，该变化反映本组请求使用上游预�
 人工对比确认输入条件与主体动作一致。单次 T2VA 正式请求 VAE Decode 比
 1130 慢 2.04–2.61 秒，归因待复验。组合结果适用于本镜像的单卡服务，
 尚未覆盖多卡模型生成、完整 Graph 矩阵或更大生成规格。
+
+
+## 2026-12-14 LTX-2.3 发布分支集成与回归
+
+保留 FLUX.2 的 packed FP8 加载入口和 LTX Transformer 注册。
+默认关闭两项融合时，LTX connector 在已有 AFTER 目标上增加 BEFORE，
+共 51 个目标、52 次注册。注册测试同时核对顺序、回调身份及重置后的调用数。
+
+AdaLN 投影相等性与存储释放由 CPU 和 TP2 测试检查，服务不再扫描完整投影。
+保留首行 clone、资格判断、异常恢复及逐元素融合的首次签名检查。
+[来源合同](../tests/contracts/ltx_transformer_reference.json)区分 22 项未改定义、
+2 项删去诊断的定义和本次 7 个运行时文件的指纹。12 月 10 日的性能记录保留独立指纹。
+
+本地 Torch 2.2.2 下 LTX 专项 21 项全部通过，无跳过。L0 和发布分支差异检查通过。
+
+在相同镜像的两张 BW1101 上复验。容器内 LTX 与注册测试共 30 项通过，
+8 个 LTX Hook 均已应用。运行 `tests/runtime/ltx_transformer_tp2.py`，
+两个 rank 各通过 14 个 B1/B2 逐位对照，TP RMSNorm 与原生结果相同，
+两条路径每个 rank 各调用一次 AllReduce，无融合回退。
+
+两项优化同开和同关各生成一次原生双阶段 B1 视频，使用相同提示词与 seed 1999。
+每次前后校验 7 个运行时文件，50 个权重与配置文件均与 12 月 10 日的记录一致。
+开启时两阶段共 4 次 AdaLN 命中、88 次逐元素融合签名校验，关闭时两项均为 0。
+两条视频均完整解码为 1920×1088、121 帧、24 fps，48 kHz 双声道音频均为有限值。
+以所有解码帧的 RGB24 样本计算，PSNR 为 37.172 dB，平均绝对误差为 2.117/255。
+单对首请求仅验证功能，不计入预热性能，也不证明整模逐位或感知等价。
+
 ## 2026-12-11 FLUX.2 packed FP8 加载迁入 Plugin
 
 在官方 SGLang 0.5.22 的 `baa9befa38` 和 HCU adapter `9d3fcee` 上，
@@ -8248,6 +8502,15 @@ FFmpeg 完整解码全部 17 帧。模型结束后仍记录了既有的 worker �
 
 target 使用 416 个物理专家和 top-6。draft 在 EPLB 后将 128 或 160 个物理专家按原 rank 和本地槽号映射到每 rank 26 槽，top-3 补三个编号为 -1、权重为 0 的路由。统计和计算只访问有效槽。down 投影写入完整输出的有效前缀，combine 沿用 dispatch 的扩展路由和 handle。真实布局切换的清理逻辑保持不变。
 
+## 2026-12-17 DSV41 Decode GEMM
+
+- 在现有 W8A8、BF16、路由和 Markov 投影入口按尺寸与布局选择 Triton 内核。配置来自 gfx938 64 CU、DP32/EP32、DSpark 5、每 rank BS 1 至 32 的候选集合。Markov 专用路径仅覆盖 M=20 的完整词表布局。
+- 插件默认关闭。设置 `SGLANG_HCU_DSV41_DECODE_GEMM=1` 后仅允许 gfx938 64 或 72 CU。类型、布局、设备或尺寸不匹配，以及图捕获前未预热时沿用原实现。当前分派依据操作数，开关仅建议用于该模型的独立 Decode 服务。
+- `SGLANG_DSV41_INT8_SERVICE_ALGO_CONFIG` 支持本机调优的 JSON 文件。显式设为 `auto` 可跳过内置的设备相关算法表。未设置时保持原行为。变更调优文件或开关后重启服务并重新捕获图。
+- 2026-12-17 清理了 INT8 权重打包、算法计划和缩放调度中的控制台打印及其去重状态。算法表、算子分派、图捕获逻辑和错误检查保持原样。
+- 通过 6 项 Decode GEMM 单测、CPU 侧打包与缩放调用检查、BS20 的 5 项算法标识和缓存检查，以及 Triton 解释器新旧实现对照。清理前的双机 profile 在 32 个 rank 上与上午版本的 BLAS 和手写内核名称、调用顺序及次数一致。清理后通过双节点启动参数检查。64 CU 单卡对 5 个尺寸分别做直接调用和图回放，新旧实现的 INT32 结果逐元素相同。全仓单测通过 543 项，跳过 16 项。清理后尚未复跑双机端到端测试。72 CU 需在目标环境验证。
+- 2026-12-18 将 `dsv41_gemm_kernels.py` 的 6 个 Triton 内核和调用点统一改为 `_dsv41_*` 命名。可在新 trace 中按 `_dsv41_int8_scaled_gemm_kernel` 查找原 `_i8`，按 `_dsv41_int8_splitk_reduce_scale_kernel` 查找原 `_finish`。分派条件、调优表和启动参数保持不变。
+- 6 项分派测试通过。屏蔽 GPU 并模拟设备探测后，全仓测试通过 540 项，跳过 19 项。解释器中新旧输出逐元素相同，Markov 在写入 BF16 前与 FP32 参考一致，解释器写入时的截断与 PyTorch 默认舍入存在差异。按配置表离线编译 72 组 gfx938 特化，逐组核对新符号及改名前后的 HSACO `.text`，机器指令一致。本次未重新运行 GPU 图回放或端到端服务。
 ## 2026-12-10 DeepSeek V4.1 Flash 普通 PD 本地视觉准入
 
 以下 2026-12-10 至 2026-12-11 的记录保留来源分支 `fe53800` 的历史验证。0.5.22 发布分支的移植与复验见后续独立条目。
@@ -8397,3 +8660,106 @@ TeaCache 全算 16 步、跳过 33 步，跳步集合与单卡一致；mp4 音�
 本轮验证范围为单卡和 4 卡 SP 的 eager BF16 T2VA。8 卡 TP=1/SP=8 仍受每个 rank
 约 62.6 GB 主机权重副本限制，TP>1 的 NaN 是独立问题；FL2VA 生成、编译和 Graph
 路径待单独验证。
+## GLM5.3 INT8 DeepEP 对齐与 Mori 类型兼容修复（2026-12-14）
+
+INT8 DeepEP normal 分派未显式要求 256 行专家对齐，而索引构造按每专家
+256 行分段，导致 MTP warmup 出现 384 行输入对应 768 个索引，新的
+DeepGEMM pair32 入口报 `scale/index dimensions do not match input`。
+在 INT8 dispatcher 配置中增加 `normal_expert_alignment=256`，统一数据
+分配与索引分段，保留新版 DeepGEMM 接口及权重打包行为。
+
+INT8 权重后处理同时引用了不存在的 `MoriDasDispatcher`。改为判断现有的
+low-latency、high-throughput 基类与 auto dispatcher，非 Mori 分支继续先
+执行原始后处理再准备 DeepGEMM 权重，Mori 分支保持原布局。
+
+回归覆盖 Mori 类型分支与调用顺序、INT8 配置传递、非 INT8 配置不变和
+384/768 行不匹配的反例。运行时代码仅涉及 `deepep_fp8.py` 和
+`w8a8_lightop.py`，不修改 adapter、DeepGEMM 或 TileLang。
+
+现场验证使用 8aa0453 基线叠加相同两项修复：gfx936、DTK2610 12/09 镜像、
+DeepGEMM `2.1.0+dtk2610.torch2130.2612091525.g9091fc`。五组真实本地 MoE
+链路的有效 GEMM 行与参考逐位一致；改变 padding 后最终有效 token 输出
+逐位不变，combine 与高精度参考的差异不超过一个 BF16 ULP。同一节点顺序
+验证 P、D，均完成 warmup 和三次健康检查，D 完成 target verify、draft
+decode、draft extend Graph 捕获；保留已有 Mori 修复和隔离的 TileLang
+gfx936 BF16 修复。完整 P/D 联合请求、模型精度与性能尚未验收。
+
+本提交整理至 release 基线 e356931；该新基线未另行重跑完整服务，现场
+结果仅代表上述固定验证组合，不能视为最新 release 所有变更的 GPU 验收。
+本分支 L0 结构检查通过；两个新增测试文件共 5 项回归在上述镜像的 CPU
+环境通过，执行时屏蔽 GPU，未加载模型。本机 Python 缺少 Torch，未将
+本机依赖导入失败记为测试通过。
+
+## 2026-12-15 LTX-2.3 VAE 空间分块并行解码
+
+0.5.22 发布线采用 [plugin 自有开关](configuration.md#ltx-23-vae-空间分块并行解码)，默认关闭。
+计算参考 12 月 9 日留存的 LTX-2.3 优化服务中 `TileRuntime.tiled_decode`。
+无需修改 adapter、SGLang 或启用 Transformer 优化。
+
+`vae_tile_parallel.parallel_decode_tiles` 只负责空间分块调度与通信。调用方提供解码组、
+以输入张量为单位的分块尺寸和步长、单块解码与合并函数。各 rank 需要持有相同输入。
+按行优先顺序轮流分配完整分块，各端核对几何参数、分块归属与错误状态。
+组内首个 rank 按原顺序收集分块，调用合并函数，再广播完整张量。单端计算、
+接收缓冲区分配或合并失败时同步报错。公共模块不注册 Hook，也不解析模型开关。
+
+`ltx_vae` 仅针对 LTX-2.3 注册 `AutoencoderKLLTX2Video.decode` 和 `tiled_decode`
+两个 AROUND Hook。使用与 TP2 一致的 VAE 解码组。在浅副本上设置空间尺寸与按样本切片，
+共享原权重。单块解码保留时间条件和因果参数，仅在本地解码分块时关闭卷积边界交换。
+使用原生混合函数并裁剪至输出尺寸，保留原时间分块、帧回调和返回类型。
+
+12 月 16 日重构后，本地 Torch 2.2.2 运行
+`python3 -m unittest discover -s tests -p 'test_ltx_vae.py' -v`，10 项通过。
+两个 CPU 进程通过 Gloo 核对五维视频、四维非方形分块、分工不均、跨端几何不一致、
+单端解码与合并异常。用 0.5.22 原生分发、时间切片、混合与裁剪方法配合轻量解码器，
+B1、B2 的空间和时间分块输出及帧回调均与同尺寸串行参考一致。
+全量单测对照中，发布分支 488 项，本次 498 项，均跳过 94 项。
+两边报错的 35 项完全相同，涉及本机依赖缺失和 Torch 接口差异，全量未通过。
+
+在 0.5.22 HCU 容器中隔离安装，使用 pytest 验证 `test_ltx_vae.py` 和
+`test_diffusion_plugin_registration.py`，19 项测试和 8 个子测试通过。
+50 个权重与配置文件的大小和 SHA-256 均与前次验证一致。两卡 TP2 下使用两步去噪
+取得真实 VAE 输入，单独对照重构前的并行实现、重构后的并行实现及同尺寸串行分块。
+三者均采用 384 像素边长、320 像素步长，独立解码完整分块。
+B1 为 121 帧，B2 截取两个 latent 时间步并水平翻转构造第二个样本，每条 9 帧。
+两组均为 1920×1088，两个 rank 的 BF16 输出逐元素一致，最大绝对误差为 0。
+此结论限于相同分块策略，原生 512/448 的分块几何与卷积边界处理不同。
+
+性能测试单独启动常规服务，未加载诊断插件。LTX-2.3 两阶段常驻模式，TP2、DP1、SP1，
+torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24 fps，
+30 步，CFG 3。先开后关，仅切换 `HCU_PLUGIN_LTX_VAE_TILE_PARALLEL`，输出目录独立。
+每组排除一条预热（种子 1999），相同提示词配对测量两条请求。
+开启时两个 rank 各完成 12/24 块，关闭时无并行命中。
+重构后开启并行的三次请求与 12 月 15 日重构前同种子请求逐条对照，
+三份 MP4 文件的 SHA-256 和解码后的全部 RGB 帧摘要均一致。
+
+| 指标（秒） | 种子 2000 关 → 开 | 种子 2001 关 → 开 | 均值 关 → 开 | 耗时下降 |
+| --- | --- | --- | --- | --- |
+| 服务端推理 | 186.879 → 174.268 | 186.423 → 174.451 | 186.651 → 174.360 | 6.59% |
+| 音视频解码 | 22.060 → 11.124 | 22.025 → 11.121 | 22.042 → 11.122 | 49.54% |
+
+服务端取 API 的 `inference_time_s`，解码取 `LTX2AVDecodingStage`，包含音频处理。
+通信库提示该组逐块收发按顺序执行。六个视频均完整解码，音频为 48 kHz 双声道。
+按种子比较开关两组编码后视频的全部 RGB 帧，PSNR 分别为 35.19 和 35.10 dB，
+平均绝对误差为 2.79 和 2.55（0–255）。
+关闭开关的两条正式视频在两次验证间也有差异，同种子跨日 PSNR 分别为
+37.58 和 37.02 dB。整段视频的差异无法单独归因于分块策略。
+
+性能数据仅覆盖单提示词、两个种子的 B1 请求。未验证 B2 端到端并发、Graph、
+与 LTX Transformer 优化叠加、其他拓扑、长时间稳定性及主观画质。
+其他模型未接入或进行 HCU 验收。
+
+## HCU SpargeAttention
+
+在 0.5.22 宿主安装匹配 Torch、DTK 和 Python 的 HCU 版 `spas_sage_attn`。
+其 `spas_sage2_attn_meansim_topk_cuda` 需支持 `output_dtype`、
+`cu_seqlens_q` 和 `cu_seqlens_k`。启用 HCU 插件后指定
+`--component-attention-backends transformer=sparge_attn --attention-backend-config '{"topk":0.5}'`。
+已有 CUDA 和 ROCm 选择钩子仅对 HCU 的显式选择返回专用子类。定长复用宿主校验
+和短序列 SDPA 回退，显式保持输出 dtype。变长传入两组 int32 边界，只有调用方
+声明尾部补齐时才裁剪单条有效前缀并把尾部恢复为零。删除该组件配置即可恢复原选择。
+
+基于 `b9e98b8` 的适配在 BW151（gfx936）和 BW1100（gfx938）单卡通过原生算子
+10 项回归，以及选择器、FP16/BF16、头维 64/128、双文档、空段和补齐隔离检查。
+BW1100 另通过安装后的插件 wheel 和 MiniMax-H3 注意力核心的合成输入验证。
+移至 `92ca9a1` 后，`attention.py` 与 `sparge_attn.py` 和实测版本逐字节一致。
+新基线未重跑实卡，未测 BW1000、整模生成、Graph 和性能。该算子不提供 Ring 所需的 LSE。

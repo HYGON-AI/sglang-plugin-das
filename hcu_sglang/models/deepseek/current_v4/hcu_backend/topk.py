@@ -35,9 +35,13 @@ def _jit_topk_v2_module():
     if is_hip_runtime():
         wrappers.append(('topk_transform_packed', f'{kernel}::transform_packed'))
         wrappers.append(('topk_transform_ragged_hcu', f'{kernel}::transform_ragged_hcu'))
+    from sglang.srt.environ import envs
+    use_fast_topk = envs.SGLANG_HCU_FAST_CANDIDATE_TOPK.get()
+    if use_fast_topk:
+        extra_cuda_cflags.append('-DSGL_HCU_TOPK_ZERO_CONTENTION=1')
     return around_load_jit(
         load_jit,
-        make_name('topk_v2'),
+        make_name('topk_v2_fast' if use_fast_topk else 'topk_v2'),
         *args,
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=['deepseek_v4/topk_v2.cuh'],

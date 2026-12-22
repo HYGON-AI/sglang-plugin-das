@@ -175,6 +175,12 @@ def _nn_operand(weight):
 def around_unquantized_linear(original, method, layer, x, bias=None):
     if torch.compiler.is_compiling():
         return original(method, layer, x, bias)
+    if bias is None and x.dtype == torch.bfloat16 and x.ndim >= 2 and x.shape[-1] in (5120, 15360):
+        from hcu_sglang.layers.quantization.dsv41_decode_gemm import try_linear
+
+        result = try_linear(x, layer.weight)
+        if result is not None:
+            return result
     rhs = _nn_operand(layer.weight)
     if rhs is not None and bias is None and x.dtype == torch.bfloat16 and x.is_contiguous():
         # Preserve upstream explicit backend selection and compilation paths.
@@ -358,7 +364,13 @@ def linear_bf16_fp32(x: torch.Tensor, y: torch.Tensor, *, hpc_kernel_min_m: Opti
         deep_gemm_wrapper.gemm_nt_bf16bf16f32(x, y, z)
         return z
     elif _linear_bf16_fp32_algo == 'lightop':
+        from hcu_sglang.layers.quantization.dsv41_decode_gemm import try_linear
+
+        result = try_linear(x, y, fp32_output=True)
+        if result is not None:
+            return result
         from lightop import gemm_ops
+
         return gemm_ops.gemm(x, y, out_dtype=torch.float32)
     else:
         return _linear_bf16_fp32_cublas(x, y)

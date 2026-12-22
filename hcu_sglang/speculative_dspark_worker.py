@@ -15,7 +15,9 @@ from sglang.srt.layers.moe.utils import speculative_moe_backend_context, specula
 from typing import List, Optional
 import sglang.srt.models.deepseek_v4_dspark as M
 import sglang.srt.speculative.dspark_components.dspark_worker_v2 as W
+import msgspec
 import sglang.srt.speculative.dspark_components.dspark_kv_inject as I
+import sglang.srt.speculative.dspark_components.dspark_verify as V
 from sglang.srt.speculative.dspark_components import dspark_config as C
 
 globals().update({name: value for name, value in vars(M).items() if not name.startswith("__")})
@@ -2568,6 +2570,93 @@ def _bind(raw, module, owner, name, decorators):
     return fn
 
 
+class _TargetVerifyResult(msgspec.Struct, frozen=True):
+    logits_output: object
+    can_run_cuda_graph: bool
+    expert_distribution_metrics: object = None
+
+
+class _VerifyExecutorMethods:
+    def run_idle_participation(
+        self,
+        *,
+        batch,
+        idle_layout,
+    ):
+        device = self.model_runner.device
+        if self.verify_epilogue is not None:
+            self.verify_epilogue.begin_step(None, armed=False)
+        num_dummy_tokens = (
+            idle_layout.graph_num_tokens if idle_layout is not None else 0
+        )
+        verify_input = DFlashVerifyInput(
+            draft_token=torch.zeros(
+                (num_dummy_tokens,), dtype=torch.int64, device=device
+            ),
+            positions=torch.zeros(
+                (num_dummy_tokens,), dtype=torch.int64, device=device
+            ),
+            draft_token_num=self.verify_num_draft_tokens,
+            custom_mask=None,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+            ragged_verify_layout=idle_layout,
+        )
+        batch.out_cache_loc = torch.zeros(
+            (num_dummy_tokens,), dtype=torch.int64, device=device
+        )
+        if idle_layout is not None:
+            num_dummy_slots = int(idle_layout.verify_lens.numel())
+            batch.seq_lens = torch.ones(
+                (num_dummy_slots,), dtype=torch.int64, device=device
+            )
+            batch.req_pool_indices = torch.zeros(
+                (num_dummy_slots,), dtype=torch.int64, device=device
+            )
+            batch.seq_lens_cpu = torch.ones((num_dummy_slots,), dtype=torch.int64)
+            batch.seq_lens_sum = num_dummy_slots
+            batch.forward_mode = ForwardMode.TARGET_VERIFY
+        verify_input.live_seq_lens_cpu = batch.seq_lens_cpu
+        verify_forward_batch, _ = verify_input.prepare_for_verify(
+            batch, self.target_worker
+        )
+        return self.target_worker.forward_batch_generation(
+            batch=None,
+            forward_batch=verify_forward_batch,
+            is_verify=True,
+            skip_attn_backend_init=True if not _is_npu else None,
+        )
+
+    def _forward_prepared_verify(
+        self,
+        *,
+        batch,
+        verify_input,
+        seq_lens_cpu_backup,
+        seq_lens_sum_backup,
+    ):
+        if verify_input.live_seq_lens_cpu is None and self._target_is_dsv41:
+            verify_input.candidate_max_seq_len_upper_bound = (
+                candidate_request_length_bound(batch.reqs, self.verify_num_draft_tokens)
+            )
+        verify_forward_batch, _ = verify_input.prepare_for_verify(
+            batch, self.target_worker
+        )
+        batch.seq_lens_cpu = seq_lens_cpu_backup
+        batch.seq_lens_sum = seq_lens_sum_backup
+
+        target_out = self.target_worker.forward_batch_generation(
+            batch=None,
+            forward_batch=verify_forward_batch,
+            is_verify=True,
+            skip_attn_backend_init=True if not _is_npu else None,
+        )
+        return TargetVerifyResult(
+            logits_output=target_out.logits_output,
+            can_run_cuda_graph=target_out.can_run_cuda_graph,
+            expert_distribution_metrics=target_out.expert_distribution_metrics,
+        )
+
+
 def around_accept_and_finalize(original, self, *args, **kwargs):
     if _is_hcu and not kwargs.get('folded_accept', False) and self._simulated_correct_len is not None:
         kwargs = dict(kwargs)
@@ -2586,6 +2675,10 @@ def register_hooks():
         around_accept_and_finalize,
         HookType.AROUND,
     )
+    V.TargetVerifyResult = _TargetVerifyResult
+    for name, decorators in [('run_idle_participation', []), ('_forward_prepared_verify', [])]:
+        raw = vars(_VerifyExecutorMethods)[name]
+        setattr(V.TargetVerifyExecutor, name, _bind(raw, V, V.TargetVerifyExecutor, name, decorators))
     C.resolve_single_owner_pp_rank = resolve_single_owner_pp_rank
     C.use_empty_draft_model_for_pp_prefill = use_empty_draft_model_for_pp_prefill
     M._is_hcu = is_hcu()

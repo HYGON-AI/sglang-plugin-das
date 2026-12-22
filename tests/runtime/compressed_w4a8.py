@@ -100,8 +100,17 @@ class CompressedW4A8Tests(unittest.TestCase):
                 self.assertIs(method.quant_config, config)
                 self.assertEqual(method.use_mega_moe, mega)
 
-    def test_mega_moe_rejects_decode(self):
-        with patch("sglang.srt.runtime_context.get_disagg", return_value=S(disaggregation_mode="decode")):
+    def test_mega_moe_decode_gating(self):
+        with (
+            patch("sglang.srt.runtime_context.get_disagg", return_value=S(disaggregation_mode="decode")),
+            patch("hcu_sglang.layers.moe.mega_moe.get_hcu_mega_moe_runtime", return_value="deep_gemm"),
+        ):
+            method = W.HCUW4A8Int8DeepEPMoEMethod(object(), use_mega_moe=True)
+            self.assertTrue(method.use_mega_moe)
+        with (
+            patch("sglang.srt.runtime_context.get_disagg", return_value=S(disaggregation_mode="decode")),
+            patch("hcu_sglang.layers.moe.mega_moe.get_hcu_mega_moe_runtime", return_value="megamoe"),
+        ):
             with self.assertRaisesRegex(ValueError, "prefill-only"):
                 W.HCUW4A8Int8DeepEPMoEMethod(object(), use_mega_moe=True)
 

@@ -519,18 +519,23 @@ def _fused_hip_static_remap_and_pad_kernel(
     ids_ptr,
     weights_ptr,
     map_ptr,
+    all_map_ptr,
+    num_valid_ptr,
     num_token_non_padded_ptr,
     num_tokens,
     stride_im,
     stride_ik,
     stride_wm,
     stride_wk,
+    all_map_stride0,
+    source_rank,
     K: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
     HAS_MAP: tl.constexpr,
     HAS_PAD_MASK: tl.constexpr,
     ZERO_WEIGHTS: tl.constexpr,
+    STRIPE_REPLICAS: tl.constexpr = False,
 ):
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     cols = tl.arange(0, BLOCK_K)[None, :]
@@ -549,7 +554,19 @@ def _fused_hip_static_remap_and_pad_kernel(
             other=0,
         ).to(tl.int64)
         safe_lid = tl.where(is_valid & (lid >= 0), lid, 0)
-        pid = tl.load(map_ptr + safe_lid, mask=in_bounds, other=0)
+        if STRIPE_REPLICAS:
+            n_rep = tl.maximum(
+                tl.load(num_valid_ptr + safe_lid, mask=in_bounds, other=1).to(tl.int64),
+                1,
+            )
+            rep_col = (rows + source_rank) % n_rep
+            pid = tl.load(
+                all_map_ptr + safe_lid * all_map_stride0 + rep_col,
+                mask=in_bounds,
+                other=0,
+            )
+        else:
+            pid = tl.load(map_ptr + safe_lid, mask=in_bounds, other=0)
         tl.store(
             ids_ptr + rows * stride_im + cols * stride_ik,
             pid.to(ids_ptr.dtype.element_ty),
@@ -579,6 +596,10 @@ def _fused_hip_static_remap_and_pad(
     num_token_non_padded: Optional[torch.Tensor],
     *,
     zero_weights: bool,
+    all_physical_map: Optional[torch.Tensor] = None,
+    num_valid: Optional[torch.Tensor] = None,
+    source_rank: int = 0,
+    stripe_replicas: bool = False,
 ) -> bool:
     if (
         not topk_ids.is_cuda
@@ -619,10 +640,27 @@ def _fused_hip_static_remap_and_pad(
     ):
         return False
 
+    use_striped = (
+        stripe_replicas
+        and all_physical_map is not None
+        and num_valid is not None
+        and all_physical_map.is_cuda
+        and num_valid.is_cuda
+        and all_physical_map.ndim == 2
+        and num_valid.ndim == 1
+        and all_physical_map.dtype in (torch.int32, torch.int64)
+        and num_valid.dtype in (torch.int32, torch.int64)
+    )
+    if stripe_replicas and not use_striped:
+        return False
+
     w_ptr = topk_weights if apply_zero_weights else topk_ids
     w_s0 = topk_weights.stride(0) if apply_zero_weights else 0
     w_s1 = topk_weights.stride(1) if apply_zero_weights else 0
     m_ptr = physical_map if physical_map is not None else topk_ids
+    am_ptr = all_physical_map if use_striped else topk_ids
+    nv_ptr = num_valid if use_striped else topk_ids
+    am_s0 = all_physical_map.stride(0) if use_striped else 0
     n_ptr = num_token_non_padded if num_token_non_padded is not None else topk_ids
 
     block_m = 16
@@ -630,18 +668,23 @@ def _fused_hip_static_remap_and_pad(
         topk_ids,
         w_ptr,
         m_ptr,
+        am_ptr,
+        nv_ptr,
         n_ptr,
         num_tokens,
         topk_ids.stride(0),
         topk_ids.stride(1),
         w_s0,
         w_s1,
+        am_s0,
+        int(source_rank),
         K=k,
         BLOCK_M=block_m,
         BLOCK_K=triton.next_power_of_2(k),
-        HAS_MAP=physical_map is not None,
+        HAS_MAP=(physical_map is not None) or use_striped,
         HAS_PAD_MASK=num_token_non_padded is not None,
         ZERO_WEIGHTS=apply_zero_weights,
+        STRIPE_REPLICAS=use_striped,
     )
     return True
 
@@ -2467,7 +2510,15 @@ def _try_lightop_topk_ids_postprocess(
 
     logical_to_physical_map = None
     if expert_location_dispatch_info is not None:
+        from hcu_sglang.config import ep_static_dispatch_policy
+
         if expert_location_dispatch_info.ep_dispatch_algorithm != "static":
+            return None
+        if (
+            ep_static_dispatch_policy() == "striped"
+            and not getattr(expert_location_dispatch_info, "rank_invariant", False)
+            and getattr(expert_location_dispatch_info, "partial_logical_to_all_physical_map", None) is not None
+        ):
             return None
         logical_to_physical_map = (
             expert_location_dispatch_info.partial_logical_to_rank_dispatch_physical_map
@@ -3385,18 +3436,76 @@ def _post_process_topk_ids(
             and not use_mega_eplb_load_record
             and can_fuse_remap
         ):
+            from hcu_sglang.config import ep_static_dispatch_policy
+
             phys_map = (
                 remap_info.partial_logical_to_rank_dispatch_physical_map
                 if remap_info is not None
                 else None
             )
-            hip_fused_remap_and_pad = _fused_hip_static_remap_and_pad(
-                topk_ids,
-                topk_weights,
-                phys_map,
-                num_token_non_padded,
-                zero_weights=not _skip_hip_pad_mask,
+            _static_policy = ep_static_dispatch_policy()
+            use_waterfill = (
+                remap_info is not None
+                and _static_policy == "waterfill"
+                and not getattr(remap_info, "rank_invariant", False)
+                and getattr(remap_info, "partial_logical_to_all_physical_map", None) is not None
+                and getattr(remap_info, "partial_logical_to_all_physical_map_num_valid", None) is not None
             )
+            use_striped = (
+                remap_info is not None
+                and _static_policy in ("striped", "waterfill")
+                and not getattr(remap_info, "rank_invariant", False)
+                and getattr(remap_info, "partial_logical_to_all_physical_map", None) is not None
+            )
+            hip_fused_remap_and_pad = False
+            if use_waterfill:
+                from hcu_sglang.eplb.hip_waterfill_remap import fused_hip_waterfill_remap_and_pad
+                hip_fused_remap_and_pad = fused_hip_waterfill_remap_and_pad(
+                    topk_ids,
+                    topk_weights,
+                    remap_info.partial_logical_to_all_physical_map,
+                    remap_info.partial_logical_to_all_physical_map_num_valid,
+                    num_token_non_padded,
+                    zero_weights=not _skip_hip_pad_mask,
+                    ep_size=int(getattr(remap_info, "ep_size", 0)),
+                    num_physical_experts=int(getattr(remap_info, "num_physical_experts", 0)),
+                    source_rank=int(getattr(remap_info, "source_rank", 0)),
+                )
+            if (
+                not hip_fused_remap_and_pad
+                and use_striped
+                and getattr(remap_info, "partial_logical_to_all_physical_map_num_valid", None) is not None
+            ):
+                from hcu_sglang.eplb.hip_waterfill_remap import fused_hip_striped_remap_and_pad
+                hip_fused_remap_and_pad = fused_hip_striped_remap_and_pad(
+                    topk_ids,
+                    topk_weights,
+                    remap_info.partial_logical_to_all_physical_map,
+                    remap_info.partial_logical_to_all_physical_map_num_valid,
+                    num_token_non_padded,
+                    zero_weights=not _skip_hip_pad_mask,
+                    source_rank=int(getattr(remap_info, "source_rank", 0)),
+                )
+            if not hip_fused_remap_and_pad:
+                hip_fused_remap_and_pad = _fused_hip_static_remap_and_pad(
+                    topk_ids,
+                    topk_weights,
+                    phys_map,
+                    num_token_non_padded,
+                    zero_weights=not _skip_hip_pad_mask,
+                    all_physical_map=(
+                        remap_info.partial_logical_to_all_physical_map
+                        if use_striped
+                        else None
+                    ),
+                    num_valid=(
+                        remap_info.partial_logical_to_all_physical_map_num_valid
+                        if use_striped
+                        else None
+                    ),
+                    source_rank=int(getattr(remap_info, "source_rank", 0)) if use_striped else 0,
+                    stripe_replicas=use_striped,
+                )
     if _is_cuda and not hcu_deepep_deepgemm and not skip_negative_id_padding:
         # LP path: solve LP outside torch.compile (the solver contains an
         # EP all-reduce that can't run inside compiled regions).
