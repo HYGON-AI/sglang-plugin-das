@@ -149,6 +149,7 @@ class TestDsv41DualBackends(unittest.TestCase):
                 _dsv4_bf16_gather_backend="aiter",
                 _dsv4_query_reuse_zero_lengths=torch.zeros(4096, dtype=torch.int32),
                 is_dspark_draft=False,
+                _dsv4_verify_compact_dedup=False,
                 _get_dsv4_bf16_flashmla_workspace=lambda slot, q, k: (
                     torch.empty((q, k, 1, 512), dtype=torch.bfloat16),
                     torch.empty((q, 1, k), dtype=torch.int32),
@@ -233,6 +234,72 @@ class TestDsv41DualBackends(unittest.TestCase):
         self.assertEqual(args[8], 256)
         self.assertEqual(kwargs["reuse_group"], 1)
 
+
+    def test_swiglu_quant_backend_routing(self):
+        from hcu_sglang.layers.moe import swiglu_quant_backend as sq
+
+        sq._aiter_swiglu_ops.cache_clear()
+        sq._lightop_swiglu_ops.cache_clear()
+        fake_ai_fn = MagicMock()
+        fake_ai_ep = MagicMock()
+        fake_lo_fn = MagicMock()
+        fake_lo_ep = MagicMock()
+        fake_ai_mod = types.SimpleNamespace(
+            fuse_silu_mul_clamp_quant=fake_ai_fn,
+            fuse_silu_mul_clamp_quant_ep=fake_ai_ep,
+        )
+        fake_lo_act = types.SimpleNamespace(fuse_silu_mul_clamp_quant=fake_lo_fn)
+        fake_lo_pkg = types.SimpleNamespace(
+            fuse_silu_mul_clamp_quant=fake_lo_fn,
+            fuse_silu_mul_clamp_quant_ep=fake_lo_ep,
+            activation=fake_lo_act,
+        )
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.dict(
+                sys.modules,
+                {
+                    "lightop": fake_lo_pkg,
+                    "lightop.activation": fake_lo_act,
+                    "aiter.ops.dsv4_swiglu_quant": fake_ai_mod,
+                },
+            ),
+        ):
+            os.environ.pop("SGLANG_DSV41_SWIGLU_QUANT_BACKEND", None)
+            self.assertEqual(sq.swiglu_quant_backend(), "lightop")
+            self.assertIs(sq.get_fuse_silu_mul_clamp_quant(), fake_lo_fn)
+            self.assertIs(sq.get_fuse_silu_mul_clamp_quant_ep(), fake_lo_ep)
+
+            os.environ["SGLANG_DSV41_SWIGLU_QUANT_BACKEND"] = "aiter"
+            self.assertEqual(sq.swiglu_quant_backend(), "aiter")
+            self.assertIs(sq.get_fuse_silu_mul_clamp_quant(), fake_ai_fn)
+            self.assertIs(sq.get_fuse_silu_mul_clamp_quant_ep(), fake_ai_ep)
+
+            os.environ["SGLANG_DSV41_SWIGLU_QUANT_BACKEND"] = "bad"
+            with self.assertRaises(ValueError):
+                sq.swiglu_quant_backend()
+
+        sq._aiter_swiglu_ops.cache_clear()
+        sq._lightop_swiglu_ops.cache_clear()
+
+    def test_mhc_aiter_env_and_pr347_coexist(self):
+        from hcu_sglang import environ
+
+        environ.register_envs()
+        for key in (
+            "SGLANG_DSV41_SWIGLU_QUANT_BACKEND",
+            "SGLANG_HCU_DSV41_MHC_BLOCK32",
+            "SGLANG_HCU_LIGHTOP_MHC_BOUNDARY",
+            "SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN",
+            "SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP",
+            "SGLANG_HCU_FAST_CANDIDATE_TOPK",
+        ):
+            self.assertIn(key, environ._ENV_SPECS)
+
+        self.assertEqual(environ._ENV_SPECS["SGLANG_DSV41_SWIGLU_QUANT_BACKEND"][1], "lightop")
+        self.assertTrue(environ._ENV_SPECS["SGLANG_HCU_DSV41_MHC_BLOCK32"][1])
+        self.assertEqual(environ._ENV_SPECS["SGLANG_HCU_LIGHTOP_MHC_BOUNDARY"][1], 0)
+        self.assertFalse(environ._ENV_SPECS["SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN"][1])
 
 if __name__ == "__main__":
     unittest.main()

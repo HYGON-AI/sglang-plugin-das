@@ -149,7 +149,8 @@ class _NormalArena:
 
     def experts(self, expert):
         from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc as gemm
-        from lightop import fuse_silu_mul_clamp_quant
+        from hcu_sglang.layers.moe.swiglu_quant_backend import get_fuse_silu_mul_clamp_quant
+        fuse_silu_mul_clamp_quant = get_fuse_silu_mul_clamp_quant()
 
         if self.fixed_dispatch and self.rows < FULL_ROWS:
             from hcu_sglang.layers.moe.deepep_fp8 import (
