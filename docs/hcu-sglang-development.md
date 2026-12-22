@@ -7672,6 +7672,16 @@ SGLang 1.0.0 将 `CLIENT_MEDIA_EXCEPTIONS` 移至 `sglang.srt.multimodal.media_i
 - 在 gfx938 上运行配方、PLE 和 QSA 原生解码测试，58 项通过。新增用例覆盖默认值、显式覆盖、原地归约和返回新张量的归约。另以 BF16 TP8 单卡形状和 E4M3 KV 验证 decode、target verify 捕图及重放，结果与参考计算一致。
 - 此前在 SGLang 1.0.0 镜像上显式选择 native-paged 后，FP8 和 INT8 的 TP4 服务均完成捕图。W4A8 在四个 DP rank 各运行三次相同的中等上下文请求，仅应用两处归约修复后通过数从 6/12 提高到 12/12。当前分支未重跑整模，未验证 BF16 八卡服务、BW1000 上的 hipBLAS 分配失败、数据集精度或性能。
 
+## 2026-12-21 HY3 在 gfx936 上使用 FA3 和 E5M2 KV
+
+基于 `release/sglang_v1.0.0` 的 `1530e3c`。HY3 缺少两处架构匹配，导致参数解析回退到 Triton，单独保留 FA3 又会将 Query 转成 FP8。将 `HYV3ForCausalLM` 加入 `server_args_hooks.py` 和 `flashattention_backend.py` 的已有分支，保留原有 Hook 注册点。SGLang 1.0 会将补丁传播到已导入的引用。
+
+使用 BF16、FA3、page size 64、`fp8_e5m2` 和 `SGLANG_KV_LAYOUT_HCU_FA=1` 时，Prefill 和 Decode 保留 BF16 Query。显式设置 K/V scale 仍会报错。关闭该布局时保留原有回退行为。本次未扩展 E4M3 或其他架构。
+
+在相同镜像中运行 `tests/runtime/qwen4_fa3_resolution.py` 和 `tests/runtime/qwen35_fp8_fa.py`，新增用例在原实现上有 7 项失败，修复后共 116 项通过。指定 `GPU_ARCHS=gfx936` 后，基线和候选的 unittest 均运行 810 项，失败 1 项、错误 2 项、跳过 56 项，失败和错误的用例相同。
+
+在 gfx936 上以 TP8 启动 Hy3-Channel-INT8-w8a8，设置 `HCU_SLIMQUANT=0` 和 `--disable-prefill-cuda-graph`，保留解码图。启动日志确认保留 FA3，KV 分配类型为 `torch.float8_e5m2`。健康检查返回 200，5 条中英文算术和常识请求均回答正确并以 `stop` 结束。此版本未复测 GSM8K 或性能。
+
 ## 2026-12-21 CP 前缀共识兼容 SGLang 1.0.0 MatchResult
 
 SGLang 1.0.0 将 `MatchResult.swa_host_hit_length` 替换为多窗口映射 `window_host_hit_lengths`。`hcu_sglang/mem_cache/cp_prefix_consensus.py` 仍在 `around_core_match` 中直接读取 `swa_host_hit_length`，导致混合模型启用 CP 和前缀缓存时在预热或首次请求阶段抛出 `AttributeError`。
@@ -7681,6 +7691,23 @@ SGLang 1.0.0 将 `MatchResult.swa_host_hit_length` 替换为多窗口映射 `win
 `tests/test_cp_prefix_consensus.py` 保留原有旧版字段用例，新增 SGLang 1.0.0 空窗口槽位及多窗口分歧回退用例。
 
 2026-12-21 在双机 16 卡环境下，Flash FP8 CP8 实机预热通过，未再触发读取 `swa_host_hit_length` 时的崩溃。正文推理暴露的 `current_dsa` CP8 topk 布局失配将另案跟踪。
+
+## 2026-12-21 HYV4 在 SGLang 1.0 上使用交错 Prefill CP
+
+基于 `release/sglang_v1.0.0` 的 `1530e3c`。HYV4 专用的模型检查已通过时，宿主的 `handle_context_parallelism` 仍会在 HIP 上拒绝 HYV4。通过同名解析钩子复用已有的拓扑和原生 attn_sink 校验，在宿主函数副本中扩展对应的架构判断。保留原函数的并行度检查和策略初始化。未匹配的模型、未启用 CP 的请求和无法识别的宿主判断沿用原处理逻辑。
+
+HYV4 参数解析不再写入 SGLANG_ENABLE_CP_V2。仅当主架构为 HYV4ForCausalLM、开启 Prefill CP 且初始化了 InterleaveCPStrategy 时，HCU 的 enable_cp_v2() 才为 HYV4 自动开启策略路径。GLM DSA 保留独立判断，GLM-5.3-Flash 和其他模型沿用原有开关逻辑。实际分片仍取决于批次类型和各副本的 token 数。
+
+验证配置使用 HY4-preview Channel INT4 W4A8、gfx938、TP8/EP8/CP8、interleave、dense TP1、DeepEP auto、DSA flashmla_sparse/flashmla_kv、E4M3 KV、NEXTN 3/1/4、关闭 Prefill 图、显存比例 0.80、解码图最大批量 16。模型有 `swiglu_limit=10.0`，默认 LightOp Marlin 路径在权重后处理时报错。启动前设置下列变量，使两种 DeepEP 模式共用 HIPC 权重布局。插件默认值保持不变。
+
+```bash
+export SGLANG_USE_W4A8_CONTIGUOUS_HIPC=1
+export SGLANG_USE_W4A8_MASKED_HIPC=1
+```
+
+收窄模型判断前，在 gfx938 上使用 SGLang 1.0.0 启动成功。健康检查返回 200，中文多轮和英文算术共 3 个回答正确。GSM8K 测试集前 200 题使用零样本对话、关闭思考、温度 0、top_p 1、最大输出 4096 token、并发 16，答对 193 题（96.5%），全部正常结束。另一节点的早期临时版本同题答对 192 题，跨节点对比不能证明单项改动提升了精度。
+
+收窄判断后新增 HYV4 交错策略、关闭 Prefill CP 和 Zigzag 策略的回归测试。尚未重跑整模型。
 
 ## 2026-12-21 GLM-5.3-Flash 旧式 Prefill CP 的交错切分
 
