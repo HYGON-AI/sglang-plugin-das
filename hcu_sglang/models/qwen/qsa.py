@@ -46,9 +46,15 @@ class PrefillPlan(msgspec.Struct, frozen=True):
     row_ends: object
 
 
+class CompletePrefillPlan(msgspec.Struct, frozen=True):
+    row_starts: object
+    row_ends: object
+
+
 class IndexerMetadata(M.QSAIndexerMetadata):
     hcu_prefill: object = None
     hcu_paged_selection: object = None
+    hcu_complete_prefill: object = None
 
 
 def after_metadata(result, backend, forward_batch):
@@ -66,6 +72,14 @@ def after_metadata(result, backend, forward_batch):
     positions = forward_batch.positions
     if positions.ndim == 2:
         positions = positions[0]
+    if (lengths and not meta.is_cuda_graph
+            and max(lengths) // ratio <= meta.block_topk):
+        starts, ends, _ = M.build_qsa_row_ranges(meta.sequence_lengths,
+            positions[:meta.token_to_batch_idx.numel()], meta.token_to_batch_idx, ratio)
+        fields = msgspec.structs.asdict(meta)
+        fields["prefill_sequence_lengths_cpu"] = lengths
+        fields["hcu_complete_prefill"] = CompletePrefillPlan(starts, ends)
+        return msgspec.structs.replace(result, indexer_metadata=IndexerMetadata(**fields))
     from hcu_sglang.models.qwen import qsa_select
     paged = qsa_select.prefill_plan(meta, result, positions, lengths)
     if paged is not None:
@@ -85,6 +99,12 @@ def after_metadata(result, backend, forward_batch):
 
 
 def around_prefill_inputs(original, meta, layer_id, positions, query_sequence_ids=None):
+    complete = getattr(meta, "hcu_complete_prefill", None)
+    if complete is not None and query_sequence_ids is None:
+        from hcu_sglang.models.qwen.qsa_tp_rows import CompletePrefillInputs
+
+        inputs = CompletePrefillInputs(complete, meta, layer_id, positions, original)
+        return inputs, complete.row_starts, complete.row_ends, meta.sequence_lengths
     paged = getattr(meta, 'hcu_paged_selection', None)
     if paged is not None and query_sequence_ids is None:
         from hcu_sglang.models.qwen.qsa_select import PagedPrefillInputs

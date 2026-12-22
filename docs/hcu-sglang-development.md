@@ -8056,3 +8056,12 @@ torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24
 仅为 Qwen 27B 的 BF16 和逐通道 FP8、INT8 单实例 FA3 启动自动设置 `SGLANG_KV_LAYOUT_HCU_FA=1`。未指定 FA3、分开指定预填充或解码后端、P/D 分离时都跳过。保留配置文件和显式环境的优先级，公共 KV 布局默认值不变。
 
 在 SGLang 1.0.0 环境中运行 98 项配方及启动测试，全部通过。另对照 9 份 27B 配置和 1 份 35B 配置，检查默认值及显式覆盖。在 gfx936 双卡上合并 27B 三项设置后，Qwen3.6 BF16 的 3 个问答和 MTP 计数通过。未改动的主线也存在多模态接口导入错误，无法据此确认所有算子注册成功。测试将 Mamba 池上限设为 48，最大并发设为 8。未验证跨节点传输、完整精度和性能。
+
+## 2026-12-22 QSA 预填充按单序列最大压缩块数跳过冗余聚集、打分与 Top-K
+
+当 `Qwen Sparse Attention` 预填充批次内最长单条序列的压缩块数不超过 `block_topk` 时，每行可见压缩块必定全部入选；此前路径仍会在 `after_metadata` 拼接 `compressed_locs`（或构造分页计划），并在每层执行 `index_select`、`Multi-Query Attention` 打分、`Top-K` 与块展开。
+
+- 修改：`hcu_sglang/models/qwen/qsa_order.py` 新增 `_expand_complete_ordered_history`（含 CPU 回退），按插件既有 `around_expand_blocks` 降序规则直接展开完整历史；`hcu_sglang/models/qwen/qsa.py` 新增 `CompletePrefillPlan` 与 `IndexerMetadata.hcu_complete_prefill`，在非图捕获且 `max(lengths) // ratio <= meta.block_topk` 时跳过 `compressed_locs` 与分页计划，并在 `around_prefill_inputs` 透传 `CompletePrefillInputs`；`hcu_sglang/models/qwen/qsa_tp_rows.py` 新增 `CompletePrefillInputs`（移除 `from __future__ import annotations` 避免 Python 3.10 下 `test_pd_trace_tuning` 独立 `exec_module` 加载时 `dataclass` 解析延迟注解失败），在 `around_select_prefill_tokens` 校验契约后直调降序展开，不匹配时回退原路径。复用 `qwen4_exp.py` 既有 3 个 Hook，不改变每层缓存写入。
+- 回归：新增 `tests/test_qsa_complete_prefill.py`（沿用独立加载方式，验证短路、契约不匹配回退及 CPU/GPU 与 `around_expand_blocks` 的 `rtol=0, atol=0` 对拍），并按 `docs/ci.md` 登记至 `tests/hosted_unit_tests.py`。
+- 验证：在 BW100（64 CU，gfx936）与 BW150（80 CU，gfx936）两套环境（Python 3.10.12、PyTorch 2.11.0+dtk2604、Triton 3.6.0+dtk2604、SGLang 0.5.18+dtk2604）通过 `python3 ci/l0_gate.py` 与定向单测 `test_pd_trace_tuning + test_qsa_complete_prefill + test_qsa_fused_select`（30/30）；全量发现失败与错误清单与干净基线逐项一致（零新增回归）。单层预填充预热 A/B（12 组 shape × 双机，20 预热 + 100 对 CUDA Event）24/24 点位 `rtol=0, atol=0`，中位加速比 BW100 为 2.87×–6.94×、BW150 为 2.40×–5.97×。TP4 确定性贪心同序对照（插件 `around_expand_blocks` 完整打分 vs 本 PR 降序展开，20 请求 / 2,560 位置）实现 0 ID 差异、0.0 `logprob` 最大差；跨正序/降序混用会产生 1,661/2,560 差异，故本改动严格绑定插件降序契约。在 SGLang 0.5.18 TP4 隔离服务（11 点）上未观测到全点位单调一致的端到端提速（主表吞吐变动 `-5.12% ~ +9.52%`，`4096 c=4` 未命中且三轮 `-2.70% / +4.05% / +3.78%`），不将单层倍率外推为端到端吞吐收益。本地运行 `python3 tools/build_guide.py` 及 `--check` 通过，按主分支近期 PR 处理保留 `architecture.html` 原快照。
+- 验证范围：BW100、BW150 单层算子 24/24 数值等价与加速比、边界分派、30/30 定向单测及 TP4 降序同序确定性贪心均已完成实测；目标宿主 `sglang==1.0.0` 下的全量容器单测与完整插件装载回归（含 `2051/2052` 边界）将通过 `ci-hcu` CI 及 `1.0.0` 环境进一步覆盖。

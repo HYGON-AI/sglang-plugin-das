@@ -67,6 +67,7 @@ HOSTED_TEST_MODULES = (
     "test_plugin_layout",
     "test_prefill_request_parity",
     "test_python_equivalence",
+    "test_qsa_complete_prefill",
     "test_qsa_fused_select",
     "test_qwen38_dpep_launch",
     "test_qwen3_5_hook_removed",
