@@ -514,7 +514,7 @@ def _project_packed(
             or xs.shape != (m, groups, 1) or xs.dtype != torch.float32
             or not xs.is_contiguous() or q.device != x.device or xs.device != x.device):
         raise ValueError("Invalid pitched WoA INT8 operand")
-    if role == "markov_full" and dtype == torch.bfloat16 and m == 20:
+    if role == "markov_full" and dtype == torch.bfloat16 and m in (20, 32):
         from .dsv41_decode_gemm import try_markov
 
         result = try_markov(q, packed, xs, s, _layout(role, m, groups, rank, k))

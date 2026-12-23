@@ -23,10 +23,10 @@ from hcu_sglang.layers.moe.deepep_fp8 import (
 from sglang.srt.utils import get_int_env_var
 from lightop.activation import fuse_silu_mul_quant, fuse_silu_mul_quant_ep
 from deepgemm import m_grouped_i8_gemm_nt_contiguous
-try:
-    from lightop.activation import fuse_silu_mul_clamp_quant
-except ImportError:
-    from lightop import fuse_silu_mul_clamp_quant
+def fuse_silu_mul_clamp_quant(*args, **kwargs):
+    from hcu_sglang.layers.moe.swiglu_quant_backend import get_fuse_silu_mul_clamp_quant
+
+    return get_fuse_silu_mul_clamp_quant()(*args, **kwargs)
 
 def fuse_silu_mul_quant_ep_wrapper(
     input: torch.Tensor,

@@ -8708,3 +8708,25 @@ Hy3-Channel-INT8-w8a8 在 BW1000（64 GiB，`gfx936`）启用 TP8DP8 + `--deepep
 - 修改 `hcu_sglang/layers/quantization/hcu_deepgemm_w8a8_utils.py`：当 `arch in ("gfx936", "gfx938")`、`not use_asm` 且同时需要 contiguous 与 masked 布局时，先按 `configuration.md` 的顺序打包 masked 布局，再执行 contiguous 打包并校验其输出：为七维 pair32 时丢弃多打的副本，让 `w13_weight_deepgemm_masked`/`w2_weight_deepgemm_masked` 与 `w13_weight_deepgemm`/`w2_weight_deepgemm` 注册同一张量引用；钉定 gedf118 包返回三维 vendor 布局时保持两种布局分别打包；同时改为逐张量（`w13` 后 `w2`）打包并立即释放原权重引用，降低后处理峰值显存。ASM 路径、纯 normal、纯 low_latency 及其他架构保持不变。
 - 更新 `tests/test_int8_deepgemm_weight_dispatch.py`：pair32 统一的包下验证 masked 先打包、副本丢弃后缓冲区对象共用；新增 gedf118（三维 vendor 布局）回退用例验证两种布局分别打包且顺序保持 masked 先行；通过本地 `python ci/l0_gate.py` 并在 SGLang 1.0.0 容器中运行 `tests.test_int8_deepgemm_weight_dispatch` 与 `tests.runtime.compressed_int8`（28/28 通过）。
 - 在 BW1000 8 卡（`gfx936`，64 GiB/卡）与 12-23 镜像（`sglang:1.0.0-ubuntu22.04-dtk2610-py3.12-sf_b090-20261223-2203`）上，通过 `PYTHONPATH` 加载本分支代码，按 `dashhub-284` 完整命令实测 `Hy3-Channel-INT8-w8a8` TP8DP8 + `--deepep-mode auto` + `NEXTN`（2/1/3）+ `slimquant_marlin` + `fp8_e5m2` KV：主模型加载后每卡显存 `42.87 GB`（剩余 `19.68 GB`，不再 OOM），NextN 占 `2.43 GB`（剩余 `17.25 GB`），KV Cache 分配 `50752` tokens，655 s 服务就绪；中英文 `get_weather` 工具调用均返回 `num_calls=1`，基础问答（`42`、`巴黎。`）正确。未测全量 benchmark 精度或吞吐性能。
+## 2026-12-21 · DeepSeek V4.1 W4A8 Decode GEMM
+
+基于插件 `62ee389` 和适配器 `e68ea27`，沿用现有 INT8 投影、Markov 与 BF16 线性层调用入口。插件的 `SGLANG_HCU_DSV41_DECODE_GEMM` 默认为 `blas`。调试脚本直接使用主仓，默认选择 `hybrid`，并设 `SGLANG_OPT_BF16_FP32_GEMM_ALGO=cublas`。在 gfx938 上，混合模式仅为选中的形状启动 Triton，其他形状回退到原库路径。重排权重仅适用于推理期间保持不变的权重，图捕获时若未预热就回退。打包时需包含 `hcu_sglang/layers/quantization/dsv41_gemm_specializations.py`。
+
+单测 `tests/runtime/test_dsv41_decode_gemm.py` 的 11 项通过。两节点各 16 张 gfx938 64CU，DP32、EP32、DSpark 5、单卡 BS32、最大并发 1024、静态显存比例 0.85，使用共享 Engram，关闭 Weight Cache。主模型与草稿模型均完成图捕获。使用原版 TX 客户端、fake prefill、输入参数 110K（实际 111596）、目标输出 512、其他输出 1024、模拟接受长度 3.7。三次目标请求的步耗时均值为 81.283 ms。该值仅记录本次组合测试，未做同环境纯 BLAS 对照。未验证 72CU、真实文本精度或新构建的 wheel。
+
+上述 TX 数据在模块和内核改名前采集。改名后复核分派单测和 Triton 入口名称，未重新执行整模性能测试。
+
+## 2026-12-22 · DeepSeek V4.1 FP4 Paged MQA Logits 与 Gather 双后端切换
+
+为对齐 `lightop` 最近两笔优化迁移（`8e7a8eb1` 与 `391a6b76`），插件保留原 `lightop` 路径并通过环境变量支持切换新后端：
+
+- `SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND`（`lightop` / `deepgemm`，默认 `lightop`）：控制 DSV4.1 FP4 paged MQA logits decode indexer 路由至 `lightop` 或 `deepgemm-das`；`candidate_block_table` 场景保持在 `lightop`。
+- `SGLANG_DSV4_HCU_BF16_GATHER_BACKEND`（`lightop` / `aiter`，默认 `lightop`）：控制 DSV4 FP8→BF16 paged KV gather/upconvert 路由至 `lightop` 或 `aiter-das`（按需惰性导入 `aiter.ops.dsv4_gather_upconvert`）。对齐 `aiter-das` 上游 PR #60（`63bed48`）后，`aiter` 分支仅要求单一接口 `dsv4_gather_upconvert_compact_k_cache_paged`，纯 SWA（含 `Q=160` 等大 batch）通过 `bk=0` 零长度切片复用同一接口，双 SWA+Extra 走 `combined` 工作区，`dedup` 未显式开启时静默禁用。
+
+在 `rye_sglang_adapter`（`source /opt/open-sglang/env.sh`）验证：`tests/runtime/test_dsv41_dual_backends.py`（4 项 `OK`）、`ci/l0_gate.py`（`passed`）、`python3 -m unittest discover -s tests`（607 项通过，16 项跳过）。既有 `tests/runtime/test_dsv41_decode_bf16_gather.py` 因测试 fixture 未设置 `_dsv4_compact_gather_enabled`（历史遗留）报错，本次未改动。
+
+## 2026-12-22 · Rebase 上游 PR #347、迁移 PR #261 SwiGLU 2304 与 mHC gfx938 至 AITER
+
+- 插件分支已基于 `upstream/release/sglang_v0.5.22`（`2987e69`，含 PR #347 `376b994`）重放全部 5 笔本地提交（保留 PR #347 的 verify dedup / candidate TopK / EPLB waterfill 及本地 draft static EPLB、mHC `tf32`、hybrid GEMM、DeepGEMM FP4 与 AITER PR #60 gather）。
+- `SGLANG_DSV41_SWIGLU_QUANT_BACKEND`（`lightop` / `aiter`，默认 `lightop`）：迁移 LightOp PR #261（`c7a7524a`）多波 `d=2304` SwiGLU INT8 量化算子至 `aiter-das`（`module_dsv4_swiglu_quant`），通过 `hcu_sglang/layers/moe/swiglu_quant_backend.py` 保留 `lightop` 路径。
+- 迁移 LightOp PR #261 + `lightop-mhc-c7a7524a.patch`（`packed120::hc_boundary_v8_18` 与 `sinkhorn_int8_gfx938_q11`）至 `aiter-das`（`module_dsv4_mhc_gfx938`），插件内 `mhc.py` 与 `mhc_boundary_hip.py` 直接路由至 `aiter.ops.dsv4_mhc_gfx938`（不保留 `lightop` mHC 路径），由 `SGLANG_HCU_DSV41_MHC_BLOCK32`、`SGLANG_HCU_LIGHTOP_MHC_BOUNDARY`、`SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN` 与 `SGLANG_HCU_MHC_PACK120` 控制。

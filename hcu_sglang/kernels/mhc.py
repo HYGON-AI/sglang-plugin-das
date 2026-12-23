@@ -24,7 +24,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -3195,6 +3195,35 @@ def rmsnorm_per_token_int8_with_sinkhorn(
     return (q, scale), out_norm
 
 
+_LIGHTOP_RMS_INT8_SINKHORN = (
+    is_hcu() and envs.SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN.get()
+)
+
+
+@cache_once
+def _aiter_rms_int8_sinkhorn_op():
+    try:
+        from aiter.ops.dsv4_mhc_gfx938 import rmsnorm_int8_sinkhorn_out
+
+        return rmsnorm_int8_sinkhorn_out
+    except (ImportError, OSError, AttributeError) as exc:
+        import warnings
+
+        warnings.warn(
+            f"AITER RMSNorm INT8 Sinkhorn unavailable, using Triton ({exc}).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+
+
+@cache_once
+def _log_aiter_rmsnorm_int8_sinkhorn_out():
+    import logging
+
+    logging.getLogger(__name__).info("AITER rmsnorm_int8_sinkhorn_out dispatched")
+
+
 def _rmsnorm_per_token_quant_with_sinkhorn(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -3219,6 +3248,43 @@ def _rmsnorm_per_token_quant_with_sinkhorn(
     out_scale = torch.empty((M, 1), dtype=torch.float32, device=dev)
     if M == 0:
         return out_q, out_scale, out_norm
+    if (
+        _LIGHTOP_RMS_INT8_SINKHORN
+        and not coefficients.materialized
+        and 6 <= M <= 192
+        and M % 6 == 0
+        and K == 5120
+        and q_dtype == torch.int8
+        and q_max == 127.0
+        and x.dtype == torch.bfloat16
+        and x.device.type == "cuda"
+        and coefficients.k == 20480
+        and coefficients.hc_mult == 4
+        and coefficients.mix == 24
+        and coefficients.num_slices == 80
+        and coefficients.sinkhorn_iters == 20
+    ):
+        op = _aiter_rms_int8_sinkhorn_op()
+        if op is not None and op(
+            x,
+            weight,
+            coefficients.part_mix,
+            coefficients.part_sq,
+            coefficients.hc_scale,
+            coefficients.hc_base,
+            out_norm,
+            out_q,
+            out_scale,
+            coefficients._pre,
+            coefficients._post,
+            coefficients._comb,
+            eps,
+            coefficients.rms_eps,
+            coefficients.hc_eps,
+        ):
+            _log_aiter_rmsnorm_int8_sinkhorn_out()
+            coefficients.materialized = True
+            return out_q, out_scale, out_norm
     m = 0 if coefficients.materialized else M
     coefficients.materialized = True
     CHUNK = rmsnorm_row_chunk(K)

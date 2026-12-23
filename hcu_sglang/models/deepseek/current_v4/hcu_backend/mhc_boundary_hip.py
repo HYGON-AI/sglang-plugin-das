@@ -1,6 +1,7 @@
 """HIP mHC sublayer boundary: hc_post + collapse + mixing statistics, with the
 reduce + sinkhorn launched alone or hosted by the layer's next RMSNorm (HcCoefficients)."""
 
+import os
 from typing import Optional, Tuple, Union
 
 import torch
@@ -16,12 +17,15 @@ from sglang.kernels.ops.quantization.rmsnorm_fake_quant_amd_gfx95 import (
     rmsnorm_row_chunk,
     row_major_2d,
 )
+from sglang.srt.environ import envs
 from sglang.srt.utils.common import is_gfx95_supported, is_hip
 from hcu_sglang.utils.detection import is_hcu
 
 _is_hip = is_hip() or is_hcu()
-# CDNA has no tf32: the mixing dot runs in ieee fp32 (the CUDA kernel uses tf32x3)
-_HC_MIX_DOT_PRECISION = "ieee"
+_HC_MIX_DOT_PRECISION = os.environ.get(
+    "SGLANG_HCU_MHC_MIX_DOT_PRECISION",
+    "tf32" if is_hcu() else "ieee",
+)
 
 # a CTA owns every HC copy of its tile: a row's fp32 operation order depends on (H, HC), not on M
 _HC_BOUNDARY_BLOCK_M = 16
@@ -30,6 +34,34 @@ _HC_BOUNDARY_NUM_WARPS = 4
 _HC_BOUNDARY_NUM_STAGES = 1
 # the reduce + sinkhorn row uses the norm kernel's warp count whether hosted there or launched alone
 _HC_SINKHORN_NUM_WARPS = 4
+_HC_BOUNDARY_HCU_BLOCK32 = is_hcu() and envs.SGLANG_HCU_DSV41_MHC_BLOCK32.get()
+_HC_BOUNDARY_LIGHTOP_WAVE4 = (
+    _HC_BOUNDARY_HCU_BLOCK32 and envs.SGLANG_HCU_LIGHTOP_MHC_BOUNDARY.get() == 4
+)
+
+
+@cache_once
+def _hc_boundary_wave4_op():
+    import warnings
+
+    try:
+        from aiter.ops.dsv4_mhc_gfx938 import hc_boundary_partial_wave4_out
+
+        return hc_boundary_partial_wave4_out
+    except (ImportError, OSError, AttributeError) as exc:
+        warnings.warn(
+            f"AITER mHC 4-wave kernel unavailable, using Triton ({exc}).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+
+
+@cache_once
+def _log_aiter_hc_boundary_partial_wave4_out():
+    import logging
+
+    logging.getLogger(__name__).info("AITER hc_boundary_partial_wave4_out dispatched")
 
 
 @triton.jit
@@ -904,6 +936,30 @@ def _hc_boundary_partials(
         return part_mix, part_sq
     if prefill is None:
         prefill = _hc_boundary_use_prefill(m, has_post, has_combine, x)
+    if (
+        _HC_BOUNDARY_LIGHTOP_WAVE4
+        and not prefill
+        and 6 <= m <= 192
+        and m % 6 == 0
+        and (h, hc_mult, mix) == (5120, 4, 24)
+        and residual.dtype == torch.bfloat16
+        and dev.type == "cuda"
+    ):
+        op = _hc_boundary_wave4_op()
+        if op is not None and op(
+            x,
+            residual,
+            post_in,
+            comb_in,
+            pre_prev,
+            hc_fn,
+            residual_out,
+            y,
+            part_mix,
+            part_sq,
+        ):
+            _log_aiter_hc_boundary_partial_wave4_out()
+            return part_mix, part_sq
     placeholder = part_sq
     if prefill:
         mod = _hc_boundary_prefill_module()

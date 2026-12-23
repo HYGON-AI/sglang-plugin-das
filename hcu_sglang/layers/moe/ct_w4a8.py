@@ -30,7 +30,9 @@ def forward_contiguous(self, dispatch_output):
     )
 
     from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
-    from lightop import fuse_silu_mul_clamp_quant, fuse_silu_mul_quant
+    from lightop import fuse_silu_mul_quant
+    from hcu_sglang.layers.moe.swiglu_quant_backend import get_fuse_silu_mul_clamp_quant
+    fuse_silu_mul_clamp_quant = get_fuse_silu_mul_clamp_quant()
 
     x = dispatch_output.hidden_states
     x_scale = dispatch_output.hidden_states_scale
@@ -107,7 +109,9 @@ def forward_contiguous(self, dispatch_output):
 
 
 def forward_masked(self, dispatch_output):
-    from lightop import fuse_silu_mul_clamp_quant_ep, fuse_silu_mul_quant_ep
+    from lightop import fuse_silu_mul_quant_ep
+    from hcu_sglang.layers.moe.swiglu_quant_backend import get_fuse_silu_mul_clamp_quant_ep
+    fuse_silu_mul_clamp_quant_ep = get_fuse_silu_mul_clamp_quant_ep()
 
     x = dispatch_output.hidden_states
     scale = dispatch_output.hidden_states_scale

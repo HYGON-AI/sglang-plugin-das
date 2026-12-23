@@ -142,9 +142,10 @@ def markov(q, packed, xs, ws):
     m, _, k = q.shape
     n = ws.numel()
     out = torch.empty((m, 1, n), device=q.device, dtype=torch.bfloat16)
+    bk, stages = (64, 1) if m == 32 else (32, 2)
     _dsv41_markov_int8_gemm_kernel[(n // 256, 1)](
-        q, packed, xs, ws, out, m, n, k, 1280, 32, 256, 32,
-        num_warps=4, num_stages=2, matrix_instr_nonkdim=16,
+        q, packed, xs, ws, out, m, n, k, 1280, 32, 256, bk,
+        num_warps=4, num_stages=stages, matrix_instr_nonkdim=16,
         kpack=1, enable_fp_fusion=False,
     )
     return out
