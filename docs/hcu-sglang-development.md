@@ -7904,4 +7904,14 @@ GLM-5.3 Channel FP8 W8A8 在 TP8 IFB、EP1、A2A 为 `none` 时使用普通 `Fus
 - `hcu_sglang/http_worker.py` 在 `is_hcu()` 成立时用 `setdefault` 设置 `SGLANG_HTTP_SERVER_APP_PATH`，保留显式值、非 HCU 路径与旧版 `uvicorn.run` Hook。官方 `environ.py` 的 `EnvField.get()` 每次读取环境，先导入模块也能读到后设的值。单 worker 仍直接使用应用对象。
 - 无可见设备时，插件主入口在注册量化 Hook 前返回。仅在解析 `hcu_sglang.http_worker:app` 的无卡进程中，先登记一次校验 Hook，再由 `load_plugins()` 应用。校验时才导入官方量化表，复用现有方法注册、冲突检查和 HIP 校验逻辑。其他无卡角色的注册范围不变。
 - `tests/test_http_worker.py` 在独立子进程中使用官方环境字段、Uvicorn 导入器、插件加载器和模型配置校验方法，覆盖 HCU / 非 HCU 路径注入、用户显式覆盖、有卡/无卡设备可见性及检查点量化识别。旧代码和仅注入路径的中间版本均复现原异常；修复后全部通过。
-- 本地使用 Python 3.12、CPU Torch 及官方 1.0.0 源码通过新增及受影响单测、L0、`py_compile` 与 `git diff --check`。尚未实机运行 `--tokenizer-worker-num 8` 验证真实服务器监听与模型推理。
+- 本地使用 Python 3.12、CPU Torch 及官方 1.0.0 源码通过新增及受影响单测、L0、`py_compile` 与 `git diff --check`。
+
+**2026-12-23 真实容器 8 HTTP worker A/B 验证（0 显存）**
+
+SGLang 1.0.0 与 Uvicorn 0.58.0 使用同一份 GLM-5.3-Flash-W4A8-INT4 检查点配置，设置 `--quantization slimquant_w4a8 --tokenizer-worker-num 8`。两组插件仅 `http_worker.py` 不同。每组由 Uvicorn 创建 8 个独立进程，逐进程检查应用入口、调用栈和量化校验结果。
+
+- 基线 `24e2aa2c` 的 8 个进程均导入官方应用，从 `init_multi_tokenizer` 进入 `TokenizerManager.init_model_config`，在 `ModelConfig._verify_quantization` 全部复现上述异常。
+- 加入修复后，8 个进程均通过 `hcu_sglang.http_worker:app` 加载插件，命中量化注册逻辑并通过官方校验，量化方法均为 `slimquant_w4a8`。原异常出现 0 次。
+- 另用模型配置副本校验 `slimquant_marlin`。原检查点配置解析为 `slimquant_w4a8_marlin`，构造的 `compressed-tensors`（`pack-quantized`）配置解析为 `slimquant_marlin`，两项各 8/8 通过。未加载对应权重执行计算。
+
+测试隔离设备节点，关闭 adapter 自动加载并隔离可选 vLLM 依赖。父进程模拟平台识别结果，调用插件入口注册函数，预设服务参数和调度器占位信息，跳过完整启动参数解析。所有子进程可见设备数为 0，均未初始化设备。验证止于模型配置初始化，未覆盖完整服务就绪、端口复用或 Granian。8 卡端到端推理待空闲节点或 CI 复验。
