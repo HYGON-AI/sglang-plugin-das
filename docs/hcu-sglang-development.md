@@ -50,6 +50,7 @@
 - [2026-11-23：Qwen-Image 2.1 Ulysses 直收 PR 同步](#2026-11-23-qwen-image-21-ulysses-直收-pr-同步)
 - [2026-11-24：Qwen-Image 2.1 Ulysses 直收 release 更新](#2026-11-24-qwen-image-21-ulysses-直收-release-更新)
 - [2026-11-24：Diffusion FP8 W8A16 回退](#2026-11-24-diffusion-fp8-w8a16-回退)
+- [2026-12-15 Qwen4 GDN 输入投影权重对齐](#2026-12-15-qwen4-gdn-输入投影权重对齐)
 
 - [2026-11-24：MiniMax H3 FA 后端透传](#2026-11-24-minimax-h3-fa-后端透传)
 - [2026-11-25：MiniMax H3 DiT 上游 QK Norm + RoPE](#2026-11-25-minimax-h3-dit-上游-qk-norm--rope)
@@ -1029,6 +1030,11 @@ n19 Prefill 使用 Torch MLA 路径。2026-11-20 17:27:25 向 P 端直接发送�
 Object V5 可执行，V6 无法解析 kernel 符号。该版本组合的 DeepEP + DeepGEMM
 端到端生成仍待验证。
 
+## 2026-12-15 Qwen4 GDN 输入投影权重对齐
+
+启动前设置 `SGLANG_QWEN4_ALIGN_GDN_IN_PROJ=1`，默认关闭。仅在 gfx938、`qwen4_exp_text`、注意力 TP1 且宿主已合并无缩放的 BF16 权重时生效。QKVZ 占 12288 行，BA 占 64 行，输入宽度为 2048。加载时将 12352 行补零至 12800 行，每层增加 1.75 MiB。两个参数仍指向有效行，前向保留宿主的分派逻辑，只裁剪补齐的 BA 输出。
+
+`tests/test_qwen4_gdn_alignment.py` 覆盖回退和裁剪。gfx938 上运行 `HCU_PLUGIN_RUN_GPU_TESTS=1 python -m pytest tests/runtime/qwen4_gdn_alignment.py`，检查权重共享、重复初始化、FP32 参考精度和更新输入后的 Graph 回放。矩阵形状变化可能改变累加顺序，不保证与原路径逐位相同。
 ## 附录：布局、操作方式与汇总
 
 以下为布局说明、使用方法、维护规范及跨阶段验证汇总，不作为单独时间事件排序；表内版本和历史结果保留原有含义。
