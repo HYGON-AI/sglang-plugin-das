@@ -8531,3 +8531,22 @@ HCU 插件在 SGLang 1.0.0 的采样接口上实现 [上游 #52035](https://gith
 PR #369 评审修复。较早的宿主缺少私有函数 `_page_stride`，线性写入会抛出 `AttributeError`。插件现在检查页内连续性，单页取页宽，多页取实际行步长，并要求步长不小于页宽且按 4 字节对齐。写入时优先读取 Triton 内核的 `arg_names`，缺失时用 `inspect.signature`。仅声明 `BUF_NUMEL_PER_PAGE` 的旧接口要求缓冲区连续，传入每页元素数。其余接口传入 `BUF_PAGE_STRIDE`，允许行间填充。
 
 本次在指定的 1.0.0 参考源码上运行 CPU 回归，模拟宿主缺少该函数和新旧内核签名。修复前 5 个子用例复现异常，修复后 `tests/test_dsa_layersplit_linear_cache.py` 7/7 通过，覆盖单页、连续多页、行间填充、页内不连续、页重叠与步长未对齐。`ci/l0_gate.py`、Ruff 0.17.8、`py_compile` 和 `git diff --check` 均通过。本次未在旧宿主或真实设备上运行内核，上述实机结果来自此前验证。
+
+## 2026-12-22 修复 DSA HiCache 紧凑 Index-K 与 LayerSplit 的层映射
+
+在 `0a3581be` 和 SGLang 1.0.0 上，用 78 层、21 个索引层复现了官方 `memory_pool.py:5657` 的越界。官方 KV 描述已按归属截取本地层，Indexer 仍以本地层号访问紧凑数组。插件的旧 `host_pool_decls` 入口在该版本已失效。`mem_cache/dsa.py` 和 `dsa_pool_methods.py` 改接 `get_device_pool_infos`，按 KV 层顺序取本 rank 的索引层，以起始层加本地层号查紧凑下标，对外保留模型层号。物理页取缓存分配宽度，保留索引算子的页宽和压缩比。
+
+LayerSplit 非拥有层的 KV 和 Index-K 都有零行占位，远端暂存区独立。`glm53_index_k_host.py` 让主机池仅为实际拥有的层分配空间，跳过空索引池和非本地草稿的传输，按完整物理页批量写回，按控制器层号逐层回读。固定容量按相同层数预算折算。`page_first_direct` 初始化按层取视图。`dsa_layer_split_integration.py`、`glm5_layer_split.py` 将新版草稿映射交给官方主机池。统一前缀树继续按 KV 的 token 页派生索引池传输，保留原有哈希和逐层完成事件。LayerSplit 仍限于 L1/L2，动态挂载 L3 与启动检查一致。
+
+同步更新钩子目标清单。设置 `SGLANG_SOURCE_ROOT` 指向 1.0.0 解包目录并将其加入 `PYTHONPATH`，运行 `python3.12 -m unittest -v tests.test_dsa_hicache`，11 项通过。用官方配置、组装器、控制器和 L2 传输代码检查常规稀疏及全层索引、四个 rank、单层草稿、空索引池、FP8、INT8、BF16、压缩页和宽页。CPU 张量代替设备分配和底层拷贝算子，分别检查主机页内容、回读字节和事件顺序。覆盖 `page_first` 的 kernel、`page_first_direct` 的 direct 及 `layer_first` 的两种后端。临时合入 #369 的两个运行时文件后，连同该分支的测试共 16 项通过。
+
+### 2026-12-22 复核 LayerSplit 主机容量、Hybrid 索引池和 L3 限制
+
+在 SGLang 1.0.0 的官方组装路径上复现了 19 层分片少一页、Hybrid 包装后空 BF16 索引池越界和外部 linker 漏检。`glm53_index_k_host.py` 按最大分片层数和预留草稿层数精确换算固定容量，调用官方 PP 容量同步后按物理页对齐并保留一页填充。比例模式沿用官方计算，两种模式均仅按本地层分配。配置阶段保留 Hybrid 根池供官方合并描述，插件按内层 DSA 池过滤空索引、构建非空索引池并拒绝动态挂载 L3。`layer_split_pipeline.py` 在启动时同时检查存储后端和外部 linker。钩子目标未变。
+
+使用 Python 3.12、CPU PyTorch 和官方源码运行 `tests.test_dsa_hicache`，15 项通过。78 层、CP4、每层每 token 576 字节、每页 64 个 token、固定 288 GB 时，四个 rank 各有 390,626 页、25,000,064 个 token。比例 1.2、设备容量 256 个 token 时各有 5 页。大容量用例运行官方主机池构造，用 meta 张量检查分配形状和字节数，跳过空闲槽初始化。压缩开关两种状态均验证页写回和回读。扩展回归含上述用例，共 181 项通过，7 项及 1 个测试类因设备、依赖或配套源码布局要求跳过。
+
+### 2026-12-23 实机验证记录（变基至 `ad221bfe`）
+
+- 实机环境：SGLang 1.0.0 + DTK 26.10，8×144G HCU，`GLM-5.3-Channel-INT4-w4a8`（`compressed-tensors`），单机 4P+4D、`--enable-dsa-cache-layer-split`、`--enable-hierarchical-cache`、固定 `--hicache-size 2`、`--moe-a2a-backend deepep --deepep-mode normal`、`--cuda-graph-backend-prefill disabled`。
+- 实测结果：P/D 服务及 Router 全部健康就绪，4 个 Prefill rank 主机页数完全一致（均为 2269 页），紧凑 Index-K 广播正常；7 轮多轮前缀复用与驱逐回读冒烟全部正常结束（重复前缀每次命中 2112 tokens；设备驱逐后触发 Host 回读命中 2112 / Device 0，回读后生成 token 与基线完全一致）。未单独在实机构造 Hybrid 空索引池或真实 L3 存储后端压测。
