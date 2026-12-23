@@ -285,3 +285,5 @@ def _register() -> None:
     from hcu_sglang.layers.gemm import hooks as gemm_hooks
     gemm_hooks.register()
     logger.info("[hcu_sglang] optimization hooks registered")
+
+# Guide freshness probe (temporary test PR).
