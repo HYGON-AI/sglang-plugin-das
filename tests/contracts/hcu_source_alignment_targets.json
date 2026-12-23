@@ -485,6 +485,7 @@
     "sglang.srt.layers.engram._sorted_host_reads",
     "sglang.srt.layers.engram.engram_gate",
     "sglang.srt.layers.engram.engram_hash_ids",
+    "sglang.srt.layers.hyperconnection.GatedResidual.__init__",
     "sglang.srt.layers.hyperconnection.fused_hc_mix",
     "sglang.srt.layers.layer_boundary.ops.dp_gather",
     "sglang.srt.layers.layer_boundary.stage.StageBoundary.prepare",
