@@ -22,7 +22,14 @@ ROOT_FILES = ("README.md", "AGENTS.md")
 FOLDERS = ("docs",)
 EXTENSIONS = {".md"}
 EXCLUDED_DIRS = ("docs/history",)
-EXCLUDED_PATTERNS = ("docs/hcu-sglang-development*.md",)
+# Development ledgers and historical validation records are not architecture or
+# usage docs; the validation records also keep the legacy naming from delivery
+# time, which trips the compliance scan when inlined into the regenerated page.
+EXCLUDED_PATTERNS = (
+    "docs/hcu-sglang-development*.md",
+    "docs/delivery-validation.md",
+    "docs/v3-runtime-validation.md",
+)
 
 
 def source_files(root: Path) -> list[Path]:
