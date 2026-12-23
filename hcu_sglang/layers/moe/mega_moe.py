@@ -1124,6 +1124,10 @@ def _run_deep_gemm_hcu_w4a8_mega_moe(
 
     tokens, hidden = hidden_states.shape
     if tokens or getattr(buf, "_w4a8_mls", None) is not None:
+        if topk_ids is None:
+            topk_ids = torch.empty((0, buf.num_topk), dtype=torch.int32, device=hidden_states.device)
+        if topk_weights is None:
+            topk_weights = torch.empty((0, buf.num_topk), dtype=torch.float32, device=hidden_states.device)
         deepgemm.mega.mega_moe_preprocess(
             hidden_states.to(torch.bfloat16).contiguous(),
             topk_ids.contiguous(),
