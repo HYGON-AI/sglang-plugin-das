@@ -68,3 +68,28 @@ def test_hcu_layout_sparse_attention_matches_math_and_replays(dtype):
     indices.copy_(torch.tensor([[1,8,-1,-1],[0,3,11,-1]], device="cuda", dtype=torch.int32))
     graph.replay()
     torch.testing.assert_close(output.float(), expected(), atol=0.015, rtol=0.015)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3fn", "e5m2"])
+@pytest.mark.parametrize("zero_fill_cols", [0, 48])
+def test_compact_kv_block_boundaries(dtype, zero_fill_cols):
+    from sglang.srt.layers.attention.qsa.sparse_attn import qwen_sparse_kv_extraction_compact_triton
+
+    lengths = torch.tensor([0, 1, 15, 16, 17, 33], dtype=torch.int32, device="cuda")
+    batch, topk = len(lengths), 33
+    cols = torch.arange(topk, dtype=torch.int32, device="cuda")
+    indices = torch.where(cols < lengths[:, None], cols, -1)
+    req = torch.arange(batch, dtype=torch.int32, device="cuda")
+    table = torch.arange(batch * topk, dtype=torch.int32, device="cuda").view(batch, topk)
+    counts = torch.full_like(lengths, zero_fill_cols) if zero_fill_cols else lengths
+    cu = torch.nn.functional.pad(counts.cumsum(0, dtype=torch.int32), (1, 0))
+    k = torch.randn(batch * topk, 2, 128, device="cuda").to(dtype)
+    v = (-k.float()).to(k.dtype)
+    expected = [torch.full((batch * 48, 2, 128), 42, dtype=torch.bfloat16, device="cuda") for _ in range(2)]
+    actual = [t.clone() for t in expected]
+    args = (k, v, table, req, indices, lengths, cu)
+    original = qwen_sparse_kv_extraction_compact_triton
+    original(*args, *expected, batch, topk, zero_fill_cols)
+    K.around_compact_kv(original, *args, *actual, batch, topk, zero_fill_cols)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
