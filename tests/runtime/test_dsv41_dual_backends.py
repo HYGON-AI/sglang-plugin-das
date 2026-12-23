@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
 import os
 import sys
 import types
@@ -300,6 +302,35 @@ class TestDsv41DualBackends(unittest.TestCase):
         self.assertTrue(environ._ENV_SPECS["SGLANG_HCU_DSV41_MHC_BLOCK32"][1])
         self.assertEqual(environ._ENV_SPECS["SGLANG_HCU_LIGHTOP_MHC_BOUNDARY"][1], 0)
         self.assertFalse(environ._ENV_SPECS["SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN"][1])
+
+
+    def test_deepgemm_fp4_backend_ignores_missing_lightop(self):
+        fake_dg = types.SimpleNamespace(
+            paged_mqa_logits_fp4=lambda *args, **kwargs: None,
+            get_paged_mqa_logits_fp4_metadata=lambda *args, **kwargs: None,
+            PAGED_MQA_LOGITS_FP4_MAX_SCHEDULE_ROWS=256,
+        )
+        with (
+            patch.dict(os.environ, {"SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND": "deepgemm"}),
+            patch.object(lightop_indexer, "_is_hcu", True),
+            patch.object(lightop_indexer, "_lightop_modules", return_value=None),
+            patch.object(lightop_indexer, "_deepgemm_module", return_value=fake_dg),
+        ):
+            self.assertTrue(lightop_indexer.lightop_paged_indexer_available())
+            self.assertTrue(lightop_indexer.schedule_rows_supported(64, 1))
+            self.assertFalse(lightop_indexer.schedule_rows_supported(512, 1))
+
+        lightop_indexer.lightop_paged_indexer_available.cache_clear()
+        incomplete_dg = types.SimpleNamespace(paged_mqa_logits_fp4=lambda *args, **kwargs: None)
+        with (
+            patch.dict(os.environ, {"SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND": "deepgemm"}),
+            patch.object(lightop_indexer, "_is_hcu", True),
+            patch.object(lightop_indexer, "_lightop_modules", return_value=None),
+            patch.object(lightop_indexer, "_deepgemm_module", return_value=incomplete_dg),
+        ):
+            with self.assertRaises(RuntimeError):
+                lightop_indexer.lightop_paged_indexer_available()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -83,15 +83,6 @@ def lightop_paged_indexer_available() -> bool:
         return True
     if not envs.SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER.get():
         return False
-    mods = _lightop_modules()
-    if mods is None:
-        return False
-    (op, attention) = mods
-    abi = getattr(attention, 'PAGED_MQA_LOGITS_FP4_ABI', 1)
-    missing = [name for name in ('paged_mqa_logits_fp4', 'get_paged_mqa_logits_metadata', 'dsv41_candidate_block_table') if not hasattr(op, name)]
-    if abi < _REQUIRED_ABI or missing:
-        logger.warning('LightOp lacks the paged fp4 indexer (abi=%s, missing=%s); the DSV4.1 decode indexer keeps the slot-based path', abi, missing)
-        return False
     fp4_backend = _fp4_paged_logits_backend()
     if fp4_backend == 'deepgemm':
         dg = _deepgemm_module()
@@ -105,6 +96,15 @@ def lightop_paged_indexer_available() -> bool:
             )
         logger.info('Using DeepGEMM for the DSV4.1 paged fp4 decode indexer')
         return True
+    mods = _lightop_modules()
+    if mods is None:
+        return False
+    (op, attention) = mods
+    abi = getattr(attention, 'PAGED_MQA_LOGITS_FP4_ABI', 1)
+    missing = [name for name in ('paged_mqa_logits_fp4', 'get_paged_mqa_logits_metadata', 'dsv41_candidate_block_table') if not hasattr(op, name)]
+    if abi < _REQUIRED_ABI or missing:
+        logger.warning('LightOp lacks the paged fp4 indexer (abi=%s, missing=%s); the DSV4.1 decode indexer keeps the slot-based path', abi, missing)
+        return False
     logger.info('Using LightOp for the DSV4.1 paged fp4 decode indexer')
     return True
 

@@ -22,8 +22,10 @@ from sglang.srt.utils.common import is_gfx95_supported, is_hip
 from hcu_sglang.utils.detection import is_hcu
 
 _is_hip = is_hip() or is_hcu()
-# CDNA has no tf32: the mixing dot runs in ieee fp32 (the CUDA kernel uses tf32x3)
-_HC_MIX_DOT_PRECISION = os.environ.get("SGLANG_HCU_MHC_MIX_DOT_PRECISION", "tf32")
+_HC_MIX_DOT_PRECISION = os.environ.get(
+    "SGLANG_HCU_MHC_MIX_DOT_PRECISION",
+    "tf32" if is_hcu() else "ieee",
+)
 
 # a CTA owns every HC copy of its tile: a row's fp32 operation order depends on (H, HC), not on M
 _HC_BOUNDARY_BLOCK_M = 16
