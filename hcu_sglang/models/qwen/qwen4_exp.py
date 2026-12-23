@@ -355,6 +355,10 @@ def register_hooks():
     qwen4_kv_fp4.register_hooks()
     def register(target, fn, kind=HookType.AROUND):
         HookRegistry.register(target, fn, kind)
+    if envs.SGLANG_QWEN4_PAD_LM_HEAD.get():
+        from hcu_sglang.models.qwen.lm_head import around_compute_lm_head
+
+        register("sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head", around_compute_lm_head)
     register("sglang.srt.layers.hyperconnection.fused_hc_mix", hc_mix.around_fused_hc_mix)
     register("sglang.srt.layers.attention.hybrid_linear_attn_backend.fused_mamba_state_scatter_with_mask", state_scatter.around_state_scatter)
     register("sglang.srt.models.qwen4_exp.Qwen4ExpPinnedHostEmbedding", ple.Qwen4ExpPinnedHostEmbedding, HookType.REPLACE)
