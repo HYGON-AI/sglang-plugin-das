@@ -6,9 +6,12 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 ## 时间索引
 
+- [2026-12-22 Qwen4 LM Head TP4 分片](#2026-12-22-qwen4-lm-head-tp4-分片)
+- [2026-12-15 Qwen4 LM Head 小矩阵补齐](#2026-12-15-qwen4-lm-head-小矩阵补齐)
 - [2026-12-17 DSV41 Decode GEMM](#2026-12-17-dsv41-decode-gemm)
 - [2026-12-14 GLM 0.5.22 启动兼容修复（LightOp RoPE、BMM 融合保护与 SlimQuant W4A8 共享专家分离）](#2026-12-14-glm-0522-启动兼容修复lightop-ropebmm-融合保护与-slimquant-w4a8-共享专家分离)
 - [2026-12-15 LTX-2.3 VAE 空间分块并行解码](#2026-12-15-ltx-23-vae-空间分块并行解码)
+- [2026-12-15 Qwen4 HC Mix 四路归约](#2026-12-15-qwen4-hc-mix-四路归约)
 - [2026-12-13 MiniMax H3 TeaCache 兼容 DiT 逐层卸载](#2026-12-13-minimax-h3-teacache-兼容-dit-逐层卸载)
 - [2026-12-11 BF16 NN 权重预排布作用范围修复](#2026-12-11-bf16-nn-权重预排布作用范围修复)
 - [2026-12-12 MiniMax-H3 多卡 TeaCache](#2026-12-12-minimax-h3-多卡-teacache)
@@ -82,6 +85,21 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
 
+## 2026-12-22 Qwen4 LM Head TP4 分片
+
+沿用默认关闭的 `SGLANG_QWEN4_PAD_LM_HEAD=1` 开关和原有 BF16、gfx938、M=1/2 限制。TP1 保留完整权重路径。TP4 要求原始词表和补齐词表均为 248320，每卡 62080 行，连续权重形状为 `[62080, 2048]`。分片元数据缺失或不匹配时沿用原调用。插件只补齐本地投影的输入行，裁回有效 logits 后由宿主执行后续通信。
+
+基于 `2987e69` 合入上游。运行 `python -m unittest discover -s tests -p test_qwen4_lm_head.py`，3 项形状及元数据测试通过。本地模拟设备与宿主投影，16 组输入通过分派和裁剪检查。运行 `python -m pytest -v tests/runtime/qwen4_lm_head.py` 可在 gfx938 上分别检查完整权重与单个 TP4 分片的数值及 Graph Replay。本次未执行实卡测试、四卡通信、端到端生成或性能测量。下方历史数据仅适用于 TP1。
+
+## 2026-12-15 Qwen4 LM Head 小矩阵补齐
+
+在插件注册前设置 `SGLANG_QWEN4_PAD_LM_HEAD=1`，通过 `qwen4_exp.register_hooks` 包装 `LogitsProcessor._compute_lm_head`。默认关闭。目标是 Qwen4-35B-A3B-FP8 单卡推理中的 BF16 输出投影。开关按进程生效，运行时按设备、张量和计算路径筛选，不检查模型名称。
+
+gfx938 上，输入为 1 或 2 行、宽度为 2048 且连续权重形状为 `[248320, 2048]` 时，将输入补零到 4 行，调用原路径后裁剪有效 logits。输入与权重须同设备且均为 BF16。带偏置、LoRA、专用量化路径、FP32 输出和 RL 目标沿用原调用。FP16 预实验未见收益，保留原路径。
+
+在 gfx938、DTK 26.04、SGLang 0.5.22 和 adapter 组合环境运行 `python -m pytest -v tests/runtime/qwen4_lm_head.py`。用例覆盖开关注册、回退、M=1 至 4 的输出及 M=1/2 的变输入 Graph Replay。BF16 的 GEMM 归约顺序可能变化，补齐前后不保证逐位相同。两条路径分别与 FP32 参考值比较，重放结果与同输入补齐路径的即时执行结果逐位比较。未验证完整模型生成质量、服务吞吐或 gfx936 真卡。
+
+7 项专项测试通过。随机权重微基准每条路径预热 10 次，交替测量 7 组，每组 20 次，按组均值取中位数。BF16 的 M=1 从 8.384 ms 降至 0.644 ms，M=2 从 9.272 ms 降至 0.645 ms。
 ## 2026-12-14 GLM 0.5.22 启动兼容修复（LightOp RoPE、BMM 融合保护与 SlimQuant W4A8 共享专家分离）
 
 SGLang `0.5.22` 2026-12-13 镜像对比测试中，GLM 系列模型暴露三处可复用的插件启动兼容问题：
@@ -91,6 +109,13 @@ SGLang `0.5.22` 2026-12-13 镜像对比测试中，GLM 系列模型暴露三处�
 3. `hcu_sglang/layers/quantization/compressed_w4a8.py` 的 `shared_experts_fusion_disable_reason` 此前仅针对 `compressed_tensors` 关闭共享专家融合；而实测核对（集群节点 `/public/opendas/DL_DATA/llm-models/GLM-5-Channel-INT4-w4a8`、`GLM-5.1-Channel-INT4-w4a8`、`GLM-5.2-Channel-INT4-w4a8`）确认 `slimquant_w4a8` 检查点同样将路由专家存为打包 INT4（`I8 [2048, 3072]` / `[6144, 1024]`），将 `shared_experts` 存为 W8A8 INT8（`I8 [2048, 6144]` / `[6144, 2048]`）。TP8 `ep_size=1` 下若开启融合，会把 W8A8 共享专家塞入 INT4 `FusedMoE`（`3072` / `128`），在权重加载阶段即触发 `3072 vs 6144`、`128 vs 256` 维度不匹配。现扩展 `shared_experts_fusion_disable_reason` 对 HCU 上 `slimquant_w4a8` / `slimquant_w4a8_marlin` 同样禁用共享专家融合。
 
 修改范围：`hcu_sglang/layers/rotary.py`、`hcu_sglang/models/deepseek/deepseek_v2/methods/attention.py`、`hcu_sglang/layers/quantization/compressed_w4a8.py`、`docs/hcu-sglang-development.md` 及同步生成的导览快照。本地运行 `ci/l0_gate.py`、`tools/build_guide.py --check`、`py_compile`、`ruff check`、`git diff --check`。真实 HCU 节点起服与 nightly 冒烟验证待合入后上卡复验。
+## 2026-12-15 Qwen4 HC Mix 四路归约
+
+在插件注册前设置 `SGLANG_QWEN4_BLAS_HC_MIX=1` 启用，默认关闭。小批量沿用 `hyperconnection.fused_hc_mix` 的包装入口，较大批量在 `GatedResidual` 初始化后包装实例的 `_mix_compute`。矩阵投影使用两次 BLAS，缩放与 SiLU、Sigmoid 门控与四路均值归约分别由两个 Triton 内核完成。
+
+仅在 gfx938 上对连续 BF16 输入及同设备、同类型的连续权重生效。输入形状为 `[M, 8192]`，M 为 1 至 128，下投影和上投影权重分别为 `[256, 8192]`、`[8192, 256]`，四路隐藏维度均为 2048。确定性推理及未命中条件的调用继续使用已有路径。
+
+在 gfx938、DTK 26.04、SGLang 0.5.22 和 adapter 组合环境运行 `HCU_PLUGIN_RUN_GPU_TESTS=1 python -m pytest -v tests/runtime/qwen4_blas_hc_mix.py tests/runtime/qwen4_split_hc_mix.py`。15 项通过，3 项 gfx936 专属测试跳过。M 为 1、3、8、16、17、48、128 时，通过公开 mix 入口验证变输入、变权重的 Graph Replay 和残差引用。未验证 gfx936 真卡、完整模型生成质量或服务吞吐。
 
 ## 2026-12-11 BF16 NN 权重预排布作用范围修复
 
@@ -8765,3 +8790,25 @@ torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24
 BW1100 另通过安装后的插件 wheel 和 MiniMax-H3 注意力核心的合成输入验证。
 移至 `92ca9a1` 后，`attention.py` 与 `sparge_attn.py` 和实测版本逐字节一致。
 新基线未重跑实卡，未测 BW1000、整模生成、Graph 和性能。该算子不提供 Ring 所需的 LSE。
+## 2026-12-21 · DeepSeek V4.1 W4A8 Decode GEMM
+
+基于插件 `62ee389` 和适配器 `e68ea27`，沿用现有 INT8 投影、Markov 与 BF16 线性层调用入口。插件的 `SGLANG_HCU_DSV41_DECODE_GEMM` 默认为 `blas`。调试脚本直接使用主仓，默认选择 `hybrid`，并设 `SGLANG_OPT_BF16_FP32_GEMM_ALGO=cublas`。在 gfx938 上，混合模式仅为选中的形状启动 Triton，其他形状回退到原库路径。重排权重仅适用于推理期间保持不变的权重，图捕获时若未预热就回退。打包时需包含 `hcu_sglang/layers/quantization/dsv41_gemm_specializations.py`。
+
+单测 `tests/runtime/test_dsv41_decode_gemm.py` 的 11 项通过。两节点各 16 张 gfx938 64CU，DP32、EP32、DSpark 5、单卡 BS32、最大并发 1024、静态显存比例 0.85，使用共享 Engram，关闭 Weight Cache。主模型与草稿模型均完成图捕获。使用原版 TX 客户端、fake prefill、输入参数 110K（实际 111596）、目标输出 512、其他输出 1024、模拟接受长度 3.7。三次目标请求的步耗时均值为 81.283 ms。该值仅记录本次组合测试，未做同环境纯 BLAS 对照。未验证 72CU、真实文本精度或新构建的 wheel。
+
+上述 TX 数据在模块和内核改名前采集。改名后复核分派单测和 Triton 入口名称，未重新执行整模性能测试。
+
+## 2026-12-22 · DeepSeek V4.1 FP4 Paged MQA Logits 与 Gather 双后端切换
+
+为对齐 `lightop` 最近两笔优化迁移（`8e7a8eb1` 与 `391a6b76`），插件保留原 `lightop` 路径并通过环境变量支持切换新后端：
+
+- `SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND`（`lightop` / `deepgemm`，默认 `lightop`）：控制 DSV4.1 FP4 paged MQA logits decode indexer 路由至 `lightop` 或 `deepgemm-das`；`candidate_block_table` 场景保持在 `lightop`。
+- `SGLANG_DSV4_HCU_BF16_GATHER_BACKEND`（`lightop` / `aiter`，默认 `lightop`）：控制 DSV4 FP8→BF16 paged KV gather/upconvert 路由至 `lightop` 或 `aiter-das`（按需惰性导入 `aiter.ops.dsv4_gather_upconvert`）。对齐 `aiter-das` 上游 PR #60（`63bed48`）后，`aiter` 分支仅要求单一接口 `dsv4_gather_upconvert_compact_k_cache_paged`，纯 SWA（含 `Q=160` 等大 batch）通过 `bk=0` 零长度切片复用同一接口，双 SWA+Extra 走 `combined` 工作区，`dedup` 未显式开启时静默禁用。
+
+在 `rye_sglang_adapter`（`source /opt/open-sglang/env.sh`）验证：`tests/runtime/test_dsv41_dual_backends.py`（4 项 `OK`）、`ci/l0_gate.py`（`passed`）、`python3 -m unittest discover -s tests`（607 项通过，16 项跳过）。既有 `tests/runtime/test_dsv41_decode_bf16_gather.py` 因测试 fixture 未设置 `_dsv4_compact_gather_enabled`（历史遗留）报错，本次未改动。
+
+## 2026-12-22 · Rebase 上游 PR #347、迁移 PR #261 SwiGLU 2304 与 mHC gfx938 至 AITER
+
+- 插件分支已基于 `upstream/release/sglang_v0.5.22`（`2987e69`，含 PR #347 `376b994`）重放全部 5 笔本地提交（保留 PR #347 的 verify dedup / candidate TopK / EPLB waterfill 及本地 draft static EPLB、mHC `tf32`、hybrid GEMM、DeepGEMM FP4 与 AITER PR #60 gather）。
+- `SGLANG_DSV41_SWIGLU_QUANT_BACKEND`（`lightop` / `aiter`，默认 `lightop`）：迁移 LightOp PR #261（`c7a7524a`）多波 `d=2304` SwiGLU INT8 量化算子至 `aiter-das`（`module_dsv4_swiglu_quant`），通过 `hcu_sglang/layers/moe/swiglu_quant_backend.py` 保留 `lightop` 路径。
+- 迁移 LightOp PR #261 + `lightop-mhc-c7a7524a.patch`（`packed120::hc_boundary_v8_18` 与 `sinkhorn_int8_gfx938_q11`）至 `aiter-das`（`module_dsv4_mhc_gfx938`），插件内 `mhc.py` 与 `mhc_boundary_hip.py` 直接路由至 `aiter.ops.dsv4_mhc_gfx938`（不保留 `lightop` mHC 路径），由 `SGLANG_HCU_DSV41_MHC_BLOCK32`、`SGLANG_HCU_LIGHTOP_MHC_BOUNDARY`、`SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN` 与 `SGLANG_HCU_MHC_PACK120` 控制。

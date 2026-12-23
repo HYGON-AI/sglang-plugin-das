@@ -31,6 +31,24 @@ _REQUIRED_ABI = 2
 _PAIRED_ROWS_ABI = 3
 
 @functools.cache
+def _fp4_paged_logits_backend() -> str:
+    value = envs.SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND.get().strip().lower()
+    if value not in ('lightop', 'deepgemm'):
+        raise ValueError(
+            f'Invalid SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND={value!r} (expected lightop or deepgemm)'
+        )
+    return value
+
+@functools.cache
+def _deepgemm_module():
+    try:
+        import deepgemm
+    except (ImportError, OSError) as exc:
+        logger.warning('DeepGEMM unavailable for the DSV4.1 paged FP4 indexer: %s', exc)
+        return None
+    return deepgemm
+
+@functools.cache
 def _lightop_modules():
     try:
         from lightop import attention as lightop_attention
@@ -65,6 +83,19 @@ def lightop_paged_indexer_available() -> bool:
         return True
     if not envs.SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER.get():
         return False
+    fp4_backend = _fp4_paged_logits_backend()
+    if fp4_backend == 'deepgemm':
+        dg = _deepgemm_module()
+        dg_missing = [
+            name for name in ('paged_mqa_logits_fp4', 'get_paged_mqa_logits_fp4_metadata')
+            if not callable(getattr(dg, name, None))
+        ]
+        if dg is None or dg_missing:
+            raise RuntimeError(
+                f'SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND=deepgemm requires deepgemm symbols: {dg_missing}'
+            )
+        logger.info('Using DeepGEMM for the DSV4.1 paged fp4 decode indexer')
+        return True
     mods = _lightop_modules()
     if mods is None:
         return False
@@ -82,6 +113,9 @@ def lightop_paired_rows_available() -> bool:
     """True when paged_mqa_logits_fp4 accepts rows_per_request > 1."""
     if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get() or not lightop_paged_indexer_available():
         return False
+    if _fp4_paged_logits_backend() == 'deepgemm':
+        dg = _deepgemm_module()
+        return int(getattr(dg, 'PAGED_MQA_LOGITS_FP4_ABI', 0)) >= _PAIRED_ROWS_ABI
     (_, attention) = _lightop_modules()
     return attention.PAGED_MQA_LOGITS_FP4_ABI >= _PAIRED_ROWS_ABI
 
@@ -169,6 +203,12 @@ def schedule_rows_supported(num_rows: int, rows_per_request: int=1) -> bool:
     if num_rows <= 0 or rows_per_request <= 0 or num_rows % rows_per_request:
         return False
     routes = _fp4_schedule_rows(num_rows, rows_per_request)
+    if _fp4_paged_logits_backend() == 'deepgemm':
+        dg = _deepgemm_module()
+        if dg is None or not callable(getattr(dg, 'get_paged_mqa_logits_fp4_metadata', None)):
+            return False
+        max_rows = int(getattr(dg, 'PAGED_MQA_LOGITS_FP4_MAX_SCHEDULE_ROWS', MAX_SCHEDULE_ROWS))
+        return routes <= max_rows
     modules = _lightop_modules()
     if modules is None:
         return False
@@ -184,8 +224,11 @@ def get_paged_mqa_logits_schedule(context_lens: torch.Tensor, rows_per_request: 
     rows' ``context_lens`` (``[rows]`` or ``[rows, 1]``), split 256 positions.
     With ``rows_per_request > 1`` it is planned on the kernel's row pairs instead,
     and only valid for paged_mqa_logits_fp4 called with the same value."""
-    (op, attention) = _lightop_modules()
     lens = _int32_lens(context_lens)
+    if _fp4_paged_logits_backend() == 'deepgemm':
+        dg = _deepgemm_module()
+        return dg.get_paged_mqa_logits_fp4_metadata(lens, _SCHEDULE_BLOCK_KV, _num_cus(lens.device.index), rows_per_request)
+    (op, attention) = _lightop_modules()
     if hasattr(op, 'get_paged_mqa_logits_fp4_metadata'):
         return op.get_paged_mqa_logits_fp4_metadata(lens, _SCHEDULE_BLOCK_KV, _num_cus(lens.device.index), rows_per_request)
     if rows_per_request > 1:
@@ -203,8 +246,11 @@ def paged_mqa_logits_fp4(q: Tuple[torch.Tensor, torch.Tensor], k_cache: torch.Te
     every that many rows one verify request, all reading the block table row of
     the first; the kernel then reads each KV tile once per pair of rows, with
     bit-identical logits. ``schedule`` must be planned with the same value."""
-    (op, _) = _lightop_modules()
     (q_fp4, q_sf) = q
+    if _fp4_paged_logits_backend() == 'deepgemm':
+        dg = _deepgemm_module()
+        return dg.paged_mqa_logits_fp4(q_fp4, q_sf, k_cache, weights, _int32_lens(context_lens), block_table, schedule, max_context_len, table_block_size, None, rows_per_request)
+    (op, _) = _lightop_modules()
     paired = (rows_per_request,) if rows_per_request > 1 else ()
     return op.paged_mqa_logits_fp4(q_fp4, q_sf, k_cache, weights, _int32_lens(context_lens), block_table, schedule, max_context_len, table_block_size, None, *paired)
 

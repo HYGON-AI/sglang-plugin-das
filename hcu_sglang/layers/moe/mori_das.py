@@ -765,10 +765,9 @@ def run_moe_core(layer, dispatch_output):
     )
     swiglu_limit = layer.moe_runner_config.swiglu_limit
     if swiglu_limit is not None and envs.SGLANG_USE_FUSED_SILU_MUL_CLAMP_QUANT.get():
-        try:
-            from lightop.activation import fuse_silu_mul_clamp_quant
-        except ImportError:
-            from lightop import fuse_silu_mul_clamp_quant
+        from hcu_sglang.layers.moe.swiglu_quant_backend import get_fuse_silu_mul_clamp_quant
+
+        fuse_silu_mul_clamp_quant = get_fuse_silu_mul_clamp_quant()
 
         q_a2, q_a2_scale = fuse_silu_mul_clamp_quant(
             input=gateup,

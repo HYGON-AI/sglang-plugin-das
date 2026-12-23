@@ -363,12 +363,17 @@ def linear_bf16_fp32(x: torch.Tensor, y: torch.Tensor, *, hpc_kernel_min_m: Opti
         z = torch.empty(x.size(0), y.size(0), dtype=torch.float32, device=x.device)
         deep_gemm_wrapper.gemm_nt_bf16bf16f32(x, y, z)
         return z
-    elif _linear_bf16_fp32_algo == 'lightop':
+    elif _linear_bf16_fp32_algo == 'lightop' or (
+        _is_hcu and _linear_bf16_fp32_algo == 'cublas'
+        and envs.SGLANG_HCU_DSV41_DECODE_GEMM.get() == "hybrid"
+    ):
         from hcu_sglang.layers.quantization.dsv41_decode_gemm import try_linear
 
         result = try_linear(x, y, fp32_output=True)
         if result is not None:
             return result
+        if _linear_bf16_fp32_algo == 'cublas':
+            return _linear_bf16_fp32_cublas(x, y)
         from lightop import gemm_ops
 
         return gemm_ops.gemm(x, y, out_dtype=torch.float32)

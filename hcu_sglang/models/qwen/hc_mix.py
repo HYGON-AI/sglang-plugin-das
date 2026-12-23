@@ -1,4 +1,7 @@
+from functools import partial
+
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -75,7 +78,89 @@ def split_mix(x, down, up, hc, hs, splits=32, bn=32, bj=32):
     return output
 
 
+@triton.jit
+def _hc_div_silu_kernel(x_ptr, out_ptr, n_elems, inv_hc, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elems
+    v = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32) * inv_hc
+    out = v * tl.sigmoid(v)
+    tl.store(out_ptr + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _hc_sigmoid_mul_mean4_kernel(
+    y_ptr,
+    x_ptr,
+    out_ptr,
+    HS: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_d = tl.program_id(1)
+    d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = d < HS
+    base = pid_m * (4 * HS) + d
+    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    for c in tl.static_range(4):
+        idx = base + c * HS
+        yv = tl.load(y_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+        xv = tl.load(x_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+        acc += tl.sigmoid(yv) * xv
+    acc = acc * 0.25
+    tl.store(out_ptr + pid_m * HS + d, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def blas_mix(x, down, up):
+    m, hs = x.shape[0], 2048
+    h = F.linear(x, down)
+    activated = torch.empty_like(h)
+    n = h.numel()
+    block = 256 if n <= 2048 else 1024
+    _hc_div_silu_kernel[(triton.cdiv(n, block),)](
+        h, activated, n, 0.25, BLOCK=block, num_warps=4
+    )
+    y = F.linear(activated, up)
+    out = x.new_empty((m, hs))
+    block = 256 if m <= 8 else 512
+    _hc_sigmoid_mul_mean4_kernel[(m, triton.cdiv(hs, block))](
+        y, x, out, HS=hs, BLOCK_D=block, num_warps=4
+    )
+    return out
+
+
+def _supports_blas_mix(x, down, up, hc, hs):
+    from sglang.kernels.ops.gemm.hc_mix import _deterministic_inference
+
+    return (
+        hc == 4 and hs == 2048 and x.is_cuda and x.dtype == torch.bfloat16
+        and x.ndim == 2 and 0 < x.shape[0] <= 128 and x.shape[1] == 8192
+        and down.shape == (256, 8192) and up.shape == (8192, 256)
+        and down.dtype == up.dtype == x.dtype and down.device == up.device == x.device
+        and x.is_contiguous() and down.is_contiguous() and up.is_contiguous()
+        and get_gcn_arch(x.device.index).split(":", 1)[0] == "gfx938"
+        and not _deterministic_inference()
+    )
+
+
+def _around_compute(original, hyper_input_normed, input_mix_weight_down, input_mix_weight_up, hc, hs):
+    args = (hyper_input_normed, input_mix_weight_down, input_mix_weight_up)
+    if _supports_blas_mix(*args, hc, hs):
+        return blas_mix(*args)
+    return original(*args, hc, hs)
+
+
+def after_init(result, self, config, *args, **kwargs):
+    if config.hc_count == 4 and config.hidden_size == 2048 and config.hc_lowrank == 256:
+        self._mix_compute = partial(_around_compute, self._mix_compute)
+    return result
+
+
 def around_fused_hc_mix(original, hyper_input_normed, w_down, w_up, hc, hs):
+    if envs.SGLANG_QWEN4_BLAS_HC_MIX.get() and _supports_blas_mix(
+        hyper_input_normed, w_down, w_up, hc, hs
+    ):
+        return blas_mix(hyper_input_normed, w_down, w_up)
     if not envs.SGLANG_QWEN4_SPLIT_HC_MIX.get():
         return original(hyper_input_normed, w_down, w_up, hc, hs)
     x = hyper_input_normed

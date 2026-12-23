@@ -706,7 +706,8 @@ def _run_mega_routed(
             else None
         )
         dispatch_info = (
-            None if getattr(moe.experts, "_skip_expert_location", False)
+            getattr(moe.experts, "_draft_dispatch_info", None)
+            if getattr(moe.experts, "_skip_expert_location", False)
             else ExpertLocationDispatchInfo.init_new(layer_id=moe.layer_id)
         )
         from hcu_sglang.multimodal.dsv41.vl_routing import batch_uses_vl_routing
@@ -1122,7 +1123,11 @@ def _run_deep_gemm_hcu_w4a8_mega_moe(
     import deepgemm.mega
 
     tokens, hidden = hidden_states.shape
-    if tokens:
+    if tokens or getattr(buf, "_w4a8_mls", None) is not None:
+        if topk_ids is None:
+            topk_ids = torch.empty((0, buf.num_topk), dtype=torch.int32, device=hidden_states.device)
+        if topk_weights is None:
+            topk_weights = torch.empty((0, buf.num_topk), dtype=torch.float32, device=hidden_states.device)
         deepgemm.mega.mega_moe_preprocess(
             hidden_states.to(torch.bfloat16).contiguous(),
             topk_ids.contiguous(),

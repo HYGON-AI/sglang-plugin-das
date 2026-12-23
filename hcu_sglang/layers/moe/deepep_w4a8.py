@@ -143,12 +143,9 @@ def configure_hipc(layer, *, masked, contiguous):
 
 
 def _fuse_silu_mul_clamp_quant(gateup, limit, **kwargs):
-    try:
-        from lightop.activation import fuse_silu_mul_clamp_quant
-    except ImportError:
-        from lightop import fuse_silu_mul_clamp_quant
+    from hcu_sglang.layers.moe.swiglu_quant_backend import get_fuse_silu_mul_clamp_quant
 
-    return fuse_silu_mul_clamp_quant(gateup, float(limit), **kwargs)
+    return get_fuse_silu_mul_clamp_quant()(gateup, float(limit), **kwargs)
 
 
 def _masked_hipc_launch_kwargs(x, output, expected_m, tail_graph):
@@ -236,14 +233,15 @@ def run_masked_moe_core(layer, dispatch):
                 gateup, tokens_per_expert=masked_m, expect_m=expected_m
             )
         else:
-            try:
-                from lightop import fuse_silu_mul_clamp_quant_ep
-            except ImportError:
+            from hcu_sglang.layers.moe.swiglu_quant_backend import get_fuse_silu_mul_clamp_quant_ep
+
+            ep_fn = get_fuse_silu_mul_clamp_quant_ep()
+            if ep_fn is None:
                 quantized = _fuse_silu_mul_clamp_quant(
                     gateup, limit, mask_m=masked_m, expect_m=expected_m
                 )
             else:
-                quantized = fuse_silu_mul_clamp_quant_ep(
+                quantized = ep_fn(
                     input=gateup, limit=float(limit), mask_m=masked_m, expect_m=expected_m
                 )
         del gateup
