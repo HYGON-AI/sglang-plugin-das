@@ -94,6 +94,8 @@
 
 - [2026-12-22 SGLang 1.0.0 多 HTTP worker 量化校验](#2026-12-22-sglang-100-多-http-worker-量化校验)
 
+- [2026-12-23 DeepSeek V4 NextN 草稿权重加载](#2026-12-23-deepseek-v4-nextn-草稿权重加载)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -7915,3 +7917,10 @@ SGLang 1.0.0 与 Uvicorn 0.58.0 使用同一份 GLM-5.3-Flash-W4A8-INT4 检查�
 - 另用模型配置副本校验 `slimquant_marlin`。原检查点配置解析为 `slimquant_w4a8_marlin`，构造的 `compressed-tensors`（`pack-quantized`）配置解析为 `slimquant_marlin`，两项各 8/8 通过。未加载对应权重执行计算。
 
 测试隔离设备节点，关闭 adapter 自动加载并隔离可选 vLLM 依赖。父进程模拟平台识别结果，调用插件入口注册函数，预设服务参数和调度器占位信息，跳过完整启动参数解析。所有子进程可见设备数为 0，均未初始化设备。验证止于模型配置初始化，未覆盖完整服务就绪、端口复用或 Granian。8 卡端到端推理待空闲节点或 CI 复验。
+
+## 2026-12-23 DeepSeek V4 NextN 草稿权重加载
+
+模型 CI 的 dashhub-862 在加载 EAGLE 草稿权重时失败。SGLang 1.0.0 的 NextN 直接初始化 `nn.Module`，跳过主模型的构造方法，共享加载逻辑先后读到缺失的 `encoder_only` 和 `channelwise_fp8`。在 `deepseek_v4/hooks/causal_lm.py` 中仅为 HCU 上的 NextN 注册构造后 Hook，缺失的两个字段分别默认为 `False`，保留已设置的值。
+
+- 用本地 SGLang 1.0.0 源码中的 NextN 构造与加载方法、HookRegistry 和 CPU PyTorch 隔离执行 `tests/runtime/v4_execution_current.py` 新增用例。修复前复现 `encoder_only` 异常，修复后 `mtp.0.e_proj.weight` 正确写入草稿投影层。模拟并行环境后，空权重、加载后处理和预编译入口检查通过。
+- `tests/runtime/dsv41_epd_cpu.py` 中角色构造和已有属性保留检查通过。全套 21 项中 20 项通过，另 1 项图回放测试在基线上也因找不到 `can_replay_locally` 抛出 `StopIteration`。尚未使用 BW1100 八卡和完整 FP8 权重验证图捕获及推理。
