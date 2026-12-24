@@ -69,6 +69,18 @@ class GuideTests(unittest.TestCase):
                 if 'section' in params:
                     self.assertIn(params['section'][0], {h['id'] for h in destination['headings']})
 
+    def test_guide_includes_current_docs_and_leaves_delivery_records_in_repository(self):
+        for name in ("docs/delivery-validation.md", "docs/v3-runtime-validation.md",
+                     "docs/hcu-sglang-development.md", "docs/history/old.md", "tests/fixture.py"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("archived evidence", encoding="utf-8")
+        (self.root / "docs/configuration.md").write_text("# HCU configuration", encoding="utf-8")
+        catalog = self.catalog()
+        self.assertEqual(set(catalog), {"README.md", "docs", "docs/configuration.md", "docs/guide.md"})
+        self.assertIn("HCU configuration", catalog["docs/configuration.md"]["html"])
+        self.assertNotIn("archived evidence", build(self.root))
+
     def test_embedded_source_preserves_literal_tokens_and_cannot_close_json_script(self):
         original = '# 内容\n\n__TOOL_COUNT__ </script><script>globalThis.injected=true</script>\n'
         (self.root / 'docs/raw.md').write_text(original, encoding='utf-8')
