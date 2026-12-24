@@ -7022,3 +7022,11 @@ AITER MoE 默认只用于 BF16。
 - `47de845` Report native Mooncake layout read timeouts once per batch and validate the returned byte counts.
 - `cd16355` Validate malformed native layout results and exercise compatibility with retired page-wise threshold values on the pinned host.
 - `6115f0e` Port DFS-only Mooncake replica placement, isolated startup warmup, and dedicated external linker configuration for Mooncake and UMBP.
+
+## 2026-12-24 GLM5Next Encoder 图像预处理兼容
+
+插件基线为 `06191388a6`。复用 `61e6930c48` 中的缩放参数兼容逻辑，在 Encoder 和通用多模态处理器加载后适配仍要求 `interpolation` 的 GLM5Next 快速处理器。将 Transformers 传入的 `resample` 转为处理器所需的插值枚举，并在新版 `resize` 接口中转回 `resample`。Encoder HTTP 和 gRPC 的 TP 子进程及 HTTP 的 DP 子进程在执行原启动函数前加载插件。
+
+本地三项定向测试和 L0 门禁通过。定向测试复现了缺少 `interpolation` 的异常，验证了默认和显式缩放方式、已有新版处理器的行为以及 Encoder 子进程入口的序列化和插件加载顺序。使用本地 SGLang 源码的 HookRegistry 和替身调用方验证了五个新增 Hook 的注册和调用。部署容器中的真实图像编码、多 rank 和 `/health` 仍待验证。
+
+Windows 全量单测在源码审计和文档测试中出现失败，限时重跑在迁移计划测试的 Git 子进程处超时。
