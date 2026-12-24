@@ -48,14 +48,14 @@ def _resolve_dspark(original, server_args):
     return _with_deepep(original)(server_args)
 
 
-def _minimax_hip_dspark():
+def _minimax_hip_dspark(quantization="slimquant_w4a8_marlin"):
     import torch
     from sglang.srt.runtime_context import get_model, get_spec
 
     return (
         torch.version.hip is not None
         and get_spec().speculative_algorithm == "DSPARK"
-        and get_model().quantization == "slimquant_w4a8_marlin"
+        and get_model().quantization == quantization
     )
 
 
@@ -108,17 +108,39 @@ def _hip_scheduler_loop(original, scheduler):
     return original(scheduler)
 
 
+def _channel_fp8_ifb(worker):
+    from sglang.srt.runtime_context import get_exec
+
+    if not _minimax_hip_dspark("compressed-tensors") or get_exec().moe.moe_a2a_backend != "none":
+        return False
+    quant = worker.model_runner.model_config.hf_quant_config
+    groups = quant.get("config_groups")
+    if quant.get("format") != "float-quantized" or not isinstance(groups, dict) or not groups:
+        return False
+    for group in groups.values():
+        match group:
+            case {
+                "weights": {"type": "float", "num_bits": 8, "strategy": "channel", "dynamic": False},
+                "input_activations": {"type": "float", "num_bits": 8, "strategy": "token", "dynamic": True},
+            }:
+                continue
+            case _:
+                return False
+    return True
+
+
 def _scope_verify_hidden_commit(_result, worker, *args, **kwargs):
     from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
 
+    mode = get_disagg().disaggregation_mode
     if not (
-        _minimax_hip_dspark()
-        and worker._hosts_draft
+        worker._hosts_draft
         and get_parallel().attn_dp_enabled
-        and get_disagg().disaggregation_mode in ("null", "decode")
+        and mode in ("null", "decode")
         and not get_memory().enable_hisparse
         and worker.model_runner.model_config.hf_config.architectures[0]
         in _MINIMAX_ARCHES
+        and (_minimax_hip_dspark() or (mode == "null" and _channel_fp8_ifb(worker)))
     ):
         return
 

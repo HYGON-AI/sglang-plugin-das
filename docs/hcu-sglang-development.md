@@ -6438,3 +6438,21 @@ rank 0 发送」，aux 没有同等处理。插件新增 AROUND hook，在 `send
 开关 `SGLANG_HCU_PD_AUX_SINGLE_SENDER` 缺省为 `0`，需显式开启。5 项单测与 L0 门禁
 通过；真实服务的写者计数、精度与性能复验未执行，见
 [验证记录](pd-aux-single-sender-validation-20261208.md)。
+
+## 2026-12-24 MiniMax M3.1 Channel FP8 的 DSpark Verify 写回
+
+SGLang 0.5.23 的 `DSparkWorkerV2` 在非折叠路径调用 `commit_hidden` 时没有切换到
+Draft TP 组。在 TP8、Attention DP8、EP1 下，单请求预热只有一个 rank 执行
+`project_target_hidden`，该 rank 等待主模型组的 AllGather，其余 rank 已回到调度器。
+
+本次只调整 `minimax_m31_dspark.py` 中已有的写回 Hook。单机 IFB 使用内置 TP MoE、
+压缩格式为 Channel FP8 W8A8、启用 DP Attention 且本 rank 承载 Draft 时，写回使用
+`worker._draft_context()`。保留 HiSparse 自己的作用域和 W4A8 原条件。
+FP8 不会启用 W4A8 的调度优化或 DeepEP 白名单。
+
+以 0.5.23 配套 HCU 镜像和本分支插件验证。适配层设置 `HCU_SLIMQUANT=0`，
+避免与发布分支插件重复注册量化方法。八张 gfx938 96 GB、FP8 KV、DSpark 7+1、
+32K 上下文，八个 rank 完成 Target Verify 和 Draft 捕图，预热结束，算术 9/9、
+并发数列 16/16。8 条长文检索在输出上限 1024 时有一条截断，改为 4096 后同组
+复测 8/8。单测覆盖 FP8、原 W4A8、HiSparse、非 HIP、非 DP 和非目标量化路径。
+未执行全量精度、长上下文容量和性能评测。
