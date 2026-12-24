@@ -7498,6 +7498,16 @@ Adapter 和其他模型的启动默认值保持不变。
 
 早期隔离实验使用社区 SGLang 1.0.0、BW1101 gfx938、BF16、单卡 eager、1024×1024、4 步。各配置 15 次，基线、联合 8 B 和联合 16 B 混合版 HTTP 中位数分别为 1750.91、1686.94、1684.31 ms，同提示词和轮次的 JPEG SHA-256 一致。16 B 算子对拍覆盖五种行数、四种输入种子和有无残差。该性能数据来自隔离实验，验证范围集中于单卡 eager。
 
+### 2026-12-23 Klein 9B gfx936 LayerNorm modulation
+
+基线为 SGLang 1.0.0、adapter-das `b6c8735e`、sglang-plugin-das `a4288e0`、DTK 26.10 和 Torch 2.13.0，单卡 BW1000/gfx936（64 GB）。将原完整 HIP AdaLN 编译到 gfx936 后，88 组输入均出现 NaN。隔离探针观察到 `v_rcp_f32` 内联汇编对部分倒数输入返回 Inf。更换除法或编译器 reciprocal intrinsic 后仍有 52/88 组与 PyTorch LayerNorm 的 BF16 结果逐位不一致。
+
+采用原生 LayerNorm 与 HIP 缩放、偏移融合的两阶段实现。`_flux2_norm_modulate` 的 AROUND Hook 接受单卡 gfx936、Klein 9B、连续 BF16 `[1, S, 4096]`、`S >= 512`、无 affine 的 LayerNorm（`eps=1e-6`）及满足 8 B 对齐的 modulation 行。HIP 保留每一步 BF16 舍入，编译缓存含目标架构。既有逐位验证和回退机制继续使用。原 gfx938 完整归约路径以及其他融合 Hook 的 gfx938 准入沿用原实现。
+
+直接调用实际源码的 HIP 入口，覆盖 11 种行数、两种对齐、四个种子，88/88 组逐位一致。包含 100 次调用的三轮 GPU event 中位值，512 行的 LayerNorm + modulation 从 60.15 μs 降为 46.09 μs，1024 行从 98.60 μs 降为 55.39 μs，4096 行从 311.84 μs 降为 185.92 μs。
+
+在真实单卡 BF16 服务中记录到 512、544、1024、1536、4096、4608 行的 Hook 验证成功。固定提示词、seed 42、4 步，512×512 和 1024×1024 各三轮，生成 PNG 的 SHA-256 全部与优化前对应图片一致。1024×1024 首次基线推理耗时 3.939 s，优化后分别为 3.583、3.372、3.361 s。基线只执行一次，端到端性能数据用于功能回归参考。新增 runtime 测试 21 项全部通过，既有 diffusion 注册测试在 release 基线和本改动均出现相同的 13 项失败（模拟平台缺少 `is_cuda` 等接口）。本次未验证 gfx938 硬件或多卡 FLUX。
+
 ### 2026-12-19 Klein 9B FP8 FlashAttention
 
 通过[配置开关](configuration.md#flux2-klein-9b-的-fp8-flashattention)在现有 diffusion 注册器中按需注册双流与单流 forward Hook。复用原投影、输出层和单流 RMSNorm 归约。双流按文本、图像分别写入连续的 QKV 缓冲区，单流直接读取合并投影的跨步视图。Triton 保留归一化及 RoPE 的 BF16 舍入，按本次 DTK 复数乘法的运算顺序处理每八行中的最后两行。V 在前处理的另一个程序组转换，FA 读取三路 E4M3FN，输出 BF16。使用单位缩放，未引入动态缩放。
@@ -8013,3 +8023,18 @@ dashhub-862 显式设置 `--moe-runner-backend deep_gemm` 后通过主模型图�
 
 - 基于 `a4288e0` 在 BW1100 八卡使用带诊断打印的临时版本验证。SGLang 1.0.0、DeepSeek V4 Flash Channel FP8、TP8、Attention DP8、DeepEP auto、EAGLE 3/1/4 下，主模型和草稿图捕获完成。5 条算术题及 1 条连续生成请求均通过。启动脚本仍需显式选择 `deep_gemm`。
 - 本地去掉诊断打印后，用 SGLang 1.0.0 HookRegistry 和 NextN 构造方法隔离验证。新增用例修复前失败，修复后 HCU 和其他 decoder 分支均通过。CPU 模拟 decoder 和投影，验证上游前向方法处理 0 和 2 个 token 时的四值解包及延迟 `hc_post`。未对去掉打印的版本重跑八卡或全量精度。
+## 2026-12-24 DeepEP auto 下的 Channel FP8 配方兼容
+
+在 `release/sglang_v1.0.0` 的 `a4288e06` 上复查 #376。SGLang 1.0.0 的 DeepEP 支持 AITER，单独开启 `SGLANG_ROCM_USE_AITER_MOE` 就能让 `will_use_aiter_moe()` 返回真，导致 DeepSeek-V4-Flash 等模型的显式 Channel FP8 配方在 `auto` 下被拦截。
+
+- 仅修改 `layers/moe/deepep_fp8.py` 的开关判断。原先被拦截的 `auto` 仅在 `SGLANG_USE_DEEPGEMM_MOE`、`SGLANG_USE_FP8_W8A8_MOE`、`SGLANG_ROCM_USE_AITER_MOE` 同时开启，且全局 `SGLANG_USE_AITER` 和 `SGLANG_INT4_WEIGHT` 均未开启时放行。前三项每次调用读 `get_bool_env_var`，后两项读官方 `envs` 字段的 `.get()`。保留 HCU、DeepEP、层类型、量化、激活和显式关闭检查，显式 runner 与共享后端选择逻辑保持原样。
+- 核对 `deepep_current.py` 的默认 GroupGEMM 路径。初始化传入的 `hcu_legacy_groupgemm` 和 `hcu_w8a8_fp8_dispatch` 让 normal 使用逐 token FP8 和 256 对齐，低延迟使用逐 token 缩放。即使导入时缓存的 FP8 开关为假，逐层标志仍然生效。通信代码未改。
+- 指定 SGLang 1.0.0 解包根目录为 `SGLANG_SOURCE_ROOT`，用 Python 3.12 和 CPU PyTorch 执行 `tests/test_glm53_serve_defaults.py`。矩阵覆盖 2592 组，基线有 4 个开关判断失败子项，修复后通过。仅符合条件的 `DeepEPMoE` 重排权重，普通层保留原权重。IFB 和 decode 分别执行 contiguous 和 masked 分支，检查两次 GEMM 消费的权重对象、合并格式与回退调用。与 `tests/test_hcu_runtime.py` 合计 23 项通过。
+- 测试模拟了打包、通信和设备算子。未在 HCU 上验证多卡通信、实际内核调用、Graph 重放、端到端精度或性能。
+## 2026-12-24 W8A8 INT8 DeepGEMM 在 gfx936/gfx938 auto 模式下共用 pair32 重排权重
+
+Hy3-Channel-INT8-w8a8 在 BW1000（64 GiB，`gfx936`）启用 TP8DP8 + `--deepep-mode auto` + `--quantization slimquant_marlin` 时，`prepare_w8a8_int8_deepgemm_weights` 对每层 `w13_weight`/`w2_weight` 分别调用 `pack_i8_weight_pair32` 和 `marlin_i8_contiguous_weight` 打包两次；在 `gfx936`/`gfx938` 非 ASM 路径且安装的 DeepGEMM 已把两个包装器统一到 pair32 时，两者输出同一布局但各自占用独立显存，导致 MoE 权重显存翻倍并在后处理阶段 OOM。注意 `configuration.md` 记载钉定的 gedf118 包在 `gfx936` 上 contiguous 包装器返回三维 vendor 布局，与 masked 的七维 pair32 不是同一种排列，不能无条件共享。
+
+- 修改 `hcu_sglang/layers/quantization/hcu_deepgemm_w8a8_utils.py`：当 `arch in ("gfx936", "gfx938")`、`not use_asm` 且同时需要 contiguous 与 masked 布局时，先按 `configuration.md` 的顺序打包 masked 布局，再执行 contiguous 打包并校验其输出：为七维 pair32 时丢弃多打的副本，让 `w13_weight_deepgemm_masked`/`w2_weight_deepgemm_masked` 与 `w13_weight_deepgemm`/`w2_weight_deepgemm` 注册同一张量引用；钉定 gedf118 包返回三维 vendor 布局时保持两种布局分别打包；同时改为逐张量（`w13` 后 `w2`）打包并立即释放原权重引用，降低后处理峰值显存。ASM 路径、纯 normal、纯 low_latency 及其他架构保持不变。
+- 更新 `tests/test_int8_deepgemm_weight_dispatch.py`：pair32 统一的包下验证 masked 先打包、副本丢弃后缓冲区对象共用；新增 gedf118（三维 vendor 布局）回退用例验证两种布局分别打包且顺序保持 masked 先行；通过本地 `python ci/l0_gate.py` 并在 SGLang 1.0.0 容器中运行 `tests.test_int8_deepgemm_weight_dispatch` 与 `tests.runtime.compressed_int8`（28/28 通过）。
+- 在 BW1000 8 卡（`gfx936`，64 GiB/卡）与 12-23 镜像（`sglang:1.0.0-ubuntu22.04-dtk2610-py3.12-sf_b090-20261223-2203`）上，通过 `PYTHONPATH` 加载本分支代码，按 `dashhub-284` 完整命令实测 `Hy3-Channel-INT8-w8a8` TP8DP8 + `--deepep-mode auto` + `NEXTN`（2/1/3）+ `slimquant_marlin` + `fp8_e5m2` KV：主模型加载后每卡显存 `42.87 GB`（剩余 `19.68 GB`，不再 OOM），NextN 占 `2.43 GB`（剩余 `17.25 GB`），KV Cache 分配 `50752` tokens，655 s 服务就绪；中英文 `get_weather` 工具调用均返回 `num_calls=1`，基础问答（`42`、`巴黎。`）正确。未测全量 benchmark 精度或吞吐性能。
