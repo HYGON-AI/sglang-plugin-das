@@ -29,7 +29,12 @@ class TestMiniMaxM31Router(unittest.TestCase):
         with (
             patch.multiple(
                 models, minimax_m31_dspark=unrelated_hooks,
-                minimax_m31_seq_lens=unrelated_hooks, create=True,
+                minimax_m31_seq_lens=unrelated_hooks,
+                minimax_m31_request_policy=unrelated_hooks,
+                minimax_m31_media_limits=unrelated_hooks,
+                minimax_m31_reasoning_budget=unrelated_hooks,
+                minimax_m31_mooncake=unrelated_hooks,
+                create=True,
             ),
             patch.object(eplb, "minimax_m31", unrelated_hooks, create=True),
             patch.dict(sys.modules, {"sglang.srt.plugins.hook_registry": hook_module}),

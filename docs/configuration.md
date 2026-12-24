@@ -41,6 +41,30 @@ set +a
 
 ## 2. 运行时配置所有权
 
+### MiniMax M3.1 Flash 请求策略与校验错误
+
+`HCU_PLUGIN_MINIMAX_M31_REQUEST_POLICY` 由plugin所有，通过 `hcu` 或
+`hcu_minimax_m31` 入口注册。默认 `auto`：可信服务配置中的模型类型必须为
+`minimax_m3_vl`，模型目录末级名匹配 MiniMax-M3.1-Flash，兼容大小写、下划线及后缀。
+客户端 `request.model` 不参与判定。`1` 允许同模型类型的重命名目录，`0` 不注册策略，
+保留当前有效的上游、adapter及前序Hook；其他值在注册时拒绝。启动前配置，不支持热撤销。
+
+原请求校验先执行并保留其错误。策略拒绝显式关闭adaptive thinking的参数及别名，
+非空 `reasoning_effort` 限于 `low/medium/high/xhigh/max`；按请求顶层、请求模板及
+服务默认值的实际优先级判断，不因未生效的低优先级参数拒绝有效请求。
+不重写请求、不提高生成预算，也不为其他模型增加上述限制。
+
+同一开关控制目标模型 `/v1/chat/completions` 的Pydantic参数错误摘要。
+HTTP服务启动时替换已注册的校验异常handler，保持原HTTP 400和ErrorResponse结构，
+消息最多4096 UTF-8字节、16项，不序列化媒体input、ctx或整个异常。
+其他API、模型及停用状态使用当前有效原handler；本保护不限制Router读取的错误体。
+
+Worker策略无法恢复已被Router丢弃的字段；字段透传需要独立检查。
+回归覆盖开关、模型准入、参数优先级、错误边界及handler安装；CPU结果不代表服务或精度验证。
+维护使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md)，输入为目标API/模型配置及
+固定版本源码，输出为窄Hook、契约测试和明确的回退边界。
+
+
 | 配置来源 | 所有者 | plugin 接入原则 |
 |---|---|---|
 | `SGLANG_PLUGINS` 与框架参数 | pinned SGLang | 按该版本 loader/CLI 语义使用 |

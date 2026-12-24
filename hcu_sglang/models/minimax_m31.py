@@ -16,6 +16,9 @@ def register() -> None:
         "hcu_sglang.tokenizer_worker_app:app",
     )
 
+    from hcu_sglang.models import minimax_m31_request_policy
+
+    minimax_m31_request_policy.register_hooks()
     if os.getenv("HCU_PLUGIN_MINIMAX_M31_QUANT", "1") == "1":
         from sglang.srt.arg_groups.choices import (
             QUANTIZATION_CHOICES,
