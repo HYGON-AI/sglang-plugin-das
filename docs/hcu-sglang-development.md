@@ -8313,3 +8313,11 @@ Decode 仅处理普通解码和目标验证。移除相应开关并重启服务�
 - 整模验证使用 SGLang 0.5.22、HCU 插件 `003865` 加相同运行时补丁、adapter `9cfdbd`、DeepGEMM `90a62b`、主模型与 DSpark 5 均用 MegaMoE。1017 FP8 的 4 个纯色图片请求与 4 个文本请求混合并发，8 条回答均符合预期。
 - 1214 FP8 在 8 张 96 GiB HCU 上使用 Engram 主机表，开启视觉后红、蓝两图识别正确。EvalScope 1.16.0 使用 64 并发、`reasoning_effort=max`，RealWorldQA 答对 642/765（83.92%），MathVista 答对 852/1000（85.20%）。两套共 1765 条，全部正常结束且有最终回答。
 - 尚未用 `main` 对应的 SGLang 1.0.0 整镜重测，也未验证 W4A8 或单机 CP8 视觉输入。
+
+## 2026-12-24 MiniMax M3.1 DSpark 的 HIP Verify 初始化
+
+同步 SGLang 1.0.0 发布线 [PR #420](https://github.com/HYGON-AI/sglang-plugin-das/pull/420) 的修复。HCU Adapter 暴露 CUDA 语义时，上游稀疏注意力后端可能跳过 HIP 辅助模块导入和实例初始化。插件仅恢复 `is_hip` 时，Target Verify 捕图会在调用 `_hip.verify_num_draft` 时遇到未定义的 `_hip`。
+
+保留原有 HIP、DSpark 和线性草稿链检查。缺少模块绑定时补齐 `_hip`，对每个需要恢复的实例调用上游 `init_sparse_backend`，初始化成功后设置 `is_hip`。沿用 SGLang 的推测解码参数。
+
+基于 main 的 `6e3d66b`，在 SGLang 1.0.0 和 gfx938 环境运行 MiniMax M3.1 相关单测，60 项通过，覆盖逐实例初始化、非 DSpark 跳过和分叉草稿拒绝。八卡模型捕图和请求验证在 #420 发布线完成，本分支核对修复与测试文件一致，未重复整模测试。
