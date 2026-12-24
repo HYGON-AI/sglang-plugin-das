@@ -1275,7 +1275,7 @@
       "target": "hcu_sglang/layers/quantization/quant_ops.py",
       "source": "python/sglang/srt/layers/quantization/compressed_tensors/quant_ops.py",
       "source_sha256": "3bca0050f22b43b6cc084f6f2f6ff1a9e73fc094e2247307463d0b5d796e23da",
-      "target_sha256": "feecdfbcd773e8da6aaa06193320c214ceaf784bc7608e47a15eef6e1994cf55",
+      "target_sha256": "be8b94dce1c10ee8a56640906a40cce6db708b8d811f83b1672dc68e88f5d9ed",
       "reverse_replacements": [
         [
           "import os\n",
@@ -1291,6 +1291,10 @@
         ],
         [
           "    if dsv41_prefill:\n        output = _dsv41_prefill_scaled_mm(\n            a, b, scale_a, scale_b, out_dtype, bias, best_config\n        )\n        if output is not None:\n            return output\n",
+          ""
+        ],
+        [
+          "    if bias is None and out_dtype == torch.bfloat16 and a.dtype == torch.int8:\n        from .dsv41_decode_gemm import try_scaled_mm\n\n        result = try_scaled_mm(a, b, scale_a, scale_b)\n        if result is not None:\n            return result\n\n",
           ""
         ],
         [
@@ -1656,7 +1660,7 @@
     },
     {
       "target": "hcu_sglang/mem_cache/dsa_cache_layer_split.py",
-      "target_sha256": "bdfcccfd77c62030a44f153e8554c72edc16c4097f4d2d5de267a385e8c8bd22",
+      "target_sha256": "c0f34ee48075a40132daa811e59b1535a44ce7c00696fe85583dc15fbd010e08",
       "definition_contract": "tests/contracts/runtime_reviewed_definitions.json",
       "sources": [
         {

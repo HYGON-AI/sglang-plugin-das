@@ -294,7 +294,6 @@ class TestDsv41DualBackends(unittest.TestCase):
             "SGLANG_HCU_LIGHTOP_MHC_BOUNDARY",
             "SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN",
             "SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP",
-            "SGLANG_HCU_FAST_CANDIDATE_TOPK",
         ):
             self.assertIn(key, environ._ENV_SPECS)
 
