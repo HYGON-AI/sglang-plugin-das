@@ -8294,3 +8294,9 @@ Decode 仅处理普通解码和目标验证。移除相应开关并重启服务�
     - **BW1101（`gfx938`，144 GiB，纯净 CSB 路径）**：96 组配置（4 模型 × BF16/Block-FP8 × TP1/TP2/DP2/PP2/MTP/K32），CSB NIAH `840/840`（100%），Native `790/792`，250K TTFT 加速最高 **1.47×**（Qwen3.6-35B-A3B FP8 `TP=1`，`21.15s → 14.35s`）与 **1.32×**（Qwen3.6/3.8-27B FP8 `PP=2`）。
     - **BW1000（`gfx936`，64 GiB，配套 64 GiB 套件与 MoE 重排修复下采集）**：80 组配置（4 模型 × BF16/Channel-INT8 W8A8 × TP1/TP2/DP2/PP2/MTP/K32），NIAH **`1,136/1,136`（100.00%）**，Channel-INT8 下 250K TTFT 加速最高 **10.72×**（Qwen3.5-35B-A3B `PP=2`，`191.43s → 17.86s`；双并发 `250k_c2` 最高 **10.76×**）与 **2.27×**（Qwen3.8-27B `DP=2/TP=1`，`122.03s → 53.76s`）；BF16 最高 **6.09×**（Qwen3.6-35B-A3B `PP=2`）。
 - 未验证项：目标宿主 `sglang==1.0.0` 容器内全量 `full-unit-tests` 与带 `ci-hcu` 标签的自托管 HCU CI 回归待维护者触发验证；BW1000 64 GiB 非注意力显存分块补丁已拆分至独立 PR 另行评审。
+
+## MiniMax-H3 BF16 视频推理（gfx938）
+
+基于插件 0542de9 和 adapter e110be8 的 SGLang 1.0.0 环境。通过 multimodal_gen 的去噪循环和单步 Hook 限定请求作用域，按 QKV 布局选择 QK RMSNorm + RoPE，通过注意力核心接入 SpargeAttn。AITER 缺少 ENABLE_CK 时跳过不兼容的 forward_varlen 注册。Cache-DiT 和外置 rocBLAS 配置由[视频复测示例](../examples/minimax_h3/README.md)设置。保留原有图像分派，未添加视频 GEMM 拦截器。
+
+在隔离 GPU 的环境中完成配套 wheel 构建、扩散 Hook 注册、4 条外部规则反解及模拟请求流程。单测 8 项通过、3 项跳过。隔离环境无法取得 HIP 设备，真实服务启动、算子命中、精度和八卡性能仍待验证。
