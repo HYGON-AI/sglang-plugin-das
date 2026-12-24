@@ -1882,6 +1882,13 @@ def _supports_v41_vision_topology() -> bool:
         mode = get_disagg().disaggregation_mode
         if mode == "decode":
             return False
+        if mode == "null" and backend.is_megamoe():
+            return (
+                envs.SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION.get()
+                and parallel.attn_cp_size == 1
+                and parallel.tp_size == parallel.attn_dp_size == parallel.moe_ep_size == 8
+                and envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower() == "deep_gemm"
+            )
         if mode == "prefill":
             return (backend.is_none() or backend.is_deepep() or backend.is_megamoe()) and (
                 parallel.attn_cp_size == 1 or is_dsa_prefill_cp_round_robin_split()
@@ -3153,6 +3160,27 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
             logger.warning(
                 f"Some weights are not initialized from checkpoints: {unloaded_params}"
             )
+
+        if (
+            not is_nextn
+            and _is_hcu
+            and self.config.model_type == "deepseek_v41"
+            and not getattr(self, "_dp8_vision_weights_checked", False)
+            and envs.SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION.get()
+            and get_disagg().disaggregation_mode == "null"
+            and get_moe_a2a_backend().is_megamoe()
+        ):
+            missing = sorted(
+                name for name in unloaded_params
+                if name.startswith(("vision.", "aligner.", "image_"))
+                or name.endswith(".gate.e_score_correction_bias_vl")
+            )
+            if self.vision is None or not self.supports_mm_embed or missing:
+                raise RuntimeError(
+                    f"V4.1 DP8 MegaMoE vision unavailable or incomplete: {missing[:8]}"
+                )
+            self._dp8_vision_weights_checked = True
+            log_info_on_rank0(logger, "V4.1 DP8 MegaMoE vision weights loaded")
 
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 

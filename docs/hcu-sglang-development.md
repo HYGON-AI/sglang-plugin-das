@@ -105,6 +105,8 @@
 
 - [2026-12-23 Qwen3.5/3.6/3.8 跨平台 CSB 稀疏预填充注意力接入](#2026-12-23-qwen353638-跨平台-csb-稀疏预填充注意力接入)
 
+- [2026-12-24 DeepSeek-V4.1 单机 DP8 MegaMoE 视觉输入](#2026-12-24-deepseek-v41-单机-dp8-megamoe-视觉输入)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 - [2026-12-15 LTX-2.3 VAE 空间分块并行解码](#2026-12-15-ltx-23-vae-空间分块并行解码)
 
@@ -8294,3 +8296,15 @@ Decode 仅处理普通解码和目标验证。移除相应开关并重启服务�
     - **BW1101（`gfx938`，144 GiB，纯净 CSB 路径）**：96 组配置（4 模型 × BF16/Block-FP8 × TP1/TP2/DP2/PP2/MTP/K32），CSB NIAH `840/840`（100%），Native `790/792`，250K TTFT 加速最高 **1.47×**（Qwen3.6-35B-A3B FP8 `TP=1`，`21.15s → 14.35s`）与 **1.32×**（Qwen3.6/3.8-27B FP8 `PP=2`）。
     - **BW1000（`gfx936`，64 GiB，配套 64 GiB 套件与 MoE 重排修复下采集）**：80 组配置（4 模型 × BF16/Channel-INT8 W8A8 × TP1/TP2/DP2/PP2/MTP/K32），NIAH **`1,136/1,136`（100.00%）**，Channel-INT8 下 250K TTFT 加速最高 **10.72×**（Qwen3.5-35B-A3B `PP=2`，`191.43s → 17.86s`；双并发 `250k_c2` 最高 **10.76×**）与 **2.27×**（Qwen3.8-27B `DP=2/TP=1`，`122.03s → 53.76s`）；BF16 最高 **6.09×**（Qwen3.6-35B-A3B `PP=2`）。
 - 未验证项：目标宿主 `sglang==1.0.0` 容器内全量 `full-unit-tests` 与带 `ci-hcu` 标签的自托管 HCU CI 回归待维护者触发验证；BW1000 64 GiB 非注意力显存分块补丁已拆分至独立 PR 另行评审。
+
+## 2026-12-24 DeepSeek-V4.1 单机 DP8 MegaMoE 视觉输入
+
+在 HCU 单机推理中，V4.1 的视觉拓扑检查会跳过 MegaMoE，导致视觉编码器没有加载。
+在 `hcu_sglang/environ.py` 注册 `SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION`，默认关闭。
+设置为 `1` 后，`current_v4/execution/core.py` 允许非分离模式下的 PP1、CP1、TP8、Attention DP8、EP8 和 DeepGEMM MegaMoE 组合加载视觉编码器。
+主模型首次加载时检查图像嵌入支持和视觉相关权重，缺失时中止启动。保留原有 PD、CP8 和草稿模型的处理。
+
+- 在 `main` 基线 `0542de9` 上运行 `python tests/runtime/test_dsv41_dp8_vision.py -v`，5 项 CPU 测试通过，覆盖开关默认值、拓扑、原有路径和权重检查。
+- 整模验证使用 SGLang 0.5.22、HCU 插件 `003865` 加相同运行时补丁、adapter `9cfdbd`、DeepGEMM `90a62b`、主模型与 DSpark 5 均用 MegaMoE。1017 FP8 的 4 个纯色图片请求与 4 个文本请求混合并发，8 条回答均符合预期。
+- 1214 FP8 在 8 张 96 GiB HCU 上使用 Engram 主机表，开启视觉后红、蓝两图识别正确。EvalScope 1.16.0 使用 64 并发、`reasoning_effort=max`，RealWorldQA 答对 642/765（83.92%），MathVista 答对 852/1000（85.20%）。两套共 1765 条，全部正常结束且有最终回答。
+- 尚未用 `main` 对应的 SGLang 1.0.0 整镜重测，也未验证 W4A8 或单机 CP8 视觉输入。
