@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hcu-sglang-plugin"
-version = "1.0.0.dev0+h3.external"
+version = "1.0.0.dev0"
 description = "SGLang HCU runtime plugin and development methods"
 requires-python = ">=3.10"
 dependencies = ["sglang==1.0.0", "PyYAML>=6"]
