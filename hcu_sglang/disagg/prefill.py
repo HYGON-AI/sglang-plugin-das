@@ -1520,11 +1520,14 @@ class SchedulerDisaggregationPrefillMixin:
     @torch.no_grad()
     def event_loop_normal_disagg_prefill(self: Scheduler) -> None:
         """A normal scheduler loop for prefill worker in disaggregation mode."""
+        process_deferred_reqs = getattr(self, "_process_deferred_reqs", None)
         while True:
             if self.gracefully_exit:
                 break
-            if getattr(self, "_forward_ingress_enabled", True):
-                self._process_deferred_reqs()
+            if process_deferred_reqs is not None and getattr(
+                self, "_forward_ingress_enabled", True
+            ):
+                process_deferred_reqs()
 
             # Receive requests
             self.ingest_requests()

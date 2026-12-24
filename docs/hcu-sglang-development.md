@@ -7030,3 +7030,9 @@ AITER MoE 默认只用于 BF16。
 本地三项定向测试和 L0 门禁通过。定向测试复现了缺少 `interpolation` 的异常，验证了默认和显式缩放方式、已有新版处理器的行为以及 Encoder 子进程入口的序列化和插件加载顺序。使用本地 SGLang 源码的 HookRegistry 和替身调用方验证了五个新增 Hook 的注册和调用。部署容器中的真实图像编码、多 rank 和 `/health` 仍待验证。
 
 Windows 全量单测在源码审计和文档测试中出现失败，限时重跑在迁移计划测试的 Git 子进程处超时。
+
+## 2026-12-24 PD Prefill 普通循环兼容
+
+插件基线为 `ebecbc838d`。DAS 本地远端跟踪引用 `origin/feature/optimize_main` 指向 `6115f0e913`。DAS 的普通 Prefill 循环在接收新请求前调用 Scheduler 的 `_process_deferred_reqs`，该方法消费由 DAS forward ingress 写入的队列。本次远端只读查询没有返回该分支引用，源码对照使用本地保留的提交。
+
+插件普通 Prefill 循环根据宿主是否提供该方法决定是否执行回放，并保留已有的 forward ingress 开关和回放顺序。社区宿主继续使用 `ingest_requests()`。CPU 回归在修复前复现了 `AttributeError`，修复后覆盖社区宿主及 DAS 回放启用、关闭两种情况。3 组定向单测共 23 项通过。真实 HCU 多 rank PD 服务和请求传输待部署后复验。
