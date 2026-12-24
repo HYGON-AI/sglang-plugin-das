@@ -91,7 +91,7 @@ def is_csb_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
 
 
 def is_bw1000_gfx936_arch(arch_name: Optional[str]) -> bool:
-    """Return True if the reported GCN/DCU architecture string identifies BW1000 (gfx936)."""
+    """Return True if the reported GCN/HCU architecture string identifies BW1000 (gfx936)."""
     if not arch_name:
         return False
     base = str(arch_name).split(":", 1)[0].strip().lower()
@@ -99,7 +99,7 @@ def is_bw1000_gfx936_arch(arch_name: Optional[str]) -> bool:
 
 
 def is_bw1101_gfx938_arch(arch_name: Optional[str]) -> bool:
-    """Return True if the reported GCN/DCU architecture string identifies BW1101 (gfx938)."""
+    """Return True if the reported GCN/HCU architecture string identifies BW1101 (gfx938)."""
     if not arch_name:
         return False
     base = str(arch_name).split(":", 1)[0].strip().lower()
