@@ -105,6 +105,8 @@
 
 - [2026-12-23 Qwen3.5/3.6/3.8 跨平台 CSB 稀疏预填充注意力接入](#2026-12-23-qwen353638-跨平台-csb-稀疏预填充注意力接入)
 
+- [2026-12-24 DeepSeek-V4.1 单机 DP8 MegaMoE 视觉输入](#2026-12-24-deepseek-v41-单机-dp8-megamoe-视觉输入)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 - [2026-12-15 LTX-2.3 VAE 空间分块并行解码](#2026-12-15-ltx-23-vae-空间分块并行解码)
 
@@ -8300,3 +8302,14 @@ Decode 仅处理普通解码和目标验证。移除相应开关并重启服务�
 基于插件 0542de9 和 adapter e110be8 的 SGLang 1.0.0 环境。通过 multimodal_gen 的去噪循环和单步 Hook 限定请求作用域，按 QKV 布局选择 QK RMSNorm + RoPE，通过注意力核心接入 SpargeAttn。AITER 缺少 ENABLE_CK 时跳过不兼容的 forward_varlen 注册。Cache-DiT 和外置 rocBLAS 配置由[视频复测示例](../examples/minimax_h3/README.md)设置。保留原有图像分派，未添加视频 GEMM 拦截器。
 
 在隔离 GPU 的环境中完成配套 wheel 构建、扩散 Hook 注册、4 条外部规则反解及模拟请求流程。单测 8 项通过、3 项跳过。隔离环境无法取得 HIP 设备，真实服务启动、算子命中、精度和八卡性能仍待验证。
+## 2026-12-24 DeepSeek-V4.1 单机 DP8 MegaMoE 视觉输入
+
+在 HCU 单机推理中，V4.1 的视觉拓扑检查会跳过 MegaMoE，导致视觉编码器没有加载。
+在 `hcu_sglang/environ.py` 注册 `SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION`，默认关闭。
+设置为 `1` 后，`current_v4/execution/core.py` 允许非分离模式下的 PP1、CP1、TP8、Attention DP8、EP8 和 DeepGEMM MegaMoE 组合加载视觉编码器。
+主模型首次加载时检查图像嵌入支持和视觉相关权重，缺失时中止启动。保留原有 PD、CP8 和草稿模型的处理。
+
+- 在 `main` 基线 `0542de9` 上运行 `python tests/runtime/test_dsv41_dp8_vision.py -v`，5 项 CPU 测试通过，覆盖开关默认值、拓扑、原有路径和权重检查。
+- 整模验证使用 SGLang 0.5.22、HCU 插件 `003865` 加相同运行时补丁、adapter `9cfdbd`、DeepGEMM `90a62b`、主模型与 DSpark 5 均用 MegaMoE。1017 FP8 的 4 个纯色图片请求与 4 个文本请求混合并发，8 条回答均符合预期。
+- 1214 FP8 在 8 张 96 GiB HCU 上使用 Engram 主机表，开启视觉后红、蓝两图识别正确。EvalScope 1.16.0 使用 64 并发、`reasoning_effort=max`，RealWorldQA 答对 642/765（83.92%），MathVista 答对 852/1000（85.20%）。两套共 1765 条，全部正常结束且有最终回答。
+- 尚未用 `main` 对应的 SGLang 1.0.0 整镜重测，也未验证 W4A8 或单机 CP8 视觉输入。
