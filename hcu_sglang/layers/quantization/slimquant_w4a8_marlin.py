@@ -1117,6 +1117,23 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
             getattr(layer, name + "_scale").data.div_(16.0)
 
 
+class _DeferredW4A8Transpose:
+    def __init__(self, source):
+        self.source = source
+        self.value = None
+
+    def materialize(self):
+        if self.value is None:
+            self.value = self.source.t().contiguous()
+        return self.value
+
+
+def _load_local_w4a8(impl, param, loaded_weight, *args, **kwargs):
+    if isinstance(loaded_weight, _DeferredW4A8Transpose):
+        loaded_weight = loaded_weight.materialize()
+    return impl(param, loaded_weight, *args, **kwargs)
+
+
 class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
     # DeepEPMoE selects this method independently of the global CT config,
     # which still resolves mixed W8A8 Linear layers.
@@ -1136,20 +1153,26 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
 
     @staticmethod
     def _load_compressed_weight(loader, param, loaded_weight, *args, layer=None, **kwargs):
-        if layer is not None and getattr(layer, "_skip_expert_location", False):
+        skip = layer is not None and getattr(layer, "_skip_expert_location", False)
+        if getattr(layer, "_hcu_defer_w4a8", False) and (
+            skip or loader == layer.weight_loader
+        ):
+            payload = _DeferredW4A8Transpose(loaded_weight)
+        else:
+            payload = loaded_weight.t().contiguous()
+        if skip:
             draft_map = getattr(layer, "_draft_logical_to_all_physical_map", None)
             if draft_map is not None and "expert_id" in kwargs:
-                transposed = loaded_weight.t().contiguous()
                 eid = int(kwargs["expert_id"])
                 for pid in draft_map[eid]:
                     if pid < 0:
                         break
                     kw = dict(kwargs)
                     kw["expert_id"] = int(pid)
-                    layer._weight_loader_physical(param, transposed, *args, **kw)
+                    layer._weight_loader_physical(param, payload, *args, **kw)
                 return
             loader = layer._weight_loader_physical
-        return loader(param, loaded_weight.t().contiguous(), *args, **kwargs)
+        return loader(param, payload, *args, **kwargs)
 
     def create_weights(
         self,
@@ -1160,6 +1183,14 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
         params_dtype,
         **extra_weight_attrs,
     ):
+        if not getattr(layer, "_hcu_defer_w4a8", False) and callable(
+            getattr(layer, "_weight_loader_impl", None)
+        ):
+            layer._weight_loader_impl = functools.partial(
+                _load_local_w4a8, layer._weight_loader_impl
+            )
+            layer._hcu_defer_w4a8 = True
+
         # Retain checkpoint names and CT loader partitioning until post-load.
         # No actorder indices or zero points are needed for this qualified path.
         extra_weight_attrs.update(is_transposed=True, quant_method="channel")

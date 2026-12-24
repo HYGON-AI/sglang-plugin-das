@@ -27,6 +27,10 @@ def selected_class(path, name, names, namespace, base=None):
         raise AssertionError((name, names))
     cls.bases = [] if base is None else [ast.Name(id="FixtureBase", ctx=ast.Load())]
     namespace["FixtureBase"] = base
+    if name == "HCUW4A8Int8DeepEPMoEMethod":
+        helpers = [node for node in tree.body if getattr(node, "name", None)
+                   in {"_DeferredW4A8Transpose", "_load_local_w4a8"}]
+        exec(compile(ast.Module(body=helpers, type_ignores=[]), str(path), "exec"), namespace)
     module = ast.Module(body=[ast.ImportFrom(module="__future__",
         names=[ast.alias(name="annotations")], level=0), cls], type_ignores=[])
     ast.fix_missing_locations(module)
@@ -46,7 +50,7 @@ class Location:
 
 
 def fixture(*, rank=0, stage=0, tp_rank=0, tp_size=1, metadata=True,
-            draft=True, global_experts=False, shared=0):
+            draft=True, global_experts=False, shared=0, native_loader=False):
     location = Location() if metadata else None
     namespace = dict(torch=torch, Enum=Enum,
         get_global_expert_location_metadata=lambda: location,
@@ -96,7 +100,7 @@ def fixture(*, rank=0, stage=0, tp_rank=0, tp_size=1, metadata=True,
     layer._maybe_load_fp8_shared_expert_as_fp4 = Mock(return_value=False)
     original = Mock(wraps=layer.weight_loader)
     quant.create_weights(layer, 128 + shared if global_experts else 16 + shared,
-                         16, 16 // tp_size, torch.bfloat16, weight_loader=original)
+                         16, 16 // tp_size, torch.bfloat16, weight_loader=layer.weight_loader if native_loader else original)
     if draft is not None:
         layer._skip_expert_location = draft
     if global_experts:
@@ -145,6 +149,27 @@ class ExpertLoadingTests(unittest.TestCase):
                     expected = expected[width * f.layer.moe_tp_rank:
                                         width * (f.layer.moe_tp_rank + 1)]
                 self.assertTrue(torch.equal(actual, expected), (expert, local, role, suffix))
+
+    def test_defer_until_first_local_replica(self):
+        for draft in (False, True):
+            with self.subTest(draft=draft):
+                f = fixture(draft=draft, native_loader=True)
+                mapping = {0: [32], 1: [18, 3, 9]}
+                if draft:
+                    f.layer._draft_logical_to_all_physical_map = {
+                        i: rows + [-1, 4] for i, rows in mapping.items()
+                    }
+                else:
+                    f.location.logical_to_all_physical = lambda _, i, __: mapping[i]
+                p = f.layer.w2_weight_packed
+                value = checkpoint(1, "w2", "weight_packed")
+                source = Mock(wraps=value)
+                for i in (0, 1):
+                    p.weight_loader(p, source, "w2_weight_packed", shard_id="w2", expert_id=i)
+                    self.assertEqual(source.t.call_count, i)
+                for slot in (3, 9):
+                    self.assertTrue(torch.equal(p[slot], value.t()))
+                self.assertTrue(torch.all(p[4] == -1))
 
     def test_draft_all_ep_ranks_and_stages_keep_logical_ids(self):
         for stage in (0, 2):
