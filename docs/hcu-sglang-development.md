@@ -2759,7 +2759,7 @@ CPU 契约回归检查默认路径、显式覆盖、注册门控、子进程 Hoo
 应用的复用。两项针对性测试与 L0 通过。Windows 全量检查与上游基线的
 79 项失败、40 项错误和 16 项跳过相同。
 
-在 nmz16 CP8EP8 Prefill 和 nmz18 DP8EP8 Decode（各 8 张 96 GiB DCU）的
+在 nmz16 CP8EP8 Prefill 和 nmz18 DP8EP8 Decode（各 8 张 96 GiB HCU）的
 固定 Mooncake 1P1D 中，两端加载插件提交 `b97a6d8` 后各有 4 个 tokenizer
 worker 完成 HTTP 应用启动并通过存活检查。Router 的 128 输入、16 输出
 冒烟请求完整结束。该镜像加载子进程较慢，复测用
