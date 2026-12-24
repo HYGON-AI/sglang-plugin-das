@@ -96,6 +96,18 @@ V3 的外部运行时输出实际引入 `HCU_PLUGIN_MINIMAX_OPT`，由 `--minima
 
 后端初始化日志记录 requested/selected transport、disabled、ranks与world size。参数解析通过不代表 communicator 初始化或模型正确；IPC、Fabric、Graph及各组拓扑分别验收，见[开发记录](hcu-sglang-development.md)。
 
+### MiniMax Mori 共享专家激活与量化
+
+`HCU_MORI_SHARED_OAI_INT8` 默认为 `0`。各进程在构造 Mori dispatcher 时读取，
+设为 `1` 后尝试使用 LightOp 的连续 SwiGLU-OAI 与逐行 INT8 融合算子。
+Prefill 需要 normal 和 `HCU_MORI_PREFILL_SHARED_OVERLAP=1`。
+Decode 需要 low_latency、`HCU_MORI_SPLIT_LL=1` 和已启用的共享专家重叠。
+两个进程可分别设置。`HCU_MORI_SHARED_OAI_INT8_MIN_ROWS` 是每卡每次调用的
+最少输入行数，使用正整数，默认 16。设为 1 可对照全部非空批次。
+以日志中 `HCU Mori Prefill` 或 `HCU Mori Decode` 的
+`shared expert uses LightOp OAI INT8 quantization` 确认成功调用。
+该选项不改变路由专家的量化配置。移除开关并重启对应服务即可恢复原路径。
+
 ### MiniMax MoE 路由精度回放
 
 `hcu_minimax_m31` 的 `SGLANG_MINIMAX_BATCH_INVARIANT_ROUTER` 缺省为 `0`。

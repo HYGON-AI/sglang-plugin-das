@@ -15,6 +15,7 @@
 - [2026-11-02：DAS 分支逻辑对齐](#das-分支逻辑对齐2026-11-02)
 - [2026-12-11 MiniMax 多 tokenizer worker 初始化插件](#2026-12-11-minimax-多-tokenizer-worker-初始化插件)
 - [2026-12-12 MiniMax HiSparse 的 FP8 验证尾部寻址](#2026-12-12-minimax-hisparse-的-fp8-验证尾部寻址)
+- [2026-12-22 MiniMax W4A8 的 Mori EP](#2026-12-22-minimax-w4a8-的-mori-ep)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
@@ -1437,6 +1438,73 @@ git show de390225d615381d3fd02b8d3eed639e5ef529b5:docs/hcu-sglang-targets.json
 
 在仓库外、仅输出 python 的 PYTHONPATH 下屏蔽全部外部 entry point，并清空 SGLANG_PLUGINS，验证 `sglang` 和 `hcu_sglang` 均来自内嵌输出；597/597 Hook 全部应用，4 个具名 seam、0 errors。工具仓库 117 项单元测试通过，其中 13 项需显式开启的层运行时测试未执行。本轮没有构建输出 wheel、启动模型服务或进行数值/性能验收；只验证源码生成、资源规则和隔离加载。原始证据保存在 `artifacts/backtrack-20261102/`。
 
+## 2026-12-22 MiniMax W4A8 的 Mori EP
+
+在 SGLang 0.5.23 的 `hcu_minimax_m31` 入口接入 Mori。配套的 adapter 需提供
+`hcu_adapter.kernels.mori_ep`，底层使用 Mori 的 `dispatch_combine_v2`。
+插件根据通信后端和量化方式选择 dispatcher，复用 HIPC 权重打包和计算。
+adapter 按 EP 组初始化 CCO 通信器，根据 LSA 拓扑选择算子，在组销毁时释放资源。
+切回 `--moe-a2a-backend deepep` 即可使用原有 dispatcher。
+
+### 启用条件
+
+使用 `--moe-a2a-backend mori --moe-runner-backend deep_gemm` 和
+`--disable-shared-experts-fusion`，保留独立的 TP1 共享专家副本。
+设置 `HCU_PLUGIN_MINIMAX_M31_DEEPEP=1`、`SGLANG_W4A8_TPMOE_BACKEND=lightop`、
+`SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE=0` 和 `SGLANG_MORI_EP_V2=0`，
+使 SGLang 进入 MiniMax 的 HIPC 路径。当前不支持 SBO 和 TBO。
+路由专家需要在 EP 组中均匀分片。所有 rank 须使用相同的通信模式和容量。
+
+- `--deepep-mode low_latency` 适用于单个按 rank 排列的 LSA 域。
+  按 token 发送 INT8 数据，使用 BF16 合并并应用路由权重。
+  Decode 侧可设置 `HCU_MORI_SPLIT_LL=1`，让共享专家投影与分段收发重叠。
+  默认关闭，启用时还需保留 `SGLANG_MINIMAX_DECODE_SHARED_OVERLAP=1`。
+- `--deepep-mode normal` 使用 HIP 后端传输 BF16 数据，接收端逐 token 量化为 INT8。
+  根据全局专家编号屏蔽非本地专家和无效行，路由权重仅在本地 gather 时应用一次。
+  Prefill 按有效计数对齐到 256 后使用 contiguous HIPC。
+  Decode 使用固定大小的 masked HIPC 并在设备上计算有效计数。
+  跨 LSA 域需要连续的 rank 分组。
+
+`SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK` 指定每个 rank 的输入容量。
+Decode 需覆盖补齐后的最大输入和推测验证窗口。
+分离式 Prefill 的 normal 模式可通过 `HCU_MORI_PREFILL_CAPACITY` 单独限制每轮通信容量。
+例如服务上限为 32768 时，CP8 可以将单轮容量设为 4352。
+每批在 EP 的 CPU 进程组取一次最大行数，各 rank 以相同轮数分片，
+空分片也参加 dispatch 和 combine。每轮复制输出，避免通信缓存复用覆盖前一轮结果。
+
+### Prefill 可选优化
+
+分离式 Prefill 的 normal 模式提供两个独立开关，默认均关闭。
+
+- `HCU_MORI_PREFILL_FUSED_ROUTES=1` 使用 adapter 的 `mori_routes_triton`。
+  按设备端有效行数过滤尾部，融合全局专家编号到本地编号的转换和逐专家计数。
+  同一行的重复路由分别计数，总行数和逐专家计数共用一次主机读取。
+- `HCU_MORI_PREFILL_SHARED_OVERLAP=1` 在辅助流执行共享专家，主流计算路由专家。
+  仅非空的 `EXTEND` 和 `SPLIT_PREFILL` 分片可重叠，两个共享投影必须是无归约的 TP1 副本。
+  图捕获、序列并行和对称内存等情况使用原路径。主流在合并前等待辅助流，
+  异常时也会提交等待并向上抛出错误。
+
+### 2026-12-23 Mori 共享专家的 LightOp 融合
+
+在上述 Prefill 辅助流和 Decode 分段收发的 combine 回调中，可通过
+[`HCU_MORI_SHARED_OAI_INT8`](configuration.md#minimax-mori-共享专家激活与量化)
+选择连续布局的 SwiGLU-OAI 与 INT8 融合实现。默认关闭，每次调用按本卡行数判断，
+默认至少 16 行。仅处理非序列并行的 W4A8 HIPC 共享专家副本。
+Decode 仅处理普通解码和目标验证。移除相应开关并重启服务即可回退。
+
+共享专家的 BF16 gate/up 结果须为连续二维张量，宽度 6144。
+原生算子生成宽度 3072 的 INT8 数据和每行一个 FP32 缩放因子，
+通过 `input_quant_args` 交给 `SlimQuantW4A8Int8LinearMethod.apply`。
+条件不满足时沿用原路径。若已生成 gate/up，仅回退剩余的激活与下投影。
+算子调用失败时向上抛出异常，并保留流等待和回调清理。
+
+### 验证范围
+
+在插件仓库执行 `python -B -m unittest -v tests.test_minimax_m31_mori tests.test_minimax_m31_shared_overlap tests.test_minimax_m31_cp_candidates`，
+24 项 CPU 测试通过，覆盖分片和空 rank、路由加权、调用配对、流等待、行数门限、
+异常和回退。测试模拟了通信、设备流和原生算子。
+本次集成未重新执行多卡数值、图回放、模型生成和端到端性能验证。
+
 ## 附录：布局、操作方式与汇总
 
 以下为布局说明、使用方法、维护规范及跨阶段验证汇总，不作为单独时间事件排序；表内版本和历史结果保留原有含义。
@@ -2691,7 +2759,7 @@ CPU 契约回归检查默认路径、显式覆盖、注册门控、子进程 Hoo
 应用的复用。两项针对性测试与 L0 通过。Windows 全量检查与上游基线的
 79 项失败、40 项错误和 16 项跳过相同。
 
-在 nmz16 CP8EP8 Prefill 和 nmz18 DP8EP8 Decode（各 8 张 96 GiB DCU）的
+在 nmz16 CP8EP8 Prefill 和 nmz18 DP8EP8 Decode（各 8 张 96 GiB HCU）的
 固定 Mooncake 1P1D 中，两端加载插件提交 `b97a6d8` 后各有 4 个 tokenizer
 worker 完成 HTTP 应用启动并通过存活检查。Router 的 128 输入、16 输出
 冒烟请求完整结束。该镜像加载子进程较慢，复测用
