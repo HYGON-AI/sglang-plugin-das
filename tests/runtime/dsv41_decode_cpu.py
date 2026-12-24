@@ -412,6 +412,9 @@ class DecodeContracts(unittest.TestCase):
                     topk_length=torch.ones(1, dtype=torch.int32), head_dim_v=512, softmax_scale=512 ** -.5)
 
     def test_masked_moe_uses_ll_weights_and_pads_second_operand(self):
+        # the swiglu backend switch is a plugin-only env key: install it like register() does
+        from hcu_sglang.environ import register_envs
+        register_envs()
         combine = namedtuple("Combine", "hidden_states topk_ids topk_weights")
         n = selected("hcu_sglang/layers/moe/deepep_w4a8.py", ["run_masked_moe_core", "_pad_intermediate", "_fuse_silu_mul_clamp_quant",
                       "_get_w4a8_masked_workspace"],
@@ -449,6 +452,8 @@ class DecodeContracts(unittest.TestCase):
         light = ModuleType("lightop")
         light.fuse_silu_mul_clamp_quant_ep = Mock(return_value=(q, qs))
         activation = ModuleType("lightop.activation")
+        # the backend loader imports the non-ep entry from the same package
+        activation.fuse_silu_mul_clamp_quant = Mock()
         activation.fuse_silu_mul_quant_ep = act
         graph = S(reusable_masked_gate_workspace=lambda *args: nullcontext())
         with modules(deepgemm=deep, lightop=light, **{
@@ -670,7 +675,7 @@ class DecodeContracts(unittest.TestCase):
         router = selected(
             "hcu_sglang/multimodal/dsv41/vl_routing.py",
             ["vision_topk", "_finish_vision_topk", "_scale_fused_shared_weights",
-             "batch_uses_vl_routing"],
+             "_num_shared_topk_slots", "batch_uses_vl_routing"],
             is_hcu=lambda: True, _use_lightop_sqrtsoftplus_v41_gate=True,
             get_moe_a2a_backend=get_backend, has_per_rank_fused_shared_slots=bool,
             get_global_expert_distribution_recorder=lambda: recorder,
@@ -771,7 +776,7 @@ class DecodeContracts(unittest.TestCase):
         router = selected(
             "hcu_sglang/multimodal/dsv41/vl_routing.py",
             ["vision_topk", "_finish_vision_topk", "_scale_fused_shared_weights",
-             "batch_uses_vl_routing"],
+             "_num_shared_topk_slots", "batch_uses_vl_routing"],
             F=torch.nn.functional, is_cuda=lambda: False, is_hcu=lambda: True,
             _use_lightop_sqrtsoftplus_v41_gate=False,
             get_moe_a2a_backend=lambda: backend,
