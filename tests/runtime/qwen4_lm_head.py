@@ -28,6 +28,56 @@ def test_cpu_fallback():
     assert lm_head.around_compute_lm_head(lambda *a: a, *args) == args
 
 
+class _Gfx938Input(torch.Tensor):
+    @property
+    def is_cuda(self):
+        return True
+
+
+def test_upstream_out_kwarg(monkeypatch):
+    """SGLang 1.0.0 hosts always call _compute_lm_head(..., out=...)."""
+    proc = SimpleNamespace(use_fp32_lm_head=False, rl_on_policy_target=None)
+    head = SimpleNamespace(weight=torch.randn(8, 2048).bfloat16(), quant_method=None)
+    x = torch.randn(2, 2048).bfloat16()
+    buffer = torch.empty(2, 8, dtype=torch.bfloat16)
+    original = LogitsProcessor._compute_lm_head
+    seen = []
+
+    def spy(self, hidden, layer, bias=None, **kwargs):
+        seen.append((hidden.shape[0], kwargs))
+        return original(self, hidden, layer, bias, **kwargs)
+
+    monkeypatch.setattr(LogitsProcessor, "_compute_lm_head", spy)
+    HookRegistry._apply_target(TARGET, [(HookType.AROUND, lm_head.around_compute_lm_head, None)])
+    call = LogitsProcessor._compute_lm_head
+    expected = original(proc, x, head, None, out=buffer)
+    actual = call(proc, x, head, None, out=buffer)
+    assert seen == [(2, {"out": buffer})]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_out_kwarg_skips_padding(monkeypatch):
+    """A padded GEMM cannot write into a buffer sized to the real rows."""
+    monkeypatch.setattr(lm_head, "get_gcn_arch", lambda device: "gfx938")
+    monkeypatch.setattr(lm_head, "_supported_weight", lambda head, shape: True)
+    proc = SimpleNamespace(use_fp32_lm_head=False, rl_on_policy_target=None)
+    head = SimpleNamespace(weight=torch.randn(8, 2048).bfloat16(), quant_method=None)
+    x = _Gfx938Input(torch.randn(2, 2048).bfloat16())
+    buffer = torch.empty(2, 8, dtype=torch.bfloat16)
+    seen = []
+
+    def spy(self, hidden, layer, bias=None, **kwargs):
+        seen.append((hidden.shape[0], kwargs.get("out")))
+        if kwargs.get("out") is not None:
+            return kwargs["out"]
+        return torch.zeros(hidden.shape[0], 8, dtype=hidden.dtype)
+
+    assert lm_head.around_compute_lm_head(spy, proc, x, head, None, out=buffer) is buffer
+    plain = lm_head.around_compute_lm_head(spy, proc, x, head, None)
+    assert seen == [(2, buffer), (4, None)]
+    assert plain.shape == (2, 8)
+
+
 @pytest.fixture(scope="module", params=[1, 4])
 def tp_size(request):
     return request.param
@@ -51,9 +101,9 @@ def test_logits_and_replay(head, monkeypatch):
     original = LogitsProcessor._compute_lm_head
     seen = []
 
-    def effective(self, x, layer, bias=None):
+    def effective(self, x, layer, bias=None, **kwargs):
         seen.append(x.shape[0])
-        return original(self, x, layer, bias)
+        return original(self, x, layer, bias, **kwargs)
 
     monkeypatch.setattr(LogitsProcessor, "_compute_lm_head", effective)
     HookRegistry._apply_target(TARGET, [(HookType.AROUND, lm_head.around_compute_lm_head, None)])
@@ -65,6 +115,12 @@ def test_logits_and_replay(head, monkeypatch):
         actual = call(proc, x, head)
         padded = rows <= 2 and x.dtype == torch.bfloat16
         assert seen[-1] == (4 if padded else rows)
+        buffer = torch.empty(rows, head.weight.shape[0], device="cuda", dtype=head.weight.dtype)
+        expected = original(proc, x, head, None, out=buffer)
+        seen.clear()
+        actual = call(proc, x, head, None, out=buffer)
+        assert seen == [rows]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         if not padded:
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             continue

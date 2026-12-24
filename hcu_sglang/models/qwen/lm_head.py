@@ -17,12 +17,15 @@ def _supported_weight(head, shape):
     )
 
 
-def around_compute_lm_head(original, self, hidden_states, lm_head, embedding_bias=None):
+def around_compute_lm_head(original, self, hidden_states, lm_head, embedding_bias=None, **kwargs):
     from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 
     x = hidden_states
     if (
-        isinstance(x, torch.Tensor)
+        # SGLang 1.0.0 hosts call this with ``out=``: a logits buffer owned by the
+        # caller and sized to the real rows, which a padded GEMM cannot write into.
+        not kwargs
+        and isinstance(x, torch.Tensor)
         and x.is_cuda
         and x.ndim == 2
         and x.shape[0] in (1, 2)
@@ -46,4 +49,4 @@ def around_compute_lm_head(original, self, hidden_states, lm_head, embedding_bia
             rows = x.shape[0]
             padded = F.pad(x, (0, 0, 0, 4 - rows))
             return original(self, padded, lm_head, embedding_bias)[:rows]
-    return original(self, x, lm_head, embedding_bias)
+    return original(self, x, lm_head, embedding_bias, **kwargs)
