@@ -18,6 +18,7 @@
 - [2026-12-22 MiniMax M3.1请求策略与有界校验错误](#2026-12-22-minimax-m31请求策略与有界校验错误)
 - [2026-12-22 MiniMax M3.1 DSpark eager预热准入](#2026-12-22-minimax-m31-dspark-eager预热准入)
 - [2026-12-22 MiniMax M3.1 编码媒体保护与 URL 超时](#2026-12-22-minimax-m31-编码媒体保护与-url-超时)
+- [2026-12-22 MiniMax M3.1 推测输出 reasoning 计数](#2026-12-22-minimax-m31-推测输出-reasoning-计数)
 - [2026-12-22 MiniMax W4A8 的 Mori EP](#2026-12-22-minimax-w4a8-的-mori-ep)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -2874,3 +2875,12 @@ CPU环境使用缓存SGLang 0.5.22/Python 3.12，不替代精确0.5.23环境验�
 
 新增 CPU 契约覆盖 bytes、base64、data URI、本地文件、HTTP(S)、边界大小、读取增长、超时、
 清理和取消路径。该验证不替代真实解码、并发压测、PD 服务、精度及性能验证。
+
+## 2026-12-22 MiniMax M3.1 推测输出 reasoning 计数
+
+为 MiniMax M3.1 Flash 增加可选的 reasoning 计数边界修复：仅统计 `max_new_tokens` 内的
+实际接受前缀，并在 stop/EOS 更早终止时重放对应计数。实现保持接受输出、KV、finish 状态、
+HTTP usage 和生成预算不变；停用、其他模型和未越界路径继续使用原行为。
+
+新增 CPU 契约覆盖长度、stop-string、跨步匹配和 EOS 边界。该验证不替代完整 scheduler、
+真实 GPU/PD 服务、模型精度或性能评测。

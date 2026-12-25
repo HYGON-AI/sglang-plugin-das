@@ -22,6 +22,7 @@ class TestMiniMaxM31TokenizerWorker(unittest.TestCase):
             "hcu_sglang.models": SimpleNamespace(
                 minimax_m31_dspark=hooks, minimax_m31_seq_lens=hooks,
                 minimax_m31_media_limits=hooks,
+                minimax_m31_reasoning_budget=hooks,
                 minimax_m31_request_policy=hooks,
             ),
             "hcu_sglang.eplb": SimpleNamespace(minimax_m31=hooks),

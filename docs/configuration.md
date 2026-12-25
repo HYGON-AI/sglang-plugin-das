@@ -84,6 +84,20 @@ data URI、本地文件和 HTTP(S) 输入，并按请求使用私有临时文件
 IO 完成再清理临时目录。默认关闭；CPU 契约通过不代表真实解码、并发压测、PD 服务或模型
 精度验证。维护使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md)。
 
+### MiniMax M3.1 推测输出 reasoning 计数
+
+`HCU_PLUGIN_MINIMAX_M31_REASONING_BUDGET=auto` 默认仅对 `minimax_m3_vl` 且目录名匹配
+`MiniMax-M3.1-Flash` 的模型启用；`0` 保留原计数，`1` 允许同模型类型的重命名目录。
+开关在启动前设置，通过 `hcu` 或 `hcu_minimax_m31` 两入口注册。
+
+Scheduler 更新 reasoning 时排除超出 `max_new_tokens` 的已接受尾部；多 token 段保存轻量
+checkpoint，在原 `Req.update_finish_state` 确定更早的 stop/EOS 边界后，仅用实际保留前缀
+重放原计数器。不改接受输出、KV、finish 状态、HTTP usage 或生成预算。其他模型、停用状态及
+未超边界路径保留当前有效原函数的参数、返回与异常。
+
+两个窄 Hook 必须配套；计数后立即调用 finish，长度或调用顺序漂移时显式拒绝。长度、
+stop-string、跨步匹配及 EOS 分别回归。CPU 源投影不代表完整 scheduler、GPU/PD 或精度验证。
+
 
 | 配置来源 | 所有者 | plugin 接入原则 |
 |---|---|---|
