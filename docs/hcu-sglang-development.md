@@ -102,6 +102,8 @@
 
 - [2026-12-24 DeepSeek V4 NextN 草稿图捕获](#2026-12-24-deepseek-v4-nextn-草稿图捕获)
 
+- [2026-12-24 DeepSeek V4 MegaMoE 启动预分配](#2026-12-24-deepseek-v4-megamoe-启动预分配)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -8136,3 +8138,13 @@ Draft 捕图。算术 9/9、并发数列 16/16。8 条长文检索在上限 1024
 - 对第 0 层 TP rank 0 BF16 权重及随机输入，按 16 行步长从 27200 到 32768 的 349 个形状全部命中，输出均与 PyTorch hipBLASLt 逐位一致。交替使用多个行数后再次调用 27200，通过形状和精度检查。`M=27200` 的单次耗时从 13.12 ms 降至 3.33 ms，`M=27296` 从 13.23 ms 降至 3.33 ms。各点为 7 轮、每轮 3 次调用的 GPU 事件耗时中位数。
 - 8 卡服务用 15 秒、1344×768、362 帧和 87 个文本 token 的请求验证，补齐后总长 109184，每卡 27296 行。采集其中一个去噪步，按 CPU launch 与 GPU 事件关联，各卡 50 次命中，平均约 3.30 ms。视频和音轨生成成功。
 - 通过 L0 和 3 项 OutProj 测试。未测更长序列、图重放和并发。
+## 2026-12-24 DeepSeek V4 MegaMoE 启动预分配
+
+将 DeepSeek V4 Pro 的本地部署从 Plugin `f81ea10f` 加旧启动修复对齐至 `release/sglang_v1.0.0` 的 `a4288e069c02f823130ad748c13d5b2f31c0bea1`，同时使用 Adapter `b6c8735e7eee02eca20bf8eb4afae1408c79a63b`。旧分支和完整 Git bundle 保留。旧八项启动修复中，CP 参数校验、EPLB padding、模型方法接收者、HashTopK、Indexer 参数、SWA slot 和 DP shutdown 协议均采用本次上游对应实现；不把旧补丁整包重放到新版。当前 SGLang 的 DPShutdownVote 及 13 列 metadata 使用原生路径，Plugin 旧 CP 同步分支不注册。
+
+剩余问题在 MegaMoE 公共 `allocate_mega_moe_buffers()`：运行时 forward 已由 HCU Plugin 接管，但启动预分配仍调用原生 `_mega_moe_buffer`，进入 CUDA buffer factory，且不携带 HCU runtime 与 W4A8 量化模式。在 `hcu_sglang/layers/moe/mega_moe.py` 为此入口注册 AROUND Hook，复用现有 HCU buffer 工厂和缓存，按实际 EP group、专家数、形状及 routed/shared topk 分配。非 HCU 委托有效原实现。同步登记 Hook 目标，并新增 `tests/runtime/mega_preallocation_cpu.py` 的公共入口和非 HCU 回退测试。
+
+- 在 SGLang 1.0.0、Torch 2.13.0 的部署容器中使用上述 Adapter/Plugin 源码，CPU 测试隐藏设备且模拟 buffer factory。未修复上游的公共入口确实调用 CUDA 工厂；修复后两项测试通过，断言 HCU 工厂收到 `runtime=megamoe`、`quant_mode=w4a8` 和 routed6/shared1 的 topk7。
+- 相同组合下 `v4_execution_current.py` 10 项、`v4_defaults_cpu.py` 10 项、`hcu_mega_compat.py` 4 项通过。项目隔离的四项 CPU 接口回归覆盖 EPLB padding、HashTopK 共享槽、Indexer 实参和 SWA slot 原样透传，全部通过。
+- 另以四进程 CPU Gloo 验证 Plugin 注册后保留原生 DP shutdown/drain 路径，DP4、DP2/CP2、WORLD reduce 及 scheduler 回调均通过，metadata 宽度为 13。该验证不等同于 HCU CP8/EP8/PP2 推理验证。
+- 两节点显卡仍被其他进程占用；本次尚未运行完整权重启动、HCU buffer 分配、生成或模型 HumanEval，不能据 CPU/源码检查宣称精度和性能通过。保留服务与真实权重占卡的后续验证条件。
