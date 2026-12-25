@@ -139,11 +139,34 @@ def around_dflash_top_p_renorm_prob(original, probs, top_ps):
     return top_p_renorm_probs_triton(probs, top_ps)
 
 
+def around_dflash_layer_attention_params(original, config, layer_id):
+    params = original(config, layer_id)
+    window, _ = params
+    if window <= 0 or getattr(config.get_text_config(), "is_causal", None) is not None:
+        return params
+
+    non_causal = getattr(config, "sliding_window_non_causal", None)
+    draft = getattr(config, "dflash_config", None)
+    if non_causal is None and isinstance(draft, dict):
+        non_causal = draft.get("sliding_window_non_causal")
+    if non_causal is not True:
+        return params
+
+    from sglang.srt.layers.radix_attention import AttentionType
+
+    return window, AttentionType.ENCODER_ONLY
+
+
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     from hcu_sglang import eagle_sampling
 
+    HookRegistry.register(
+        "sglang.srt.models.dflash._get_dflash_layer_attention_params",
+        around_dflash_layer_attention_params,
+        HookType.AROUND,
+    )
     eagle_sampling.register_hooks()
     patch_broken_torchaudio_availability()
     from hcu_sglang.speculative_sampling import (
