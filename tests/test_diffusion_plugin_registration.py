@@ -183,10 +183,13 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         self.diffusion.HookRegistry = DiffusionRegistry
         self.platforms = ModuleType('sglang.multimodal_gen.runtime.platforms')
         self.platforms.current_platform = SimpleNamespace(is_rocm=lambda: True)
+        wan = ModuleType('sglang.multimodal_gen.runtime.models.dits.wanvideo')
+        wan.WanTransformerBlock = type('WanTransformerBlock', (), {'_fused_qkv': lambda self, device: None})
         self.modules = patch.dict('sys.modules', {
             self.srt.__name__: self.srt,
             self.diffusion.__name__: self.diffusion,
             self.platforms.__name__: self.platforms,
+            wan.__name__: wan,
         })
         self.modules.start()
         self.addCleanup(self.modules.stop)
