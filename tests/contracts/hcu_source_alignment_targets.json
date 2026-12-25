@@ -978,7 +978,6 @@
     "sglang.srt.speculative.dspark_components.dspark_verify.TargetVerifyExecutor.accept_and_finalize",
     "sglang.srt.speculative.dspark_components.dspark_verify.TargetVerifyExecutor.run_compact",
     "sglang.srt.speculative.dspark_components.dspark_verify.verify_logits_adjustments_are_noop",
-    "sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2.__init__",
     "sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2._forward_decode",
     "sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2.alloc_memory_pool",
     "sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2.forward_batch_generation",

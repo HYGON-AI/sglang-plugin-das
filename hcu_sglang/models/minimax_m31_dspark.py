@@ -2,7 +2,7 @@ import logging
 import os
 import time
 from contextvars import ContextVar
-from functools import cache, wraps
+from functools import cache
 from types import FunctionType, SimpleNamespace
 
 from hcu_sglang.utils.detection import is_hcu
@@ -112,31 +112,6 @@ def _hip_scheduler_loop(original, scheduler):
     if _minimax_hip_dspark():
         original = _with_hip_scheduler(original)
     return original(scheduler)
-
-
-def _scope_verify_hidden_commit(_result, worker, *args, **kwargs):
-    from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
-
-    if not (
-        _minimax_hip_dspark()
-        and worker._hosts_draft
-        and get_parallel().attn_dp_enabled
-        and get_disagg().disaggregation_mode in ("null", "decode")
-        and not get_memory().enable_hisparse
-        and worker.model_runner.model_config.hf_config.architectures[0]
-        in _MINIMAX_ARCHES
-    ):
-        return
-
-    executor = worker._verify_executor
-    commit_hidden = executor.commit_hidden
-
-    @wraps(commit_hidden)
-    def commit_in_draft_scope(**commit_kwargs):
-        with worker._draft_context():
-            return commit_hidden(**commit_kwargs)
-
-    executor.commit_hidden = commit_in_draft_scope
 
 
 def _draft_int8_kv_only(original, attention, hidden_states):
@@ -258,12 +233,6 @@ def register_hooks() -> None:
         "sglang.srt.managers.scheduler.Scheduler.run_event_loop",
         _hip_scheduler_loop,
         HookType.AROUND,
-    )
-
-    HookRegistry.register(
-        "sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2.__init__",
-        _scope_verify_hidden_commit,
-        HookType.AFTER,
     )
 
     HookRegistry.register(

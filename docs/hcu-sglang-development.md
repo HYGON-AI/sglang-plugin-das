@@ -8188,3 +8188,10 @@ Decode 的 8 个批次捕图成功，服务启动并完成参数对照。Prefill
 DSpark 分片词表收集默认探测 NVLink，在 HIP 上访问了未定义的 `pynvml`。
 MiniMax M3.1 HIP W4A8 的 DeepEP CP Prefill 解析时指定使用原生通信组收集词表，
 保留分片、精度和显式配置。覆盖非目标模型、Decode、单 CP 及非 HIP 回退。
+
+### 2026-12-26 使用 SGLang 1.0.0 的草稿 TP 上下文
+
+两个角色参数已对齐 E54，Prefill 实际选择 `NcclVocabGather`，Router 发现两个健康节点。
+首个短请求在 Decode 提交隐藏状态时触发 TP 组重复切换。1.0.0 的
+`DSparkWorkerV2._forward_decode` 已在 `_draft_context()` 中调用 `commit_hidden`，
+删除旧版本的二次包装和构造函数 Hook。入口回归检查和宿主源码契约分别验证这一边界。
