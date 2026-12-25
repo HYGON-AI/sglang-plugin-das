@@ -8148,3 +8148,22 @@ Draft 捕图。算术 9/9、并发数列 16/16。8 条长文检索在上限 1024
 - 相同组合下 `v4_execution_current.py` 10 项、`v4_defaults_cpu.py` 10 项、`hcu_mega_compat.py` 4 项通过。项目隔离的四项 CPU 接口回归覆盖 EPLB padding、HashTopK 共享槽、Indexer 实参和 SWA slot 原样透传，全部通过。
 - 另以四进程 CPU Gloo 验证 Plugin 注册后保留原生 DP shutdown/drain 路径，DP4、DP2/CP2、WORLD reduce 及 scheduler 回调均通过，metadata 宽度为 13。该验证不等同于 HCU CP8/EP8/PP2 推理验证。
 - 两节点显卡仍被其他进程占用；本次尚未运行完整权重启动、HCU buffer 分配、生成或模型 HumanEval，不能据 CPU/源码检查宣称精度和性能通过。保留服务与真实权重占卡的后续验证条件。
+
+## 2026-12-25 MiniMax M3.1 Flash 迁移到 SGLang 1.0.0
+
+从发布分支 `753757f` 对照项目分支 `6a8106e`，保留已有的 1.0.0 HIP Verify、
+CP 和 HTTP Worker 实现。新增功能和回退条件见[配置说明](configuration.md#minimax-m31-flash-请求策略与校验错误)。
+
+- 服务入口沿用一次性注册和 `hcu_sglang.http_worker:app`，显式指定的 ASGI 应用优先。
+  恢复 DeepEP 专用注册及图捕获，按 SGLang 的架构查询接口只在目标 HIP W4A8
+  模型的 DSpark DP 解析期间允许 DeepEP。保留原有后端和其他模型校验。
+- 目标分发器接收 INT8，每个专家按 256 行对齐。专用 HIPC 权重保持原始宽度和
+  检查点缩放，分别进入 normal 和 low-latency 核心。通用 W4A8 配置不会覆盖它。
+- 静态 DSpark 保留 7 个草稿、8 个验证位置。无捕图批次时跳过专用预热。
+  HiSparse 的 FP8 索引按 32 个位置分组，未对齐尾部按有效目标页回写，填充行不参与。
+  移入 Mooncake 按头换页和可选验证宽度。E54 保持 HiSparse 关闭。
+- 组合验证使用 adapter `b8c6e680`、SGLang 1.0.0、Torch 2.13.0 和 DTK 26.10。
+  在无设备容器中模拟 gfx938 设备信息，使用 E54 启动参数解析 Prefill 和 Decode，
+  分别应用 58 和 52 个 Hook。M3.1 专项 137 项通过、2 项需设备。DeepEP W4A8
+  的 18 个 CPU 用例通过。Triton 解释器验证了 FP8 验证组的跨页、对齐与填充场景。
+  此阶段尚待实际双机图回放、精度和吞吐验证。未迁入外部编译产物或 MoRI 功能。
