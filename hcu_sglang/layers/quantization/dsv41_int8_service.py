@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 The GPUWorks Authors
 """Single DSV4.1 INT8 projection entry point for the hipBLASLt backend.
 
 The existing HIP and private Triton computations are unchanged. Native operators
@@ -239,6 +240,61 @@ def _algorithm_config(path):
         return json.load(f)["algorithms"]
 
 
+@triton.jit
+def _gfx928_wo_a(
+    X, W, SX, SW, Y, m, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr
+):
+    rows = tl.program_id(1) * BM + tl.arange(0, BM)
+    cols = tl.program_id(0) * BN + tl.arange(0, BN)
+    acc = tl.full((BM, BN), 0, tl.int32)
+    for offset in range(0, 4096, BK):
+        k = offset + tl.arange(0, BK)
+        x = tl.load(X + rows[:, None] * 4096 + k[None, :], rows[:, None] < m, 0)
+        w = tl.load(W + cols[None, :] * 4096 + k[:, None])
+        acc += tl.dot(x, w, out_dtype=tl.int32)
+    sx = tl.load(SX + rows, rows < m, 0.0)
+    sw = tl.load(SW + cols)
+    value = acc.to(tl.float32) * sx[:, None] * sw[None, :]
+    tl.store(Y + rows[:, None] * 1024 + cols[None, :], value, rows[:, None] < m)
+
+
+def _k100_project(x, weight, scale):
+    m = x.shape[0]
+    # The attention backend can return a strided slice of the head buffer.
+    # quantize() already materializes contiguous input and output.
+    q, sx = quantize(x)
+    y = torch.empty((m, 1, 1024), dtype=torch.bfloat16, device=x.device)
+    if m <= 64:
+        bm, bn, bk, warps = 16, 16, 128, 1
+    elif m <= 1024:
+        bm, bn, bk, warps = 128, 128, 128, 8
+    else:
+        bm, bn, bk, warps = 64, 64, 256, 4
+    _gfx928_wo_a[(1024 // bn, triton.cdiv(m, bm))](
+        q, weight, sx, scale, y, m, bm, bn, bk, num_warps=warps
+    )
+    return y
+
+
+def _use_k100_projection(x, groups, rank, output_dtype, group_major, tile_n, algo_rank):
+    return (
+        os.environ.get("SGLANG_HCU_K100_WO_A") == "1"
+        and groups == 1
+        and rank == 1024
+        and x.shape[2] == 4096
+        and (0 < x.shape[0] <= 64 or x.shape[0] in (512, 8192))
+        and x.dtype == output_dtype == torch.bfloat16
+        and x.is_cuda
+        and not group_major
+        and tile_n in (None, 0)
+        and algo_rank is None
+        and getattr(
+            torch.cuda.get_device_properties(x.device), "gcnArchName", ""
+        ).split(":")[0]
+        == "gfx928"
+    )
+
+
 def _project_unpacked(
     x,
     w,
@@ -260,6 +316,13 @@ def _project_unpacked(
         )
     if tile_n < 0:
         raise ValueError("INT8 BLASLt tile size must be non-negative")
+    if (
+        _use_k100_projection(x, groups, rank, output_dtype, group_major, tile_n, algo_rank)
+        and not os.environ.get("SGLANG_DSV41_INT8_BLASLT_ALGO_CONFIG")
+        and w.is_contiguous() and s.is_contiguous()
+        and w.dtype == torch.int8 and w.numel() == 1024 * 4096 and s.numel() == 1024
+    ):
+        return _k100_project(x, w, s)
     ops = load_native()
     t = x.shape[0]
     if algo_rank is None:

@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 The GPUWorks Authors
 """LightOp stand-ins for the DeepGEMM kernels of the DSV4.1 paged fp4 indexer on
 HCU (gfx928/936/938).
 
@@ -70,7 +71,13 @@ def lightop_paged_indexer_available() -> bool:
         return False
     (op, attention) = mods
     abi = getattr(attention, 'PAGED_MQA_LOGITS_FP4_ABI', 1)
-    missing = [name for name in ('paged_mqa_logits_fp4', 'get_paged_mqa_logits_metadata', 'dsv41_candidate_block_table') if not hasattr(op, name)]
+    required = ["paged_mqa_logits_fp4", "dsv41_candidate_block_table"]
+    if (
+        not hasattr(op, "get_paged_mqa_logits_fp4_metadata")
+        and torch.cuda.get_device_properties().gcnArchName.split(":")[0] != "gfx928"
+    ):
+        required.append("get_paged_mqa_logits_metadata")
+    missing = [name for name in required if not hasattr(op, name)]
     if abi < _REQUIRED_ABI or missing:
         logger.warning('LightOp lacks the paged fp4 indexer (abi=%s, missing=%s); the DSV4.1 decode indexer keeps the slot-based path', abi, missing)
         return False
@@ -179,11 +186,15 @@ def schedule_rows_supported(num_rows: int, rows_per_request: int=1) -> bool:
     aligned = (routes + 63) // 64 * 64
     return aligned in _LEGACY_SCHEDULE_ALIGNED_ROWS
 
-def get_paged_mqa_logits_schedule(context_lens: torch.Tensor, rows_per_request: int=1) -> torch.Tensor:
+def get_paged_mqa_logits_schedule(context_lens: torch.Tensor, rows_per_request: int=1) -> Optional[torch.Tensor]:
     """Split-KV schedule ``[num_sms + 1, 2]`` int32 of (row, split) starts for the
     rows' ``context_lens`` (``[rows]`` or ``[rows, 1]``), split 256 positions.
     With ``rows_per_request > 1`` it is planned on the kernel's row pairs instead,
     and only valid for paged_mqa_logits_fp4 called with the same value."""
+    if _is_hcu and torch.cuda.get_device_properties(
+        context_lens.device
+    ).gcnArchName.split(":")[0] == "gfx928":
+        return None
     (op, attention) = _lightop_modules()
     lens = _int32_lens(context_lens)
     if hasattr(op, 'get_paged_mqa_logits_fp4_metadata'):

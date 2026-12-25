@@ -1,0 +1,301 @@
+from __future__ import annotations
+
+import ast
+import functools
+import os
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import torch
+
+
+def _functions(path, *names):
+    source = Path(__file__).resolve().parents[1] / "hcu_sglang" / path
+    tree = ast.parse(source.read_text())
+    tree.body = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    module = ModuleType(path)
+    module.__dict__.update(torch=torch, os=os, functools=functools)
+    exec(compile(tree, str(source), "exec"), module.__dict__)
+    return module
+
+
+_backend = "models/deepseek/current_v4/hcu_backend/"
+kernels = _functions(
+    _backend + "lightop_indexer.py",
+    "get_paged_mqa_logits_schedule",
+    "_int32_lens",
+    "_num_cus",
+    "_lightop_modules",
+)
+kernels._SCHEDULE_BLOCK_KV = 64
+backend = _functions(
+    _backend + "backend.py",
+    "_gfx928_dense_logits",
+    "_unpad_gfx928_logits",
+    "_use_gfx928_paged_prefill",
+    "_hcu_candidate_logits_available",
+)
+hip = _functions("models/deepseek/current_v4/execution/hip.py", "hc_post")
+hip._is_gfx95_supported = False
+hip.mhc_post_split_h = None
+kernels._is_hcu = backend._is_hcu = hip._is_hcu = True
+ops = _functions("layers/moe/ct_w4a8_triton.py", "_use_k100_route_gemv")
+_use_k100_projection = _functions(
+    "layers/quantization/dsv41_int8_service.py", "_use_k100_projection"
+)._use_k100_projection
+
+
+class TestOutputBuffer(unittest.TestCase):
+    def test_paged_prefill_keeps_request_offsets_and_scales(self):
+        def quantize(x, *, rne):
+            self.assertTrue(rne)
+            return torch.zeros((x.shape[0], 64), dtype=torch.uint8), torch.zeros(
+                x.shape[0], dtype=torch.int32
+            )
+
+        def paged(
+            q, sf, cache, weights, lengths, table, schedule, width, page_size, out
+        ):
+            self.assertIsNone(schedule)
+            self.assertEqual(page_size, 64)
+            self.assertEqual(table.tolist(), [[0, 1], [1, 1]])
+            self.assertEqual(lengths.tolist(), [66, 6])
+            pages = cache.view(2, -1)
+            self.assertEqual(pages[1, 0].item(), 64)
+            self.assertEqual(
+                pages[1, 4096:].view(torch.int32)[:7].tolist(),
+                [64, 65, 66, 67, 68, 69, 0x7F7F7F7F],
+            )
+            return torch.arange(width, dtype=torch.float32).repeat(2, 1)
+
+        module = "hcu_sglang.models.deepseek.current_v4.hcu_backend.fp4_indexer"
+        with patch.dict(
+            sys.modules,
+            {
+                module: SimpleNamespace(quantize_fp4_indexer_tensor=quantize),
+                "lightop": SimpleNamespace(
+                    op=SimpleNamespace(paged_mqa_logits_fp4=paged)
+                ),
+            },
+        ):
+            results = backend._gfx928_dense_logits(
+                (torch.empty(2, 1, 128), None),
+                (
+                    torch.arange(70, dtype=torch.uint8)
+                    .view(70, 1)
+                    .expand(-1, 64)
+                    .contiguous(),
+                    torch.arange(70, dtype=torch.int32),
+                ),
+                torch.ones((2, 1)),
+                torch.tensor([63, 66]),
+                torch.tensor([66, 70]),
+                4,
+            )
+        torch.testing.assert_close(
+            results,
+            torch.tensor([[63.0, 64.0, 65.0, -torch.inf], [2.0, 3.0, 4.0, 5.0]]),
+        )
+
+    def test_padded_workspace_only_writes_the_current_view(self):
+        scores = torch.arange(256, dtype=torch.float32).view(2, 128)
+        workspace = torch.full((2, 8), -77.0)
+        view = workspace[:, :4]
+        result = backend._unpad_gfx928_logits(
+            scores, torch.tensor([63, 2]), torch.tensor([4, 0]), 4, view
+        )
+        self.assertIs(result, view)
+        torch.testing.assert_close(result[0], scores[0, 63:67])
+        self.assertTrue(torch.isneginf(result[1]).all())
+        self.assertTrue((workspace[:, 4:] == -77).all())
+
+
+class TestPagedSchedule(unittest.TestCase):
+    def test_gfx928_bypasses_unsupported_planner(self):
+        with (
+            patch.object(kernels, "_is_hcu", True),
+            patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(gcnArchName="gfx928:xnack-"),
+            ),
+            patch.object(kernels, "_lightop_modules") as planner,
+        ):
+            self.assertIsNone(kernels.get_paged_mqa_logits_schedule(torch.tensor([1])))
+            planner.assert_not_called()
+
+    def test_gfx936_keeps_native_metadata(self):
+        lens = torch.tensor([64], dtype=torch.int32)
+        with (
+            patch.object(kernels, "_is_hcu", True),
+            patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(gcnArchName="gfx936"),
+            ),
+            patch.object(kernels, "_num_cus", return_value=8),
+            patch.object(kernels, "_lightop_modules") as modules,
+        ):
+            op = modules.return_value.op
+            modules.return_value = (op, None)
+            self.assertIs(
+                kernels.get_paged_mqa_logits_schedule(lens),
+                op.get_paged_mqa_logits_fp4_metadata.return_value,
+            )
+            op.get_paged_mqa_logits_fp4_metadata.assert_called_once()
+
+
+class TestPagedPrefill(unittest.TestCase):
+    def test_adjacent_requests_and_chunk_boundary(self):
+        scores = torch.arange(192, dtype=torch.float32).repeat(257, 1)
+        offsets = torch.full((257,), 63, dtype=torch.int32)
+        lengths = torch.full((257,), 66, dtype=torch.int32)
+        lengths[0] = 0
+        lengths[-1] = 1
+        result = backend._unpad_gfx928_logits(scores, offsets, lengths, 68)
+        self.assertEqual(result.shape, (257, 68))
+        self.assertTrue(torch.isneginf(result[0]).all())
+        torch.testing.assert_close(result[1, :66], scores[1, 63:129])
+        self.assertTrue(torch.isneginf(result[1, 66:]).all())
+        self.assertEqual(result[-1, 0], 63)
+        self.assertTrue(torch.isneginf(result[-1, 1:]).all())
+
+    def test_candidate_blocks_are_not_requested_on_k100(self):
+        with (
+            patch.object(backend, "_is_hcu", True),
+            patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(gcnArchName="gfx928:xnack+"),
+            ),
+        ):
+            self.assertFalse(backend._hcu_candidate_logits_available())
+
+
+class TestMHCPost(unittest.TestCase):
+    def _run(self, arch, rows, width=5120, mult=4):
+        x = torch.empty((rows, width))
+        residual = torch.empty((rows, mult, width))
+        with (
+            patch.object(hip, "_is_hcu", True),
+            patch.object(hip, "_is_gfx95_supported", False),
+            patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(gcnArchName=arch),
+            ),
+            patch.object(hip, "mhc_post_split_h", return_value=residual) as split,
+        ):
+            result = hip.hc_post(SimpleNamespace(mult=mult), x, residual, None, None)
+            return result, split
+
+    def test_gfx928_split_and_empty_batch(self):
+        result, split = self._run("gfx928:xnack-", 3)
+        self.assertEqual(result.shape, (3, 4, 5120))
+        self.assertEqual(split.call_args.kwargs["block_size"], 1024)
+        result, split = self._run("gfx928", 0)
+        self.assertEqual(result.shape, (0, 4, 5120))
+        split.assert_not_called()
+
+    def test_other_shapes_and_devices_do_not_select_split(self):
+        for args in (("gfx936", 3), ("gfx928", 3, 4096), ("gfx928", 3, 5120, 2)):
+            result, split = self._run(*args)
+            self.assertIsNone(result)
+            split.assert_not_called()
+
+
+class TestK100Projection(unittest.TestCase):
+    def _eligible(self, rows, device="gfx928", flag="1", **kwargs):
+        x = SimpleNamespace(
+            shape=(rows, 1, 4096), is_cuda=True, dtype=torch.bfloat16, device=0
+        )
+        args = dict(
+            groups=1,
+            rank=1024,
+            output_dtype=torch.bfloat16,
+            group_major=False,
+            tile_n=None,
+            algo_rank=None,
+        )
+        with (
+            patch.dict("os.environ", {"SGLANG_HCU_K100_WO_A": flag}),
+            patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(gcnArchName=device),
+            ),
+        ):
+            return _use_k100_projection(x, **(args | kwargs))
+
+    def test_measured_shapes_only(self):
+        for rows in (1, 64, 512, 8192):
+            self.assertTrue(self._eligible(rows))
+        for rows in (0, 65, 513, 8193):
+            self.assertFalse(self._eligible(rows))
+
+    def test_disabled_other_architecture_and_explicit_tuning(self):
+        for opts in (
+            dict(flag="0"),
+            dict(device="gfx936"),
+            dict(tile_n=16),
+            dict(algo_rank=0),
+            dict(group_major=True),
+            dict(rank=512),
+            dict(output_dtype=torch.float16),
+        ):
+            self.assertFalse(self._eligible(8, **opts))
+
+
+class TestK100RouteGemv(unittest.TestCase):
+    def _eligible(
+        self, rows=8, down=False, arch="gfx928", enabled="1", channels=1, experts=384
+    ):
+        top_k, n, k = (1, 5120, 288) if down else (6, 576, 5120)
+        m = rows * 6 // top_k
+        a = SimpleNamespace(
+            is_cuda=True,
+            device=0,
+            dtype=torch.int8,
+            shape=(m, k),
+            is_contiguous=lambda: True,
+        )
+        with (
+            patch.dict("os.environ", {"SGLANG_HCU_K100_ROUTE_GEMV": enabled}),
+            patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(gcnArchName=arch),
+            ),
+            torch.device("meta"),
+        ):
+            return ops._use_k100_route_gemv(
+                a,
+                torch.empty(experts, n, k // 2, dtype=torch.uint8),
+                torch.empty(rows, 6, n, dtype=torch.bfloat16),
+                torch.empty(m, 1),
+                torch.empty(experts, n, channels),
+                torch.empty(rows, 6, dtype=torch.int32),
+                top_k,
+            )
+
+    def test_both_expert_projections(self):
+        self.assertTrue(self._eligible(1))
+        self.assertTrue(self._eligible(48, down=True))
+
+    def test_no_dispatch_outside_exact_shapes(self):
+        for opts in (
+            dict(enabled="0"),
+            dict(rows=0),
+            dict(rows=49),
+            dict(channels=2),
+            dict(arch="gfx938"),
+            dict(experts=512),
+        ):
+            self.assertFalse(self._eligible(**opts))
