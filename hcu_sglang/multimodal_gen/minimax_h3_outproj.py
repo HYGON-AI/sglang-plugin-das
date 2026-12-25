@@ -41,7 +41,7 @@ def _load_library():
                         subprocess.run(command, check=True, capture_output=True, timeout=90)
                         target.replace(binary)
         library = ctypes.CDLL(str(binary))
-        library.h3_outproj.argtypes = [ctypes.c_int] + [ctypes.c_void_p] * 4
+        library.h3_outproj.argtypes = [ctypes.c_int, ctypes.c_int64] + [ctypes.c_void_p] * 4
         library.h3_outproj.restype = ctypes.c_int
         return library
     except (OSError, subprocess.SubprocessError, AttributeError) as error:
@@ -57,7 +57,9 @@ def _supported_device(index):
 def try_outproj(x, weight, bias):
     if (
         bias is not None
-        or x.shape != (27312, 3584)
+        or x.ndim != 2
+        or x.shape[0] < 27200
+        or x.shape[1] != 3584
         or weight.shape != (5376, 3584)
         or x.dtype != torch.bfloat16
         or weight.dtype != torch.bfloat16
@@ -78,7 +80,7 @@ def try_outproj(x, weight, bias):
             return None
         out = x.new_empty((x.shape[0], weight.shape[0]))
         status = library.h3_outproj(
-            x.device.index, x.data_ptr(), weight.data_ptr(), out.data_ptr(),
+            x.device.index, x.shape[0], x.data_ptr(), weight.data_ptr(), out.data_ptr(),
             torch.cuda.current_stream(x.device).cuda_stream,
         )
         if status < 0:

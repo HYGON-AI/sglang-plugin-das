@@ -35,6 +35,7 @@ class TestMiniMaxH3OutProj(unittest.TestCase):
                 (x, w, None),
                 (x[:9456], w, None),
                 (x[:18368], w, None),
+                (x[:27199], w, None),
                 (x, w[:2048], None),
                 (x, w, object()),
                 (x.float(), w, None),
@@ -47,14 +48,19 @@ class TestMiniMaxH3OutProj(unittest.TestCase):
         if minimax_h3_outproj.get_gcn_arch(0).split(":")[0] != "gfx936":
             self.skipTest("requires gfx936")
         with torch.no_grad():
-            x = torch.randn((27312, 3584), device="cuda", dtype=torch.bfloat16)
+            x = torch.randn((32768, 3584), device="cuda", dtype=torch.bfloat16)
             w = torch.randn((5376, 3584), device="cuda", dtype=torch.bfloat16)
             apply = minimax_h3_outproj.try_outproj
             self.assertIsNone(apply(x[:18368], w, None))
+            self.assertIsNone(apply(x[:27199], w, None))
             self.assertIsNone(apply(x, w, w[:, 0]))
             self.assertIsNone(apply(x.T.contiguous().T, w, None))
-            actual = apply(x, w, None)
-            self.assertIsNotNone(actual)
-            ref = torch.nn.functional.linear(x, w)
-            error = torch.linalg.vector_norm(actual.float() - ref.float()) / torch.linalg.vector_norm(ref.float())
-            self.assertLess(float(error), 1e-4)
+            for rows in (27200, 27312, 27296, 32768, 27200):
+                with self.subTest(rows=rows):
+                    actual = apply(x[:rows], w, None)
+                    self.assertIsNotNone(actual)
+                    self.assertEqual(actual.shape, (rows, 5376))
+                    ref = torch.nn.functional.linear(x[:rows], w)
+                    error = torch.linalg.vector_norm(actual.float() - ref.float()) / torch.linalg.vector_norm(ref.float())
+                    self.assertLess(float(error), 1e-4)
+                    del actual, ref

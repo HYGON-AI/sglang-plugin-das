@@ -1,11 +1,11 @@
 #include <hipblaslt/hipblaslt-ext.hpp>
 
 #include <array>
+#include <cstdint>
 #include <map>
 #include <string>
 
 namespace {
-constexpr int m = 27312;
 constexpr int n = 5376;
 constexpr int k = 3584;
 
@@ -18,7 +18,7 @@ class Plan {
     bool ready = false;
 
 public:
-    Plan() {
+    explicit Plan(int64_t m) {
         const hipblasOperation_t trans = HIPBLAS_OP_T;
         const size_t workspace = 0;
         if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS ||
@@ -64,10 +64,16 @@ public:
 };
 }
 
-extern "C" int h3_outproj(int device, const void* x, const void* w, void* out, hipStream_t stream) {
+extern "C" int h3_outproj(int device, int64_t m, const void* x, const void* w, void* out, hipStream_t stream) {
     try {
-        static thread_local std::map<int, Plan> plans;
-        return plans.try_emplace(device).first->second.run(x, w, out, stream);
+        static thread_local std::map<int, std::map<int64_t, Plan>> plans;
+        auto& by_rows = plans[device];
+        auto plan = by_rows.find(m);
+        if (plan == by_rows.end()) {
+            if (by_rows.size() >= 16) by_rows.erase(by_rows.begin());
+            plan = by_rows.try_emplace(m, m).first;
+        }
+        return plan->second.run(x, w, out, stream);
     } catch (...) {
         return -1;
     }
