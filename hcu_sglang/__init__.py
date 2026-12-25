@@ -65,6 +65,7 @@ def register() -> None:
     from hcu_sglang.models import minimax_m2
     from hcu_sglang.models import minimax_m31_media_limits
     from hcu_sglang.models import minimax_m31_reasoning_budget
+    from hcu_sglang.models import minimax_m31_mooncake
     from hcu_sglang.models import minimax_m31_request_policy
     from hcu_sglang.models import utils as model_utils
     from hcu_sglang.multimodal_gen import attention as multimodal_attention
@@ -195,6 +196,7 @@ def register() -> None:
     minimax_m2.register_hooks()
     minimax_m31_media_limits.register_hooks()
     minimax_m31_reasoning_budget.register_hooks()
+    minimax_m31_mooncake.register_hooks()
     minimax_m31_request_policy.register_hooks()
     multimodal_platform.register_hooks()
     multimodal_config.register_hooks()
