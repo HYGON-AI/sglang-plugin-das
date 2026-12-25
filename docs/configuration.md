@@ -98,6 +98,21 @@ checkpoint，在原 `Req.update_finish_state` 确定更早的 stop/EOS 边界后
 两个窄 Hook 必须配套；计数后立即调用 finish，长度或调用顺序漂移时显式拒绝。长度、
 stop-string、跨步匹配及 EOS 分别回归。CPU 源投影不代表完整 scheduler、GPU/PD 或精度验证。
 
+### MiniMax M3.1 Mooncake 注册失败保护
+
+`HCU_PLUGIN_MINIMAX_M31_MOONCAKE_REGISTRATION=auto` 默认按可信服务模型路径的目录末级名
+匹配 `MiniMax-M3.1-Flash`，兼容大小写、下划线及后缀；客户端模型别名不参与判断。`0`
+不注册保护，`1` 显式启用且不再按目录名筛选，因此不等同于其他模型已通过验证。
+启动前配置，通过 `hcu` 或 `hcu_minimax_m31` 正式入口注册。
+
+在 Mooncake 缓冲区注册入口检查批量注册返回值，仅整数零视为成功；其他返回值立即报错，
+不让初始化在部分注册状态下继续。原异常不吞掉，不自动重试或补注册，不改变 region 过滤、
+去重、引擎初始化、传输参数或系统 RDMA 配置。关闭时保留当前有效原函数。
+
+这是失败闭锁，不是原生注册失败的根因修复；成功返回也不证明完整 MR 或 PD 链路正确。
+维护使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md)，输入为固定版本的 manager/engine
+契约，输出为窄 Hook、返回值/异常/恢复测试和独立 PD 验证要求。
+
 
 | 配置来源 | 所有者 | plugin 接入原则 |
 |---|---|---|
