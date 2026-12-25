@@ -456,6 +456,7 @@ class DeepseekSparseAttnBackend(
         )
         from hcu_sglang.layers.glm53_decode import model_matches
 
+        self._hy4_flash = getattr(hf_config, "model_type", None) == "hy_v4_flash"
         self._glm53_model = model_matches(model_runner.model_config.hf_config)
         self._use_hcu_draft_concat = (
             _is_hcu
@@ -2589,6 +2590,20 @@ class DeepseekSparseAttnBackend(
         if topk_transform_method == TopkTransformMethod.PAGED:
             page_table_1 = self._translate_main_kv_loc_to_compact(page_table_1)
 
+        if self._hy4_flash and dsa_impl == "flashmla_sparse" and forward_batch.forward_mode.is_target_verify():
+            from hcu_sglang.models.hy4_flash.split_mla import (
+                can_use_hy4_split_mla, forward_hy4_split_mla,
+            )
+
+            if can_use_hy4_split_mla(
+                q_nope, q_rope, kv_cache, page_table_1, v_head_dim=layer.v_head_dim
+            ):
+                return forward_hy4_split_mla(
+                    q_nope=q_nope, q_rope=q_rope, kv_cache=kv_cache,
+                    page_table_1=page_table_1, sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim, attn_sink=attn_sink,
+                )
+
         if dsa_impl == "tilelang":
             if q_rope is not None:
                 # Cat-skip, as in forward_decode: q_rope=None means the caller
@@ -2960,6 +2975,20 @@ class DeepseekSparseAttnBackend(
                 dcp_size=self.dcp_size,
                 dcp_rank=self.dcp_rank,
             )
+
+        if self._hy4_flash and dsa_impl == "flashmla_sparse":
+            from hcu_sglang.models.hy4_flash.split_mla import (
+                can_use_hy4_split_mla, forward_hy4_split_mla,
+            )
+
+            if can_use_hy4_split_mla(
+                q_nope, q_rope, kv_cache, page_table_1, v_head_dim=layer.v_head_dim
+            ):
+                return forward_hy4_split_mla(
+                    q_nope=q_nope, q_rope=q_rope, kv_cache=kv_cache,
+                    page_table_1=page_table_1, sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim, attn_sink=attn_sink,
+                )
 
         if dsa_impl == "flashmla_sparse":
             if q_rope is not None:
