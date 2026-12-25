@@ -8195,3 +8195,23 @@ MiniMax M3.1 HIP W4A8 的 DeepEP CP Prefill 解析时指定使用原生通信组
 首个短请求在 Decode 提交隐藏状态时触发 TP 组重复切换。1.0.0 的
 `DSparkWorkerV2._forward_decode` 已在 `_draft_context()` 中调用 `commit_hidden`，
 删除旧版本的二次包装和构造函数 Hook。入口回归检查和宿主源码契约分别验证这一边界。
+
+### 2026-12-26 MiniMax M3.1 Flash 的 PD 环境默认值
+
+在两台 8 卡 BW1101 96 GiB 上验证 TP8 EP8、CP8 Prefill 与 DP8 Decode 的
+W4A8、Mooncake、DeepEP、FP8 KV、DSpark 7+1 配置。E54 负载为 110000 输入、
+96% 热前缀、750 输出、280 RPM、1200 秒。保留模型路由权重的 FP32 精度后，
+HumanEval 为 157/164，AIME26 为 56/60，MATH-500 为 489/500。5600 次压测全部成功，
+含排空吞吐为 3451.99 token/s，TTFT P50 为 2361.57 ms，单请求 TPS P50 为 64.38。
+这些数据来自显式设置对照，默认值路径需要单独复测。
+
+配套 adapter 的 `hcu_adapter.infra.minimax_m31_launch` 在启动进程核对模型目录名、
+配置和并行参数，并在导入 torch 前设置平台默认值。专用 `hcu_minimax_m31` 入口在选择
+Hook 前读取该模块的 `active_role`，通过 `serve_defaults` 设置模型、量化与各角色选项。
+未加载匹配的 adapter、使用通用入口、非 PD、非目标模型或 `HCU_MODEL_ENV=0` 时跳过。
+工作进程继承启动环境。环境中显式设置的值优先。需要使用原 BF16 路由时设置
+`SGLANG_OPT_USE_BF16_ROUTER_GEMM=1`。显式选择固定归约也保留 BF16 路由，
+但同时显式设置路由精度时以精度选项为准。部署脚本继续负责设备、地址、网卡与路径。
+
+运行 `python -m unittest discover -s tests -p test_minimax_m31_serve_defaults.py -v`
+检查角色隔离、显式覆盖与插件入口顺序。未验证其他量化、不同路由权重或并行规模。

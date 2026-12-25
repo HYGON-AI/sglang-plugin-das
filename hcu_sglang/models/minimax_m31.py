@@ -16,6 +16,9 @@ def register() -> None:
 
 
 def _register() -> None:
+    from hcu_sglang.serve_defaults import apply_minimax_m31_serve_defaults
+
+    apply_minimax_m31_serve_defaults()
     os.environ.setdefault("SGLANG_HTTP_SERVER_APP_PATH", "hcu_sglang.http_worker:app")
 
     from hcu_sglang.models import minimax_m31_media_limits
