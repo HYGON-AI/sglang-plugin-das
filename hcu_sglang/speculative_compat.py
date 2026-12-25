@@ -146,6 +146,9 @@ def register_hooks() -> None:
 
     eagle_sampling.register_hooks()
     patch_broken_torchaudio_availability()
+    from hcu_sglang.models.hy4_dfly import hooks as dfly_hooks
+
+    dfly_hooks.register_hooks()
     from hcu_sglang.speculative_sampling import (
         around_can_use_sparse_target_sampling,
         around_sample_tree_target_tokens,
