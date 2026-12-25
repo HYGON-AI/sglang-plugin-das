@@ -335,13 +335,17 @@ def topk_transform_paged_bf16(logits: torch.Tensor, seq_lens: torch.Tensor, page
     from sglang.kernels.ops.attention.deep_select import topk_page_transform
     topk_page_transform(logits, out_page_indices.shape[1], page_table=page_table, page_size=page_size, end=seq_lens.reshape(-1).to(torch.int32), output_idx=out_page_indices)
 
-def deep_gemm_fp4_paged_mqa_logits(q_fp4: Tuple[torch.Tensor, torch.Tensor], k_cache: torch.Tensor, weights: torch.Tensor, seq_lens: torch.Tensor, page_table: torch.Tensor, deep_gemm_metadata, max_seq_len: int, table_block_size: int=64, rows_per_request: int=1) -> torch.Tensor:
+def deep_gemm_fp4_paged_mqa_logits(q_fp4: Tuple[torch.Tensor, torch.Tensor], k_cache: torch.Tensor, weights: torch.Tensor, seq_lens: torch.Tensor, page_table: torch.Tensor, deep_gemm_metadata, max_seq_len: int, table_block_size: int=64, rows_per_request: int=1, *, bf16: bool=False) -> torch.Tensor:
     """DeepGEMM paged fp4 logits; no hadamard, the reference does not apply one.
     On HCU the same contract runs on LightOp (``lightop_indexer``), where
     ``rows_per_request`` pairs verify rows; DeepGEMM ignores it."""
     if _is_hcu:
         from hcu_sglang.models.deepseek.current_v4.hcu_backend import lightop_indexer
-        return lightop_indexer.paged_mqa_logits_fp4(q_fp4, k_cache, weights, seq_lens, page_table, deep_gemm_metadata, max_seq_len, table_block_size=table_block_size, rows_per_request=rows_per_request)
+        return lightop_indexer.paged_mqa_logits_fp4(
+            q_fp4, k_cache, weights, seq_lens, page_table, deep_gemm_metadata,
+            max_seq_len, table_block_size=table_block_size,
+            rows_per_request=rows_per_request, bf16=bf16,
+        )
     from deep_gemm import fp8_fp4_paged_mqa_logits
     sl = seq_lens.to(torch.int32)
     if sl.dim() == 1:

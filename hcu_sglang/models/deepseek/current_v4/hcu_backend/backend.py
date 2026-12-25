@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import can_use_swapab_attention
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.dequant_k_cache import cast_q_fp8_for_q8kv8_prefill, dequantize_k_cache_paged, fp8_dtype, gather_dequant_requant_fp8_paged, gather_upconvert_k_cache_paged, q8kv8_padded_num_heads
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.fp4_indexer import fp4_index_logits_decode
+from hcu_sglang.models.deepseek.current_v4.hcu_backend import decode_select
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.lightop_indexer import (
     lightop_paged_indexer_available, lightop_paired_rows_available, mqa_logits_int8_chunk,
     paged_mqa_logits_int8, validate_int8_indexer,
@@ -3153,7 +3154,18 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 metadata.max_compressed_seq_len, metadata.compressed_page_size,
             )
         else:
-            logits = deep_gemm_fp4_paged_mqa_logits((q_fp4, q_sf), k_cache, weights, metadata.compressed_seq_lens, metadata.page_table, metadata.deep_gemm_metadata, metadata.max_compressed_seq_len, table_block_size=metadata.compressed_page_size, rows_per_request=metadata.rows_per_request)
+            use_deep_select = decode_select.eligible(page_indices, raw_indices)
+            logits = deep_gemm_fp4_paged_mqa_logits(
+                (q_fp4, q_sf), k_cache, weights, metadata.compressed_seq_lens,
+                metadata.page_table, metadata.deep_gemm_metadata,
+                metadata.max_compressed_seq_len, table_block_size=metadata.compressed_page_size,
+                rows_per_request=metadata.rows_per_request, bf16=use_deep_select,
+            )
+            if use_deep_select:
+                return decode_select.transform(
+                    logits, metadata.compressed_seq_lens, metadata.page_table,
+                    page_indices, metadata.compressed_page_size,
+                )
         topk_transform_paged_from_metadata(logits, metadata, page_indices, raw_indices)
 
     def _low_ratio_index_topk_sm90_decode(self, layer, x, q_lora, req, pos) -> None:

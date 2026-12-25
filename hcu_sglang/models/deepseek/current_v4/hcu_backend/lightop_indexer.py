@@ -235,8 +235,8 @@ def get_paged_mqa_logits_schedule(context_lens: torch.Tensor, rows_per_request: 
         lens = attention.paged_mqa_logits_route_lens(lens, rows_per_request)
     return op.get_paged_mqa_logits_metadata(lens, _SCHEDULE_BLOCK_KV, _num_cus(lens.device.index))
 
-def paged_mqa_logits_fp4(q: Tuple[torch.Tensor, torch.Tensor], k_cache: torch.Tensor, weights: torch.Tensor, context_lens: torch.Tensor, block_table: torch.Tensor, schedule: Optional[torch.Tensor], max_context_len: int, table_block_size: int, rows_per_request: int=1) -> torch.Tensor:
-    """fp32 logits ``[rows, max_context_len]`` (row stride padded); column ``j``
+def paged_mqa_logits_fp4(q: Tuple[torch.Tensor, torch.Tensor], k_cache: torch.Tensor, weights: torch.Tensor, context_lens: torch.Tensor, block_table: torch.Tensor, schedule: Optional[torch.Tensor], max_context_len: int, table_block_size: int, rows_per_request: int=1, *, bf16: bool=False) -> torch.Tensor:
+    """FP32 or BF16 logits ``[rows, max_context_len]`` (row stride padded); column ``j``
     of row ``b`` scores pool slot ``block_table[b, j // table_block_size] *
     table_block_size + j % table_block_size``. Columns at or past
     ``context_lens[b]`` are left unwritten, like DeepGEMM with
@@ -249,7 +249,12 @@ def paged_mqa_logits_fp4(q: Tuple[torch.Tensor, torch.Tensor], k_cache: torch.Te
     (q_fp4, q_sf) = q
     if _fp4_paged_logits_backend() == 'deepgemm':
         dg = _deepgemm_module()
-        return dg.paged_mqa_logits_fp4(q_fp4, q_sf, k_cache, weights, _int32_lens(context_lens), block_table, schedule, max_context_len, table_block_size, None, rows_per_request)
+        kwargs = {"out_dtype": torch.bfloat16} if bf16 else {}
+        return dg.paged_mqa_logits_fp4(
+            q_fp4, q_sf, k_cache, weights, _int32_lens(context_lens),
+            block_table, schedule, max_context_len, table_block_size,
+            None, rows_per_request, **kwargs,
+        )
     (op, _) = _lightop_modules()
     paired = (rows_per_request,) if rows_per_request > 1 else ()
     return op.paged_mqa_logits_fp4(q_fp4, q_sf, k_cache, weights, _int32_lens(context_lens), block_table, schedule, max_context_len, table_block_size, None, *paired)
