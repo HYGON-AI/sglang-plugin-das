@@ -14,6 +14,23 @@ from hcu_sglang.models import minimax_m31_router as router
 
 
 class TestMiniMaxM31Router(unittest.TestCase):
+    def test_worker_installs_missing_quant_fields_before_loading_weights(self):
+        installed = Mock(side_effect=StopIteration)
+        fields = SimpleNamespace(register_plugin_fields=installed)
+        noop = SimpleNamespace(register_hooks=Mock())
+        with (
+            patch.dict(os.environ, {"SGLANG_PLUGINS": minimax_m31.ENTRY_POINT}, clear=True),
+            patch.dict(sys.modules, {"hcu_sglang.environ": fields}),
+            patch("hcu_sglang.hook_guard.register_once", side_effect=lambda fn: fn()),
+            patch.multiple(
+                models, minimax_m31_media_limits=noop, minimax_m31_reasoning_budget=noop,
+                minimax_m31_request_policy=noop, create=True,
+            ),
+            self.assertRaises(StopIteration),
+        ):
+            minimax_m31.register()
+        installed.assert_called_once_with()
+
     def test_worker_registers_batch_invariant_router_only_when_enabled(self):
         settings = {
             "SGLANG_PLUGINS": minimax_m31.ENTRY_POINT,

@@ -27,6 +27,9 @@ def _register() -> None:
     minimax_m31_request_policy.register_hooks()
 
     if os.getenv("HCU_PLUGIN_MINIMAX_M31_QUANT", "1") == "1":
+        from hcu_sglang.environ import register_plugin_fields
+
+        register_plugin_fields()
         from sglang.srt.arg_groups.choices import (
             QUANTIZATION_CHOICES,
             add_quantization_method_choices,
