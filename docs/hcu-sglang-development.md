@@ -8118,3 +8118,12 @@ Draft 捕图。算术 9/9、并发数列 16/16。8 条长文检索在上限 1024
 - 2026-12-25 再次获取上游：Adapter release 为 `00540f1`，Plugin release 为 `f7bd84e`。本 M3 提交重放到 Plugin 新基线时，唯一 Git 文本冲突是本开发记录末尾双方新增的历史段落；保留双方内容。`deepep_fp8.py` 自动合并了上游 DeepEP auto 准入调整和本地 M3 SwiGLU-OAI 激活，两个改动落在不同函数区域，未删减任一分支。Adapter 池代理重放到新基线没有冲突。
 - 在 SGLang 1.0.0 容器中，Plugin L0 通过；禁用设备的 CP strategy 准入用例 11/11 通过，上游 `test_glm53_serve_defaults.py` 为 15 passed、1 skipped、30 subtests passed，覆盖同文件 DeepEP auto 准入的相关门控。Adapter L0 和池接口 5/5 也通过。L0 必须从 checkout overlay 读取 Adapter catalog；若读取容器中旧安装包会错误报告四个“未知算子”及 tier matrix 过期，这不是本次 M3 差异。
 - 这次 nmz26 的八张卡均被其他任务占用，未启动 rebase 后的 P/D 服务。隐藏全部 HCU 后尝试执行 Plugin 的完整 M3 定向集，得到 20 passed、2 skipped、6 failed：两项 Hook 注册断言因 `is_hcu()` 为假而未安装 Hook，四项 FA3 参数用例因容器的 `flash_attn` 仅在设备可见时导出 `flash_attn_varlen_func` 而失败。该隐藏设备运行不能作为 HCU 路径验收；后续需在有空闲卡时补齐 Plugin GPU 定向用例和新组合的八卡 P/D 服务。此前 2026-12-23 的 7/7 结果只归属于当时的上游基线，不冒充本次 rebase 后实测。
+
+## 2026-12-25 MiniMax-H3 BF16 OutProj 的 hipBLASLt 路径
+
+在 SGLang 1.0.0 的 HCU Diffusion 插件中，`MiniMaxH3DiTModel.post_load_weights` 只标记主干 Block 的 `attn.out_proj`。在 `UnquantizedLinearMethod.apply` 中检查标记及形状。gfx936 的连续 BF16 输入 `[27312, 3584]` 和权重 `[5376, 3584]` 使用 hipBLASLt 零工作区 GEMM，FP32 累加，BF16 输出。原有 RowParallelLinear 负责 TP 归约。设置 `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_OUTPROJ_HIPBLASLT=0` 并重新加载模型可关闭该路径。
+
+- `multimodal_gen/minimax_h3_outproj.py` 和 `multimodal_gen/csrc/minimax_h3_outproj.cpp` 负责派发和原生调用。包内提供 C++ 源码，按源码、SDK 头文件和共享库哈希缓存编译产物。缓存命中时直接读取，首次编译通过文件锁和原子替换发布。当前 HIP stream 上执行，未匹配形状、带 bias、梯度、编译、图捕获或缺少候选时回退到原调用。同步更新包数据、注册目标、注册测试和算子测试。
+- 实测环境为 DTK 26.10、Python 3.12、PyTorch 2.13、SGLang 1.0.0、adapter-das `7368595` 和 plugin 基线 `f7bd84e`，8 张 gfx936，TP=2、SP=4、Ulysses=4。未启用 H3 Linear FA。L0、12 项 Diffusion 注册测试和 3 项 OutProj 测试通过。两份 TP 权重分片的单卡对照与 PyTorch hipBLASLt 逐位一致。3 步独立 trace 中各卡 150 次命中 `MT256x256x64`。该 trace 使用优化缓存命中逻辑前的版本，首次加载包含共享文件锁等待。
+- 相同 15 秒 t2va 请求，1344×768、24 fps、362 帧、131 文本 token、总长 109,248，种子 42，50 步，关闭 profiler，两个版本各运行一次。去噪阶段从 554.08 秒降至 530.47 秒，节省 23.61 秒（4.26%）。端到端从 573.49 秒降至 548.73 秒，节省 24.76 秒（4.32%）。两条视频均有音轨，逐帧解码比较的平均 SSIM 为 0.80858，输出存在差异。
+- 对照覆盖单请求 BF16 推理。未验证图重放、其他架构、并发和完整视频质量数据集。
