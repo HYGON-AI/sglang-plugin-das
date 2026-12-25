@@ -45,8 +45,13 @@ def after_prefill_bootstrap_queue_init(result: Any, queue: Any, *args, **kwargs)
 
 
 def hcu_get_mha_kv_ptrs_with_pp(
-    self, src_kv_ptrs: List[int], dst_kv_ptrs: List[int]
+    self,
+    src_kv_ptrs: List[int],
+    dst_kv_ptrs: List[int],
+    state_type=None,
 ) -> Tuple[List[int], List[int], List[int], List[int], int]:
+    # v1.0.1 passes the state list's StateType so a sliding-window list is
+    # sliced from prefill_swa_start_layer instead of prefill_start_layer.
     total_draft_layers = getattr(self.kv_args, "total_draft_kv_layers", None) or 0
     total_main_layers = getattr(self.kv_args, "total_main_kv_layers", None) or 0
     if total_draft_layers > 0 and total_main_layers > 0:
@@ -91,7 +96,14 @@ def hcu_get_mha_kv_ptrs_with_pp(
             )
         return src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, src_num_layers
 
-    start_layer = self.kv_args.prefill_start_layer
+    state_type_name = getattr(state_type, "name", None)
+    start_layer = (
+        getattr(self.kv_args, "prefill_swa_start_layer", None)
+        if state_type_name in ("SWA", "BLOCK_SCALE_SWA")
+        else None
+    )
+    if start_layer is None:
+        start_layer = self.kv_args.prefill_start_layer
     num_kv_layers = len(src_kv_ptrs) // 2
     configured_end_layer = getattr(self.kv_args, "prefill_end_layer", None)
     end_layer = start_layer + num_kv_layers
@@ -285,14 +297,17 @@ def around_get_mha_kv_ptrs_with_pp(
     self: Any,
     src_kv_ptrs: List[int],
     dst_kv_ptrs: List[int],
+    *args,
 ):
+    # v1.0.1 appends a positional ``state_type``; forward whatever the caller
+    # passed so both the HCU path and the upstream fallback see it.
     if not is_hcu():
-        return original(self, src_kv_ptrs, dst_kv_ptrs)
+        return original(self, src_kv_ptrs, dst_kv_ptrs, *args)
     if not hasattr(self, "model_config"):
         from sglang.srt.configs.model_config import ModelConfig
 
         self.model_config = ModelConfig.from_server_args(self.server_args)
-    return hcu_get_mha_kv_ptrs_with_pp(self, src_kv_ptrs, dst_kv_ptrs)
+    return hcu_get_mha_kv_ptrs_with_pp(self, src_kv_ptrs, dst_kv_ptrs, *args)
 
 
 def after_storage_setup(result, kv_args, storage, draft_token_to_kv_pool=None, *args, **kwargs):

@@ -2,13 +2,25 @@ import torch
 
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     draft_markov_block,
+    resolve_draft_params_by_slot,
     select_draft_hidden_without_anchor,
 )
 
-def around_sampler_call(original, self, hidden_states, input_ids):
+def around_sampler_call(original, self, hidden_states, input_ids, req_pool_indices):
     if getattr(self.model, "draft_lm_head_vp", None) is None:
-        return original(self, hidden_states, input_ids)
+        return original(self, hidden_states, input_ids, req_pool_indices)
     bs = hidden_states.shape[0] // self.query_token_num
+    # Upstream v1.0.1 stages the draft's sampling params inside `__call__`
+    # (`resolve_draft_params_by_slot` over the batch's slots); it used to run in
+    # `DsparkDraftSampler.stage_sampling_params` before the draft forward. The
+    # VP branch replaces `__call__`, so stage here too or step_temperatures
+    # would stay stale.
+    resolve_draft_params_by_slot(
+        self.sampling_params_table,
+        req_pool_indices[:bs],
+        force_greedy=self._force_greedy.flag,
+        out=self.params,
+    )
     if self.sample_from_anchor:
         model_hidden = hidden_states
         sample_hidden = hidden_states.view(bs, self.gamma, -1)

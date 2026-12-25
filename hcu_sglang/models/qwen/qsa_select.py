@@ -22,7 +22,9 @@ Two consequences shape this hook:
    compacts the indices before gathering KV.
 2. Deferred block expansion exists purely to postpone the third launch until
    the attention backend. The fused selector already returns expanded token
-   positions, so it supersedes ``defer_expansion`` instead of honoring it.
+   positions, so a ``defer_expansion`` call (the caller then consumes raw
+   block indices and expands them itself) cannot take the fused path and is
+   delegated to upstream.
 
 """
 
@@ -134,15 +136,23 @@ def around_select_decode_tokens(
     query_positions,
     sequence_lengths,
     defer_expansion: bool = False,
+    rows_per_request: int = 1,
 ):
+    # sglang v1.0.1 (qsa/qsa_indexer.py:595-601) adds ``rows_per_request``
+    # (positional, target-verify under CUDA graph passes draft_token_num,
+    # qsa_indexer.py:852-858). The fused selector below only reproduces the
+    # one-row-per-request contract, and it returns expanded token positions,
+    # so both rows_per_request != 1 and defer_expansion stay on the upstream
+    # path (which honours defer_expansion, qsa_indexer.py:626-627).
     def delegate():
         return original(
             indexer, q, compressed_cache, compressed_page_table,
             compressed_lengths, max_model_len, query_positions,
             sequence_lengths, defer_expansion=defer_expansion,
+            rows_per_request=rows_per_request,
         )
 
-    if not eligible(
+    if defer_expansion or rows_per_request != 1 or not eligible(
         indexer, q, compressed_cache, compressed_page_table,
         compressed_lengths, query_positions, sequence_lengths, max_model_len,
     ):

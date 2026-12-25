@@ -48,6 +48,7 @@ class DSparkAttention(MqaAttentionBase):
 
         self._use_fast_kernel = envs.SGLANG_DSPARK_FAST_KERNEL.get()
         self.alt_streams = alt_streams
+        self._is_npu_arch22 = is_npu_arch22()
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
         if _is_npu:
             self.register_buffer(
@@ -100,11 +101,16 @@ class DSparkAttention(MqaAttentionBase):
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
-        q = self.q_norm(q)
-        q, _ = self.wq_b(q)
+        _, q_for_wqb = self._normalize_q_lora(q)
+        q, _ = self.wq_b(q_for_wqb)
         q = q.view(-1, self.n_local_heads, self.head_dim)
-        if not self.q_head_norm:
+        # The no-head-norm path indexes complex RoPE frequencies, unsupported on arch22.
+        if not self.q_head_norm and not self._is_npu_arch22:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
+                fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
+                return q_out
+            if _is_cuda and q_out is not None:
+                # RoPE written straight into q_out (eps None: no norm), no copy.
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
                 return q_out
             if self._use_fast_kernel and not _is_npu:
@@ -135,7 +141,8 @@ class DSparkAttention(MqaAttentionBase):
                     Dsv4NpuRoPE,
                 )
 
-                q = torch_npu.npu_rms_norm(q, self._q_post_norm_weight, self.eps)[0]
+                if self.q_head_norm:
+                    q = torch_npu.npu_rms_norm(q, self._q_post_norm_weight, self.eps)[0]
                 cos4, sin4 = Dsv4NpuRoPE.for_freqs(self.freqs_cis).get_cos_sin(
                     positions,
                     q.dtype,

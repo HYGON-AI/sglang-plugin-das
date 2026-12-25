@@ -13,7 +13,12 @@ import torch
 from hcu_sglang.utils.detection import is_hcu
 
 
-def after_get_default_target_flags(flags: list[str], arch: Any = None) -> list[str]:
+def after_get_default_target_flags(
+    flags: list[str], arch: Any = None, *, with_device: bool = True
+) -> list[str]:
+    # v1.0.1 added the keyword-only ``with_device`` (arch.py:178): a module
+    # hipcc never compiles skips the GPU probe, so the result then carries no
+    # FP8 flag at all and the remap below is a no-op, which is correct.
     if "-DUSE_ROCM" not in flags:
         return flags
     fp8_flag = "-DHIP_FP8_TYPE_E4M3=1"

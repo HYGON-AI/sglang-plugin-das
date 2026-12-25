@@ -118,20 +118,71 @@ def around_prefill_inputs(original, meta, layer_id, positions, query_sequence_id
     return (buffer.index_select(0, plan.compressed_locs), plan.row_starts,
             plan.row_ends, meta.sequence_lengths)
 
-def project_qk(self, hidden_states: torch.Tensor, positions: torch.Tensor, pool=None, cache_loc: torch.Tensor | None=None, q_heads_padded: int | None=None) -> Tuple[torch.Tensor, torch.Tensor, bool]:
-    (qk, _) = self.index_qk_proj(hidden_states)
-    token_k = qk[:, self.index_n_heads * self.index_head_dim:].reshape(-1, self.index_kv_heads, self.index_head_dim)
-    if pool is not None and cache_loc is not None and (qk.shape[0] > 0) and self._use_fused_prep(qk):
-        from sglang.kernels.ops.attention.qsa_indexer import qsa_index_q_norm_rope_store
-        key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
-        q = qsa_index_q_norm_rope_store(qk, positions.long(), self.rotary_emb.cos_sin_cache, self._rope_axis_map(qk.device), self.q_layernorm.weight.data, cache_loc[:qk.shape[0]].long(), key_state_buffer.view(key_state_buffer.shape[0], -1), pool.qsa_rope_position_buffer, self.index_n_heads, self.rotary_emb.rotary_dim, self.q_layernorm.variance_epsilon, self.rotary_emb.is_neox_style, q_heads_padded=q_heads_padded, out_dtype=pool.qsa_compressed_dtype)
-        return (q, token_k, True)
-    q_raw = qk[:, :self.index_n_heads * self.index_head_dim]
-    q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(-1, self.index_n_heads, self.index_head_dim)
+def project_qk(
+    self,
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    pool=None,
+    cache_loc: torch.Tensor | None = None,
+    q_heads_padded: int | None = None,
+    query_slice: slice | None = None,
+) -> Tuple[torch.Tensor, torch.Tensor, bool]:
+    q_width = self.index_n_heads * self.index_head_dim
+    if query_slice is not None and isinstance(
+        self.index_qk_proj.quant_method, UnquantizedLinearMethod
+    ):
+        k_width = self.index_kv_heads * self.index_head_dim
+        q_weight, k_weight = self.index_qk_proj.weight.split(
+            (q_width, k_width), dim=0
+        )
+        q_raw = F.linear(hidden_states[query_slice], q_weight)
+        token_k = F.linear(hidden_states, k_weight).reshape(
+            -1, self.index_kv_heads, self.index_head_dim
+        )
+        positions = positions[..., query_slice]
+        query_slice = None  # Q is already local.
+    else:
+        qk, _ = self.index_qk_proj(hidden_states)
+        token_k = qk[:, q_width:].reshape(
+            -1, self.index_kv_heads, self.index_head_dim
+        )
+        if (
+            pool is not None
+            and cache_loc is not None
+            and qk.shape[0] > 0
+            and self._use_fused_prep(qk)
+        ):
+            from sglang.kernels.ops.attention.qsa_indexer import (
+                qsa_index_q_norm_rope_store,
+            )
+
+            key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
+            q = qsa_index_q_norm_rope_store(
+                qk,
+                positions.long(),
+                self.rotary_emb.cos_sin_cache,
+                self._rope_axis_map(qk.device),
+                self.q_layernorm.weight.data,
+                cache_loc[: qk.shape[0]].long(),
+                key_state_buffer.view(key_state_buffer.shape[0], -1),
+                pool.qsa_rope_position_buffer,
+                self.index_n_heads,
+                self.rotary_emb.rotary_dim,
+                self.q_layernorm.variance_epsilon,
+                self.rotary_emb.is_neox_style,
+                q_heads_padded=q_heads_padded,
+                out_dtype=pool.qsa_compressed_dtype,
+            )
+            return q, token_k, True
+        q_raw = qk[:, :q_width]
+
+    q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
+        -1, self.index_n_heads, self.index_head_dim
+    )
     q = self.apply_rope(positions, q)
     if pool is not None:
         q = q.to(pool.qsa_compressed_dtype)
-    return (q, token_k, False)
+    return q if query_slice is None else q[query_slice], token_k, False
 
 def apply_rope(self, positions: torch.Tensor, tensor: torch.Tensor) -> torch.Tensor:
     if tensor.numel() == 0:

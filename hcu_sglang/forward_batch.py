@@ -35,6 +35,9 @@ class ForwardBatchMethods:
         self.dp_spec_prefill_coordination_applied = (
             batch.dp_spec_prefill_coordination_applied
         )
+        self.dp_spec_prefill_coordination_prefills = getattr(
+            batch, "dp_spec_prefill_coordination_prefills", None
+        )
         global_num_tokens_source = batch.global_num_tokens
         global_num_tokens_for_logprob_source = batch.global_num_tokens_for_logprob
         # A DP spec/prefill coordination plan already wrote this phase's counts.
@@ -212,14 +215,6 @@ class ForwardBatchMethods:
             extend_prefix_lens = batch.prefix_lens
             extend_logprob_start_lens = batch.extend_logprob_start_lens
 
-        # Mirror the grammars-population behavior previously done in
-        # ScheduleBatch.get_model_worker_batch.
-        if batch.sampling_info is not None:
-            if batch.has_grammar:
-                batch.sampling_info.grammars = [req.grammar for req in batch.reqs]
-            else:
-                batch.sampling_info.grammars = None
-
         # ScheduleBatch.sampling_info is already swapped to the forward-only
         # copy by Scheduler.run_batch under overlap mode (see save/restore
         # block there). Use it directly.
@@ -242,27 +237,32 @@ class ForwardBatchMethods:
 
         contains_last_prefill_chunk = False
         extend_is_final_cpu = None
+        bidir_blocks = None
         if batch.forward_mode.is_extend_without_speculative():
             decoding_req_ids = {id(req) for req in (batch.decoding_reqs or ())}
             extend_is_final_cpu = [
-                id(req) in decoding_req_ids
-                or req.extend_end == len(req.full_untruncated_fill_ids)
-                for req in batch.reqs
+                id(req) in decoding_req_ids or req.extend_is_final for req in batch.reqs
             ]
             contains_last_prefill_chunk = any(
                 final
                 for req, final in zip(batch.reqs, extend_is_final_cpu)
                 if id(req) not in decoding_req_ids
             )
+            if batch.has_bidir_reqs and any(
+                req.bidir_prefix_len >= 0 and id(req) not in decoding_req_ids
+                for req in batch.reqs
+            ):
+                # Decoding rows are past the prompt and stay causal;
+                # must agree with dp_attn._has_bidir_prefill_reqs, the DP graph vote.
+                bidir_blocks = [
+                    (
+                        (req.bidir_prefix_len, len(req.origin_input_ids))
+                        if req.bidir_prefix_len >= 0 and id(req) not in decoding_req_ids
+                        else (-1, -1)
+                    )
+                    for req in batch.reqs
+                ]
 
-        from sglang.srt.model_executor.model_runner import ModelRunner
-
-        # Only a real ModelRunner owns watermark state; lightweight stand-ins skip it.
-        watermark_state = (
-            model_runner.watermark_state
-            if isinstance(model_runner, ModelRunner)
-            else None
-        )
         ret = cls(
             # Required core inputs
             forward_mode=batch.forward_mode,
@@ -272,6 +272,12 @@ class ForwardBatchMethods:
             seq_lens=batch.seq_lens,
             out_cache_loc=batch.out_cache_loc,
             seq_lens_sum=batch.seq_lens_sum,
+            # MLU mixed request boundary derived from scheduler identity
+            mixed_prefill_reqs=(
+                len(batch.reqs) - len(batch.decoding_reqs or ())
+                if N.is_mlu() and batch.forward_mode.is_mixed()
+                else None
+            ),
             # Inputs aliased by reference from ScheduleBatch
             seq_lens_cpu=seq_lens_cpu,
             max_seq_len_host=getattr(batch, "max_seq_len_host", None),
@@ -333,26 +339,16 @@ class ForwardBatchMethods:
             input_ids_from_graph=input_ids_from_graph,
             # Host-side metadata
             top_logprobs_nums=batch.top_logprobs_nums,
+            input_candidate_selectors=N.input_candidate_selectors(batch),
             token_ids_logprobs=batch.token_ids_logprobs,
             mm_inputs=batch.multimodal_inputs,
             encoder_cached=batch.encoder_cached,
             encoder_lens_cpu=batch.encoder_lens_cpu,
             lora_ids=[req.lora_id for req in batch.reqs],
             rids=[req.rid for req in batch.reqs],
+            bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None
-            ),
-            watermark_prompt_tail_ids=(
-                watermark_state.prompt_tails(batch)
-                if watermark_state is not None
-                and batch.sampling_info.has_watermark_candidates
-                else None
-            ),
-            watermark_context_hash_history=(
-                watermark_state.retracted_context_hashes(batch)
-                if watermark_state is not None
-                and batch.sampling_info.has_watermark_candidates
-                else None
             ),
             # Compound (carry their own device tensors)
             sampling_info=batch.sampling_info,
@@ -686,6 +682,7 @@ class ForwardBatchMethods:
 
         self._original_batch_size = self.batch_size
         global_num_tokens = list(self.global_num_tokens_cpu)
+        dp_real_rows = list(self.global_num_tokens_cpu)
         # MegaMoEv2 dispatch is rank-synchronous, so an idle rank still carries the
         # one row _run_mega_routed fabricates for it. HIP-only, False elsewhere.
         mega_moe_idle_materialize = N._mega_moe_materializes_idle_rank(self)
@@ -694,10 +691,29 @@ class ForwardBatchMethods:
         sync_group_size = len(global_num_tokens)
         attn_tp_size = N.get_parallel().attn_tp_size
 
+        # Every DP rank must preserve the same complete draft/verify blocks.
+        dspark_block_alignment = N._dspark_fixed_block_alignment(
+            self, model_runner, attn_tp_size, sync_group_size
+        )
+        prefill_mask = (
+            self.dp_spec_prefill_coordination_prefills
+            if self.dp_spec_prefill_coordination_applied
+            else None
+        )
         for i in range(sync_group_size):
             # make sure that the padded length is divisible by attn_tp_size because we may need reduce-scatter across attn_tp dim.
             # there is no reduce-scatter in LM logprob, so we do not need to adjust the padded length for logprob
-            global_num_tokens[i] = N.ceil_align(global_num_tokens[i], attn_tp_size)
+            slot_alignment = (
+                attn_tp_size
+                if dspark_block_alignment is None
+                or (
+                    prefill_mask is not None
+                    and len(prefill_mask) == sync_group_size
+                    and prefill_mask[i]
+                )
+                else dspark_block_alignment
+            )
+            global_num_tokens[i] = N.ceil_align(global_num_tokens[i], slot_alignment)
 
         # make sure that each rank has the same number of tokens to do collective communication.
         # Zigzag (in-seq-split) CP pads to 2 * attn_cp_size for load balance; other CP modes
@@ -755,14 +771,20 @@ class ForwardBatchMethods:
             and max_len_with_idle_allowed
             and not N.prefill_graph_tolerates_sum_len()
         ):
-            dp_padding_mode = N.DpPaddingMode.MAX_LEN
             # Keep every DP rank on the same captured token bucket. The raw
             # global maximum can sit between buckets, while the BCG replay
             # requires a common padded shape for MoE collectives and attention.
             bucket = min(
                 size for size in prefill_cg.bs if size >= max(global_num_tokens)
             )
-            global_num_tokens = [bucket] * sync_group_size
+            prefill_runner = model_runner.prefill_cuda_graph_runner
+            if prefill_runner is not None and prefill_runner.can_replay_dp_padding(
+                dp_real_rows, bucket
+            ):
+                dp_padding_mode = N.DpPaddingMode.MAX_LEN
+                global_num_tokens = [bucket] * sync_group_size
+            else:
+                self.can_run_dp_prefill_cuda_graph = False
         if self.dp_spec_prefill_coordination_applied:
             # Preserve each rank's forward mode on coordinated steps.
             dp_padding_mode = N.DpPaddingMode.SUM_LEN
@@ -902,12 +924,29 @@ class ForwardBatchMethods:
         # padding
         self._pad_inputs_to_size(model_runner, num_tokens, bs)
         self.global_num_tokens_cpu = global_num_tokens
-        self.use_pin_memory = not N._is_cpu
-        if N._kernel_writes_metadata(self.global_num_tokens_gpu.device):
+        device = self.global_num_tokens_gpu.device
+        self.use_pin_memory = N.is_pin_memory_available(device)
+        if (
+            dp_padding_mode.is_max_len()
+            and not self.is_extend_in_batch
+            and self.spec_info is None
+            and N._dp_tp_moe_skips_pad_rows()
+            and N._model_skips_dp_pad_rows(model_runner)
+        ):
+            self.dp_real_rows_gpu = N.torch.empty(
+                len(dp_real_rows), dtype=N.torch.int64, device=device
+            )
+        if N._kernel_writes_metadata(device):
             # One kernel writes the padded counts in place: a pinned host-to-device
             # copy would queue on the copy engine behind bulk transfers and hold up
             # this forward.
-            N.write_host_ints((self.global_num_tokens_gpu,), (global_num_tokens,))
+            if self.dp_real_rows_gpu is None:
+                N.write_host_ints((self.global_num_tokens_gpu,), (global_num_tokens,))
+            else:
+                N.write_host_ints(
+                    (self.global_num_tokens_gpu, self.dp_real_rows_gpu),
+                    (global_num_tokens, dp_real_rows),
+                )
         else:
             global_num_tokens_pinned = N.torch.tensor(
                 global_num_tokens, pin_memory=self.use_pin_memory
@@ -915,6 +954,13 @@ class ForwardBatchMethods:
             self.global_num_tokens_gpu.copy_(
                 global_num_tokens_pinned, non_blocking=self.use_pin_memory
             )
+            if self.dp_real_rows_gpu is not None:
+                self.dp_real_rows_gpu.copy_(
+                    N.torch.tensor(
+                        dp_real_rows, dtype=N.torch.int64, pin_memory=self.use_pin_memory
+                    ),
+                    non_blocking=self.use_pin_memory,
+                )
         # Exchanged here, not in the model forward: every rank reaches this point
         # after reshaping its batch and before it picks a prefill graph or eager.
         if (

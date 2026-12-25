@@ -94,7 +94,9 @@ def _query(q, k, scale):
     if q.dtype == k.dtype:
         return q
     if q.dtype == torch.bfloat16 and k.dtype == torch.float8_e4m3fn:
-        from sglang.srt.layers.attention.minimax_sparse_backend import _quant_q_fp8
+        # sglang v1.0.1: minimax_sparse_backend.py split into the minimax_sparse
+        # package; the helper now lives in minimax_sparse.metadata.
+        from sglang.srt.layers.attention.minimax_sparse.metadata import _quant_q_fp8
 
         return _quant_q_fp8(q, scale)
     raise ValueError(f"MiniMax FlashMLA cannot pair query {q.dtype} with cache {k.dtype}")
@@ -293,7 +295,9 @@ def _restore_hip_verify(_result, backend, runner):
     # and grouped sparse decode path, including in-graph metadata rebuilds.
     if not torch.version.hip or backend.is_hip:
         return
-    from sglang.srt.layers.attention.minimax_sparse_backend import get_spec
+    # sglang v1.0.1: get_spec comes from runtime_context (minimax_sparse.base
+    # imports it from there); the old backend module is gone.
+    from sglang.srt.runtime_context import get_spec
 
     spec = get_spec()
     if spec.speculative_algorithm != "DSPARK":
@@ -311,8 +315,13 @@ def register_hooks():
         _model_forward,
         HookType.AROUND,
     )
+    # sglang v1.0.1: MiniMaxSparseAttnBackend split into the minimax_sparse
+    # package. On HCU the adapter masks is_hip(), so resolve_minimax_sparse_backend_cls
+    # (minimax_sparse/base.py:263) builds MiniMaxBF16SparseAttnBackend; the ROCm
+    # subclass shares this __init__. The NVFP4 MSA-v1 backend raises on a
+    # non-NVFP4 pool, so it is not a HCU target.
     HookRegistry.register(
-        "sglang.srt.layers.attention.minimax_sparse_backend.MiniMaxSparseAttnBackend.__init__",
+        "sglang.srt.layers.attention.minimax_sparse.bf16_backend.MiniMaxBF16SparseAttnBackend.__init__",
         _restore_hip_verify,
         HookType.AFTER,
     )

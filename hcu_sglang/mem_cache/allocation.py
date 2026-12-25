@@ -200,13 +200,27 @@ def around_alloc_decode(
     seq_lens: torch.Tensor,
     seq_lens_cpu: torch.Tensor,
     last_loc: torch.Tensor,
+    req_to_token_write=None,
+    swa=None,
 ) -> torch.Tensor | None:
-    if not is_hcu() or not getattr(allocator, "sglang_kvalloc_kernel", False) or not _has_native_kvcacheio_op("hcu_alloc_decode_kernel"):
+    # sglang v1.0.1 adds ``req_to_token_write`` / ``swa`` (allocator/paged.py:293-300):
+    # the fused launch must also write the new slot into req_to_token and map the
+    # SWA slot, which hcu_alloc_decode_kernel cannot do, so those calls take the
+    # upstream path.
+    if (
+        not is_hcu()
+        or req_to_token_write is not None
+        or swa is not None
+        or not getattr(allocator, "sglang_kvalloc_kernel", False)
+        or not _has_native_kvcacheio_op("hcu_alloc_decode_kernel")
+    ):
         return original(
             allocator,
             seq_lens,
             seq_lens_cpu,
             last_loc,
+            req_to_token_write=req_to_token_write,
+            swa=swa,
         )
 
     try:

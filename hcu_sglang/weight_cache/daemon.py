@@ -5,15 +5,21 @@ import socket
 import time
 from typing import Dict, Tuple
 
+import msgspec
 import torch
 from sglang.srt.weight_cache import daemon as upstream
 from sglang.srt.weight_cache.daemon import (
-    LoadConfig, SpawnRanks, compute_env_stamp, current_platform,
-    get_parallel, get_quant_method_name, hash_quant_config, logger, publish,
-    recv_msg, send_msg, spawn_world_rank,
+    TORCH_IPC_BACKEND, LoadConfig, SpawnRanks, current_platform,
+    get_parallel, logger, publish, recv_msg, send_msg, spawn_world_rank,
+)
+from sglang.srt.runtime_context import get_exec, get_spec
+from sglang.srt.weight_cache.config import build_load_spec, path_checkpoint_id
+from sglang.srt.weight_cache.protocol import (
+    PROTOCOL_VERSION, ProtocolVersionError, check_protocol_version,
+    load_spec_mismatches, resolve_cache_quantization, weight_cache_incompatibility,
 )
 
-from .protocol import CacheConfig, check_ipc_quant_support, collect_layout_env, compute_weight_layout_stamp, is_hcu_dsv41_w4a8_ipc
+from .protocol import LoadSpec, check_ipc_quant_support, collect_layout_env, compute_weight_layout_stamp, is_hcu_dsv41_w4a8_ipc
 from .transport import TorchIpcTransportBackend
 
 
@@ -31,12 +37,22 @@ class WeightCacheDaemon(upstream.WeightCacheDaemon):
                 f"active platform device type is {current_platform.device_type!r}. "
                 f"Disable the weight cache (--weight-cache-mode off)."
             )
+        # The HCU extension exports its rank extra state over torch_ipc only.
+        if self.transport_name != TORCH_IPC_BACKEND:
+            raise RuntimeError(
+                "[WeightCacheDaemon] the HCU weight cache daemon extension "
+                "carries rank extra state over the torch_ipc transport; set "
+                "--weight-cache-transport torch_ipc."
+            )
         # expandable_segments makes torch's caching allocator hand out memory
         # that cannot be exported via _share_cuda_, so the IPC export below would
         # die mid-way with an opaque CUDA error. Fail fast with an actionable
         # message before touching the device.
         self._assert_ipc_compatible_allocator()
         current_platform.set_device(current_platform.get_device(self.gpu_id))
+        # Pick the transport before loading (v1.0.1 daemon.py:319-320): the
+        # serve loop answers the handshake with this backend's name.
+        self.transport_backend = TorchIpcTransportBackend()
 
         # Reduce thread contention during multi-process loading
         torch.set_num_threads(1)
@@ -59,8 +75,17 @@ class WeightCacheDaemon(upstream.WeightCacheDaemon):
         )
 
         from sglang.srt.layers.moe import initialize_moe_config
+        from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
+        from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
+        from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 
+        # Weight post-processing reads these process-wide kernel choices (such
+        # as the AITER expert shuffle), so set them as the scheduler does before
+        # loading (v1.0.1 daemon.py:347-352).
         initialize_moe_config()
+        initialize_fp8_gemm_config()
+        initialize_fp4_gemm_config()
+        initialize_bf16_gemm_config()
 
         # Initialize distributed backend for model loading
         # (must be done after server_args and model_config are available)
@@ -68,56 +93,46 @@ class WeightCacheDaemon(upstream.WeightCacheDaemon):
         # Use the same context length and model overrides as the target runner.
         model_config = ModelConfig.from_server_args(server_args)
 
-        # Build cache config fingerprint before loading the model.
-        # Loading may mutate hf_config.quantization_config (e.g. via
-        # process_weights_after_loading), which would produce a different
-        # hash than what the engine computes from the original config.
-        # ModelConfig always exposes hf_config/quantization directly;
-        # quantization_config is the only genuinely-optional attribute.
-        quant_config = getattr(model_config.hf_config, "quantization_config", None)
-        quant_method = get_quant_method_name(
-            self.quantization or model_config.quantization
-        )
-        if not quant_method and quant_config is not None:
-            quant_method = get_quant_method_name(quant_config)
+        # v1.0.1 daemon.py:364 moved quant resolution into
+        # protocol.resolve_cache_quantization.
+        quant_method, quant_config = resolve_cache_quantization(model_config)
+        model_arch = (model_config.hf_config.architectures or [""])[0]
 
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
-        model_arch = (model_config.hf_config.architectures or [""])[0]
         check_ipc_quant_support(quant_method, quant_config, where="daemon", model_arch=model_arch)
         self._hcu_dsv41_w4a8 = is_hcu_dsv41_w4a8_ipc(quant_method, quant_config, model_arch)
+        # Refuse incompatible launch modes before creating distributed groups
+        # (v1.0.1 daemon.py:370-377).
+        if reason := weight_cache_incompatibility(
+            speculative_algorithm=get_spec().speculative_algorithm,
+            elastic_ep_backend=get_exec().moe.elastic_ep_backend,
+            enable_eplb=bool(get_exec().moe.enable_eplb),
+        ):
+            raise ValueError(reason)
 
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.
         self._init_distributed(server_args, model_config)
         self._initialize_eplb_expert_location_metadata(model_config)
-        moe_dp_rank = get_parallel().moe_dp_rank
-        moe_ep_rank = get_parallel().moe_ep_rank
-        self.config = CacheConfig(
-            model_path=self.model_path,
-            model_arch=model_arch,
-            tp_size=self.tp_size,
-            tp_rank=self.tp_rank,
-            pp_size=self.pp_size,
-            pp_rank=self.pp_rank,
-            dp_size=get_parallel().dp_size,
-            # Resolved widths, as the engine states them: the raw CLI values
-            # do not reflect topologies that derive EP from CP (megamoe).
-            ep_size=get_parallel().moe_ep_size,
-            moe_dp_size=get_parallel().moe_dp_size,
-            moe_dp_rank=moe_dp_rank,
-            moe_ep_rank=moe_ep_rank,
-            attn_dp_size=get_parallel().attn_dp_size,
-            enable_dp_lm_head=self.enable_dp_lm_head,
-            attn_cp_size=self.attn_cp_size,
-            moe_dense_tp_size=get_parallel().moe_dense_tp_size,
-            moe_a2a_backend=self.moe_a2a_backend,
-            quant_method=quant_method,
-            quant_config_hash=hash_quant_config(quant_config),
-            dtype=str(model_config.dtype),
-            revision=self.revision or "",
-            **compute_env_stamp(),
-            weight_layout_stamp=compute_weight_layout_stamp(hcu_dsv41_w4a8=self._hcu_dsv41_w4a8),
+        # Describe the weights before loading them: loading may mutate
+        # hf_config.quantization_config, which would produce a different
+        # fingerprint than what the engine computes (v1.0.1 daemon.py:381-389).
+        # The HCU expert-layout stamp rides in a LoadSpec subclass (see
+        # hcu_sglang.weight_cache.protocol.LoadSpec).
+        self.config = msgspec.to_builtins(
+            LoadSpec(
+                **msgspec.to_builtins(
+                    build_load_spec(
+                        model_config,
+                        checkpoint_id=path_checkpoint_id(),
+                        device=torch.device(current_platform.device_type, self.gpu_id),
+                    )
+                ),
+                weight_layout_stamp=compute_weight_layout_stamp(
+                    hcu_dsv41_w4a8=self._hcu_dsv41_w4a8
+                ),
+            )
         )
 
         current_platform.empty_cache()
@@ -137,11 +152,18 @@ class WeightCacheDaemon(upstream.WeightCacheDaemon):
         tic = time.perf_counter()
 
         # Load model using DefaultModelLoader (includes TP sharding + quant post-process)
+        # v1.0.1 daemon.py:401-413: bind the model's shared-experts layout the
+        # same way the engine runner does before building the model.
+        from sglang.srt.model_loader.loader import resolve_model_shared_experts
+        from sglang.srt.runtime_context import get_model
+
+        shared_experts = resolve_model_shared_experts(model_config, load_config)
         loader = get_model_loader(load_config=load_config, model_config=model_config)
-        self.model = loader.load_model(
-            model_config=model_config,
-            device_config=DeviceConfig(current_platform.device_type, self.gpu_id),
-        )
+        with get_model().override(shared_experts=shared_experts):
+            self.model = loader.load_model(
+                model_config=model_config,
+                device_config=DeviceConfig(current_platform.device_type, self.gpu_id),
+            )
 
         elapsed = time.perf_counter() - tic
         logger.info(
@@ -210,7 +232,8 @@ class WeightCacheDaemon(upstream.WeightCacheDaemon):
                 f"{on_cpu[:10]}. Device IPC cannot share them."
             )
 
-        self.transport_backend = TorchIpcTransportBackend()
+        # self.transport_backend is created in load() before loading
+        # (v1.0.1 daemon.py:319-320); reuse it here.
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
 
         self.extra_state = export_extra_state(
@@ -264,32 +287,51 @@ class WeightCacheDaemon(upstream.WeightCacheDaemon):
         )
 
     def _handle_connection(self, conn: socket.socket):
-        """Handle a single client connection."""
+        """Handle a single client connection (v1.0.1 wire protocol)."""
         req = recv_msg(conn)
+
+        try:
+            if req.get("type") == "handshake":
+                check_protocol_version(req.get("protocol_version"))
+                send_msg(
+                    conn,
+                    {
+                        "status": "ok",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "transport_backend": self.transport_backend.name,
+                    },
+                )
+                req = recv_msg(conn)
+
+            if req.get("type") == "fetch_state":
+                # Reject legacy clients before they reach config or IPC handling.
+                check_protocol_version(req.get("protocol_version"))
+        except ProtocolVersionError as e:
+            send_msg(
+                conn,
+                {
+                    "status": "protocol_mismatch",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "message": str(e),
+                },
+            )
+            return
 
         if req.get("type") == "query_config":
             # Client asks for config without requesting handles
-            send_msg(conn, {"status": "ok", "config": self.config.to_dict()})
+            send_msg(conn, {"status": "ok", "config": self.config})
 
         elif req.get("type") == "fetch_state":
-            # Client requests full state with IPC handles
-            engine_config = CacheConfig.from_dict(req["config"])
-            if not self.config.matches(engine_config):
-                # Log detailed mismatch info for debugging
-                daemon_dict = self.config.to_dict()
-                engine_dict = engine_config.to_dict()
-                mismatches = {
-                    k: (daemon_dict.get(k), engine_dict.get(k))
-                    for k in daemon_dict
-                    if daemon_dict.get(k) != engine_dict.get(k)
-                }
+            # Client requests full state with IPC handles.
+            # self.config is the rank's LoadSpec as a dict; the HCU
+            # weight_layout_stamp is compared like any other field.
+            mismatches = load_spec_mismatches(self.config, req["config"])
+            if mismatches:
                 logger.warning(
                     f"[WeightCacheDaemon gpu={self.gpu_id}] "
                     f"Config mismatch: {mismatches}"
                 )
-                send_msg(
-                    conn, {"status": "mismatch", "daemon_config": self.config.to_dict()}
-                )
+                send_msg(conn, {"status": "mismatch", "daemon_config": self.config})
                 return
 
             logger.info(
@@ -299,7 +341,7 @@ class WeightCacheDaemon(upstream.WeightCacheDaemon):
             )
             self.transport_backend.send_fetch_state_response(
                 conn,
-                config=self.config.to_dict(),
+                config=self.config,
                 entries=self.state_entries,
                 # PID so the client can watch daemon liveness: if this
                 # process dies while clients hold IPC mappings, their

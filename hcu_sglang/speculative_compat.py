@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any, Callable
 
 import torch
@@ -140,113 +139,6 @@ def around_dflash_top_p_renorm_prob(original, probs, top_ps):
     return top_p_renorm_probs_triton(probs, top_ps)
 
 
-
-_NUM_TOKEN_NON_PADDED_CACHE: dict[tuple[str, int], torch.Tensor] = {}
-
-
-def _fast_dspark_draft_meta_enabled() -> bool:
-    return os.environ.get(
-        "SGLANG_HCU_FAST_DSPARK_DRAFT_META", "1"
-    ).strip().lower() not in ("0", "false", "no", "off")
-
-
-def around_make_num_token_non_padded(
-    original: Callable[..., Any], num_tokens: int, device: Any
-):
-    if not is_hcu() or not _fast_dspark_draft_meta_enabled():
-        return original(num_tokens, device)
-    from sglang.srt.speculative.dspark_components.dspark_draft import (
-        enable_num_token_non_padded,
-    )
-
-    if not enable_num_token_non_padded():
-        return None
-    dev = torch.device(device)
-    if dev.type != "cuda":
-        return original(num_tokens, device)
-    key = (str(dev), int(num_tokens))
-    cached = _NUM_TOKEN_NON_PADDED_CACHE.get(key)
-    if cached is not None:
-        return cached
-    tensor = torch.tensor(int(num_tokens), dtype=torch.int32, device=dev)
-    if len(_NUM_TOKEN_NON_PADDED_CACHE) < 512:
-        _NUM_TOKEN_NON_PADDED_CACHE[key] = tensor
-    return tensor
-
-
-def around_fill_dp_moe_sync_metadata(
-    original: Callable[..., None],
-    self: Any,
-    forward_batch: Any,
-    batch: Any,
-) -> None:
-    if not is_hcu() or not _fast_dspark_draft_meta_enabled():
-        return original(self, forward_batch, batch)
-    from sglang.srt.speculative.dspark_components.dspark_draft import (
-        _make_num_token_non_padded,
-        spec_scale_global_num_tokens,
-    )
-    from sglang.srt.utils import is_pin_memory_available
-
-    forward_batch.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
-    forward_batch.is_extend_in_batch = batch.is_extend_in_batch
-    forward_batch.dp_spec_prefill_coordination_applied = (
-        batch.dp_spec_prefill_coordination_applied
-    )
-    device = torch.device(self.draft_model_runner.device)
-    num_tokens = int(forward_batch.input_ids.numel())
-    if self._num_token_non_padded is not None:
-        self._num_token_non_padded.fill_(num_tokens)
-        forward_batch.num_token_non_padded = self._num_token_non_padded
-    forward_batch.num_token_non_padded_cpu = num_tokens
-    if not self._dp_moe_sync or batch.global_num_tokens is None:
-        return
-    forward_batch.original_global_num_tokens_cpu = batch.global_num_tokens
-    if batch.dp_spec_prefill_coordination_applied:
-        gnt = batch.global_num_tokens
-        gnt_logprob = batch.global_num_tokens_for_logprob
-    else:
-        gnt, gnt_logprob = spec_scale_global_num_tokens(
-            self._draft_block_spec_info,
-            batch.global_num_tokens,
-            batch.global_num_tokens_for_logprob,
-        )
-    forward_batch.original_global_num_tokens_cpu = batch.global_num_tokens
-    if (
-        forward_batch.global_num_token_non_padded is None
-        or forward_batch.global_num_token_non_padded_cpu != num_tokens
-    ):
-        nt = _make_num_token_non_padded(num_tokens, device)
-        if nt is not None:
-            forward_batch.global_num_token_non_padded = nt
-        forward_batch.global_num_token_non_padded_cpu = num_tokens
-    forward_batch.global_num_tokens_cpu = gnt
-    forward_batch.global_num_tokens_for_logprob_cpu = gnt_logprob
-    n1 = len(gnt)
-    n2 = len(gnt_logprob)
-    total = n1 + n2
-    pin_memory = is_pin_memory_available(device)
-    ring = getattr(self, "_hcu_gnt_ring", None)
-    ring_cap = getattr(self, "_hcu_gnt_ring_cap", 0)
-    if ring is None or ring_cap < total:
-        ring = [
-            torch.empty(total, dtype=torch.int64, pin_memory=pin_memory)
-            for _ in range(4)
-        ]
-        self._hcu_gnt_ring = ring
-        self._hcu_gnt_ring_cap = total
-        self._hcu_gnt_ring_idx = 0
-    slot = self._hcu_gnt_ring_idx % 4
-    self._hcu_gnt_ring_idx = slot + 1
-    cpu_buf = ring[slot][:total]
-    cpu_buf[:n1] = torch.as_tensor(gnt, dtype=torch.int64)
-    cpu_buf[n1:] = torch.as_tensor(gnt_logprob, dtype=torch.int64)
-    gpu_buf = torch.empty(total, dtype=torch.int64, device=device)
-    gpu_buf.copy_(cpu_buf, non_blocking=True)
-    forward_batch.global_num_tokens_gpu = gpu_buf[:n1]
-    forward_batch.global_num_tokens_for_logprob_gpu = gpu_buf[n1:]
-
-
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -281,7 +173,7 @@ def register_hooks() -> None:
     )
     HookRegistry.register(
         "sglang.srt.speculative.dspark_components.dspark_draft_sampler."
-        "DsparkDraftSampler.stage_sampling_params",
+        "DsparkDraftSampler.prepare_step",
         around_inference_only,
         HookType.AROUND,
     )
@@ -319,15 +211,9 @@ def register_hooks() -> None:
         commit_mamba_states_after_verify,
         HookType.AROUND,
     )
-    HookRegistry.register(
-        "sglang.srt.speculative.dspark_components.dspark_draft."
-        "_make_num_token_non_padded",
-        around_make_num_token_non_padded,
-        HookType.AROUND,
-    )
-    HookRegistry.register(
-        "sglang.srt.speculative.dspark_components.dspark_draft."
-        "DraftBlockProposer._fill_dp_moe_sync_metadata",
-        around_fill_dp_moe_sync_metadata,
-        HookType.AROUND,
-    )
+    # Upstream v1.0.1 dropped `_make_num_token_non_padded` (DraftBlockProposer
+    # preallocates `_num_token_non_padded` in __init__ and refills it in
+    # `_fill_dp_moe_sync_metadata` only on value change) and reworked
+    # `_fill_dp_moe_sync_metadata` itself with the same pinned-ring H2D staging
+    # the plugin's fast path used to provide (`_stage_dp_meta`), so both hooks
+    # are gone.

@@ -174,6 +174,7 @@ def around_window_layout(
     req,
     pos,
     *,
+    zero_row=None,
     window: int = 128,
     capacity: int = 256,
     floor=None,
@@ -182,9 +183,21 @@ def around_window_layout(
     history_free=False,
     **kwargs,
 ):
+    if zero_row is not None and not (_IS_HCU and history_free):
+        # v1.0.x pads inside window_layout itself. A history-free HCU layout
+        # still needs the wrapper below; all ordinary calls stay upstream.
+        return original(
+            req,
+            pos,
+            zero_row=zero_row,
+            window=window,
+            capacity=capacity,
+            floor=floor,
+            num_groups=num_groups,
+            padded_rows=padded_rows,
+            **kwargs,
+        )
     if kwargs:
-        # sglang v1.0.0 (zero_row) pads inside window_layout itself; the
-        # wrapper's own padding below is for the releases that do not.
         return original(
             req,
             pos,
@@ -209,9 +222,18 @@ def around_window_layout(
             valid &= pos[:, None] - back >= floor[:, None]
         empty = pos[:0]
         layout = WindowLayout(
-            req, pos, rows.int(), locations.masked_fill(~valid, -1).int(),
-            valid.sum(-1, dtype=torch.int32), empty, empty, empty,
-            empty.bool(), last - rows < capacity, n,
+            req=req,
+            pos=pos,
+            write_loc=rows.int(),
+            indices=locations.masked_fill(~valid, -1).int(),
+            lengths=valid.sum(-1, dtype=torch.int32),
+            history_req=empty,
+            history_pos=empty,
+            history_loc=empty,
+            history_valid=empty.bool(),
+            history_src=empty,
+            commit_mask=last - rows < capacity,
+            size=n,
         )
     else:
         layout = original(
@@ -285,6 +307,12 @@ class PendingHistory:
         self.unread.remove(layer)
 
 
+def _window_history_src(window, layout):
+    if hasattr(layout, "history_src"):
+        return layout.history_src
+    return window._history_src(layout)
+
+
 def prepare_prefill_history(window):
     from sglang.srt.mem_cache import dsv41_request_window as R
 
@@ -293,7 +321,7 @@ def prepare_prefill_history(window):
     if (layout is None or not layout.history_loc.numel()
             or R.get_is_capture_mode() or R._capturing()):
         return
-    src = window._history_src(layout)
+    src = _window_history_src(window, layout)
     tags = window.tags.index_select(1, src)
     match = ((tags == layout.history_pos) | ~layout.history_valid).all(dim=1)
     host = torch.empty_like(match, device="cpu", pin_memory=True)
@@ -376,7 +404,7 @@ def around_buffer(original, self, layer):
             or layer <= last_layer
             or cache_capturing != capturing
         ):
-            src = self._history_src(layout)
+            src = _window_history_src(self, layout)
             self._history_src_cache = src
             self._valid_history_rows = None
             self._history_src_capturing = capturing

@@ -8,6 +8,7 @@ if TYPE_CHECKING:
 
 from typing import Any, Optional
 from sglang.srt.model_executor.model_runner_components import cuda_graph_setup as N
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils import get_bool_env_var
 from hcu_sglang.utils.detection import is_hcu
 
@@ -127,11 +128,11 @@ def refresh_deep_gemm_layout_memory_budget(
     else:
         if model_runner.is_draft_worker:
             moe_runner_backend = (
-                N.get_spec().speculative_moe_runner_backend
+                get_spec().speculative_moe_runner_backend
                 or N.get_exec().moe.moe_runner_backend
             )
             moe_a2a_backend = (
-                N.get_spec().speculative_moe_a2a_backend or N.get_exec().moe.moe_a2a_backend
+                get_spec().speculative_moe_a2a_backend or N.get_exec().moe.moe_a2a_backend
             )
         else:
             moe_runner_backend = N.get_exec().moe.moe_runner_backend

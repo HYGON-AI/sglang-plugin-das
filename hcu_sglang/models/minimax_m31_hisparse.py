@@ -219,7 +219,9 @@ def register_hooks():
     add("mem_cache.allocator.hisparse.HiSparseTokenToKVPoolAllocator.__init__", _around(impl.allocator_init, _minimax_allocator))
     add("mem_cache.memory_pool.MiniMaxSparseKVPool.__init__", _around(impl.minimax_pool_init, _any_minimax_pool))
     add("speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2._forward_decode", _around(impl.dspark_decode, _dspark))
-    add("layers.attention.minimax_sparse_backend.MiniMaxSparseAttnBackend.forward_decode", _verify_decode)
+    # sglang v1.0.1: forward_decode lives on the concrete backend the HCU build
+    # resolves to (the ROCm subclass shares it); see minimax_m31_sparse.py.
+    add("layers.attention.minimax_sparse.bf16_backend.MiniMaxBF16SparseAttnBackend.forward_decode", _verify_decode)
 
     host = "mem_cache.pool_host.common."
     add(host + "_cuda_host_register", _around(impl._cuda_host_register, _minimax_host_mode))

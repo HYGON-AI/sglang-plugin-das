@@ -1174,7 +1174,13 @@ def _get_mla_kv_buffer_from_fp8_for_dsa(
 
     Returns: (kv_a, k_pe) both in BF16
     """
-    backend = N2.resolve_attn_backend(forward_batch)
+    # sglang v1.0.1: forward_mha dropped resolve_attn_backend (v1.0.0
+    # forward_mha.py:48); the unwrapping moved into
+    # AttentionBackend.resolve(forward_mode) (base_attn_backend.py:125,
+    # tbo_backend.py:23, hybrid_linear_attn_backend.py:1603), reached via
+    # get_attn_backend from model_executor.forward_context (still bound in the
+    # forward_mha namespace this file reads through).
+    backend = N2.get_attn_backend().resolve(forward_batch.forward_mode)
     kv_indices = backend.forward_metadata.page_table_1_flattened
     assert kv_indices is not None, (
         "page_table_1_flattened should have been generated for FP8 MHA path"
@@ -1276,7 +1282,13 @@ def _chunked_prefix_attn_mha(
     # kv_b_proj needs BF16 input, but legacy q.dtype was BF16 by accident.
     from sglang.srt.layers.attention.merge_state import merge_state
 
-    backend = N2.resolve_attn_backend(forward_batch)
+    # sglang v1.0.1: forward_mha dropped resolve_attn_backend (v1.0.0
+    # forward_mha.py:48); the unwrapping moved into
+    # AttentionBackend.resolve(forward_mode) (base_attn_backend.py:125,
+    # tbo_backend.py:23, hybrid_linear_attn_backend.py:1603), reached via
+    # get_attn_backend from model_executor.forward_context (still bound in the
+    # forward_mha namespace this file reads through).
+    backend = N2.get_attn_backend().resolve(forward_batch.forward_mode)
     pack_fn = getattr(backend, "pack_prefix_chunk_kv", None)
     kv_a_dtype = N2.torch.bfloat16 if pack_fn is not None else q.dtype
     get_mla_kv_buffer = (
@@ -1440,7 +1452,13 @@ def _chunked_mha_core(
     has_extend_prefix = forward_batch.extend_prefix_lens_cpu is not None and any(
         forward_batch.extend_prefix_lens_cpu
     )
-    backend = N2.resolve_attn_backend(forward_batch)
+    # sglang v1.0.1: forward_mha dropped resolve_attn_backend (v1.0.0
+    # forward_mha.py:48); the unwrapping moved into
+    # AttentionBackend.resolve(forward_mode) (base_attn_backend.py:125,
+    # tbo_backend.py:23, hybrid_linear_attn_backend.py:1603), reached via
+    # get_attn_backend from model_executor.forward_context (still bound in the
+    # forward_mha namespace this file reads through).
+    backend = N2.get_attn_backend().resolve(forward_batch.forward_mode)
     prepare_qkv_fn = getattr(backend, "prepare_chunked_prefill_qkv", None)
     if has_extend_prefix and prepare_qkv_fn is not None:
         q, k, v = prepare_qkv_fn(q, k, v, forward_batch)

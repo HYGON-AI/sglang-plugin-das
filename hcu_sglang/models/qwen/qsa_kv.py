@@ -190,10 +190,16 @@ def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
     return output
 
 
-def around_pack_prefill(original, *, k, v, req_to_token, req_indices, cu_k, total_k, max_k, output_dtype=None):
-    if k.ndim != 4 or v.ndim != 4:
+def around_pack_prefill(original, *, k, v, req_to_token, req_indices, cu_k, total_k, max_k, output_dtype=None,
+                        k_scales=None, v_scales=None):
+    # sglang v1.0.1 (qsa/sparse_attn.py:365-373) adds keyword-only ``k_scales`` /
+    # ``v_scales``: with them the upstream kernel packs FP4 code pairs (dim*2) and
+    # applies the block scales. The HCU FA gather below only handles element-wise
+    # dtypes, so FP4 packing stays on the upstream kernel.
+    if k_scales is not None or v_scales is not None or k.ndim != 4 or v.ndim != 4:
         return original(k=k, v=v, req_to_token=req_to_token, req_indices=req_indices,
-                        cu_k=cu_k, total_k=total_k, max_k=max_k, output_dtype=output_dtype)
+                        cu_k=cu_k, total_k=total_k, max_k=max_k, output_dtype=output_dtype,
+                        k_scales=k_scales, v_scales=v_scales)
     packed = torch.arange(total_k, device=k.device)
     rows = torch.bucketize(packed, cu_k[1:], right=True)
     slots = req_to_token[req_indices[rows].long(), packed - cu_k[rows]].long()
@@ -362,12 +368,17 @@ def qwen_sparse_kv_extraction_compact_hcu_fa_triton(
 
 def around_compact_kv(
     original, k, v, req_to_token, req_indices, indices, seq_lens, cu_k,
-    out_k, out_v, batch, topk, zero_fill_cols=0,
+    out_k, out_v, batch, topk, zero_fill_cols=0, k_scales=None, v_scales=None,
 ):
-    if zero_fill_cols or k.ndim != 3 or v.ndim != 3:
+    # sglang v1.0.1 (qsa/sparse_attn.py:1029-1036) adds ``k_scales`` / ``v_scales``
+    # (FP4 code pairs with block scales); the HCU compact kernel below dequantizes
+    # FP8 with scalar scales only, so FP4 stays on the upstream kernel.
+    if (k_scales is not None or v_scales is not None or zero_fill_cols
+            or k.ndim != 3 or v.ndim != 3):
         return original(
             k, v, req_to_token, req_indices, indices, seq_lens, cu_k,
             out_k, out_v, batch, topk, zero_fill_cols,
+            k_scales=k_scales, v_scales=v_scales,
         )
     return qwen_sparse_kv_extraction_compact_hcu_fa_triton(
         k.unsqueeze(2), v.unsqueeze(2), req_to_token, req_indices, indices,

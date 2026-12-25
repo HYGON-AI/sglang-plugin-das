@@ -194,7 +194,7 @@ def replacement_forward(self, positions, hidden_states, forward_batch):
         )
         return original(self, positions, hidden_states, forward_batch)
 
-    from sglang.srt.models.utils import (
+    from sglang.srt.layers.attention.fused_set_kv_buffer import (
         create_fused_set_kv_buffer_arg,
         enable_fused_set_kv_buffer,
     )

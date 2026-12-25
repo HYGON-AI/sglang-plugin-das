@@ -2,7 +2,7 @@ import os
 import platform
 import sys
 from array import array
-from functools import lru_cache
+from functools import lru_cache, singledispatch
 from typing import Any, Optional
 
 
@@ -78,6 +78,7 @@ def _native_hash_input(token_ids: Any) -> tuple[array, int, int, bool]:
     return array("q", raw[:logical_len]), logical_len, 1, is_bigram
 
 
+@singledispatch
 def get_native_hash(
     token_ids: Any, prior_digest: Optional[bytes], page_size: Optional[int] = None
 ) -> str | list[str]:

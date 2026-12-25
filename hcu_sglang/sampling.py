@@ -20,15 +20,16 @@ def around_forward(
     logits = logits_output.next_token_logits
     if logits.shape[0] == 0 and is_hcu():
         from sglang.srt.layers import sampler as native
+        from sglang.srt.utils.async_probe import maybe_detect_nan
 
-        native.maybe_detect_nan(logits, "sampler: next_token_logits")
+        maybe_detect_nan(logits, "sampler: next_token_logits")
         native._trace_e2e_sampler(
             "forward_enter",
             logits_shape=tuple(logits.shape),
-            all_greedy=sampling_info.is_all_greedy,
+            all_greedy=sampling_info.facts.all_greedy,
         )
         return torch.empty((0,), dtype=torch.int64, device=logits.device)
-    ids = original(
+    return original(
         self,
         logits_output,
         sampling_info,
@@ -38,10 +39,6 @@ def around_forward(
         positions,
         logprob_logits=logprob_logits,
     )
-    step = getattr(sampling_info, "_hcu_step", None)
-    if step is not None:
-        step.commit(ids)
-    return ids
 
 
 def register_hooks():
@@ -52,6 +49,3 @@ def register_hooks():
     HookRegistry.register(
         "sglang.srt.layers.sampler.Sampler.forward", around_forward, HookType.AROUND
     )
-    from hcu_sglang import sampling_penalties
-
-    sampling_penalties.register_hooks()

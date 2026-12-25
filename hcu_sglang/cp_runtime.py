@@ -407,6 +407,11 @@ def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     for name in ('_enter_cp_local_dp_state', '_restore_cp_local_dp_state', 'cp_local_dp_state', 'cp_materialize_global_token_order', 'cp_shard_model_inputs', 'cp_v2_dp_token_counts_for_strategy', 'enable_cp_v2', 'get_cp_v2_physical_token_count', 'get_glm_dsa_layer_split_effective_num_layers', 'is_cp_active', 'is_glm_dsa_cache_layer_split_enabled', 'is_mla_prefill_cp_enabled', 'mla_use_prefill_cp', 'normalize_dp_cp_token_counts', 'prepare_cp_forward'):
         implementation = globals()[name]
+        if getattr(C, name, None) is implementation:
+            # An earlier registration injected this name because the host lacked
+            # it; re-registering after a registry reset must not turn our own
+            # implementation into an AROUND hook.
+            continue
         if hasattr(C, name):
             HookRegistry.register('sglang.srt.layers.cp.utils.' + name,
                                   _dispatch(implementation), HookType.AROUND)

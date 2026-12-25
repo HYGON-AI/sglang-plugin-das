@@ -11,7 +11,7 @@ import logging
 logger = logging.getLogger(__name__)
 from dataclasses import replace
 from contextlib import contextmanager, nullcontext, ExitStack
-from sglang.srt.layers.moe.utils import speculative_moe_backend_context, speculative_moe_a2a_backend_context
+from sglang.srt.configs.model_execution import draft_model_scope
 from typing import List, Optional
 import sglang.srt.models.deepseek_v4_dspark as M
 import sglang.srt.speculative.dspark_components.dspark_worker_v2 as W
@@ -1440,7 +1440,7 @@ class _WorkerMethods:
                 device=self.device,
                 tp_sync=self._tp_sync,
                 fused_argmax=target_is_dsv41,
-                simulated_correct_len=self._simulated_correct_len,
+                simulated_num_correct_drafts=self._simulated_correct_len,
                 simulate_fold=(_is_hip or _is_hcu) and envs.SGLANG_DSPARK_SIMULATE_FOLD.get() and "simulate_fold" in inspect.signature(DsparkVerifyEpilogue).parameters,
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
@@ -1488,7 +1488,7 @@ class _WorkerMethods:
             tp_sync=self._tp_sync,
             verify_epilogue=self._verify_epilogue,
             simulate_acc_len=self._simulate_acc_len,
-            simulated_correct_len=self._simulated_correct_len,
+            simulated_num_correct_drafts=self._simulated_correct_len,
             block_verification=get_spec().speculative_use_block_verification,
         )
 
@@ -1627,8 +1627,7 @@ class _WorkerMethods:
         with ExitStack() as stack:
             if self._draft_dp_context_enabled:
                 stack.enter_context(draft_tp_context(True))
-            stack.enter_context(speculative_moe_backend_context())
-            stack.enter_context(speculative_moe_a2a_backend_context())
+            stack.enter_context(draft_model_scope())
             yield
 
     def alloc_memory_pool(
@@ -2285,18 +2284,18 @@ class _WorkerMethods:
             hisparse.prepare_spec_verify(batch.req_pool_indices, prefix_lens, verify_window.verify_cache_loc)
 
         sampling_info = batch.sampling_info
+        facts = sampling_info.facts
         # Simulated acceptance overrides correct_len, so only the bonus token needs the
         # request's temperature: draft + accept run greedy, the bonus is still sampled.
+        # v1.0.1 replaced `is_all_greedy` / `need_top_*_sampling` /
+        # `verify_logits_adjustments_are_noop` with the batch's SamplingFacts.
         simulate_bonus_sampling_info = None
         if (
             self._simulate_acc_greedy
-            and sampling_info is not None
-            and not sampling_info.is_all_greedy
+            and not facts.all_greedy
             and not batch.has_grammar
-            and verify_logits_adjustments_are_noop(sampling_info)
-            and not sampling_info.need_top_p_sampling
-            and not sampling_info.need_top_k_sampling
-            and not sampling_info.need_min_p_sampling
+            and not facts.edits_logits
+            and not facts.truncates
         ):
             simulate_bonus_sampling_info = sampling_info
             sampling_info = None
@@ -2340,28 +2339,34 @@ class _WorkerMethods:
             [draft_block_ids[:, :1], draft_tokens], dim=1
         ).contiguous()
 
-        # Must stay ahead of the target verify launch below.
-        grammar_tree = (
-            GrammarTree.from_linear_chain(verify_ids_2d) if batch.has_grammar else None
+        # Must stay ahead of the target verify launch below. v1.0.1 replaced the
+        # GrammarTree + build_grammar_vocab_mask pair with HostVerifyTree and
+        # `build_verify_grammar_mask` (sglang.srt.sampling.grammar_mask), and the
+        # host tree is needed for grammar masks and custom logit processors.
+        host_tree = (
+            HostVerifyTree.from_block(verify_ids_2d)
+            if (facts.grammar or facts.custom_logit_processor)
+            else None
         )
 
-        # A live grammar forces the eager path: the folded epilogue accepts inside
-        # the cuda graph off its own buffers, where the mask below never lands.
+        # A live grammar (or any logits-editing stage) forces the eager path: the
+        # folded epilogue accepts inside the cuda graph off its own buffers, where
+        # no mask ever lands.
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
             and proposal.folded
             # The epilogue's in-graph accept is greedy (AcceptGreedy);
             # sampling batches must take the eager accept path even when the
-            # draft proposal itself folded.
-            and (sampling_info is None or sampling_info.is_all_greedy)
-            and verify_logits_adjustments_are_noop(sampling_info)
+            # draft proposal itself folded. A simulated greedy step counts as
+            # greedy (sampling_info is None then).
+            and (sampling_info is None or facts.all_greedy)
+            and not facts.edits_logits
             # The graph accept is greedy: a sampled simulated bonus stays in the graph
             # only when the epilogue draws it there (SGLANG_DSPARK_SIMULATE_FOLD).
             and (
                 simulate_bonus_sampling_info is None
                 or getattr(self._verify_executor.verify_epilogue, "simulate_fold", False)
             )
-            and not batch.has_grammar
         )
         self._verify_executor.begin_simulated_step()
         if fold_eligible and getattr(self._verify_executor.verify_epilogue, "simulate_fold", False):
@@ -2383,7 +2388,6 @@ class _WorkerMethods:
                     draft_tokens=draft_tokens,
                     bs=bs,
                     device=device,
-                    sampling_info=sampling_info,
                     verify_window=verify_window,
                     inject_gate=fold_eligible,
                 )
@@ -2398,23 +2402,34 @@ class _WorkerMethods:
                     draft_input=draft_input,
                     verify_ids_2d=verify_ids_2d,
                     verify_window=verify_window,
-                    sampling_info=sampling_info,
                 )
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
-        if batch.has_grammar:
+        if host_tree is not None:
             # run_compact scatters its rows back to (bs * chain_len), so the mask
-            # lines up with the logits on both verify paths.
-            grammar_mask = build_grammar_vocab_mask(
-                reqs=batch.reqs,
-                tree=grammar_tree,
-                sampling_info=sampling_info,
-                device=logits_output.next_token_logits.device,
-                barrier=grammar_barrier,
+            # lines up with the logits on both verify paths. Under overlap the
+            # barrier first advances the grammar FSM over the queued results
+            # (v1.0.1 moved that out of the mask builder into the caller).
+            barrier = (
+                grammar_barrier
+                if grammar_barrier is not None
+                else getattr(self.target_worker, "sampling_barrier", None)
             )
-            if grammar_mask is not None:
-                grammar_mask.apply(logits_output.next_token_logits)
+            if barrier is not None:
+                # Advances the grammar FSMs over the queued results; the custom
+                # logit processor stage that consumes its pending-output ids is
+                # upstream-only and is not part of this copy yet.
+                barrier()
+            if facts.grammar:
+                grammar_mask = build_verify_grammar_mask(
+                    grammars=batch.sampling_info.grammars,
+                    tree=host_tree,
+                    vocab_size=batch.sampling_info.vocab_size,
+                    device=logits_output.next_token_logits.device,
+                )
+                if grammar_mask is not None:
+                    grammar_mask.apply(logits_output.next_token_logits)
 
         epilogue = self._verify_executor.verify_epilogue
         folded_accept = (
@@ -2435,34 +2450,47 @@ class _WorkerMethods:
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
         )
+        if batch.sampling_info.penalties is not None:
+            # This copy bypasses upstream's VerifyStep.commit (v1.0.1 commits the
+            # accept into the per-request penalty state there), so commit here.
+            batch.sampling_info.penalties.commit(
+                accept.accept_tokens(), accept_mask=accept.accept_mask()
+            )
         if getattr(hisparse, "is_dsv41", False):
             hisparse.commit_spec_verify(
-                batch.req_pool_indices, prefix_lens, verify_window.verify_cache_loc, accept.commit_lens,
+                batch.req_pool_indices, prefix_lens, verify_window.verify_cache_loc, accept.accept_lens,
             )
         self.model_runner.ngram_embedding_manager.update_after_verify(
             verify_ids_2d=verify_ids_2d,
             req_pool_indices=batch.req_pool_indices,
-            commit_lens=accept.commit_lens,
+            accept_lens=accept.accept_lens,
         )
-        sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
-            sampling_info,
-            next_token_logits=logits_output.next_token_logits,
-            draft_input=draft_input,
-            draft_token_num=self.verify_num_draft_tokens,
-            bs=bs,
-            greedy_mask=draft_block.greedy_mask,
+        sampling_mask_capture = (
+            None
+            if sampling_info is None
+            else SpeculativeSamplingMaskCapture.from_logits(
+                sampling_info,
+                next_token_logits=logits_output.next_token_logits,
+                draft_input=draft_input,
+                draft_token_num=self.verify_num_draft_tokens,
+                bs=bs,
+                greedy_mask=draft_block.greedy_mask,
+            )
         )
         if sampling_mask_capture is not None:
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(
-                out_tokens=accept.out_tokens,
-                commit_lens=accept.commit_lens,
+                accept_tokens=accept.tokens,
+                accept_lens=accept.accept_lens,
             )
         if batch.return_logprob:
+            # v1.0.1 signature: gathered_logits [bs * width, vocab] hold each
+            # accept token's row; width is the verify width.
             compute_spec_logprobs(
                 batch,
                 logits_output,
-                accept.out_tokens.reshape(-1),
-                chain_stride=self.verify_num_draft_tokens,
+                logits_output.next_token_logits,
+                accept.tokens.reshape(-1),
+                self.verify_num_draft_tokens,
             )
 
         if on_publish is not None:
@@ -2475,7 +2503,7 @@ class _WorkerMethods:
             batch=batch,
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
-            commit_lens=accept.commit_lens,
+            accept_lens=accept.accept_lens,
         )
 
         folded_commit = folded_accept and epilogue.folds_commit
@@ -2488,7 +2516,7 @@ class _WorkerMethods:
                 hidden_strided=hidden_strided,
                 verify_window=verify_window,
                 logits_output=logits_output,
-                commit_lens=accept.commit_lens,
+                commit_lens=accept.accept_lens,
                 bs=bs,
                 run_compact=run_compact,
             )
@@ -2508,10 +2536,11 @@ class _WorkerMethods:
             draft_tokens=draft_tokens,
             draft_block=draft_block,
             sampling_info=sampling_info,
-            correct_len=accept.correct_len,
+            facts=facts,
+            num_correct_drafts=accept.num_correct_drafts,
             cap_trim_lens=accept.cap_trim_lens,
-            bonus=accept.bonus,
-            commit_lens=accept.commit_lens,
+            bonus_tokens=accept.bonus_tokens,
+            accept_lens=accept.accept_lens,
             verify_token_budget=verify_token_budget,
             req_pool_indices=batch.req_pool_indices,
             verify_tier_num_tokens=int(batch.spec_verify_tier_num_tokens),
@@ -2519,15 +2548,15 @@ class _WorkerMethods:
         )
 
         next_draft_input = make_next_draft_input(
-            bonus_tokens=accept.bonus,
+            bonus_tokens=accept.bonus_tokens,
             new_seq_lens=accept.new_seq_lens,
         )
         return build_verify_generation_result(
             target_verify,
             logits_output=logits_output,
-            next_token_ids=accept.out_tokens.reshape(-1),
-            accept_lens=accept.commit_lens,
-            block_accept_lens=accept.commit_lens + accept.cap_trim_lens,
+            next_token_ids=accept.tokens.reshape(-1),
+            accept_lens=accept.accept_lens,
+            block_accept_lens=accept.accept_lens + accept.cap_trim_lens,
             cap_lens=(
                 layout.verify_lens.to(torch.int32) if layout is not None else None
             ),
@@ -2665,9 +2694,25 @@ class _VerifyExecutorMethods:
 
 
 def around_accept_and_finalize(original, self, *args, **kwargs):
-    if _is_hcu and not kwargs.get('folded_accept', False) and self._simulated_correct_len is not None:
+    if not _is_hcu or kwargs.get('folded_accept', False):
+        return original(self, *args, **kwargs)
+    simulated = getattr(
+        self,
+        "_simulated_num_correct_drafts",
+        getattr(self, "_simulated_correct_len", None),
+    )
+    if simulated is None:
+        return original(self, *args, **kwargs)
+    info = kwargs.get('sampling_info')
+    # v1.0.1's accept reads `sampling_info.facts`, so the eager simulated-greedy
+    # accept passes a greedy stand-in instead of the None upstream used to take.
+    if info is not None and not info.facts.all_greedy:
         kwargs = dict(kwargs)
-        kwargs['sampling_info'] = None
+        kwargs['sampling_info'] = SamplingBatchInfo.greedy(
+            int(kwargs.get('bs', len(info.temperatures))),
+            vocab_size=info.vocab_size,
+            device=info.device,
+        )
     return original(self, *args, **kwargs)
 
 
@@ -2723,6 +2768,23 @@ def register_hooks():
             globals()["draft_is_deepseek_v4"] = _dc.draft_is_deepseek_v4
         else:
             globals()["draft_is_deepseek_v4"] = _dc.draft_uses_compressed_kv_attention
+    # And two more names the v1.0.1-shaped _forward_decode copy resolves as
+    # globals: upstream's grammar-mask builder moved into the sampling package
+    # (HostVerifyTree itself is still imported by v1.0.1's dspark_worker_v2, so
+    # the globals().update above carries it), and compute_spec_logprobs changed
+    # signature but kept its home in layers.logprob_processor.
+    if "build_verify_grammar_mask" not in globals():
+        from sglang.srt.sampling.grammar_mask import (
+            build_verify_grammar_mask as _build_verify_grammar_mask,
+        )
+
+        globals()["build_verify_grammar_mask"] = _build_verify_grammar_mask
+    if "compute_spec_logprobs" not in globals():
+        from sglang.srt.layers.logprob_processor import (
+            compute_spec_logprobs as _compute_spec_logprobs,
+        )
+
+        globals()["compute_spec_logprobs"] = _compute_spec_logprobs
     for name in ("inverse_transform_scale_ue8m0", "transform_scale_ue8m0", "_BlockFp8LinearSlice", "DSparkV4StageMixin", "DSparkV4PlatformStage", "DSparkV4Stage", "NonCudaDSparkMixin", "DeepseekV4PlatformDecoderLayer", "DSparkAttention", "use_empty_draft_model_for_pp_prefill"):
         setattr(M, name, globals()[name])
     W._is_hcu = is_hcu()

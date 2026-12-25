@@ -29,15 +29,21 @@ def around_initialize_moe_config(original):
     return initialize()
 
 
-def around_enable_combine_down_gemm(original: Callable[..., bool], cls: type) -> bool:
+def around_enable_combine_down_gemm(
+    original: Callable[..., bool], cls: type, runner_backend
+) -> bool:
+    # v1.0.1 passes the MoE runner backend the overlapping layer was built for
+    # (single_batch_overlap.py:34). The HCU override deliberately ignores it:
+    # SBO eligibility on HCU is not tied to the flashinfer-cutedsl / deep_gemm
+    # runner backends the upstream gate checks, which is why this hook exists.
     if is_hcu():
         from sglang.srt.layers.moe.utils import is_sbo_enabled
 
         return is_sbo_enabled()
-    return original(cls)
+    return original(cls, runner_backend)
 
 
-def around_compute_overlap_args(original, dispatch_output, alt_stream):
+def around_compute_overlap_args(original, dispatch_output, alt_stream, runner_backend):
     if is_hcu():
         import torch
         from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPNormalDispatchOutput
@@ -53,7 +59,7 @@ def around_compute_overlap_args(original, dispatch_output, alt_stream):
             torch.float8_e4m3fnuz,
         ) or hidden_states.ndim != 3:
             return None, None, {}
-    return original(dispatch_output, alt_stream)
+    return original(dispatch_output, alt_stream, runner_backend)
 
 
 def around_dsv41_prefill_admission(original, self, running_batch):

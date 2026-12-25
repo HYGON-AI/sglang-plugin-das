@@ -57,6 +57,7 @@ class Int4EngramEmbedding(engram.EngramEmbedding):
         self.dim = dim
         self.mxfp4 = False
         self.peer = None
+        self._offload_backend = None
         self.staged_by_scheduler = False
         self._sort_host_reads = False
         self.lookup = config.lookup
@@ -84,6 +85,14 @@ class Int4EngramEmbedding(engram.EngramEmbedding):
         self._host_table_ptrs = (ptr, ptr + offset)
         for key in ("weight_packed", "weight_scale", "weight_shape"):
             getattr(self, key).weight_loader = partial(self._load_int4, key)
+
+    @property
+    def weight(self):
+        return self.weight_packed
+
+    @property
+    def scale(self):
+        return self.weight_scale
 
     def _load_int4(self, key, param, src):
         expected = (2,) if key == "weight_shape" else (self._global_rows, param.shape[1])

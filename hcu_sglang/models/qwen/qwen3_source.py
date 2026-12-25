@@ -18,6 +18,7 @@ import types
 import torch
 import sglang.srt.models.qwen3 as upstream
 from sglang.srt.runtime_context import get_server_args
+from sglang.srt.utils.common import get_bool_env_var
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding
 from hcu_sglang.utils.detection import is_hcu
 

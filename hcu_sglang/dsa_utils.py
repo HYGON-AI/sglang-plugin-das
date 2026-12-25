@@ -360,6 +360,11 @@ def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     for name in ('_can_dsa_cp_v2_split_uneven', '_dsa_prefill_has_history', 'cal_padded_tokens', 'can_dsa_cp_split', 'can_dsa_prefill_cp_round_robin_split', 'dsa_cp_round_robin_split_data', 'dsa_cp_round_robin_split_q_seqs', 'dsa_cp_round_robin_split_q_seqs_cpu', 'dsa_prefill_has_history', 'dsa_use_prefill_cp', 'is_dsa_prefill_cp_round_robin_split', 'is_graph_dsa_split_op_surface', 'maybe_configure_main_kv_page_plan', 'maybe_prefetch_full_attention_kv', 'maybe_prefetch_next_full_attention_kv', 'pad_dsa_cache_seqlens', 'should_remap_pd_dsa_seed_to_local_slots'):
         implementation = globals()[name]
+        if getattr(U, name, None) is implementation:
+            # An earlier registration injected this name because the host lacked
+            # it; re-registering after a registry reset must not turn our own
+            # implementation into an AROUND hook.
+            continue
         if hasattr(U, name):
             HookRegistry.register('sglang.srt.layers.attention.dsa.utils.' + name,
                                   _dispatch(implementation), HookType.AROUND)

@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
-from typing import Optional, Iterable, Mapping, List
+from typing import Any, Callable, Optional, Iterable, Mapping, List
 from types import MappingProxyType
 from torch.nn import Module
 from sglang.srt.layers.quantization.compressed_tensors import utils as N
@@ -16,6 +16,7 @@ def find_matched_target(
     module: Module,
     targets: Iterable[str],
     fused_mapping: Mapping[str, List[str]] = MappingProxyType({}),
+    scheme_key: Optional[Callable[[str], Any]] = None,
 ) -> str:
     """
     Helper function to look up which "target" in the compressed-tensors
@@ -38,6 +39,8 @@ def find_matched_target(
     :param module: torch.nn.Module
     :param targets: list of targets to match the layer against
     :param fused_mapping: map from fused layer names to its components
+    :param scheme_key: target -> what the loader builds from it; when given,
+        the components of a fused layer must resolve to the same key
     :param fused_strategy: either "all" or "any". If using "all", fused
         layers match if "all" of its components match
     """
@@ -56,7 +59,9 @@ def find_matched_target(
                 break
 
     if matched_target is None:
-        matched_target = N._match_fused_layer(layer_name, targets, fused_mapping)
+        matched_target = N._match_fused_layer(
+            layer_name, targets, fused_mapping, scheme_key
+        )
 
     if matched_target is None:
         raise ValueError(
@@ -67,10 +72,17 @@ def find_matched_target(
     return matched_target
 
 
-def around_find_target(original, layer_name, module, targets, fused_mapping=MappingProxyType({})):
+def around_find_target(
+    original,
+    layer_name,
+    module,
+    targets,
+    fused_mapping=MappingProxyType({}),
+    scheme_key=None,
+):
     if not is_hcu():
-        return original(layer_name, module, targets, fused_mapping)
-    return find_matched_target(layer_name, module, targets, fused_mapping)
+        return original(layer_name, module, targets, fused_mapping, scheme_key)
+    return find_matched_target(layer_name, module, targets, fused_mapping, scheme_key)
 
 
 def register_hooks():

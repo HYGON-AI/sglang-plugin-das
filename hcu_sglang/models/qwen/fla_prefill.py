@@ -28,8 +28,14 @@ def _offsets(cu, chunk):
     return torch.tensor(offsets, dtype=torch.int64, pin_memory=True).to(device=cu.device, non_blocking=True)
 
 
-def around_indices(original, cu_seqlens, chunk_size):
-    return _indices(cu_seqlens, chunk_size) if hasattr(cu_seqlens, "_fla_lengths_cpu") else original(cu_seqlens, chunk_size)
+def around_indices(original, cu_seqlens, chunk_size, max_num_chunks=None):
+    # v1.0.1 added the optional `max_num_chunks` (only read while compiling);
+    # forward it only when the caller passed one.
+    if hasattr(cu_seqlens, "_fla_lengths_cpu"):
+        return _indices(cu_seqlens, chunk_size)
+    if max_num_chunks is None:
+        return original(cu_seqlens, chunk_size)
+    return original(cu_seqlens, chunk_size, max_num_chunks)
 
 
 def around_offsets(original, cu_seqlens, chunk_size):

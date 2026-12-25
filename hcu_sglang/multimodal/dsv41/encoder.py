@@ -68,7 +68,8 @@ def preprocess_mm_for_encoder(
     use_gpu_preprocessing=False,
 ):
     import torch
-    from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
+    from sglang.srt.managers.req_types import MultimodalDataItem
+    from sglang.srt.managers.schedule_batch import Modality
     from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput, hash_raw_encoder_item
 
     if modality != Modality.IMAGE:

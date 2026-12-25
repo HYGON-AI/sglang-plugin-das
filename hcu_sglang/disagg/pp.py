@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import logging
+from collections import deque
 from functools import partial
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
@@ -15,6 +17,7 @@ from hcu_sglang.disagg.hidden_state import (
 from hcu_sglang.disagg.utils import DisaggregationMode
 from hcu_sglang.utils.detection import is_hcu
 from sglang.srt.managers.schedule_batch import FINISH_ABORT
+from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import DynamicGradMode
@@ -24,6 +27,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.utils import GenerationBatchResult
 
+logger = logging.getLogger(__name__)
 _is_hcu = is_hcu()
 PPTransferStatus = Tuple[List[str], List[str]]
 
@@ -43,205 +47,201 @@ def _pp_ordered_intersection(left: List[str], right: List[str]) -> List[str]:
     return [rid for rid in left if rid in right_set]
 
 
-def _pp_merge_transfer_status(
-    previous: PPTransferStatus,
-    current: PPTransferStatus,
-) -> PPTransferStatus:
-    previous_success, previous_failed = previous
-    current_success, current_failed = current
-    failed = _pp_ordered_union(previous_failed, current_failed)
-    success = _pp_ordered_intersection(previous_success, current_success)
-    if failed:
-        failed_set = set(failed)
-        success = [rid for rid in success if rid not in failed_set]
-    return success, failed
-
-
 @DynamicGradMode()
 def event_loop_pp_disagg_prefill(self: Scheduler):
-        """
-        This is the prefill server event loop for pipeline parallelism.
+    """
+    This is the prefill server event loop for pipeline parallelism.
 
-        Notes:
-        1. Following the same rules as the event_loop_pp.
-        2. Adds extra steps for KV transfer process: bootstrap + release.
+    Re-based on upstream v1.0.1 ``SchedulerPPMixin.event_loop_pp_disagg_prefill``
+    (sglang/srt/managers/scheduler_pp_mixin.py:474): the PP release consensus
+    moved into ``process_disagg_prefill_transfer_queue`` (the former
+    ``_pp_pd_get_prefill_transferred_ids`` + release-rid relay is gone), and the
+    loop gained capacity digests, early sends and verdict/checkpoint drains.
+    The HCU bootstrap consensus (``bmbs`` / ``_pp_pd_get_bootstrapped_ids`` /
+    ``_pp_pd_send_consensus_bootstrapped_ids``) is kept on top of it.
+    """
+    self.init_pp_loop_state()
 
-        Prefill Server Schedule:
-        ====================================================================
-        Stage P
-        recv ith req from previous stage
-        pop bootstrapped reqs (PPConsensusStore + pp_sync polls)
-        recv ith transferred req from previous stage
-        recv ith proxy from previous stage
-        run ith batch
-        recv prev (i+1) % mb_size th release req from previous stage
-        local consensus on release req
-        recv prev (i+1) % mb_size th outputs
-        process batch result of prev (i+1)% mb_size th batch (can be run in parallel with the curr batch GPU computation)
-        send ith req to next stage
-        send ith transferred req to next stage
-        send ith proxy to next stage
-        send current stage's outputs to next stage (can be stashed and delayed to send later)
+    # PD additional state initialization
+    bmbs = [None] * self.pp_loop_size if _is_hcu else None
+    consensus_bootstrapped_rids: Optional[List[str]] = None
+    bootstrapped_rids: Optional[List[str]] = None
+    send_bootstrapped_work = []
+    send_consensus_bootstrapped_work = []
 
-        the above order can be optimized and reordered to minimize communication-related CPU stall and overhead bubbles.
-        ====================================================================
+    # All stages or none: results hold their checkpoint frees alike, even
+    # when stages have different settings or unsupported layouts.
+    votes = [None] * get_parallel().pp_size
+    torch.distributed.all_gather_object(
+        votes, self._pp_pd_early_send_enabled(), group=self.pp_group.cpu_group
+    )
+    early_send = all(votes)
+    if early_send:
+        self.disagg_prefill_early_send_on = True
+        self.disagg_prefill_early_sent_rids = set()
+        self.disagg_prefill_early_send_pending = deque()
+        self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
+        self.disagg_prefill_deferred_frees = {}
+        logger.info(
+            "PP PD prefill: each stage sends a request's last KV chunk when its "
+            "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
+        )
 
-        Release Requests still use the two-pass PP consensus. Bootstrap uses
-        PPConsensusStore instead of the legacy two-round RID sync.
+    while True:
+        server_is_idle = True
+        for mb_id in range(self.pp_loop_size):
+            self.increment_scheduler_iterations()
+            self.running_batch = self.running_mbs[mb_id]
+            self.last_batch = self.last_mbs[mb_id]
+            next_first_rank_mb_id = (
+                mb_id + get_parallel().pp_size
+            ) % self.pp_loop_size
+            next_mb_id = (mb_id + 1) % self.pp_loop_size
 
-        """
-        self.init_pp_loop_state()
+            next_pp_outputs = None
+            d2h_event = None
+            next_batch_result = None
+            next_consensus_bootstrapped_rids = None
+            # A forward launched from here on has no KV slot in the tree yet
+            # for a checkpoint of this iteration to find.
+            self.disagg_prefill_result_wait_event = self.launch_event
 
-        # PD additional state initialization
-        bmbs = [None] * self.pp_loop_size if _is_hcu else None
-        tmbs = [None] * self.pp_loop_size
-        consensus_bootstrapped_rids: Optional[List[str]] = None
-        transferred_rids: PPTransferStatus = ([], [])
-        release_rids: Optional[PPTransferStatus] = None
-        send_bootstrapped_work = []
-        send_consensus_bootstrapped_work = []
-        send_transfer_work = []
-        send_release_work = []
+            self._pp_mark_capacity_digest()
+            recv_reqs = self._pp_ingest_requests()
+            self._pp_check_capacity_digest()
 
-        while True:
-            server_is_idle = True
-            for mb_id in range(self.pp_loop_size):
-                self.running_batch = self.running_mbs[mb_id]
-                self.last_batch = self.last_mbs[mb_id]
-                next_first_rank_mb_id = (
-                    mb_id + get_parallel().pp_size
-                ) % self.pp_loop_size
-                next_mb_id = (mb_id + 1) % self.pp_loop_size
+            if not self.pp_group.is_last_rank:
+                self._pp_commit_comm_work(self.send_req_work)
 
-                next_pp_outputs = None
-                next_release_rids = None
-                next_consensus_bootstrapped_rids = None
-                d2h_event = None
-                next_batch_result = None
+            if _is_hcu:
+                bootstrapped_rids = self._pp_pd_get_bootstrapped_ids()
+                bmbs[mb_id] = bootstrapped_rids
+                self._pp_commit_comm_work(send_bootstrapped_work)
+            else:
+                self.process_bootstrapped_queue()
 
-                recv_reqs = self.ingest_requests()
-
-                if not self.pp_group.is_last_rank:
-                    self._pp_commit_comm_work(self.send_req_work)
-
-                if _is_hcu:
-                    bootstrapped_rids = self._pp_pd_get_bootstrapped_ids()
-                    bmbs[mb_id] = bootstrapped_rids
-                    self._pp_commit_comm_work(send_bootstrapped_work)
-                else:
-                    self.process_bootstrapped_queue()
-
-                transferred_rids = self._pp_pd_get_prefill_transferred_ids()
-                self._pp_commit_comm_work(send_transfer_work)
-                tmbs[mb_id] = transferred_rids
-
-                self.process_prefill_chunk(
-                    last_batch=self.last_batch, running_batch=self.running_batch
-                )
-                self._process_hicache_events()
+            self.process_pending_chunked_abort()
+            self.process_prefill_chunk(
+                last_batch=self.last_batch,
+                running_batch=self.running_batch,
+                hold_chunk=(
+                    self.enable_unified_cache_external_linker
+                    and self.chunked_req is not None
+                    and self.chunked_req.pp_linker_verdict_pending
+                ),
+            )
+            self._process_hicache_events()
+            batch = None
+            if self.pause_state.may_launch():
                 prefill_plan = self.get_new_batch_prefill(self.running_batch)
                 batch = prefill_plan.batch_to_run
                 self.running_batch = prefill_plan.running_batch
                 batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
-                self.mbs[mb_id] = batch
-                self.running_mbs[mb_id] = self.running_batch
+            self.mbs[mb_id] = batch
+            self.running_mbs[mb_id] = self.running_batch
 
-                cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
-                self.cur_batch_for_debug = cur_batch
-                if cur_batch:
-                    server_is_idle = False
-                    pp_proxy_tensors = self._pp_recv_proxy_tensors()
+            cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
+            self.cur_batch_for_debug = cur_batch
+            if cur_batch:
+                server_is_idle = False
+                pp_proxy_tensors = self._pp_recv_proxy_tensors()
 
-                if get_parallel().pp_async_batch_depth > 0:
-                    next_pp_outputs, next_batch_result, d2h_event = (
-                        self._pp_commit_send_output_work_and_preprocess_output_tensors(
-                            next_first_rank_mb_id,
-                            next_mb_id,
-                        )
+            if get_parallel().pp_async_batch_depth > 0:
+                next_pp_outputs, next_batch_result, d2h_event = (
+                    self._pp_commit_send_output_work_and_preprocess_output_tensors(
+                        next_first_rank_mb_id,
+                        next_mb_id,
                     )
-                self._pp_commit_proxy_send_work()
-                if cur_batch:
-                    if self.enable_staging:
-                        self.maybe_prefetch_staging_for_batch(cur_batch)
-                    result, self.launch_event = self._pp_launch_batch(
-                        mb_id,
-                        cur_batch,
-                        pp_proxy_tensors,
-                        self.mb_metadata,
-                        self.last_rank_comm_queue,
+                )
+            self._pp_commit_proxy_send_work()
+            if cur_batch:
+                if self.enable_staging:
+                    self.maybe_prefetch_staging_for_batch(cur_batch)
+                result, self.launch_event = self._pp_launch_batch(
+                    mb_id,
+                    cur_batch,
+                    pp_proxy_tensors,
+                    self.mb_metadata,
+                    self.last_rank_comm_queue,
+                )
+                if early_send:
+                    self._pp_pd_early_send_last_chunks(
+                        cur_batch, result, self.launch_event
                     )
-                if get_parallel().pp_async_batch_depth == 0:
-                    next_pp_outputs, next_batch_result, d2h_event = (
-                        self._pp_commit_send_output_work_and_preprocess_output_tensors(
-                            next_first_rank_mb_id,
-                            next_mb_id,
-                        )
+            if early_send:
+                self._pp_pd_flush_early_sends()
+            if get_parallel().pp_async_batch_depth == 0:
+                next_pp_outputs, next_batch_result, d2h_event = (
+                    self._pp_commit_send_output_work_and_preprocess_output_tensors(
+                        next_first_rank_mb_id,
+                        next_mb_id,
                     )
-                if _is_hcu:
-                    send_consensus_bootstrapped_work, consensus_bootstrapped_rids = (
-                        self._pp_pd_send_consensus_bootstrapped_ids(
-                            bmbs,
-                            next_first_rank_mb_id,
-                            consensus_bootstrapped_rids,
-                            bootstrapped_rids,
-                        )
-                    )
-                send_release_work, release_rids = (
-                    self._pp_pd_send_consensus_release_ids(
-                        tmbs, next_first_rank_mb_id, release_rids, transferred_rids
+                )
+            if _is_hcu:
+                send_consensus_bootstrapped_work, consensus_bootstrapped_rids = (
+                    self._pp_pd_send_consensus_bootstrapped_ids(
+                        bmbs,
+                        next_first_rank_mb_id,
+                        consensus_bootstrapped_rids,
+                        bootstrapped_rids,
                     )
                 )
 
+            # post-process the coming microbatch
+            if self.mbs[next_mb_id] is not None:
+                d2h_event.synchronize()
+                if early_send:
+                    # Its early sends must be made first; the queue is in
+                    # launch order, so later forwards stay queued on the GPU.
+                    self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
+                self._pp_process_batch_result(
+                    self.mbs[next_mb_id],
+                    next_batch_result,
+                )
+                self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+
+            if _is_hcu:
+                if bmbs[next_mb_id] is not None:
+                    next_consensus_bootstrapped_rids = (
+                        self._pp_recv_pyobj_from_prev_stage()
+                    )
+                    next_consensus_bootstrapped_rids = (
+                        self.process_bootstrapped_queue(
+                            next_consensus_bootstrapped_rids
+                        )
+                    )
+                self._pp_commit_comm_work(send_consensus_bootstrapped_work)
+            # The transfer/release consensus runs inside
+            # process_disagg_prefill_transfer_queue on v1.0.1 (PP polls are
+            # reduced there via poll_and_all_reduce_transfer_release_pp).
+            self.process_disagg_prefill_transfer_queue()
+            if not self.pp_group.is_last_rank:
+                self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+                self._pp_send_capacity_digest()
                 if _is_hcu:
-                    if bmbs[next_mb_id] is not None:
-                        next_consensus_bootstrapped_rids = (
-                            self._pp_recv_pyobj_from_prev_stage()
-                        )
-                        next_consensus_bootstrapped_rids = (
-                            self.process_bootstrapped_queue(
-                                next_consensus_bootstrapped_rids
-                            )
-                        )
-                    self._pp_commit_comm_work(send_consensus_bootstrapped_work)
-                if tmbs[next_mb_id] is not None:
-                    next_release_rids = self._pp_recv_pyobj_from_prev_stage()
-                self._pp_commit_comm_work(send_release_work)
-                # post-process the coming microbatch
-                if self.mbs[next_mb_id] is not None:
-                    d2h_event.synchronize()
-                    self._pp_process_batch_result(
-                        self.mbs[next_mb_id],
-                        next_batch_result,
+                    send_bootstrapped_work = self._pp_send_pyobj_to_next_stage(
+                        bootstrapped_rids, async_send=True
                     )
-                    self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+                if cur_batch:
+                    self._pp_send_proxy_to_next_stage(result)
+            self._pp_answer_verdict_requests()
+            self._pp_finish_flush()
+            self._pp_finish_checkpoint()
 
-                if tmbs[next_mb_id] is not None:
-                    self.process_disagg_prefill_inflight_queue(next_release_rids)
-                if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_pyobj_to_next_stage(
-                        recv_reqs, async_send=True
-                    )
-                    if _is_hcu:
-                        send_bootstrapped_work = self._pp_send_pyobj_to_next_stage(
-                            bootstrapped_rids, async_send=True
-                        )
-                    send_transfer_work = self._pp_send_pyobj_to_next_stage(
-                        transferred_rids, async_send=True
-                    )
-                    if cur_batch:
-                        self._pp_send_proxy_to_next_stage(result)
+            self.pp_outputs = next_pp_outputs
+            consensus_bootstrapped_rids = next_consensus_bootstrapped_rids
+            if cur_batch:
+                self._pp_apply_war_barrier()
 
-                self.pp_outputs = next_pp_outputs
-                release_rids = next_release_rids
-                consensus_bootstrapped_rids = next_consensus_bootstrapped_rids
+            self.running_batch.batch_is_full = False
 
-                self.running_batch.batch_is_full = False
+            self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
 
-            # When the server is idle, self-check and re-init some states
-            if server_is_idle:
-                self._sched_idled = True
-                if len(self.disagg_prefill_inflight_queue) == 0:
-                    self.on_idle()
+        # When the server is idle, self-check and re-init some states
+        if server_is_idle:
+            self._sched_idled = True
+            if len(self.disagg_prefill_transfer_queue) == 0:
+                self.on_idle()
 
 
 def process_bootstrapped_queue(
@@ -316,25 +316,6 @@ def _pp_pd_get_bootstrapped_ids(self: Scheduler):
             good_bootstrapped_rids, bad_bootstrapped_rids, aborted_rids
         )
         return [good_bootstrapped_rids, bad_bootstrapped_rids]
-
-
-def _pp_pd_get_prefill_transferred_ids(
-        self: Scheduler,
-    ) -> PPTransferStatus:
-        # get the current stage transfer success
-        current_status = self.get_transferred_rids()
-        if self.pp_group.is_first_rank:
-            transferred_rids = current_status
-        # if other ranks, do intersection with the previous rank's transferred rids
-        else:
-            # 2 (Release): Receive the transferred rids from the previous rank
-            # 1. recv previous stage's transferred reqs info
-            previous_status = self._pp_recv_pyobj_from_prev_stage()
-            transferred_rids = _pp_merge_transfer_status(
-                previous=previous_status,
-                current=current_status,
-            )
-        return transferred_rids
 
 
 def _pp_should_owner_direct_pd_hidden(
@@ -466,7 +447,6 @@ def register_hooks():
     for name in (
         "event_loop_pp_disagg_prefill",
         "process_bootstrapped_queue",
-        "_pp_pd_get_prefill_transferred_ids",
     ):
         HookRegistry.register(
             prefix + name,

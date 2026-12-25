@@ -104,7 +104,6 @@ from sglang.srt.models.deepseek_v4 import (
     nn,
     nullcontext,
     prime_rope_cos_sin,
-    quant_blocks_shared_experts_fusion,
     should_async_load,
     should_skip_post_experts_all_reduce,
     time,
@@ -2260,7 +2259,7 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         built."""
         # Need to disable if quant precision mismatch, even if
         # --enforce-shared-experts-fusion is specified
-        if quant_blocks_shared_experts_fusion(quant_config):
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
             return (
                 "Quantization keeps shared experts at a higher precision than the "
                 "routed experts, so they cannot be fused into the quantized "

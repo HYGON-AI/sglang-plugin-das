@@ -249,7 +249,13 @@ def around_compute_dsa_indexer_cell_size(
     kvc: Any,
     num_layers: int,
     allocate_all_layers: bool = False,
+    kv_cache_dtype: Optional[torch.dtype] = None,
 ) -> int:
+    # sglang v1.0.1 adds keyword-only ``kv_cache_dtype`` (the main KV dtype the
+    # indexer sits next to; a draft with its own dtype passes that,
+    # pool_configurator.py:822-827). Size the HCU BF16 index cache with the
+    # effective dtype, mirroring the upstream NPU branch.
+    dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
     from hcu_sglang.mem_cache.dsa_index_cache_mode import (
         IndexKCacheMode,
         index_k_workspace_bytes_per_token,
@@ -266,6 +272,7 @@ def around_compute_dsa_indexer_cell_size(
             kvc=kvc,
             num_layers=num_layers,
             allocate_all_layers=allocate_all_layers,
+            kv_cache_dtype=kv_cache_dtype,
         )
         return math.ceil(persistent_bytes + workspace_bytes)
 
@@ -319,7 +326,7 @@ def around_compute_dsa_indexer_cell_size(
 
     index_head_dim = get_dsa_index_head_dim(kvc.model_config.hf_config)
     return int(
-        _index_cache_bytes_per_token(kvc.kv_cache_dtype, index_head_dim)
+        _index_cache_bytes_per_token(dtype, index_head_dim)
         * num_indexer_layers
         * indexer_ratio
     )

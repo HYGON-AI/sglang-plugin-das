@@ -37,10 +37,14 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
-from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
-from sglang.srt.utils import is_hip, is_sm100_supported
+from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
 from hcu_sglang.utils.detection import is_hcu
+
+# sglang v1.0.1 dropped the module-level ``_device_sm`` constant from
+# deepseek_common.utils (v1.0.0 utils.py:50); v1.0.1 code calls
+# ``get_device_sm()`` (sglang/srt/utils/device.py:850) directly instead.
+_device_sm = get_device_sm()
 
 
 if TYPE_CHECKING:

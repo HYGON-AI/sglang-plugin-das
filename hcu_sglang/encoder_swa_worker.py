@@ -146,34 +146,29 @@ def forward_batch_generation(
             # Skip sampling; spec_v2 worker fires its own publish post-verify.
             return batch_result
 
-        # Delay sampling only for normal generation requests.
-        # Keep the existing grammar behavior unchanged.
-        if (
-            self.enable_overlap
-            and not self.enable_spec
-            and (
-                forward_batch.sampling_info.grammars is not None
-                or (
-                    N.envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
-                    and not forward_batch.is_prefill_only
-                )
+        if batch is not None and N.is_beam_only_batch(batch):
+            # The beam coordinator selects the tokens. The placeholder sets
+            # has_sampled_token_ids, which gates the scheduler's relay, CPU
+            # copy and result processing; beam reqs never read its values.
+            batch_result.next_token_ids = N.torch.zeros(
+                len(batch.reqs), dtype=N.torch.int64
             )
-        ):
-
-            def sample_batch_func():
-                batch_result.next_token_ids = self.model_runner.sample(
-                    logits_output, forward_batch
-                )
-                self._maybe_finalize_elastic_cuda_graph_scale()
-                return batch_result
-
-            batch_result.delay_sample_func = sample_batch_func
+            self._maybe_finalize_elastic_cuda_graph_scale()
             return batch_result
 
         if not forward_batch.is_prefill_only:
+            uncommitted_output_ids = None
+            if self._samples_behind_barrier(batch, forward_batch):
+                pending_output_ids = self.sampling_barrier()
+                if forward_batch.sampling_info.facts.custom_logit_processor:
+                    uncommitted_output_ids = [
+                        pending_output_ids.get(req, []) for req in batch.reqs
+                    ]
             # For normal requests, sample the next token ids.
             batch_result.next_token_ids = self.model_runner.sample(
-                logits_output, forward_batch
+                logits_output,
+                forward_batch,
+                uncommitted_output_ids=uncommitted_output_ids,
             )
         else:
             # For prefill-only requests, create dummy token IDs on CPU

@@ -860,13 +860,12 @@ def run_attn_post(
     folds ``next``'s norm); the attention may decline the handover even when asked,
     so the type is the ground truth."""
     if isinstance(out, AttnOutput):
-        from sglang.kernels.ops.communication.all_reduce_mhc import (
-            all_reduce_mhc_post_combine_norm,
-        )
+        from sglang.srt.layers.communication import ar_fusion
 
         assert next is not None
         pre, post_mix, comb = _compute_triplet(hc, residual, stats_stream, precomputed)
-        _, updated, normalized = all_reduce_mhc_post_combine_norm(
+        _, updated, normalized = ar_fusion.all_reduce_mhc_post_combine_norm(
+            world_size,
             out.partial,
             residual,
             post_mix,
@@ -874,7 +873,6 @@ def run_attn_post(
             pre,
             next.norm.weight,
             next.norm.variance_epsilon,
-            world_size=world_size,
         )
         return HcState(updated, pre, HcNormed(normalized))
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
@@ -955,11 +953,13 @@ def run_moe_post(
         and can_fuse_all_reduce(out.routed.expert_weights.shape[0], hc.cfg.hidden)
     ):
         pre, post_mix, comb = _compute_triplet(hc, residual, stats_stream, precomputed)
+        from sglang.srt.layers.communication import ar_fusion
+
         args = (
+            world_size,
             out.routed.gemm2_out,
             out.routed.expanded_idx_to_permuted_idx,
             out.routed.expert_weights,
-            out.routed.top_k,
             out.shared,
             residual,
             post_mix,
@@ -972,27 +972,18 @@ def run_moe_post(
             # The quant epilogue supports at most 128 batch size
             and out.routed.expert_weights.shape[0] <= 128
         ):
-            from sglang.kernels.ops.communication.all_reduce_mhc import (
-                moe_finalize_all_reduce_mhc_post_combine_norm_quant,
-            )
-
             _, updated, normalized, q, sf = (
-                moe_finalize_all_reduce_mhc_post_combine_norm_quant(
+                ar_fusion.moe_finalize_all_reduce_mhc_post_combine_norm_quant(
                     *args,
                     pre,
                     next.norm.weight,
                     next.norm.variance_epsilon,
-                    world_size=world_size,
                 )
             )
             return HcState(
                 updated, pre, HcQuantized(normalized, Mxfp8SwizzledInput(q, sf))
             )
-        from sglang.kernels.ops.communication.all_reduce_mhc import (
-            moe_finalize_all_reduce_mhc_post,
-        )
-
-        _, updated = moe_finalize_all_reduce_mhc_post(*args, world_size=world_size)
+        _, updated = ar_fusion.moe_finalize_all_reduce_mhc_post(*args)
         return HcState(updated, pre)
     if isinstance(out, MoEOutput):
         from sglang.srt.layers.moe import post_experts_all_reduce

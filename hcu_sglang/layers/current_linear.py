@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
 from typing import Literal
 from sglang.srt.layers import linear as N
+from sglang.srt.utils.common import get_bool_env_var
 from hcu_sglang.utils.detection import is_hcu
 
 _IS_HCU = is_hcu()
@@ -23,7 +24,7 @@ from hcu_sglang.layers.fused_rms_quant import (
 )
 
 _is_hcu = is_hcu()
-_use_fused_rms_quant = N.get_bool_env_var("SGLANG_USE_LEGACY_FUSED_RMS_QUANT")
+_use_fused_rms_quant = get_bool_env_var("SGLANG_USE_LEGACY_FUSED_RMS_QUANT")
 
 
 def _resolve_linear_group(

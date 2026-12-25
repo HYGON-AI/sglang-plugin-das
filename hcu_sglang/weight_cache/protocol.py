@@ -6,9 +6,20 @@ from typing import Any, Dict
 
 from sglang.srt.weight_cache import protocol as upstream
 from sglang.srt.weight_cache.protocol import _get_quant_field
+from sglang.srt.weight_cache.schema import LoadSpec as _UpstreamLoadSpec
 
 
-class CacheConfig(upstream.CacheConfig):
+class LoadSpec(_UpstreamLoadSpec):
+    """Upstream LoadSpec plus the HCU static expert-layout stamp.
+
+    v1.0.1 removed protocol.CacheConfig: the fingerprint is now the LoadSpec
+    built by weight_cache.config.build_load_spec and compared as plain dicts
+    through protocol.load_spec_mismatches (schema.py:21, protocol.py:31). The
+    extra field rides along because both the daemon and the client include it
+    in the dicts they exchange, so a differing expert placement mismatches
+    instead of silently serving wrong experts.
+    """
+
     weight_layout_stamp: str = ""
 
 

@@ -16,7 +16,7 @@ import logging
 
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from hcu_sglang.models.glm5_next.model import Glm5NextForCausalLM
-from sglang.srt.models.utils import WeightsMapper
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 logger = logging.getLogger(__name__)
 

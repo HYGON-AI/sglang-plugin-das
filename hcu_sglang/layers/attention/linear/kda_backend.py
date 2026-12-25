@@ -16,6 +16,11 @@ if TYPE_CHECKING:
 
 globals().update({name: value for name, value in vars(K).items() if not name.startswith("__")})
 globals().update({name: value for name, value in vars(H).items() if not name.startswith("__")})
+# sglang v1.0.1: hybrid_linear_attn_backend no longer re-imports
+# pp_spec_stable_rows_enabled (v1.0.0 hybrid_linear_attn_backend.py:24), so the
+# namespace copies above no longer carry it; bind it from its home module
+# (sglang/srt/layers/attention/linear/utils.py:17).
+from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from hcu_sglang.utils.detection import is_hcu, use_qwen4_kv_storage
 from sglang.srt.utils import get_bool_env_var
 from hcu_sglang.layers.attention.linear.kda_state_indices import prepare_fused_replay_state_indices
@@ -158,10 +163,6 @@ class _DispatcherMethods:
             # FlashInfer recurrent_kda: SM100 decode + MTP (target_verify).
             if not is_cuda():
                 raise ValueError("KDA FlashInfer backend requires CUDA")
-            from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
-                FlashInferKDAKernel,
-            )
-
             self.decode_kernel = FlashInferKDAKernel()
         else:
             raise ValueError(
@@ -188,10 +189,6 @@ class _DispatcherMethods:
             else:
                 if not is_cuda():
                     raise ValueError("KDA FlashInfer verify backend requires CUDA")
-                from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
-                    FlashInferKDAKernel,
-                )
-
                 self.verify_kernel = FlashInferKDAKernel()
         elif verify_backend.is_nv_cutedsl():
             self.verify_kernel = triton_kernel
@@ -323,7 +320,7 @@ class _KdaMethods:
             self.hcu_kernel = HcuKDAKernel()
             self.supports_ragged_verify_graph = False
 
-        backends = model_runner.linear_attn_backends
+        backends = bound_linear_attn_backends()
         decode_backend = backends.decode
         prefill_backend = backends.prefill
         verify_backend = backends.verify
@@ -342,6 +339,11 @@ class _KdaMethods:
             self.kernel_dispatcher = None
         else:
             self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        _validate_flashinfer_kda_state_offsets(
+            self.state_pool.mamba_cache,
+            decode=decode_backend.is_flashinfer(),
+            verify=verify_backend.is_flashinfer(),
+        )
         if prefill_backend.is_flashinfer():
             _validate_flashinfer_kda_prefill(
                 chunk_size=self.mamba_chunk_size,
@@ -357,9 +359,14 @@ class _KdaMethods:
         self._fused_chain_verify_fn = None
         if (
             not self.use_hcu_kda
-            and envs.SGLANG_OPT_FUSED_KDA_VERIFY.get()
+            and (
+                envs.SGLANG_OPT_FUSED_KDA_VERIFY.get()
+                or (is_hip() and is_gfx95_supported())
+            )
             and verify_backend.is_triton()
             and self.kernel_dispatcher.verify_kernel.supports_fused_chain_verify
+            # The one-kernel chains keep batch-position scratch.
+            and not self.state_pool.verify_scratch_by_request_unit
         ):
             from sglang.kernels.ops.attention.linear.fused_kda_conv_recurrent_verify import (
                 fused_kda_conv_gating_verify,
@@ -367,7 +374,11 @@ class _KdaMethods:
 
             self._fused_chain_verify_fn = fused_kda_conv_gating_verify
             rank0_log("KDA fused chain-verify kernel enabled (topk==1 path).")
-        if is_gfx95_supported() and verify_backend.is_triton():
+        if (
+            is_gfx95_supported()
+            and verify_backend.is_triton()
+            and not self.state_pool.verify_scratch_by_request_unit
+        ):
             from sglang.srt.layers.attention.linear.kda_backend_hip import (
                 kda_chain_verify_gfx950,
             )
@@ -390,15 +401,21 @@ class _KdaMethods:
         # Fused-accept spec path (flashinfer recurrent_kda): the next verify
         # seeds itself in-kernel from the accepted checkpoint slot
         # (num_accepted_tokens), so the per-round SSM commit scatter is skipped.
-        # accept_lens_pool holds last round's accept length per mamba slot;
-        # extend stages fresh requests with 1 (read slot 0). Its presence is the
-        # signal that switches the post-verify commit to conv-only.
+        # accept_count holds last round's zero-based accepted-draft count, keyed
+        # as the scratch is: by request unit where the pool keeps verify scratch
+        # in request entries, by request-table row otherwise. Extend stages
+        # fresh requests with 0 (read step 0). Its presence is the signal that
+        # switches the post-verify commit to conv-only.
         if not self.use_hcu_kda and self._can_fuse_accept_state(verify_backend):
-            self.accept_lens_pool = torch.ones(
-                self.req_to_token_pool.size + 1,
-                dtype=torch.int32,
-                device=model_runner.device,
-            )
+            if self.state_pool.verify_scratch_by_request_unit:
+                self.accept_count = self.state_pool.accept_count
+                assert self.accept_count is not None
+            else:
+                self.accept_count = torch.zeros(
+                    self.req_to_token_pool.size + 1,
+                    dtype=torch.int32,
+                    device=model_runner.device,
+                )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # An eager forward never runs on a graph bucket's tables.
@@ -785,7 +802,7 @@ class _KdaMethods:
                 is not None
             )
             # Fused-accept staging (flashinfer verify) writes per extend.
-            and self.accept_lens_pool is None
+            and self.accept_count is None
         )
 
     def forward_extend(
@@ -817,19 +834,15 @@ class _KdaMethods:
                 logical_num_tokens = (
                     self.forward_metadata.query_start_loc.shape[0] - 1
                 ) * forward_batch.spec_info.draft_token_num
-                mixed_qkv = mixed_qkv[:logical_num_tokens]
-                a = a[:, :logical_num_tokens]
-                b = b[:, :logical_num_tokens]
+            mixed_qkv, a, b = _trim_kda_token_padding(
+                mixed_qkv, a, b, logical_num_tokens
+            )
             core_attn_out = self._forward_target_verify(
                 layer, forward_batch, mixed_qkv, a, b
             )
-            if logical_num_tokens < physical_num_tokens:
-                pad = core_attn_out.new_zeros(
-                    (1, physical_num_tokens - logical_num_tokens)
-                    + tuple(core_attn_out.shape[2:])
-                )
-                core_attn_out = torch.cat((core_attn_out, pad), dim=1)
-            return core_attn_out
+            return _restore_kda_token_padding(
+                core_attn_out, logical_num_tokens, physical_num_tokens
+            )
 
         if self.prefill_graph_metadata is not None:
             # Breakable prefill CUDA graph bucket: host-free chain on static
@@ -866,13 +879,16 @@ class _KdaMethods:
             )
 
         physical_num_tokens = mixed_qkv.shape[0]
-        logical_num_tokens = self.forward_metadata.logical_num_tokens
-        if logical_num_tokens is None:
-            logical_num_tokens = int(query_start_loc[-1])
-        if logical_num_tokens < physical_num_tokens:
-            mixed_qkv = mixed_qkv[:logical_num_tokens]
-            a = a[:, :logical_num_tokens]
-            b = b[:, :logical_num_tokens]
+        compiling = torch.compiler.is_compiling()
+        if compiling:
+            # Graph inputs carry no host token count: run on every row and mask
+            # the rows after query_start_loc[-1] at the end.
+            logical_num_tokens = physical_num_tokens
+        else:
+            logical_num_tokens = self.forward_metadata.logical_num_tokens
+            if logical_num_tokens is None:
+                logical_num_tokens = int(query_start_loc[-1])
+        mixed_qkv, a, b = _trim_kda_token_padding(mixed_qkv, a, b, logical_num_tokens)
 
         if self.forward_metadata.has_mamba_track_mask:
             # Snapshot the conv sliding window at the last track-aligned chunk
@@ -933,7 +949,12 @@ class _KdaMethods:
             ).transpose(0, 1)
         else:
             q, k, v = self._convolve_prefill(
-                layer, forward_batch, mixed_qkv, conv_states, cache_indices
+                layer,
+                forward_batch,
+                mixed_qkv,
+                conv_states,
+                cache_indices,
+                _compiled_conv_block_table(query_start_loc, physical_num_tokens),
             )
 
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
@@ -982,6 +1003,7 @@ class _KdaMethods:
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
             query_start_loc_i64=self.forward_metadata.query_start_loc_i64,
+            forward_metadata=self.forward_metadata,
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             lower_bound=layer.lower_bound,
@@ -1022,25 +1044,23 @@ class _KdaMethods:
                 h_track_buf=h_track_buf,
             )
 
-        if logical_num_tokens < physical_num_tokens:
-            pad = core_attn_out.new_zeros(
-                (1, physical_num_tokens - logical_num_tokens)
-                + tuple(core_attn_out.shape[2:])
+        if compiling:
+            core_attn_out = _mask_kda_padding_rows(core_attn_out, query_start_loc)
+        else:
+            core_attn_out = _restore_kda_token_padding(
+                core_attn_out, logical_num_tokens, physical_num_tokens
             )
-            core_attn_out = torch.cat((core_attn_out, pad), dim=1)
 
         if (
-            self.accept_lens_pool is not None
+            self.accept_count is not None
             and not forward_batch.forward_mode.is_draft_extend_v2()
         ):
-            # Fused-accept staging: the extend kernel just wrote this request's
-            # committed state; copy it into scratch slot 0 and reset the accept
-            # length to 1 so the first verify reads slot 0. Runs once per KDA
-            # layer (the nat write is idempotent; the scratch copy is per-layer).
-            slots = cache_indices.to(torch.int64)
-            intermediate_ssm = mamba_cache_params.intermediate_ssm
-            intermediate_ssm[slots, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
-            self.accept_lens_pool[slots] = 1
+            self._stage_fused_accept(
+                scratch_rows=self._fused_accept_rows(self.forward_metadata),
+                cache_indices=cache_indices,
+                ssm_states=ssm_states,
+                intermediate_ssm=mamba_cache_params.intermediate_ssm,
+            )
 
         return core_attn_out
 
@@ -1280,11 +1300,11 @@ class _KdaMethods:
                     fused_sigmoid_gating_delta_rule_update,
                 )
 
-                assert forward_metadata.replayssm_ring_indices is not None
+                assert forward_metadata.request_units is not None
                 core_attn_out = fused_sigmoid_gating_delta_rule_update(
                     initial_state_source=ssm_states,
                     initial_state_indices=cache_indices,
-                    ring_indices=forward_metadata.replayssm_ring_indices,
+                    ring_indices=forward_metadata.request_units,
                     cu_seqlens=query_start_loc,
                     use_qk_l2norm_in_kernel=True,
                     softplus_beta=1.0,
@@ -1388,9 +1408,6 @@ class _BaseMethods:
         self.state_pool = router.part_view(STATE_PART)
         self.state_layer_indices = router.part_indices(STATE_PART)
         self.enable_unified_memory = get_memory().enable_unified_memory
-        # model_config must not be touched here: backend selection reads the
-        # linear_attn_backends stamp first, and that guard test constructs
-        # backends on runners without a real model_config.
         self._model_runner = model_runner
         self._mamba_chunk_size: Optional[int] = None
         pool = self.req_to_token_pool
@@ -1398,9 +1415,9 @@ class _BaseMethods:
         # identity or one gather through the id space's table, both of which
         # `fused_replay_state_indices` reproduces in its own launch.
         self._state_ids = model_runner.runner_ids.state_ids(pool.state_sub_pool)
-        # Request rows as a request-scoped ReplaySSM ring indexes them: the
-        # identity on static pools, the request sub-pool's units under unified.
-        self._ring_ids = model_runner.runner_ids.request_ids()
+        # Request rows as request-scoped payload indexes them: the identity on
+        # static pools, the request sub-pool's units under unified.
+        self._request_ids = model_runner.runner_ids.request_ids()
         self._fused_state_indices_ok = (
             torch.device(self.device).type == "cuda" and pool.holds_state_slots
         )
@@ -1430,7 +1447,6 @@ class _BaseMethods:
         # unless --enable-linear-replayssm is set.
         self.replayssm_write_pos_list = None
         self.replayssm_force_flush_list = None
-        self.replayssm_ring_indices_list = None
         self.query_start_loc_list = []
         self.retrieve_next_token_list = []
         self.retrieve_next_sibling_list = []
@@ -1478,11 +1494,9 @@ class _BaseMethods:
             forward_batch.req_pool_indices
         )
         mamba_cache_indices = self._translate_mamba_indices(mamba_cache_indices)
-        replayssm_ring_indices = None
-        if self._replayssm_request_ring():
-            replayssm_ring_indices = self._ring_ids.ids(
-                forward_batch.req_pool_indices[:bs]
-            ).to(dtype=torch.int32)
+        request_rows, request_units, verify_scratch_rows = self._request_source(
+            forward_batch.req_pool_indices[:bs]
+        )
         if forward_batch.mamba_track_indices is not None:
             # Kept int64 when translated: every layer's track writes index the pool
             # with these, and indexing with an int32 tensor casts it to int64 each time.
@@ -1643,7 +1657,9 @@ class _BaseMethods:
             logical_num_tokens=logical_num_tokens,
             mamba_track_mask_indices=track_mask_indices,
             mamba_cache_indices=mamba_cache_indices,
-            replayssm_ring_indices=replayssm_ring_indices,
+            request_rows=request_rows,
+            request_units=request_units,
+            verify_scratch_rows=verify_scratch_rows,
             # Physical track destinations (None when tracking off); cuda-graph
             # supplies this via the static backend buffer in _replay_metadata.
             mamba_track_indices=getattr(forward_batch, "mamba_track_indices", None),
@@ -1853,6 +1869,9 @@ class _BaseMethods:
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
         qsl_buf = self.query_start_loc_list[bs - 1]
+        request_rows, request_units, verify_scratch_rows = self._fill_request_source(
+            bs, req_pool_indices, num_padding
+        )
 
         if is_target_verify and self.topk > 1:
             if (
@@ -1875,9 +1894,9 @@ class _BaseMethods:
                 retrieve_parent_token=self.retrieve_parent_token_list[bs - 1],
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
-                replayssm_ring_indices=self._fill_replayssm_ring_indices(
-                    bs, req_pool_indices, num_padding
-                ),
+                request_rows=request_rows,
+                request_units=request_units,
+                verify_scratch_rows=verify_scratch_rows,
             )
         else:
             return ForwardMetadata(
@@ -1886,9 +1905,9 @@ class _BaseMethods:
                 mamba_track_indices=track_buf,
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
-                replayssm_ring_indices=self._fill_replayssm_ring_indices(
-                    bs, req_pool_indices, num_padding
-                ),
+                request_rows=request_rows,
+                request_units=request_units,
+                verify_scratch_rows=verify_scratch_rows,
             )
 
 
@@ -2011,10 +2030,6 @@ class _HybridMethods:
         """Commit accepted Mamba states; PP rows identify the delayed batch.
         Writes ``state_slots``; ``mamba_track_indices`` only says whether to track."""
         request_number = last_correct_step_indices.shape[0]
-        src_indices_raw = None
-        if pp_spec_stable_rows_enabled() and req_pool_indices is not None:
-            src_indices_raw = req_pool_indices[:request_number]
-
         if state_slots is None:
             state_slots = self.forward_state_slots(request_number, mamba_track_indices)
         state_indices_tensor = state_slots.working[:request_number]
@@ -2024,6 +2039,48 @@ class _HybridMethods:
 
         mamba_pool = self.linear_attn_backend.state_pool
         mamba_caches = mamba_pool.get_speculative_mamba2_params_all_layers()
+        by_request_unit = mamba_pool.verify_scratch_by_request_unit
+        src_indices_raw = verify_scratch_source_rows(
+            by_request_unit=by_request_unit,
+            state_slots=state_slots,
+            request_rows=req_pool_indices,
+            num_requests=request_number,
+            request_ids=(
+                self.linear_attn_backend._request_ids if by_request_unit else None
+            ),
+        )
+        # PLE side states keep their own static scratch (refused under unified
+        # memory).
+        ple_src_indices_raw = verify_scratch_source_rows(
+            by_request_unit=False,
+            state_slots=state_slots,
+            request_rows=req_pool_indices,
+            num_requests=request_number,
+        )
+
+        if mamba_pool.replayssm_is_mamba2:
+            from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+                commit_mamba2_replayssm_after_verify,
+            )
+            from sglang.srt.layers.attention.mamba.mamba import mamba2_A_by_layer
+
+            assert src_indices_raw is None
+            commit_mamba2_replayssm_after_verify(
+                spec_state=mamba_caches,
+                A_by_layer=mamba2_A_by_layer(model, mamba_pool.mamba_layer_ids),
+                state_batch_indices=state_indices_tensor,
+                last_correct_step_indices=last_correct_step_indices,
+                mamba_track_indices=mamba_track_indices,
+                mamba_steps_to_track=mamba_steps_to_track,
+            )
+            self._update_ple_state_after_mtp_verify(
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+                ple_src_indices_raw,
+            )
+            return
 
         # ReplaySSM-KDA: the accepted drafts live in the ring (written during
         # verify); no intermediate_ssm is allocated. Replay the accepted
@@ -2056,8 +2113,10 @@ class _HybridMethods:
 
             ring_indices = None
             if mamba_pool.replayssm_request_ring:
-                assert state_slots.ring is not None, "request-scoped ring without rows"
-                ring_indices = state_slots.ring[:request_number]
+                assert state_slots.request_units is not None, (
+                    "request-scoped ring without rows"
+                )
+                ring_indices = state_slots.request_units[:request_number]
             commit_kda_replayssm_after_verify(
                 spec_state=mamba_caches,
                 use_hcu_kda=mamba_pool.use_hcu_kda,
@@ -2081,7 +2140,7 @@ class _HybridMethods:
         if getattr(mamba_pool, "replayssm_cache_base", None) is not None:
             if request_number == 0:
                 return
-            assert state_slots.ring is not None, (
+            assert state_slots.request_units is not None, (
                 "the GDN ReplaySSM commit needs the ring rows its verify resolved"
             )
             from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
@@ -2094,7 +2153,7 @@ class _HybridMethods:
                 cache_base=mamba_pool.replayssm_cache_base,
                 is_flush=mamba_pool.replayssm_is_flush,
                 state_batch_indices=state_indices_tensor,
-                replay_indices=state_slots.ring[:request_number],
+                replay_indices=state_slots.request_units[:request_number],
                 accept_lens=last_correct_step_indices + 1,
                 last_correct_step_indices=last_correct_step_indices,
                 fold_every_commit=True,
@@ -2108,21 +2167,22 @@ class _HybridMethods:
                 last_correct_step_indices,
                 mamba_track_indices,
                 mamba_steps_to_track,
-                src_indices_raw,
+                ple_src_indices_raw,
             )
             return
 
         # KDA fused-accept: the next verify seeds itself in-kernel from the
-        # accepted checkpoint slot (recurrent_kda's num_accepted_tokens), so the
+        # accepted checkpoint step (recurrent_kda's num_accepted_tokens), so the
         # SSM state never round-trips through `temporal` and only the conv
-        # windows still need the accept rollback. Recording this round's accept
-        # length is what selects that seed next round; chain layout only (see
-        # above), so accept_lens == last_correct_step_indices + 1. The pool
-        # exists only where KDAAttnBackend found the contract satisfied, which
-        # includes mamba radix tracking being off.
-        accept_lens_pool = self.linear_attn_backend.accept_lens_pool
-        if accept_lens_pool is not None:
+        # windows still need the accept rollback. Recording this round's
+        # accepted-draft count is what selects that seed next round; chain
+        # layout only (see above), so the count is last_correct_step_indices.
+        # It exists only where KDAAttnBackend found the contract satisfied,
+        # which includes mamba radix tracking being off.
+        accept_count = self.linear_attn_backend.accept_count
+        if accept_count is not None:
             assert mamba_track_indices is None, "fused-accept runs with radix off"
+            assert req_pool_indices is not None, "fused-accept needs request rows"
             for conv_states, intermediate_conv_window in zip(
                 mamba_caches.conv, mamba_caches.intermediate_conv_window
             ):
@@ -2133,14 +2193,71 @@ class _HybridMethods:
                     last_correct_step_indices,
                     src_indices_raw,
                 )
-            accept_lens_pool[state_indices_tensor.to(torch.int64)] = (
-                last_correct_step_indices.to(torch.int32) + 1
+            if mamba_pool.verify_scratch_by_request_unit:
+                assert state_slots.request_units is not None, (
+                    "fused-accept on request-unit scratch needs request units"
+                )
+                keys = state_slots.request_units[:request_number]
+            else:
+                keys = req_pool_indices[:request_number]
+            accept_count[keys.to(torch.int64)] = last_correct_step_indices.to(
+                accept_count.dtype
             )
             return
+
+        # Lossless GDN tuple verify: the pool keeps per-step (u, k, g) tuples
+        # instead of a full SSM snapshot per draft token, so the accepted SSM
+        # state is replayed here instead of gather-scattered. Conv windows keep
+        # the upstream scatter below.
+        u_tuple_cache = mamba_caches.intermediate_ssm_u
+        if u_tuple_cache is not None:
+            # Verify wrote the tuples to the rows it was handed: stable request
+            # rows under PP spec, batch positions otherwise.
+            cache_indices_tensor = (
+                src_indices_raw
+                if src_indices_raw is not None
+                else self.linear_attn_backend.verify_intermediate_state_indices[
+                    :request_number
+                ]
+            )
+            ssm_states = mamba_caches.temporal
+            if mamba_track_indices is not None:
+                assert mamba_steps_to_track is not None
+                # ORDER MATTERS. Both replays start from ssm_states[slot], the
+                # pre-verify state (verify runs with disable_state_update). The
+                # main replay below overwrites that slot in place, so the track
+                # replay must run first; otherwise it replays the drafts again
+                # on top of the accepted state and stores a wrong prefix-cache
+                # state. The full-state scatter has no such hazard because its
+                # source is the separate intermediate_ssm buffer.
+                #
+                # Launched unconditionally: guarding it with
+                # `bool((mamba_steps_to_track >= 0).any())` is a D2H sync, and
+                # the kernel already skips rows whose step is negative.
+                _reconstruct_ssm_from_tuples(
+                    ssm_states,
+                    u_tuple_cache,
+                    mamba_caches.intermediate_ssm_k,
+                    mamba_caches.intermediate_ssm_g,
+                    state_indices_tensor,
+                    cache_indices_tensor,
+                    mamba_steps_to_track,
+                    dest_indices=mamba_track_indices,
+                )
+            _reconstruct_ssm_from_tuples(
+                ssm_states,
+                u_tuple_cache,
+                mamba_caches.intermediate_ssm_k,
+                mamba_caches.intermediate_ssm_g,
+                state_indices_tensor,
+                cache_indices_tensor,
+                last_correct_step_indices,
+            )
 
         assert (
             mamba_caches.temporal.numel() == 0
             or mamba_caches.intermediate_ssm is not None
+            or u_tuple_cache is not None
         ), (
             "per-draft SSM snapshots are not allocated (ReplaySSM spec verify), "
             "but no ReplaySSM commit handled this pool"
@@ -2200,6 +2317,7 @@ class _HybridMethods:
                     mamba_track_indices,
                     mamba_steps_to_track,
                     src_indices_raw=src_indices_raw,
+                    skip_ssm=u_tuple_cache is not None,
                 )
 
         self._update_ple_state_after_mtp_verify(
@@ -2207,7 +2325,7 @@ class _HybridMethods:
             last_correct_step_indices,
             mamba_track_indices,
             mamba_steps_to_track,
-            src_indices_raw,
+            ple_src_indices_raw,
         )
 
     def commit_handoff(

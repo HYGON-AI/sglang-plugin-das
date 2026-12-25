@@ -20,7 +20,10 @@ from sglang.kernels.ops.attention.minimax_sparse.common.utils import unit_scale
 
 def sparse_backend_for_mode(backend, mode):
     from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
-    from sglang.srt.layers.attention.minimax_sparse_backend import MiniMaxSparseAttnBackend
+    # sglang v1.0.1: minimax_sparse_backend.py became the minimax_sparse package;
+    # MiniMaxSparseAttnBackend survives as an alias of MiniMaxSparseBaseBackend
+    # (minimax_sparse/base.py:301) that every concrete subclass inherits.
+    from sglang.srt.layers.attention.minimax_sparse import MiniMaxSparseAttnBackend
 
     if isinstance(backend, HybridAttnBackend):
         backend = backend._select_backend(mode)

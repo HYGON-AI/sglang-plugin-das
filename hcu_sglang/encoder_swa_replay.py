@@ -3,7 +3,8 @@ from typing import Any, Optional
 
 import msgspec
 import torch
-from sglang.srt.managers.schedule_batch import MM_PAD_SHIFT_VALUE
+# sglang v1.0.1: schedule_batch no longer re-exports the req_types names.
+from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from hcu_sglang.utils.detection import is_hcu
 
 

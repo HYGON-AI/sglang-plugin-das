@@ -180,6 +180,7 @@ class HCUKVCacheConfigurator(NativeKVCacheConfigurator):
         from sglang.srt.layers.cp.utils import get_glm_dsa_cp_layer_shard_info
         from sglang.srt.mem_cache.kv_cache_configurator import (
             _should_elide_dsa_index_k, calculate_mla_kv_cache_dim,
+            dsa_shared_kv_layer_flags,
         )
         from sglang.srt.runtime_context import get_exec, max_speculative_num_draft_tokens
         from hcu_sglang.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
@@ -199,6 +200,11 @@ class HCUKVCacheConfigurator(NativeKVCacheConfigurator):
                 dsa_layer_skips_topk(self.model_config.hf_config, layer_id)
                 for layer_id in range(self.layer_info.start_layer, self.layer_info.end_layer)
             ]
+        skip_kv_layers = dsa_shared_kv_layer_flags(self)
+        if skip_kv_layers is not None:
+            pool_kwargs["skip_kv_layers"] = skip_kv_layers
+        if self.post_capture_kv_active:
+            pool_kwargs["post_capture_active"] = True
         hf_config = self.model_config.hf_config
         text = getattr(hf_config, "text_config", None) or hf_config
         return LayerSplitDSATokenToKVPool(

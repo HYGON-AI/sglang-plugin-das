@@ -21,7 +21,7 @@ import triton
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8 import (
     CompressedTensorsW8A8Fp8,
 )
-from sglang.srt.runtime_context import get_forward
+from sglang.srt.runtime_context import get_exec, get_forward
 from sglang.srt.utils import get_bool_env_var
 
 from hcu_sglang.utils.detection import get_gcn_arch
@@ -120,7 +120,7 @@ def around_forward(original, self, hidden_states, forward_batch):
         hidden_states
     )
 
-    if N._is_xpu and N.get_exec().mamba.linear_attn_backend == "intel_xpu":
+    if N._is_xpu and get_exec().mamba.linear_attn_backend == "intel_xpu":
         from sglang.srt.model_executor.forward_context import get_attn_backend
 
         backend = get_attn_backend()

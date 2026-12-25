@@ -95,13 +95,13 @@ def _pack_prefill_pieces(meta, pieces):
 
 
 def _prefill_cp(original, self, q, k, v, layer, forward_batch, save_kv_cache=True,
-                *, idx_q, idx_k, idx_v, pack_prefill_segments=False):
+                *, idx_q, idx_k, idx_v, pack_prefill_segments=False, out_quant=""):
     from sglang.srt.layers.cp.utils import get_cp_strategy, is_cp_active
 
     if not is_cp_active(forward_batch):
         return original(
             self, q, k, v, layer, forward_batch, save_kv_cache,
-            idx_q=idx_q, idx_k=idx_k, idx_v=idx_v,
+            idx_q=idx_q, idx_k=idx_k, idx_v=idx_v, out_quant=out_quant,
         )
     strategy = get_cp_strategy()
     if strategy.name != "zigzag" or self.is_npu or self._loc_mapping is not None:
@@ -221,8 +221,10 @@ def register_hooks():
         _install_multimodal_cp_inputs,
         HookType.AFTER,
     )
+    # sglang v1.0.1: retargeted to the concrete backend that resolve_minimax_sparse_backend_cls
+    # builds on HCU (the ROCm subclass inherits this forward_extend); see minimax_m31_sparse.py.
     HookRegistry.register(
-        "sglang.srt.layers.attention.minimax_sparse_backend.MiniMaxSparseAttnBackend.forward_extend",
+        "sglang.srt.layers.attention.minimax_sparse.bf16_backend.MiniMaxBF16SparseAttnBackend.forward_extend",
         partial(_prefill_cp, pack_prefill_segments=minimax_cp_pack_prefill_segments_enabled()),
         HookType.AROUND,
     )

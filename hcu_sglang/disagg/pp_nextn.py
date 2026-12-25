@@ -95,15 +95,15 @@ def can_skip_output(original, batch):
 
 
 def write_seed(original, forward_batch, seed_buf, topk_indices):
-    from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import (
-        resolve_attn_backend,
-    )
+    # v1.0.1 removed forward_mha.resolve_attn_backend; backends are resolved
+    # with AttentionBackend.resolve(forward_mode) instead.
+    from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.runtime_context import get_disagg
 
     select = getattr(forward_batch.spec_info, "dsa_seed_topk_select", None)
     if select is None or get_disagg().disaggregation_mode != "prefill":
         return original(forward_batch, seed_buf, topk_indices)
-    backend = resolve_attn_backend(forward_batch)
+    backend = get_attn_backend().resolve(forward_batch.forward_mode)
     use_fused = getattr(backend, "_use_fused_topk", None)
     if not (
         use_fused(forward_batch)
@@ -121,7 +121,7 @@ def write_seed(original, forward_batch, seed_buf, topk_indices):
     seed_buf[: rows.shape[0]].copy_((rows - bases).masked_fill(rows < 0, -1))
 
 
-def clear_seedless_metadata(buffers, req):
+def clear_seedless_metadata(buffers, req, first_output_id=None):
     if req.hidden_states_tensor is not None:
         return
     reset_seed(buffers, req.metadata_buffer_index)
