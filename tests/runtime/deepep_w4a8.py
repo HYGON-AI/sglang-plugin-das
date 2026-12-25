@@ -462,6 +462,30 @@ class DeepEPW4A8Tests(unittest.TestCase):
             )
 
 class MiniMaxDeepEPTests(unittest.TestCase):
+    def test_auto_combine_hook_requires_the_active_low_latency_receiver(self):
+        from hcu_sglang.layers.moe import deepep_current as ep
+
+        dispatcher = object.__new__(ep.DeepEPDispatcher)
+        dispatcher.deepep_mode = DeepEPMode.AUTO
+        dispatcher._low_latency_dispatcher = SimpleNamespace(return_recv_hook=True)
+        dispatcher._normal_dispatcher = object()
+        dispatcher._deepep_combine_hooks = None
+        hook = Mock()
+        with patch.object(ep, "get_is_extend_in_batch", return_value=False):
+            handle = dispatcher.register_deepep_combine_hook(hook)
+            dispatcher._deepep_combine_hooks(dispatcher)
+            hook.assert_called_once_with(dispatcher)
+            handle.remove()
+            dispatcher._deepep_combine_hooks(dispatcher)
+            hook.assert_called_once()
+            dispatcher._low_latency_dispatcher.return_recv_hook = False
+            with self.assertRaises(ValueError):
+                dispatcher.register_deepep_combine_hook(hook)
+        dispatcher._low_latency_dispatcher.return_recv_hook = True
+        with patch.object(ep, "get_is_extend_in_batch", return_value=True):
+            with self.assertRaises(ValueError):
+                dispatcher.register_deepep_combine_hook(hook)
+
     def test_m31_pack_preserves_scale_and_owns_dispatch_in_both_modes(self):
         import deepgemm
         from hcu_sglang.layers.moe import deepep_w4a8, minimax_m31_moe
