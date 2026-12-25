@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 import ctypes
+import errno
 import functools
 import logging
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import torch
 
@@ -107,12 +108,13 @@ class _NumaPolicy:
             ctypes.POINTER(ctypes.c_ulong),
             ctypes.c_ulong,
         ]
-        self._check(
-            self.lib.get_mempolicy(
-                ctypes.byref(self.mode), self.mask, self.count, None, 0
-            ),
-            "get_mempolicy",
+        rc = self.lib.get_mempolicy(
+            ctypes.byref(self.mode), self.mask, self.count, None, 0
         )
+        if rc and ctypes.get_errno() in (errno.EPERM, errno.EACCES):
+            self.nodes = None
+            return
+        self._check(rc, "get_mempolicy")
         self.nodes = [
             node
             for node in range(self.count)
@@ -266,6 +268,12 @@ class _HcuSharedAllocation:
         self.policy = _NumaPolicy()
         if self.nbytes <= 0:
             raise ValueError("Shared host allocation size must be positive")
+        if self.policy.nodes is None:
+            logger.warning(
+                "get_mempolicy denied, using the default HSA host allocation policy"
+            )
+            self.policy = None
+            return []
         return self.policy.nodes
 
     def _allocate(self):
@@ -273,12 +281,14 @@ class _HcuSharedAllocation:
             return
         # hipHostMallocNumaUser honors the temporary policy. Shared
         # allocations may exceed one NUMA node, so use the group's memory nodes.
-        with self.policy.interleave(self.nodes):
+        flags = _HIP_HOST_MALLOC_NUMA_USER if self.policy is not None else 0
+        placement = (
+            self.policy.interleave(self.nodes) if self.policy is not None else nullcontext()
+        )
+        with placement:
             _check_hip(
                 self.hip,
-                self.hip.hipHostMalloc(
-                    ctypes.byref(self.base), self.span, _HIP_HOST_MALLOC_NUMA_USER
-                ),
+                self.hip.hipHostMalloc(ctypes.byref(self.base), self.span, flags),
                 f"hipHostMalloc({self.span} bytes)",
             )
         _check_hsa(

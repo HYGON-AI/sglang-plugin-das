@@ -944,6 +944,7 @@
     "sglang.srt.models.registry._ModelRegistry.resolve_model_cls",
     "sglang.srt.models.utils.enable_fused_set_kv_buffer",
     "sglang.srt.multimodal.encoder_preprocessing.EncoderMediaProcessorConfig",
+    "sglang.srt.multimodal.processors.base_processor.MultimodalSpecialTokens.convert_to_str",
     "sglang.srt.multimodal.processors.deepseek_v41.DeepseekV41ImageProcessor.get_mm_data",
     "sglang.srt.multimodal.processors.transformers_auto.TransformersAutoMultimodalProcessor._build_mm_items",
     "sglang.srt.multimodal.processors.transformers_auto.TransformersAutoMultimodalProcessor.process_mm_data_async",

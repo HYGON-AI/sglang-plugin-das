@@ -39,10 +39,25 @@ async def around_process_mm_data_async(
     return output
 
 
+def around_convert_to_str(original, self, token, processor):
+    if (
+        isinstance(token, int)
+        and getattr(processor, "tokenizer", None) is None
+        and callable(getattr(processor, "convert_ids_to_tokens", None))
+    ):
+        return processor.convert_ids_to_tokens([token])[0]
+    return original(self, token, processor)
+
+
 def register_hooks() -> None:
     from hcu_sglang.multimodal import encoder_preprocessing, glm5next_processor
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    HookRegistry.register(
+        "sglang.srt.multimodal.processors.base_processor.MultimodalSpecialTokens.convert_to_str",
+        around_convert_to_str,
+        HookType.AROUND,
+    )
     encoder_preprocessing.register_hooks()
     glm5next_processor.register_hooks()
     target = (
