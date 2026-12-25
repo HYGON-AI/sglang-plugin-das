@@ -2090,7 +2090,7 @@ class NativeSparseAttnBackend(
                 )
 
         # Use MHA kernel if in MHA_ONE_SHOT mode
-        if self.use_mha:
+        if self.use_mha and not getattr(layer, "loop_force_mla", False):
             assert k is not None and v is not None
             assert q_rope is None, "MHA_ONE_SHOT path should not pass q_rope"
             assert layer.tp_k_head_num == layer.tp_q_head_num > 1, (
@@ -2169,6 +2169,8 @@ class NativeSparseAttnBackend(
 
         # NOTE(dark): here, we use page size = 1
         topk_transform_method = self.get_topk_transform_method(forward_mode)
+        if getattr(layer, "loop_prefix_layer_id", None) is not None:
+            topk_transform_method = TopkTransformMethod.PAGED
         if self._use_fused_topk(forward_batch):
             page_table_1 = topk_indices
         else:
@@ -2219,6 +2221,15 @@ class NativeSparseAttnBackend(
         if topk_transform_method == TopkTransformMethod.PAGED:
             page_table_1 = self._translate_main_kv_loc_to_compact(
                 page_table_1
+            )
+
+        if getattr(layer, "loop_prefix_layer_id", None) is not None:
+            from hcu_sglang.models.glm_loop.attention import forward_dual_bank_hcu
+
+            return forward_dual_bank_hcu(
+                self, layer=layer, forward_batch=forward_batch, q_all=q_all,
+                prefix_slots=page_table_1, sm_scale=layer.scaling,
+                v_head_dim=layer.v_head_dim, q_nope=q_nope, q_rope=q_rope,
             )
 
         if dsa_impl == "tilelang":
@@ -2407,6 +2418,15 @@ class NativeSparseAttnBackend(
                 topk_indices,
             )
 
+        if getattr(layer, "loop_prefix_layer_id", None) is not None:
+            from hcu_sglang.models.glm_loop.attention import forward_dual_bank_hcu
+
+            return forward_dual_bank_hcu(
+                self, layer=layer, forward_batch=forward_batch, q_all=q_all,
+                prefix_slots=page_table_1, sm_scale=layer.scaling,
+                v_head_dim=layer.v_head_dim, q_nope=q_nope, q_rope=q_rope,
+            )
+
         if self.dsa_decode_impl == "flashmla_sparse":
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
@@ -2524,7 +2544,8 @@ class NativeSparseAttnBackend(
         sm_scale: float,
         layer_id: int = -1,
         use_hcu_fp8_no_rope_512: bool = False,
-    ) -> torch.Tensor:
+        return_lse: bool = False,
+    ):
         use_aiter_sorted_indices = (
             _is_hcu
             and _kpool_topk_sort_writeback_enabled()
@@ -2622,7 +2643,7 @@ class NativeSparseAttnBackend(
             # Aiter's RAGGED KPool path already sorted the expanded token
             # indices during TopK writeback, so bypass FlashMLA's duplicate
             # Python-wrapper sort.
-            o, _, _ = flash_mla_cuda.sparse_prefill_fwd(
+            o, _, lse = flash_mla_cuda.sparse_prefill_fwd(
                 q_input,
                 kv_cache,
                 indices_input,
@@ -2632,7 +2653,7 @@ class NativeSparseAttnBackend(
                 None,
             )
         else:
-            o, _, _ = flash_mla_sparse_fwd(
+            o, _, lse = flash_mla_sparse_fwd(
                 q=q_input,
                 kv=kv_cache,
                 indices=indices_input,
@@ -2644,6 +2665,8 @@ class NativeSparseAttnBackend(
         if ((not _is_hcu) and need_padding) or hcu_padded_q_heads:
             o = o[:, :num_heads, :]
 
+        if return_lse:
+            return o, lse[:, :num_heads]
         return o
 
     def _forward_flashmla_kv(
