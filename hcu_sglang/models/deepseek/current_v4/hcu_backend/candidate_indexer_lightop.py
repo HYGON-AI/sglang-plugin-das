@@ -21,7 +21,7 @@ import os
 import torch
 import triton
 import triton.language as tl
-from hcu_sglang.models.deepseek.current_v4.hcu_backend import lightop_indexer
+from hcu_sglang.models.deepseek.current_v4.hcu_backend import decode_select, lightop_indexer
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.topk import (
     topk_transform_paged,
     topk_transform_paged_v2,
@@ -194,7 +194,17 @@ class LightopCandidateIndexer:
                 metadata.page_table, metadata.max_compressed_seq_len, metadata.compressed_page_size,
             )
         else:
-            logits = deep_gemm_fp4_paged_mqa_logits((inputs.q_fp4, inputs.q_sf), inputs.k_cache, inputs.weights, seq_lens, metadata.page_table, metadata.deep_gemm_metadata, metadata.max_compressed_seq_len, table_block_size=metadata.compressed_page_size, rows_per_request=metadata.rows_per_request)
+            use_deep_select = (
+                self.topk_blocks == 2048
+                and self._can_use_fast_blocks(metadata, seq_lens.numel())
+                and decode_select.eligible(page_indices, raw_indices)
+            )
+            logits = deep_gemm_fp4_paged_mqa_logits(
+                (inputs.q_fp4, inputs.q_sf), inputs.k_cache, inputs.weights,
+                seq_lens, metadata.page_table, metadata.deep_gemm_metadata,
+                metadata.max_compressed_seq_len, table_block_size=metadata.compressed_page_size,
+                rows_per_request=metadata.rows_per_request, bf16=use_deep_select,
+            )
         main_stream = torch.cuda.current_stream()
         producer_ready = torch.cuda.Event()
         producer_ready.record(main_stream)
@@ -216,6 +226,10 @@ class LightopCandidateIndexer:
 
     @staticmethod
     def _dense_topk(logits, seq_lens, metadata, page_indices, raw_indices) -> None:
+        if logits.dtype == torch.bfloat16:
+            return decode_select.transform(
+                logits, seq_lens, metadata.page_table, page_indices, metadata.compressed_page_size,
+            )
         if (
             _use_fast_candidate_topk()
             and metadata.use_topk_v2
@@ -236,22 +250,27 @@ class LightopCandidateIndexer:
             return
         topk_transform_paged(logits, seq_lens, metadata.page_table, page_indices, metadata.compressed_page_size, raw_indices)
 
+    def _can_use_fast_blocks(self, metadata, rows: int) -> bool:
+        return (
+            _use_fast_candidate_topk()
+            and metadata.use_topk_v2
+            and self.block_size == 8
+            and (self.topk_blocks & (self.topk_blocks - 1)) == 0
+            and self.topk_blocks <= 2048
+            and metadata.compressed_page_size % self.block_size == 0
+            and metadata.topk_metadata.ndim == 2
+            and metadata.topk_metadata.shape[0] == rows + 1
+        )
+
     def _block_table(self, logits: torch.Tensor, seq_lens: torch.Tensor, metadata, need_raw_indices=False, native_int8=False) -> LightopBlockTable:
         page_table = metadata.page_table
         if need_raw_indices:
             assert metadata.compressed_page_size % self.block_size == 0
             page_table = torch.arange(page_table.shape[1], dtype=page_table.dtype, device=page_table.device).repeat(page_table.shape[0], 1)
         if (
-            _use_fast_candidate_topk()
-            and not need_raw_indices
-            and metadata.use_topk_v2
-            and logits.dtype == torch.float32
-            and self.block_size == 8
-            and (self.topk_blocks & (self.topk_blocks - 1)) == 0
-            and self.topk_blocks <= 2048
-            and metadata.compressed_page_size % self.block_size == 0
-            and metadata.topk_metadata.ndim == 2
-            and metadata.topk_metadata.shape[0] == logits.shape[0] + 1
+            not need_raw_indices
+            and logits.dtype in (torch.float32, torch.bfloat16)
+            and self._can_use_fast_blocks(metadata, logits.shape[0])
         ):
             phys_blocks, valid_lens = _fast_candidate_block_table(
                 logits,
@@ -291,7 +310,17 @@ class LightopCandidateIndexer:
                 table_block_size=self.block_size, clean_logits=False,
             )
         else:
-            logits = lightop_indexer.paged_mqa_logits_fp4((inputs.q_fp4, inputs.q_sf), inputs.k_cache, inputs.weights, table.valid_lens, table.phys_blocks, table.schedule, self.topk_blocks * self.block_size, table_block_size=self.block_size)
+            use_deep_select = decode_select.eligible(page_indices, raw_indices)
+            logits = lightop_indexer.paged_mqa_logits_fp4(
+                (inputs.q_fp4, inputs.q_sf), inputs.k_cache, inputs.weights,
+                table.valid_lens, table.phys_blocks, table.schedule,
+                self.topk_blocks * self.block_size, table_block_size=self.block_size,
+                bf16=use_deep_select,
+            )
+            if use_deep_select:
+                return decode_select.transform(
+                    logits, table.valid_lens, table.phys_blocks, page_indices, self.block_size,
+                )
         if (
             _use_fast_candidate_topk()
             and inputs.metadata.use_topk_v2

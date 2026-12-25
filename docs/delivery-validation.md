@@ -5,6 +5,17 @@
 
 > **本文用途**：记录每次交付实际改变了什么、做了哪些检查、结果适用于什么环境。用于验收和交接，不代替 [CI 规则](ci.md) 或 [验证方法](validation.md)。历史结果保持原版本含义。
 
+## 2026-12-25 V4.1 FP4 Decode DeepSelect
+
+在 0.5.22 的 `819e16d` 上使用同一补丁，单机 8 张 64CU HCU，V4.1 Flash 1017 W4A8，DP8 EP8，DSpark 5，DeepGEMM FP4，快速候选块选择开启。只切换 [DeepSelect 开关](hcu-sglang-development.md#2026-12-25-v41-fp4-decode-deepselect)。EvalScope 1.16.0 的 HumanEval 使用并发 64、温度 0、top_p 1、关闭思考、最多生成 13312 tokens、seed 42。
+
+| 单轮对照 | HumanEval | 长文本检索 | 8 个 rank 的 Verify 抽查 |
+| --- | ---: | ---: | --- |
+| 开关为 0 | 158/164 | 24/24 | FP32，SGLang v2 |
+| 默认开启 | 159/164 | 24/24 | BF16，DeepSelect 和槽位映射 |
+
+164 条输入一致，均正常结束。150 条输出文本相同，只有第 103 题从未通过变为通过。长文本检索在约 9.6K、31.5K、63.4K tokens 各放置 8 个五位数，按回答开头的五位数判分。BF16 舍入可能改变并列分数和输出。该结果仅覆盖单轮样本，未验证 72CU、多机或其他模型。
+
 ## 2026-12-04 Qwen3.8-27B BF16 TP2 Gluon 融合
 
 PR #184 在 `6228bc66` 上补齐未量化的 Qwen3.8-27B，测试运行时代码树为

@@ -36,6 +36,10 @@ V1 已建立方法、Skill、审计/回溯工具和 CPU 测试；V2 重整架构
 
 任务完成后把规则沉淀到相应设计/操作文档，把结果写入 [交付记录](delivery-validation.md)，更新 Skill 路由和兼容范围。看板保留可追踪入口，不把已经失效的日志摘要当成后续版本的通过结论。
 
+## V4.1 FP4 Decode DeepSelect（2026-12-25）
+
+已完成单机 64CU 的[精度与选路对照](delivery-validation.md#2026-12-25-v41-fp4-decode-deepselect)。后续需在 72CU 复核，并计入逻辑索引到物理槽位的映射开销。
+
 ## Qwen3.8-27B TP2 Gluon 融合（2026-12-03）
 
 `qwen38-tp2-gluon-quant` 处于评审阶段。Qwen3.8-27B Channel INT8/FP8 在

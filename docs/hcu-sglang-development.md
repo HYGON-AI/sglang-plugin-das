@@ -6,6 +6,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 ## 时间索引
 
+- [2026-12-25 V4.1 FP4 Decode DeepSelect](#2026-12-25-v41-fp4-decode-deepselect)
 - [2026-12-24 W4A8 专家权重延迟转置](#2026-12-24-w4a8-专家权重延迟转置)
 - [2026-12-22 Qwen4 LM Head TP4 分片](#2026-12-22-qwen4-lm-head-tp4-分片)
 - [2026-12-15 Qwen4 LM Head 小矩阵补齐](#2026-12-15-qwen4-lm-head-小矩阵补齐)
@@ -86,6 +87,14 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录。历史结果不代表当前代码已重新验证。
+
+## 2026-12-25 V4.1 FP4 Decode DeepSelect
+
+在 HCU 上显式选择 `SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND=deepgemm` 后，V4.1 FP4 Decode 和 Verify 的 K=512 物理槽位输出默认使用 DeepSelect。DeepGEMM 写出 BF16 分数。DeepSelect 按每行有效长度返回未排序索引，Triton 再映射到物理槽位。有效长度不超过 512 时保持原顺序，无效槽位填 -1。候选块的独立流保留原有同步和 FP32 块级选择。
+
+- `SGLANG_HCU_DSV41_BF16_DEEPSELECT=0` 恢复原 FP32 选路。LightOp 仍是原有 FP4 后端默认值。预填充、INT8 索引、需要逻辑索引的请求、缺少可用 DeepSelect 或 DeepGEMM 不支持 `out_dtype` 时保持原路径。发布候选块时只对支持快速块表的 8 × 2048 配置启用。
+- 首次使用时，如果进程没有指定 `DEEP_SELECT_SPLIT_MODE`，插件设为 `global_histogram`。显式值优先。该选项控制 DeepSelect 内部分区策略，与选择 SGLang v2 的开关独立。
+- 在 release/sglang_v0.5.22 的 `819e16d` 上，使用 DeepGEMM `2612250857.g6eaf16` 和 DeepSelect `2612251454.g3c4506`。运行 `python -m pytest -q tests/runtime/test_dsv41_decode_deepselect.py` 验证开关、接口回退、页大小 8 和 64、不同有效长度、非对齐行跨度与空槽。整模结果见[交付验证记录](delivery-validation.md#2026-12-25-v41-fp4-decode-deepselect)。
 
 ## 2026-12-24 W4A8 专家权重延迟转置
 
