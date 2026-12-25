@@ -100,6 +100,8 @@
 
 - [2026-12-24 DeepSeek V4 NextN 草稿图捕获](#2026-12-24-deepseek-v4-nextn-草稿图捕获)
 
+- [2026-12-24 跨 DP Decode Graph 准入与 DeepEP 状态](#2026-12-24-跨-dp-decode-graph-准入与-deepep-状态)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
 两份早期独立开发记录已全文收录（卷内同链）。历史结果不代表当前代码已重新验证。
@@ -8038,3 +8040,17 @@ Hy3-Channel-INT8-w8a8 在 BW1000（64 GiB，`gfx936`）启用 TP8DP8 + `--deepep
 - 修改 `hcu_sglang/layers/quantization/hcu_deepgemm_w8a8_utils.py`：当 `arch in ("gfx936", "gfx938")`、`not use_asm` 且同时需要 contiguous 与 masked 布局时，先按 `configuration.md` 的顺序打包 masked 布局，再执行 contiguous 打包并校验其输出：为七维 pair32 时丢弃多打的副本，让 `w13_weight_deepgemm_masked`/`w2_weight_deepgemm_masked` 与 `w13_weight_deepgemm`/`w2_weight_deepgemm` 注册同一张量引用；钉定 gedf118 包返回三维 vendor 布局时保持两种布局分别打包；同时改为逐张量（`w13` 后 `w2`）打包并立即释放原权重引用，降低后处理峰值显存。ASM 路径、纯 normal、纯 low_latency 及其他架构保持不变。
 - 更新 `tests/test_int8_deepgemm_weight_dispatch.py`：pair32 统一的包下验证 masked 先打包、副本丢弃后缓冲区对象共用；新增 gedf118（三维 vendor 布局）回退用例验证两种布局分别打包且顺序保持 masked 先行；通过本地 `python ci/l0_gate.py` 并在 SGLang 1.0.0 容器中运行 `tests.test_int8_deepgemm_weight_dispatch` 与 `tests.runtime.compressed_int8`（28/28 通过）。
 - 在 BW1000 8 卡（`gfx936`，64 GiB/卡）与 12-23 镜像（`sglang:1.0.0-ubuntu22.04-dtk2610-py3.12-sf_b090-20261223-2203`）上，通过 `PYTHONPATH` 加载本分支代码，按 `dashhub-284` 完整命令实测 `Hy3-Channel-INT8-w8a8` TP8DP8 + `--deepep-mode auto` + `NEXTN`（2/1/3）+ `slimquant_marlin` + `fp8_e5m2` KV：主模型加载后每卡显存 `42.87 GB`（剩余 `19.68 GB`，不再 OOM），NextN 占 `2.43 GB`（剩余 `17.25 GB`），KV Cache 分配 `50752` tokens，655 s 服务就绪；中英文 `get_weather` 工具调用均返回 `num_calls=1`，基础问答（`42`、`巴黎。`）正确。未测全量 benchmark 精度或吞吐性能。
+
+## 2026-12-24 跨 DP Decode Graph 准入与 DeepEP 状态
+
+SGLang 1.0.0 已提供 `DPShutdownVote`，旧的 prefill 同步入口在该版本跳过注册。插件在 `__init__.py` 单独注册 `decode_graph_sync.py`，并更新 Hook 目标清单。范围限于共享 DeepEP 的跨 DP Decode、Full Prefill 准入和相关 Graph 通信状态。
+
+1. 在调度器已有的两列投票中携带准入结果及通信签名，检查完整的活跃 rank 行。目标模型和 draft extend 共用 decode 票，draft 还需通过 draft 票。保留停机、排空、空批次和 PREBUILT 处理。按各阶段实际请求池的捕获档位、输入宽度和后端 key 检查，允许本地档位不同且通信兼容的图。需要全量 MLP gather 时按全局最大请求数选择档位，捕获能力表不一致时保守回退。
+2. `forward_batch.py` 已复制两张票，并在 idle 返回前调用 `init_mlp_sync_metadata`。在该方法完成后关联本轮决策，保留主模型与草稿模型各自的 token 计数。解析后端时给实际 runner 绑定一次准入检查，保留宿主原有判据。仅对运行时才能确定的 seed、采样和图变体等条件，在首次规划前用已有 TP 组对应的 CPU 组补充投票。同批次重复查询复用结果。多步 EAGLE 检查实际重放的所有步骤，单图多步只检查聚合图。
+3. `deepep_graph.py` 在正式图体采集实际 dispatch、combine 和清理顺序，按后端及完整 `ShapeKey` 记录模式、布局、通信签名和缓冲区身份。预规划期间不改变已接管的图的通信状态。重捕、清空和无通信图分别处理。`layers/moe/deepep_current.py` 将预分配与调度分开，按目标容量、隐藏维度、专家数、有效 top-k 和量化分组核验低延迟布局。模式和布局同时变化时只清理一次，图内已执行的清理不重复提交。
+4. 盲审修复在调度器汇总后、各 rank 取本地计数前检查完整的 `global_num_tokens`。Full Prefill 开启 `SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER` 且有零 token 的 rank 时，整组本轮走 eager，避免单侧清理缓冲区。沿用已有汇总，无额外通信。
+5. 独立 Prefill 跳过 Decode 草稿阶段。Decode 将没有 `capture_bs` 的 `EagerRunner` 和宿主未创建 runner 的 draft extend 记为带阶段名和宽度的 eager 签名。全组一致时保留其余阶段的 Graph 资格。单侧缺图、空捕获表或缺少目标 key 仍会否决对应投票。
+
+本次在 `tests/runtime/decode_graph_sync_cpu.py` 新增 4 项回归，修复前出现 2 项断言失败和 2 项属性错误。修复后用 1.0.0 参考源码的调度、准入及图后端方法模拟设备和通信，宿主和插件批次元数据路径各通过 34 项专项检查。另用宿主方法核对了 Full Prefill 的两侧否决、DSpark 无图草稿和 EAGLE 仅关闭 draft extend 的两种来源（显式禁用、后端不支持）。两侧请求数为 2 和 5 时统一走 eager，2 和 3 且通信兼容时允许重放。通信序列由测试模拟，第二轮只检查到首次 draft dispatch 前。
+
+本地 L0、CI Ruff 规则及差异空白检查通过。盲审前的全仓 unittest 共 794 项，跳过 129 项、错误 32 项、失败 4 项。与干净基线的异常项一致，涉及缺失的宿主和算子依赖，以及既有来源与语法树指纹差异。未改动这些无关契约。尚未验证完整插件加载、八卡 DCP 实际通信、Breakable 回调、换输入重放、端到端精度及性能。
