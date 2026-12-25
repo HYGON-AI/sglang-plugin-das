@@ -1968,6 +1968,13 @@ def fused_topk(
     return topk_weights, topk_ids
 
 
+def _needs_lightop_topk_fallback(
+    num_experts: int, num_expert_group: int, topk: int
+) -> bool:
+    # LightOP has a single-group Top-16 kernel for 896 experts, but not 512.
+    return (num_experts, num_expert_group, topk) == (512, 1, 16)
+
+
 # This is used by the Deepseek V2/V3/R1 series models
 @torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
 def grouped_topk_gpu(
@@ -3025,9 +3032,10 @@ def biased_grouped_topk_gpu(
             True,
             apply_routed_scaling_factor_on_output,
         )
-    elif _use_lightop or (
-        envs.SGLANG_LIGHTOP_TOPK.get() and renormalize and not dynamic_bias
-    ):
+    elif (
+        _use_lightop
+        or (envs.SGLANG_LIGHTOP_TOPK.get() and renormalize and not dynamic_bias)
+    ) and not _needs_lightop_topk_fallback(num_experts, num_expert_group, topk_routed):
         split_shared = renormalize and _should_split_lightop_shared_experts(
             num_experts, num_expert_group, topk_group, topk_routed, num_fused_shared_experts
         )
