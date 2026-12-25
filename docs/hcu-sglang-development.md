@@ -8181,3 +8181,10 @@ CP 和 HTTP Worker 实现。新增功能和回退条件见[配置说明](configu
 回调注册错误。E54 选择 `auto`，执行时解析为低延迟模式。按迁移来源检查当前实际
 分发器和接收回调状态，普通模式和未开启接收回调时仍然拒绝注册。新增覆盖注册、
 调用、移除和拒绝路径的用例。此调整只涉及 plugin，保留镜像内原始 DeepEP 库。
+
+### 2026-12-26 CP Prefill 草稿词表收集
+
+Decode 的 8 个批次捕图成功，服务启动并完成参数对照。Prefill 加载权重后，
+DSpark 分片词表收集默认探测 NVLink，在 HIP 上访问了未定义的 `pynvml`。
+MiniMax M3.1 HIP W4A8 的 DeepEP CP Prefill 解析时指定使用原生通信组收集词表，
+保留分片、精度和显式配置。覆盖非目标模型、Decode、单 CP 及非 HIP 回退。

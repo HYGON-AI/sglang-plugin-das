@@ -1,3 +1,4 @@
+import os
 import sys
 import unittest
 from types import SimpleNamespace
@@ -49,6 +50,22 @@ class TestMiniMaxDSparkDeepEP(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid draft model"):
             dspark._resolve_dspark(fail, self.cfg)
         self.assertIs(self.lookup(self.arch), self.baseline)
+
+    def test_cp_prefill_uses_native_collective_without_nvlink_probe(self):
+        name = "SGLANG_DSPARK_NVLINK_VOCAB_GATHER"
+        self.cfg.attn_dp_size = 1
+        self.cfg.attn_cp_size = 8
+        self.cfg.disaggregation_mode = "prefill"
+        for initial, expected in (({}, "0"), ({name: "1"}, "1")):
+            with self.subTest(initial=initial), patch.dict(os.environ, initial, clear=True):
+                self.assertEqual(dspark._resolve_dspark(lambda cfg: os.getenv(name), self.cfg), expected)
+                self.assertIs(self.lookup(self.arch), self.baseline)
+        for obj, changes in (
+            (self.cfg, {"disaggregation_mode": "decode"}), (self.cfg, {"attn_cp_size": 1}),
+            (self.cfg.hf_config, {"architectures": ["Other"]}), (torch.version, {"hip": None}),
+        ):
+            with self.subTest(changes=changes), patch.multiple(obj, **changes), patch.dict(os.environ, clear=True):
+                self.assertIsNone(dspark._resolve_dspark(lambda cfg: os.getenv(name), self.cfg))
 
     def test_other_configurations_call_the_current_baseline(self):
         for obj, changes in (

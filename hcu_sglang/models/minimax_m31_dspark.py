@@ -27,9 +27,13 @@ def _resolve_dspark(original, server_args):
     from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 
     cfg = resolving_view(server_args)
+    cp_prefill = (
+        getattr(cfg, "disaggregation_mode", None) == "prefill"
+        and cfg.attn_cp_size > 1
+    )
     if (
         cfg.moe_a2a_backend != "deepep"
-        or cfg.attn_dp_size <= 1
+        or (cfg.attn_dp_size <= 1 and not cp_prefill)
         or cfg.quantization != "slimquant_w4a8_marlin"
     ):
         return original(server_args)
@@ -39,6 +43,10 @@ def _resolve_dspark(original, server_args):
     arch = model_config_of(server_args).hf_config.architectures[0]
     if arch not in _MINIMAX_ARCHES or not torch.version.hip:
         return original(server_args)
+    if cp_prefill:
+        os.environ.setdefault("SGLANG_DSPARK_NVLINK_VOCAB_GATHER", "0")
+        if cfg.attn_dp_size <= 1:
+            return original(server_args)
     token = _DEEPEP_ARCH.set(arch)
     try:
         return original(server_args)
