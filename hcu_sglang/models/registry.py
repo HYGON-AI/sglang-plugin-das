@@ -9,6 +9,11 @@ _FAMILIES = {
         "hcu_sglang.models.muse_spark.",
         frozenset({"MuseSparkForConditionalGeneration"}),
     ),
+    "hy4_flash": (
+        "hcu_sglang.models.hy4_flash.entries",
+        "hcu_sglang.models.hy4_flash.",
+        frozenset({"HYV4FlashForConditionalGeneration"}),
+    ),
     "glm5_next": (
         "hcu_sglang.models.glm5_next.entries",
         "hcu_sglang.models.glm5_next.",

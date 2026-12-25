@@ -1681,6 +1681,42 @@
   ],
   "adapter_files": [
     {
+      "target": "hcu_sglang/models/hy4_flash/entries/__init__.py",
+      "target_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "provenance": "original_plugin_adapter",
+      "sources": [
+        {
+          "source": "python/sglang/srt/models/registry.py",
+          "source_sha256": "2394ed48eddaf315cfe8e9220969e8ebf796aebd5adb2b7394baa951f6f6e020",
+          "source_header_lines": [
+            "# SPDX-License-Identifier: Apache-2.0",
+            "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
+            "# Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/models/registry.py"
+          ],
+          "source_declaration": "保留来源声明"
+        }
+      ],
+      "scope": "Plugin registration glue; referenced source hashes do not claim whole-file equivalence."
+    },
+    {
+      "target": "hcu_sglang/models/hy4_flash/entries/models.py",
+      "target_sha256": "69ff54a8ba767f9edb3e3226b3a2c6c434ce4a6dbfcea082436ccb3bcce0e054",
+      "provenance": "original_plugin_adapter",
+      "sources": [
+        {
+          "source": "python/sglang/srt/models/registry.py",
+          "source_sha256": "2394ed48eddaf315cfe8e9220969e8ebf796aebd5adb2b7394baa951f6f6e020",
+          "source_header_lines": [
+            "# SPDX-License-Identifier: Apache-2.0",
+            "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project",
+            "# Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/models/registry.py"
+          ],
+          "source_declaration": "保留来源声明"
+        }
+      ],
+      "scope": "Plugin registration glue; referenced source hashes do not claim whole-file equivalence."
+    },
+    {
       "target": "hcu_sglang/mem_cache/cpu_cache.py",
       "target_sha256": "823ca184b8b5b91dcc3959b7839a14b0fe629825a295187c688dd7509dc45483",
       "provenance": "original_plugin_adapter",
@@ -1751,7 +1787,7 @@
     },
     {
       "target": "hcu_sglang/models/registry.py",
-      "target_sha256": "b392227d83db41dfea7a9a17701cf5f7ebf1cf9e0ae2a800bd8a028e04ea313a",
+      "target_sha256": "6cd677e33bf07fae055940da844b437f96b8dc36c969fe36ec7b01f26922afad",
       "provenance": "original_plugin_adapter",
       "sources": [
         {
