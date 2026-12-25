@@ -64,6 +64,26 @@ Worker策略无法恢复已被Router丢弃的字段；字段透传需要独立�
 维护使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md)，输入为目标API/模型配置及
 固定版本源码，输出为窄Hook、契约测试和明确的回退边界。
 
+### MiniMax M3.1 Flash 编码媒体大小保护
+
+编码媒体保护与分类型 URL 超时由 plugin 所有，不替换共享上游下载器。
+`HCU_PLUGIN_MINIMAX_M31_MEDIA_LIMITS` 默认关闭；`auto` 仅匹配可信 MiniMax M3.1
+Flash processor，`1` 支持自定义路径名但仍限制模型家族，其他值拒绝。开关在进程启动前设置。
+
+启用后图片和视频原始编码大小分别不得超过 10 MiB 和 512 MiB，支持 bytes、严格 base64、
+data URI、本地文件和 HTTP(S) 输入，并按请求使用私有临时文件。已解码数据、帧列表及预计算
+结果不重复编码；媒体元数据和运行期请求属性保留。`HCU_PLUGIN_MINIMAX_M31_MEDIA_SPOOL_DIR`
+必须是运营方配置的现有绝对可写目录。
+
+远程 URL 继续执行域名、重定向、声明长度、实际长度和总下载截止时间检查。图片和视频超时
+默认分别为 3 秒和 10 秒，可通过 `HCU_PLUGIN_MINIMAX_M31_IMAGE_URL_TIMEOUT_SECONDS`、
+`HCU_PLUGIN_MINIMAX_M31_VIDEO_URL_TIMEOUT_SECONDS` 覆盖，显式值必须为正数、有限且不超过
+300 秒；该配置不改变域名安全检查、大小限制或重试次数。
+
+构造 Hook 只为目标 processor 添加透明提交代理，正常结束、加载错误和取消后均等待已提交
+IO 完成再清理临时目录。默认关闭；CPU 契约通过不代表真实解码、并发压测、PD 服务或模型
+精度验证。维护使用 [hcu-plugin-dev](../skills/hcu-plugin-dev/SKILL.md)。
+
 
 | 配置来源 | 所有者 | plugin 接入原则 |
 |---|---|---|

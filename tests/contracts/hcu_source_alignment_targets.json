@@ -657,6 +657,8 @@
     "sglang.srt.models.registry._ModelRegistry.resolve_model_cls",
     "sglang.srt.models.utils.enable_fused_set_kv_buffer",
     "sglang.srt.multimodal.encoder_preprocessing.EncoderMediaProcessorConfig",
+    "sglang.srt.multimodal.processors.minimax_m3_vl.MiniMaxM3VLProcessor.__init__",
+    "sglang.srt.multimodal.processors.minimax_m3_vl.MiniMaxM3VLProcessor.process_mm_data_async",
     "sglang.srt.multimodal.processors.transformers_auto.TransformersAutoMultimodalProcessor._build_mm_items",
     "sglang.srt.multimodal.processors.transformers_auto.TransformersAutoMultimodalProcessor.process_mm_data_async",
     "sglang.srt.rust_extensions.loader.load_rust_extension",
