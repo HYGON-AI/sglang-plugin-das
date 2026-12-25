@@ -14,7 +14,10 @@ logger = logging.getLogger(__name__)
 def register_hooks() -> None:
     from hcu_sglang.models import registry
 
+    from hcu_sglang.models.glm_loop import hooks
+
     registry.register_hooks()
+    hooks.register_hooks()
     n = register_function_replaces_from_path(
         "sglang.srt.models.utils",
         ("enable_fused_set_kv_buffer",),

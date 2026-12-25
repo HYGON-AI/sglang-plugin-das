@@ -1,0 +1,4 @@
+from hcu_sglang.models.glm_loop.model import GlmLoopForConditionalGeneration
+from hcu_sglang.models.glm_loop.nextn import GlmLoopForConditionalGenerationNextN
+
+EntryClass = [GlmLoopForConditionalGeneration, GlmLoopForConditionalGenerationNextN]

@@ -30,6 +30,8 @@ def _is_glm53_flash(config):
 
 
 def use_glm5_native_dsa(config):
+    if getattr(config, "model_type", None) in ("glm_loop", "glm_loop_text"):
+        return True
     if not _is_glm53_flash(config):
         return is_glm5_next_hcu(config)
     args = get_glm5_next_runtime_args()
