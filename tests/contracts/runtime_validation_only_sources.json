@@ -118,7 +118,7 @@
       "source": "python/sglang/srt/layers/quantization/hcu_deepgemm_w8a8_utils.py",
       "owned": "hcu_sglang/layers/quantization/hcu_deepgemm_w8a8_utils.py",
       "source_ast_sha256": "12ed3c59a67735cd1a73c092b00ceba65999b6b7ca66ed28bb4336ea95070868",
-      "owned_ast_sha256": "46f334485d5f34a6da71ec8c3f326b0a3e1be1b5aaa0dc58a814e76df3697819",
+      "owned_ast_sha256": "bf464251d2a848ae46177fc4cf6db49315e43dd4a1f8d8378f229c419eb0d54b",
       "callers": [
         "hcu_sglang/layers/quantization/compressed_w8a8_int8_moe.py",
         "hcu_sglang/layers/quantization/compressed_moe_marlin.py",
@@ -189,7 +189,7 @@
       "source": "python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py",
       "owned": "hcu_sglang/layers/attention/current_dsa/dsa_topk_backend.py",
       "source_ast_sha256": "18e4a8e09632f4bddf3dac76df5d084351f0c9b1cbe58aa62bdc4250c6badb8f",
-      "owned_ast_sha256": "9bc91b450c878f3f0727e31e9076e1cd3c95231fe9d28cf4884438cfbd9e39f1",
+      "owned_ast_sha256": "01f0c5c08755a57912228f910f135151874f033154e3e000c4bae7502d5a7741",
       "callers": [
         "hcu_sglang/layers/attention/current_dsa/dsa_indexer_metadata.py",
         "hcu_sglang/layers/attention/current_dsa/backend.py"
@@ -220,7 +220,7 @@
       "source": "python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py",
       "owned": "hcu_sglang/models/deepseek/current_v4/hcu_backend/dsv41_sparse.py",
       "source_ast_sha256": "09c6de114d2c3bf95c1b63ac38e7e007f5fbfa758f317f5a9936105c99b73245",
-      "owned_ast_sha256": "9a25843d6fb8a424f7fc158575d4ed56203fc4857a2178b8750f6a5e51bc7d7e",
+      "owned_ast_sha256": "5e1a9b7c9e98d6518754605b001f3e2e357645e38bf3bf5ceed9260448c9500a",
       "callers": [
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/integration.py",
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/backend.py",
@@ -283,7 +283,7 @@
       "source": "python/sglang/srt/layers/attention/hcu_mla_backend.py",
       "owned": "hcu_sglang/layers/attention/hcu_mla_backend.py",
       "source_ast_sha256": "3443ae01c2e8e10c5cf54da695467192e80d38255b259312ab8f94d12e1dabcd",
-      "owned_ast_sha256": "189e4a1547ec55eb14f2a4d4a2f2e6255719dda6a686d812148d62f9e4864b17",
+      "owned_ast_sha256": "f6775cc9e58a3cdba36beaa05ec596048897448410cbe8242fcdcad99f07bb7e",
       "callers": [
         "hcu_sglang/layers/attention/hcu_mla_registry.py"
       ],

@@ -39,7 +39,8 @@ class NextNSeedTests(unittest.TestCase):
 
         backend = NS(prepare_mtp_seed_indices=Mock(side_effect=prepare))
         context = NS(
-            get_token_to_kv_pool=lambda: None, get_attn_backend=lambda: backend
+            get_token_to_kv_pool=lambda: None,
+            get_attn_backend=lambda: NS(resolve=lambda forward_mode: backend),
         )
         mha = "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha"
         modules = {

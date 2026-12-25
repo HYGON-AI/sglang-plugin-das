@@ -177,54 +177,12 @@ class TestDsv41DecodeOpt5Cpu(unittest.TestCase):
             self.assertTrue(kernel_compat.around_try_small_copy(orig, [], []))
             orig.assert_called_once()
 
-    def test_dspark_draft_fast_metadata_ring_buffer_and_reuse(self):
-        from hcu_sglang import speculative_compat
-
-        proposer = SimpleNamespace(
-            draft_model_runner=SimpleNamespace(device="cpu"),
-            _num_token_non_padded=torch.zeros((), dtype=torch.int32),
-            _dp_moe_sync=True,
-            _draft_block_spec_info="spec",
-        )
-        batch = SimpleNamespace(
-            can_run_decode_cuda_graph=True,
-            is_extend_in_batch=False,
-            dp_spec_prefill_coordination_applied=False,
-            global_num_tokens=[1, 2, 3, 4],
-            global_num_tokens_for_logprob=[1, 2, 3, 4],
-        )
-        cached_nt = torch.tensor(70, dtype=torch.int32)
-        fb = SimpleNamespace(
-            input_ids=torch.zeros(70, dtype=torch.int32),
-            global_num_token_non_padded=cached_nt,
-            global_num_token_non_padded_cpu=70,
-        )
-        with (
-            mock.patch.object(speculative_compat, "is_hcu", return_value=True),
-            mock.patch.dict(
-                os.environ, {"SGLANG_HCU_FAST_DSPARK_DRAFT_META": "1"}, clear=False
-            ),
-            mock.patch(
-                "sglang.srt.speculative.dspark_components.dspark_draft._make_num_token_non_padded"
-            ) as mk_nt,
-            mock.patch(
-                "sglang.srt.speculative.dspark_components.dspark_draft.spec_scale_global_num_tokens",
-                return_value=([6, 12, 18, 24], [6, 12, 18, 24]),
-            ),
-            mock.patch(
-                "sglang.srt.utils.is_pin_memory_available", return_value=False
-            ),
-        ):
-            speculative_compat.around_fill_dp_moe_sync_metadata(
-                mock.Mock(), proposer, fb, batch
-            )
-            mk_nt.assert_not_called()
-            self.assertIs(fb.global_num_token_non_padded, cached_nt)
-            self.assertEqual(fb.global_num_tokens_gpu.tolist(), [6, 12, 18, 24])
-            self.assertEqual(
-                fb.global_num_tokens_for_logprob_gpu.tolist(), [6, 12, 18, 24]
-            )
-            self.assertEqual(proposer._hcu_gnt_ring_idx, 1)
+    # test_dspark_draft_fast_metadata_ring_buffer_and_reuse was removed with the
+    # hook: upstream v1.0.1 preallocates `DraftBlockProposer._num_token_non_padded`
+    # in __init__ and stages the DP-MoE sync metadata itself (including the
+    # pinned-ring H2D copy the plugin's fast path provided), so
+    # `_make_num_token_non_padded` and the plugin's
+    # `around_fill_dp_moe_sync_metadata` fast path no longer exist.
 
     def test_mega_moe_fused_shared_add_matches_reference(self):
         from hcu_sglang.layers.moe import mega_moe

@@ -178,20 +178,29 @@ class DecodeOptimizations(unittest.TestCase):
                   compute_confidence=Mock(return_value=(torch.ones(2, 2), torch.full((2, 2), 2.))))
         state = S(model=model, sample_from_anchor=True, query_token_num=2, gamma=2,
                   markov_head=object(), params=S(step_temperatures=torch.ones(2)),
+                  sampling_params_table=object(), _force_greedy=S(flag=False),
                   _noise=object(), _tp_sync=object(), greedy_draft=False,
                   _step_logits=Mock(return_value=torch.empty(2, 2, 6)),
                   out=torch.zeros(4, dtype=torch.int64), confidence_out=torch.empty(2, 2),
                   confidence_raw_out=torch.empty(2, 2))
         sampler.around_sampler_call.__globals__["draft_markov_block"] = markov = Mock(
             return_value=(torch.tensor([[1, 2], [3, 4]]), None))
+        # v1.0.1 stages the draft sampling params inside __call__; the VP branch
+        # does the same via resolve_draft_params_by_slot.
+        sampler.around_sampler_call.__globals__["resolve_draft_params_by_slot"] = resolve = Mock()
         hidden = device_tensor(torch.randn(4, 3))
         baseline = Mock()
+        reqs = torch.tensor([3, 5])
         with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True), \
              patch.object(torch.Tensor, "item", side_effect=AssertionError("device read")), \
              patch.object(torch.Tensor, "tolist", side_effect=AssertionError("device read")), \
              patch.object(torch.Tensor, "cpu", side_effect=AssertionError("device copy")):
-            sampler.around_sampler_call(baseline, state, hidden, torch.tensor([7, 8, 9, 10]))
+            sampler.around_sampler_call(baseline, state, hidden, torch.tensor([7, 8, 9, 10]), reqs)
         model.compute_base_logits.assert_called_once_with(hidden, vp_padded_rows=4)
+        self.assertIs(resolve.call_args.args[0], state.sampling_params_table)
+        self.assertEqual(resolve.call_args.args[1].tolist(), [3, 5])
+        self.assertIs(resolve.call_args.kwargs["out"], state.params)
+        self.assertIs(resolve.call_args.kwargs["force_greedy"], False)
         self.assertIs(markov.call_args.kwargs["noise"], state._noise)
         self.assertIs(markov.call_args.kwargs["tp_sync"], state._tp_sync)
         torch.testing.assert_close(state.out, torch.tensor([1, 2, 3, 4]))
@@ -200,11 +209,11 @@ class DecodeOptimizations(unittest.TestCase):
              patch.object(torch.Tensor, "item", side_effect=AssertionError("device read")), \
              patch.object(torch.Tensor, "tolist", side_effect=AssertionError("device read")), \
              patch.object(torch.Tensor, "cpu", side_effect=AssertionError("device copy")):
-            sampler.around_sampler_call(baseline, state, hidden, torch.tensor([7, 8, 9, 10]))
+            sampler.around_sampler_call(baseline, state, hidden, torch.tensor([7, 8, 9, 10]), reqs)
         self.assertIsNone(model.compute_base_logits.call_args.kwargs["vp_padded_rows"])
         model.draft_lm_head_vp = None
-        sampler.around_sampler_call(baseline, state, hidden, torch.tensor([7, 8, 9, 10]))
-        baseline.assert_called_once()
+        sampler.around_sampler_call(baseline, state, hidden, torch.tensor([7, 8, 9, 10]), reqs)
+        baseline.assert_called_once_with(state, hidden, torch.tensor([7, 8, 9, 10]), reqs)
 
     def test_engram_verify_requires_block_abi_and_decode_avoids_history_gather(self):
         op = Mock(return_value=(torch.tensor([5]), torch.tensor([[1, 2, 3, 4]])))

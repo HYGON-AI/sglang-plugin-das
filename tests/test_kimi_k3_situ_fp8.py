@@ -54,6 +54,9 @@ class SituDispatchTests(unittest.TestCase):
         cls.mod = deepep_fp8
 
     def _layer(self, activation, alpha, clamp_limit):
+        import torch
+        from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE
+
         config = SimpleNamespace(
             activation=activation,
             gemm1_alpha=alpha,
@@ -64,14 +67,18 @@ class SituDispatchTests(unittest.TestCase):
         scheme.weight_quant = SimpleNamespace(
             strategy=self.mod.QuantizationStrategy.CHANNEL
         )
-        return SimpleNamespace(scheme=scheme, moe_runner_config=config)
+        layer = object.__new__(DeepEPMoE)
+        torch.nn.Module.__init__(layer)
+        layer.scheme = scheme
+        layer.moe_runner_config = config
+        return layer
 
     def test_situ_channel_fp8_uses_hcu_deepep_path(self):
         mod = self.mod
         layer = self._layer("situ", 4.0, 25.0)
         with patch.object(mod, "_is_hcu", True), patch.object(
-            mod, "_use_deepgemm_moe", True
-        ), patch.object(mod, "_use_fp8_w8a8_moe", True):
+            mod, "_hcu_legacy_channel_fp8_deepep_enabled", return_value=True
+        ):
             self.assertTrue(mod._use_hcu_legacy_channel_fp8_deepep(layer))
             self.assertFalse(
                 mod._use_hcu_legacy_channel_fp8_deepep(self._layer("silu", 4.0, 25.0))

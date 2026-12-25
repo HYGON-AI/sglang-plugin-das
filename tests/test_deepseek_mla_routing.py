@@ -58,6 +58,7 @@ class DeepSeekRoutingTests(unittest.TestCase):
             gate = MagicMock(side_effect=GateCalled)
             select = load_function(
                 "moe/topk_source.py", "select_experts", _use_aiter=aiter,
+                _is_cuda=False,
                 has_per_rank_fused_shared_slots=lambda n: per_rank, _simulated_expert_balance=False,
                 expert_location_dispatch=dispatch, envs=env, torch=NS(float32="fp32"),
                 biased_grouped_topk=gate,

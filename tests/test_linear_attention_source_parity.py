@@ -59,7 +59,7 @@ HCU_LINES = {
     ],
     "_KdaMethods.__init__": [
         "self.hcu_kernel.configure_backends(decode_backend, prefill_backend, verify_backend)",
-        "and envs.SGLANG_OPT_FUSED_KDA_VERIFY.get()",
+        "and (",
         "else:",
         "from hcu_sglang.layers.attention.linear.kda_hcu import HcuKDAKernel",
         # #307: Kimi K3 / K3.1 keep a raw gate and beta on the state-routed runtime
@@ -324,7 +324,7 @@ HCU_LINES = {
 HOST_LINES_DROPPED = {
     "_DispatcherMethods.__init__": [],
     "_KdaMethods.__init__": [
-        "envs.SGLANG_OPT_FUSED_KDA_VERIFY.get()",
+        "(",
         "if self._can_fuse_accept_state(verify_backend):",
         "super().__init__(model_runner)",
     ],

@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 from hcu_sglang import http_worker
@@ -127,16 +127,22 @@ if __name__ == "__main__":
                 "configs.bailing_hybrid",
                 "configs.embedding_model_spec",
                 "configs.ernie55",
+                "configs.inkling2",
                 "configs.linear_attn_model_registry",
                 "configs.unlimited_ocr_v2",
                 "hf_transformers",
                 "hf_transformers.config",
                 "runtime_context",
                 "server_args",
-                "utils",
                 "utils.runai_utils",
             )
             sys.modules.update({"sglang.srt." + name: MagicMock() for name in deps})
+            utils_spec = importlib.util.find_spec("sglang.srt.utils")
+            utils = ModuleType("sglang.srt.utils")
+            utils.__path__ = [str(Path(utils_spec.origin).parent)]
+            for name in ("is_gfx95_supported", "is_hip", "is_npu", "retry"):
+                setattr(utils, name, MagicMock())
+            sys.modules["sglang.srt.utils"] = utils
             from sglang.srt.configs import model_config
 
             model_config.is_gfx95_supported = lambda: False
@@ -156,6 +162,7 @@ if __name__ == "__main__":
                 config.is_draft_model = False
                 config.model_path = str(Path(__file__).parent)
                 config.hf_config = SimpleNamespace(
+                    architectures=[],
                     compression_config={"quant_method": "slimquant_w4a8"}
                 )
                 config._verify_quantization()
@@ -184,8 +191,23 @@ if __name__ == "__main__":
             register.assert_called_once_with()
             self.assertEqual(plugins.HookRegistry._hcu_registration, "complete")
             target = "sglang.srt.configs.model_config.ModelConfig._verify_quantization"
-            self.assertEqual(list(plugins.HookRegistry._hooks), [target])
-            self.assertEqual(len(plugins.HookRegistry._hooks[target]), 1)
+
+            def owned(entries):
+                # Another package sharing this process keeps its own targets in the
+                # same registry (the HCU adapter registers an AFTER hook on
+                # initialize_model_parallel at startup); only what this plugin
+                # declared belongs to this path's contract.
+                for _kind, hook, *_ in entries:
+                    fn = getattr(hook, "func", hook)
+                    if getattr(fn, "__module__", "").startswith("hcu_sglang"):
+                        return True
+                return False
+
+            declared = plugins.HookRegistry._hooks
+            self.assertEqual(
+                [name for name, entries in declared.items() if owned(entries)], [target]
+            )
+            self.assertEqual(len([e for e in declared[target] if owned((e,))]), 1)
             self.assertTrue(model_config.is_hip())
             quant = layers.quantization
             for methods in (

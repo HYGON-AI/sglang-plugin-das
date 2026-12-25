@@ -479,6 +479,7 @@ class EpdCpuTests(unittest.TestCase):
                          LogitsProcessor=lambda cfg: object(), get_attn_tp_context=lambda: S(init_context=lambda *args, **kwargs: None),
                          is_dsa_enable_prefill_cp=lambda: False)
         module("sglang.kernels.ops.attention.deepseek_v4_rope").set_batched_rope = lambda enabled: None
+        module("sglang.kernels.ops.attention.dsv4.rope").set_batched_rope = lambda enabled: None
         exec(compile(code, "actual-causal-constructor", "exec"), namespace)
         Host.__init__ = namespace["__init__"]
         Host.determine_num_fused_shared_experts = lambda self: None

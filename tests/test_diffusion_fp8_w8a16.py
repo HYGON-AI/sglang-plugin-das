@@ -270,9 +270,17 @@ class DiffusionFp8W8A16Tests(unittest.TestCase):
             Q.register_hooks(registry)
         self.assertEqual([call.args[0] for call in registry.register.call_args_list], [
             "sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.apply",
+            "sglang.multimodal_gen.runtime.layers.quantization.fp8.requantize_with_max_scale",
             "sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.process_weights_after_loading",
             "sglang.srt.layers.quantization.fp8_utils._apply_fallback_scaled_mm",
         ])
+        requantize = registry.register.call_args_list[1].args
+        self.assertEqual(
+            requantize[0],
+            "sglang.multimodal_gen.runtime.layers.quantization.fp8.requantize_with_max_scale",
+        )
+        self.assertIs(requantize[1], Q.around_requantize)
+        self.assertEqual(requantize[2].value, "around")
         args = registry.register.call_args_list[0].args
         self.assertEqual(args[0], "sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.apply")
         self.assertIs(args[1], Q.around_apply)

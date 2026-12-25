@@ -89,7 +89,7 @@ def test_mhc_bf16x3_threshold(rows):
 
 @pytest.mark.parametrize("ratio,local_rows,keep,expect_local",
                          [(1,4096,None,True), (2,4096,None,True),
-                          (2,4096,[1],False), (1,2048,None,False)])
+                          (2,4096,[1],False), (1,2048,None,True)])
 def test_compressor_gathers_one_payload(ratio, local_rows, keep, expect_local):
     from hcu_sglang.models.deepseek.current_v4.hcu_backend import backend, dsv41_sparse
     from sglang.srt.environ import envs

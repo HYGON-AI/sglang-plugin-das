@@ -92,6 +92,13 @@ def setup_registry():
     if spec and spec.origin:
         root = Path(spec.origin).parent / "srt"
         for module, path in ((registry, "plugins/hook_registry.py"), (environ, "environ.py")):
+            if getattr(module, "__file__", None) != module.__name__:
+                # The host already imported the real module before this probe
+                # stubbed sglang (the HCU adapter activates at interpreter start).
+                # Re-executing it here would build a second Envs / HookRegistry
+                # while every module that imported earlier keeps the first one, so
+                # register_envs() and the plugin's own `envs` would disagree.
+                continue
             source = importlib.util.spec_from_file_location(module.__name__, root / path)
             source.loader.exec_module(module)
     else:
@@ -175,6 +182,10 @@ def probe(plugin, mode):
     if mode == "day0":
         os.environ["HCU_KIMI31_DAY0"] = "1"
     registry = setup_registry()
+    # Another package sharing this process keeps its own targets in the same
+    # registry (the HCU adapter registers an AFTER hook on initialize_model_parallel
+    # at interpreter start); this probe measures what the plugin declares.
+    registry.HookRegistry._hooks.clear()
     if plugin == HCU and mode != "day0":
         setup_hcu()
     else:
@@ -217,8 +228,11 @@ def probe(plugin, mode):
             )
 
     expected = {
-        (HCU, "default"): 10,
-        (HCU, "options"): 15,
+        # RMSNorm.forward_cuda and CompressedTensorsLinearMethod.apply carry one
+        # HCU-gated hook each on top of the unconditional one; both are audited in
+        # hook_guard.SAFE_AROUND_PAIRS.
+        (HCU, "default"): 12,
+        (HCU, "options"): 17,
         (HCU, "day0"): 0,
         (MINIMAX, "default"): 0,
         (MINIMAX, "options"): 2,

@@ -59,14 +59,14 @@
           "source": "Indexer",
           "owned": "Indexer",
           "ast_sha256": "4a9a9d46e6f434961b531676a4fa72abcd4e435181aba238aee2db9272a2d0ce",
-          "owned_ast_sha256": "1ac956bec19e775dd1c6c67c5d032d987890b08ccba7ae5ec3e2ccfbd8ec0508",
+          "owned_ast_sha256": "30ab88bf7f448bfa9173cfb8347f0d547c04f3253e448daadeba6d5545cb5f12",
           "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Indexer.prepare_merged_k_gate compatibility (PR #307, 55c9f567). Disable CUDA-only use_dsa_indexer_fusion when _is_hcu is true so HCU forward paths retain separate wk and weights_proj."
         },
         {
           "source": "Indexer.__init__",
           "owned": "Indexer.__init__",
           "ast_sha256": "644a9a4ee7a41b4ceb2ec2f719d390e65c0860f92571761c5408eb2e8569be3e",
-          "owned_ast_sha256": "816b078a04001ebd46b2d39e80a166f5651a09ecae96a048d0af34625eab1a00",
+          "owned_ast_sha256": "33553c48e1ec5caa1239686c2b525e8524f724905a6bb7becc8b6d01da19245e",
           "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f). sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Disable CUDA-only use_dsa_indexer_fusion when _is_hcu is true so HCU forward paths retain separate wk and weights_proj."
         },
         {
@@ -123,12 +123,12 @@
         {
           "source": "Indexer._should_skip_logits_computation",
           "owned": "Indexer._should_skip_logits_computation",
-          "ast_sha256": "12cafb45dba6c5bad63d21d313a7d4632a7900e8725750675f75e36ab514f5f1"
+          "ast_sha256": "de37e0473aaea3a5f88633deaf4c5a7c2339986da5117904e8ddb66ccdfe08d2"
         },
         {
           "source": "Indexer._get_q_k_bf16",
           "owned": "Indexer._get_q_k_bf16",
-          "ast_sha256": "a087d3e4dff6da4cc6283feb36c13cb8d779947212a6c81a51fb39ba4cdd3a42"
+          "ast_sha256": "fed2de626d276701181baf4893abd5b015b55364dd22bad0d0a554beb7d80f2b"
         },
         {
           "source": "Indexer._get_hcu_paged_index_k_cache",
@@ -168,7 +168,7 @@
           "source": "Indexer._get_topk_ragged",
           "owned": "Indexer._get_topk_ragged",
           "ast_sha256": "aea1771201ff36b73b48af7aeedf4f51d76420b99f9edb5093fa8f73c055c0be",
-          "owned_ast_sha256": "fceffcb0e29e4278b52309613d58cf7ec5a7b8a5c90066758e4af589b7663962",
+          "owned_ast_sha256": "ea331df3f17eb318b3f9dc31a097f485d6c39f91e53b7eaa168f85217a59970d",
           "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156)."
         },
         {
@@ -180,7 +180,7 @@
           "source": "Indexer._get_topk_ragged_with_cp",
           "owned": "Indexer._get_topk_ragged_with_cp",
           "ast_sha256": "a22d63bc4ec6e6a447e0e2557d0caba4dd70c020231d5af40dc8a49fbf553d14",
-          "owned_ast_sha256": "8c20b64c7498a4f468af380c020687001beb6b6e3d0475a2d7b91cee4782d5c1",
+          "owned_ast_sha256": "e86e40fb2fad18febb43235d56945683c1706b8f15d29b728910aa31bd8d9574",
           "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156)."
         },
         {
@@ -194,7 +194,7 @@
           "source": "Indexer.forward_cuda",
           "owned": "Indexer.forward_cuda",
           "ast_sha256": "30a1353e732d9eae62a8259dbb899adb207fa714edd4cb8333a335c2190ba38a",
-          "owned_ast_sha256": "1207b72beee66cedae8e42be367647a91061ee8a20c32efa77d0ba9baedf52fa",
+          "owned_ast_sha256": "cfb2dea927e8066eaa0aafa0bd87fc89bb188b9ac17a278fa1a4fd379ffaa291",
           "adaptation": "Owned definition moved on from source_head through GLM-5.3 Channel FP8 runtime (d8fe17f). sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
         }
       ]

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU execution of the interleave boundary with the SGLang 1.0.0 sources on PYTHONPATH."""
+"""CPU execution of the interleave boundary with the SGLang 1.0.1 sources on PYTHONPATH."""
 
 import ast
 import dataclasses
@@ -96,6 +96,28 @@ class InterleaveTests(unittest.TestCase):
         from hcu_sglang.layers.attention.current_dsa import cp_helpers
 
         cls.helpers = cp_helpers
+        # A test that ran earlier in the same process may already have imported
+        # these plugin modules with the real upstream objects bound at import
+        # time, which the sys.modules stubs above cannot reach; re-point them at
+        # this fixture's stubs for the duration of the class.
+        cls.enterClassContext(patch.object(dsa, "U", utils))
+        cls.enterClassContext(patch.object(dsa, "is_hcu", lambda: True))
+        cls.enterClassContext(patch.object(cp_helpers, "get_parallel", parallel))
+        cls.enterClassContext(
+            patch.object(
+                cp_helpers,
+                "dsa_cp_round_robin_split_data",
+                sys.modules[
+                    "hcu_sglang.models.deepseek.current_v4.hcu_backend.compat"
+                ].dsa_cp_round_robin_split_data,
+            )
+        )
+        from hcu_sglang.layers.attention.current_dsa import cp_interleave_compat
+
+        cls.enterClassContext(
+            patch.object(cp_interleave_compat, "_wrapper", split_lengths)
+        )
+        cls.enterClassContext(patch.object(cp_interleave_compat, "_kernel", None))
         cls.gather = Mock()
         gather = definitions(
             V4 / "hcu_cp_utils.py",
@@ -164,7 +186,7 @@ class InterleaveTests(unittest.TestCase):
             DSA / "kpool_plan.py",
             "_KPoolCpuPlan _KPoolDecompose _decompose_compress _append_compress_rows "
             "_append_local_rows _kpool_cpu_plan _is_kpool_layout_enabled init_kpool_extend_metadata "
-            "_kpool_plan_to_gpu _kpool_cp_owner_rank _get_ragged_scratch KPoolCpInfo "
+            "_kpool_plan_to_gpu _get_ragged_scratch "
             "PoolWriteRows TailWriteRows KPoolExtendPlan",
             torch=plan_torch,
             dataclasses=dataclasses,
@@ -189,11 +211,16 @@ class InterleaveTests(unittest.TestCase):
         )
         backend = definitions(
             CURRENT / "backend.py",
-            "init_forward_metadata _cal_indexer_k_start_end _transform_table_1_to_real _pad_topk_indices",
+            "init_forward_metadata _cal_indexer_k_start_end _prefill_shard_q_bounds "
+            "_transform_table_1_to_real _pad_topk_indices",
             "DeepseekSparseAttnBackend",
             effective_forward_mode=effective_forward_mode,
             is_cp_active=cls.cp.is_cp_active,
             is_cuda=lambda: False,
+            _is_hip=False,
+            _eager_max_seqlen_k=definitions(
+                HOST / "layers/attention/dsa_backend.py", "_eager_max_seqlen_k"
+            )._eager_max_seqlen_k,
             get_cp_strategy=cls.strategy_for_batch,
             accumulate=accumulate,
             _KPoolForwardInputs=NS,
@@ -207,6 +234,9 @@ class InterleaveTests(unittest.TestCase):
             dsa_cp_round_robin_split_q_seqs=cls.helpers.dsa_cp_round_robin_split_q_seqs,
         )
         cls.Backend = type("Backend", (), {**vars(backend), **vars(mixin)})
+        # class attributes of the production backend that the extracted methods read
+        cls.Backend._prims_ts_prefill_shard_q = False
+        cls.Backend.draft_decode_len = 0
 
     @classmethod
     def load_indexer(cls):
@@ -305,6 +335,8 @@ class InterleaveTests(unittest.TestCase):
             _physical_kv_compact_model=False,
             device="cpu",
             req_to_token_pool=self.requests,
+            max_kv_len=self.requests.req_to_token.shape[1],
+            dsa_fp4_index_k=False,
             use_mha=False,
             dsa_index_topk=2048,
             _legacy_cp_uneven_model=flash,
@@ -574,6 +606,7 @@ class InterleaveTests(unittest.TestCase):
             local = full[7::8, 0]
             layer = NS(
                 use_dsa=True,
+                save_kv_cache=True,
                 q_lora_rank=None,
                 is_dcp_q_replicate_phase=lambda b: False,
                 q_proj=lambda x: (x,),

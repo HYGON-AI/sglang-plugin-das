@@ -15,6 +15,34 @@ def activate():
     load_plugins()
 
 
+V4_DATA_BYTES = 576
+V4_SCALE_BYTES = 8
+
+
+def _v4_rows(cache, slots, page_size):
+    """Decode written V4 rows into (dequantized nope, bf16 rope).
+
+    A page holds ``page_size`` data rows of 576 B (448 e4m3 + 128 bf16 RoPE)
+    followed by ``page_size`` scale rows of 8 B (7 ue8m0 + pad) starting at
+    ``page_size * 576``.
+    """
+    scale_base = page_size * V4_DATA_BYTES
+    nopes, ropes = [], []
+    for slot in slots.tolist():
+        page, row = divmod(int(slot), page_size)
+        base = row * V4_DATA_BYTES
+        data = cache[page, base : base + V4_DATA_BYTES]
+        payload = data[:448].contiguous().view(torch.float8_e4m3fn).float()
+        rope = data[448:].contiguous().view(torch.bfloat16)
+        scale_bytes = cache[
+            page, scale_base + row * V4_SCALE_BYTES : scale_base + (row + 1) * V4_SCALE_BYTES
+        ]
+        scales = torch.pow(2.0, scale_bytes[:7].float() - 127.0)
+        nopes.append((payload.view(7, 64) * scales[:, None]).flatten())
+        ropes.append(rope)
+    return torch.stack(nopes), torch.stack(ropes)
+
+
 @pytest.mark.parametrize("page_size", [128, 256])
 def test_v4_rope_store_matches_two_stage_cache(page_size):
     from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
@@ -46,7 +74,13 @@ def test_v4_rope_store_matches_two_stage_cache(page_size):
     rotated = _rope_fq4(latent[keep].contiguous(),freqs[keep],64,compressed_kv=True)
     ref_pool.set_extra_key_buffer_fused(0,loc[keep],rotated)
     fast_pool.set_extra_key_buffer_fused(0,loc,latent,valid_mask=keep,freqs_cis=freqs)
-    torch.testing.assert_close(fast_bytes, ref_bytes, rtol=0, atol=0)
+    # The fused kernel picks its own ue8m0 scale per 64-value tile (one step above
+    # the host store's), so the stored bytes differ while the decoded values must
+    # not; the RoPE half is stored as bf16 and has to match byte for byte.
+    ref_nope, ref_rope = _v4_rows(ref_bytes, loc[keep], page_size)
+    fast_nope, fast_rope = _v4_rows(fast_bytes, loc[keep], page_size)
+    torch.testing.assert_close(fast_rope, ref_rope, rtol=0, atol=0)
+    torch.testing.assert_close(fast_nope, ref_nope, rtol=0, atol=0)
     torch.testing.assert_close(latent,original,rtol=0,atol=0)
 
 

@@ -61,9 +61,9 @@ def supports_prefill_graph_extend(**namespace):
     return namespace["supports_prefill_graph_extend"]
 
 
-def backend(extend_kernel, accept_lens_pool=None):
+def backend(extend_kernel, accept_count=None):
     dispatcher = None if extend_kernel is None else NS(extend_kernel=extend_kernel)
-    return NS(kernel_dispatcher=dispatcher, accept_lens_pool=accept_lens_pool)
+    return NS(kernel_dispatcher=dispatcher, accept_count=accept_count)
 
 
 class KdaPrefillGraphCapabilityTests(unittest.TestCase):
@@ -87,7 +87,7 @@ class KdaPrefillGraphCapabilityTests(unittest.TestCase):
         self.assertIs(self.answer()(backend(extend_kernel=wrapped)), True)
 
     def test_fused_accept_staging_keeps_the_extend_off_the_tables(self):
-        self.assertIs(self.answer()(backend(extend_kernel=TritonKDAKernel(), accept_lens_pool=object())), False)
+        self.assertIs(self.answer()(backend(extend_kernel=TritonKDAKernel(), accept_count=object())), False)
 
     def test_register_hooks_binds_the_copy_into_the_host_backend(self):
         self.assertIn("supports_prefill_graph_extend", method_bound_into(KDA, "KDAAttnBackend"))

@@ -37,7 +37,10 @@ def _load_indexer_class(**namespace):
     )
     cls.bases, cls.keywords, cls.decorator_list = [], [], []
     cls.body = [
-        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+        n
+        for n in cls.body
+        if isinstance(n, ast.FunctionDef)
+        and n.name in ("__init__", "_init_wk_weights_proj")
     ]
     future = ast.ImportFrom(
         module="__future__", names=[ast.alias(name="annotations")], level=0

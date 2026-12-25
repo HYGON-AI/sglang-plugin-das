@@ -52,6 +52,8 @@ class HiSparseSendTests(unittest.TestCase):
             kv_args=self.kv,
             _validate_envelope_kv_layout=Mock(),
             _send_kvcache_generic=self.transfer,
+            _local_keys=NS(kv=object()),
+            _peers={"session": NS(keys=NS(kv=object()))},
         )
         self.ptrs = [20, 21, 22, 23, 24]
         self.layers = [0, 1, 2, 3, 4]
@@ -71,7 +73,8 @@ class HiSparseSendTests(unittest.TestCase):
         self.transfer.assert_called_once()
         sent = self.transfer.call_args.kwargs
         self.assertIs(sent["dst_data_indices"], self.host)
-        self.assertIs(sent["dst_data_ptrs"], self.ptrs)
+        self.assertIs(sent["src_keys"], self.manager._local_keys.kv)
+        self.assertIs(sent["dst_keys"], self.manager._peers["session"].keys.kv)
         self.assertIs(sent["dst_layer_ids"], kwargs.get("dst_layer_ids"))
         self.assertIs(sent["executor"], self.args[-1])
         return sent
@@ -89,7 +92,7 @@ class HiSparseSendTests(unittest.TestCase):
         )
         self.manager._validate_envelope_kv_layout.assert_called_with(self.ptrs, 32, 4)
         self.assertIsNone(sent["dst_device_data_indices"])
-        self.assertIsNone(sent["dst_device_data_ptrs"])
+        self.assertIsNone(sent["dst_device_entries"])
         self.assertEqual(self.layers, [0, 1, 2, 3, 4])
 
     def test_draft_sender_keeps_device_indices(self):
@@ -101,12 +104,13 @@ class HiSparseSendTests(unittest.TestCase):
             dst_layer_ids=self.layers, dst_device_kv_indices=self.device
         )
         self.assertIs(sent["dst_device_data_indices"], self.device)
-        self.assertEqual(sent["dst_device_data_ptrs"], {24})
+        self.assertEqual(sent["dst_device_entries"], {4})
         self.context.get_spec.assert_not_called()
 
     def test_ordinary_send_without_optional_arguments(self):
         sent = self.transfer_args()
         self.assertIsNone(sent["dst_device_data_indices"])
+        self.assertIsNone(sent["dst_device_entries"])
         self.context.get_spec.assert_not_called()
 
     def test_compressed_layout_preserves_device_indices(self):
@@ -115,7 +119,7 @@ class HiSparseSendTests(unittest.TestCase):
             dst_layer_ids=self.layers, dst_device_kv_indices=self.device
         )
         self.assertIs(sent["dst_device_data_indices"], self.device)
-        self.assertEqual(sent["dst_device_data_ptrs"], {24})
+        self.assertEqual(sent["dst_device_entries"], {4})
         self.context.get_spec.assert_not_called()
 
     def test_spec_disabled_preserves_native_error_without_model_lookup(self):
@@ -195,6 +199,7 @@ class HiSparseVerifyTests(unittest.TestCase):
             dsa_extend_seq_lens_list=[2],
             page_table_1=None,
             cu_seqlens_q=None,
+            dcp_gathered_prefill=False,
         )
         backend.speculative_num_draft_tokens = 2
         translate = Mock(return_value=torch.zeros_like(indices))
@@ -253,6 +258,7 @@ class HiSparseVerifyTests(unittest.TestCase):
             dsa_extend_seq_lens_list=[3],
             page_table_1=None,
             cu_seqlens_q=None,
+            dcp_gathered_prefill=False,
         )
         backend.speculative_num_draft_tokens = 3
         translate = Mock()

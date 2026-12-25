@@ -1012,10 +1012,23 @@
       "target": "hcu_sglang/layers/attention/index_topk_share.py",
       "source": "python/sglang/srt/layers/attention/index_topk_share.py",
       "source_sha256": "c66979b1a295344ff70c68db5531c84b86828412224b80c41b2af0921b5e5174",
-      "target_sha256": "612778ad393537a51dbf7328f3e2718443d653eb3fbdddbcfee141678de4a607",
+      "target_sha256": "5783e5bdc685012fcaa60f681c399463ba1285a3d2e2e469500a261d73f22138",
       "adapter_suffix": "\n\ndef register_hooks() -> None:\n    from hcu_sglang.utils.detection import is_hcu\n\n    if not is_hcu():\n        return\n    from sglang.srt.layers.attention import index_topk_share as native\n    from sglang.srt.plugins.hook_registry import HookRegistry, HookType\n\n    if not hasattr(native, \"write_mtp_seed\"):\n        native.write_mtp_seed = write_mtp_seed\n    HookRegistry.register(\n        \"sglang.srt.layers.attention.index_topk_share.IndexTopKShareState\",\n        IndexTopKShareState,\n        HookType.REPLACE,\n    )\n    HookRegistry.register(\n        \"sglang.srt.layers.attention.index_topk_share.write_mtp_seed\",\n        write_mtp_seed,\n        HookType.REPLACE,\n    )\n",
       "source_header_lines": [],
-      "reverse_replacements": [],
+      "reverse_replacements": [
+        [
+          "from sglang.srt.model_executor.forward_context import get_attn_backend\n",
+          ""
+        ],
+        [
+          "        if topk_indices is not None and self.should_publish:\n            if is_cp_active(self._forward_batch):\n                topk_indices = cp_gather_after_forward(\n                    topk_indices, self._forward_batch\n                )\n            elif getattr(self._forward_batch, \"npu_indexer_topk_is_local\", False):\n                shard = getattr(self._forward_batch, \"npu_indexer_query_shard\", None)\n                if shard is not None:\n                    topk_indices = shard.gather(topk_indices, shard.total)\n\n        self._topk_indices = topk_indices\n",
+          "        if (\n            topk_indices is not None\n            and self.should_publish\n            and is_cp_active(self._forward_batch)\n        ):\n            topk_indices = cp_gather_after_forward(topk_indices, self._forward_batch)\n        self._topk_indices = topk_indices\n"
+        ],
+        [
+          "    select = forward_batch.spec_info.dsa_seed_topk_select\n    src = topk_indices[: seed_buf.shape[0]] if select is None else topk_indices[select]\n    backend = get_attn_backend().resolve(forward_batch.forward_mode)\n    prepare_seed = getattr(backend, \"prepare_mtp_seed_indices\", None)\n",
+          "    from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import (\n        resolve_attn_backend,\n    )\n\n    select = forward_batch.spec_info.dsa_seed_topk_select\n    src = topk_indices[: seed_buf.shape[0]] if select is None else topk_indices[select]\n    prepare_seed = getattr(\n        resolve_attn_backend(forward_batch), \"prepare_mtp_seed_indices\", None\n    )\n"
+        ]
+      ],
       "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {

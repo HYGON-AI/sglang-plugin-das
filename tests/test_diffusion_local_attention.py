@@ -42,7 +42,11 @@ class DiffusionLocalAttentionTests(unittest.TestCase):
                 A.around_local_attention(original, attention, q, q, q, mask),
                 original.return_value,
             )
-        original.assert_called_once_with(attention, q, q, q, attn_mask=mask)
+        original.assert_called_once_with(attention, q, q, q, attn_mask=mask, native_masked_gqa=False)
+        original.reset_mock()
+        with patch.object(A, "_masked_fa", side_effect=AssertionError("unexpected import")):
+            A.around_local_attention(original, attention, q, q, q, mask, native_masked_gqa=True)
+        original.assert_called_once_with(attention, q, q, q, attn_mask=mask, native_masked_gqa=True)
 
     def test_connector_normalizes_only_fully_valid_masks(self):
         batch = SimpleNamespace(

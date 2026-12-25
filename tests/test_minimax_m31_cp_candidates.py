@@ -64,7 +64,10 @@ class TestMiniMaxCPCandidates(unittest.TestCase):
                     "after",
                 ))
                 target, hook, kind = registry.register.call_args.args
-                self.assertTrue(target.endswith("MiniMaxSparseAttnBackend.forward_extend"))
+                self.assertEqual(target, (
+                    "sglang.srt.layers.attention.minimax_sparse.bf16_backend"
+                    ".MiniMaxBF16SparseAttnBackend.forward_extend"
+                ))
                 self.assertIs(hook.func, cp._prefill_cp)
                 self.assertIs(hook.keywords["pack_prefill_segments"], expected)
                 self.assertEqual(kind, "around")

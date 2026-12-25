@@ -45,6 +45,7 @@ HCU_LINES = {
         '),',
         '):',
         '):',
+        'and (get_parallel().dp_size > 1 or get_parallel().attn_dp_size > 1)',
         'and extend_input_logprob_token_ids.device.type == "cpu"',
         'and get_parallel().attn_cp_size > 1',
         'and not extend_input_logprob_token_ids.is_pinned()',
@@ -154,6 +155,9 @@ HOST_LINES_DROPPED = {
         'batch, device, is_draft_worker=model_runner.is_draft_worker',
         'batch.extend_input_logprob_token_ids.to(device, non_blocking=True)',
         'ret.extend_input_logprob_token_ids_gpu = (',
+    ],
+    "post_forward_mlp_sync_batch": [
+        'self.tbo_children = None',
     ],
     "prepare_attn_tp_scatter_input": [
         'if not input_scattered:',

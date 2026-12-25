@@ -51,7 +51,9 @@ class GlmDsaAlignmentTests(unittest.TestCase):
                 "sglang.srt.arg_groups.choices": NS(add_cp_kv_layout_choices=None),
                 "sglang.srt.layers.cp": NS(utils=cp),
                 "sglang.srt.layers.dp_attention": NS(set_local_dp_buffer_len=Mock()),
-                "sglang.srt.model_executor.forward_context": NS(get_token_to_kv_pool=lambda: None),
+                "sglang.srt.model_executor.forward_context": NS(
+                    get_token_to_kv_pool=lambda: None, get_attn_backend=lambda: None
+                ),
                 "hcu_sglang.encoder_swa_replay": NS(replay_len=None, folded_replay_rows=None),
             }
         )
@@ -235,7 +237,7 @@ class GlmDsaAlignmentTests(unittest.TestCase):
                     lambda _, scores, k, ks: scores.argmax(dim=1, keepdim=True),
                 ):
                     topk = indexer._get_topk_ragged(
-                        owner, False, batch, 0, q.as_subclass(IndexedCPU), torch.ones_like(q), metadata
+                        owner, batch, 0, q.as_subclass(IndexedCPU), torch.ones_like(q), metadata
                     )
                 self.assertEqual(tuple(topk.shape), (12, 1))
                 self.assertEqual(topk[-1].item(), -1)
@@ -459,6 +461,9 @@ class GlmDsaAlignmentTests(unittest.TestCase):
                         _physical_kv_compact_model=False,
                         device="cpu",
                         req_to_token_pool=requests,
+                        max_kv_len=requests.req_to_token.shape[1],
+                        dsa_fp4_index_k=False,
+                        has_shared_kv_consumers=False,
                         use_mha=False,
                         dsa_index_topk=2048,
                         _legacy_cp_uneven_model=False,
@@ -554,6 +559,8 @@ class GlmDsaAlignmentTests(unittest.TestCase):
             _physical_kv_compact_model=False,
             device="cpu",
             req_to_token_pool=NS(req_to_token=torch.arange(8 * 4096).reshape(8, 4096)),
+            max_kv_len=4096,
+            dsa_fp4_index_k=False,
             use_mha=False,
             dsa_index_topk=2048,
             _legacy_cp_uneven_model=False,

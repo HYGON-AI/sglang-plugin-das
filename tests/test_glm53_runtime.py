@@ -816,6 +816,9 @@ class Glm53RuntimeTests(unittest.TestCase):
             def _fill_replayssm_ring_indices(self, bs, req_pool_indices, num_padding=0):
                 return None
 
+            def _fill_request_source(self, bs, req_pool_indices, num_padding=0):
+                return req_pool_indices, None, None
+
         init = load_function(
             path,
             "__init__",
@@ -895,6 +898,8 @@ class Glm53RuntimeTests(unittest.TestCase):
             _has_cpu_prefill_track_metadata=lambda batch: False,
             _replayssm_request_ring=lambda: False,
             _fill_replayssm_ring_indices=lambda bs, req_pool_indices, num_padding=0: None,
+            _request_source=lambda rows: (rows, None, None),
+            _fill_request_source=lambda bs, rows, num_padding=0: (rows, None, None),
         )
         mode = NS(
             is_decode_or_idle=lambda: False,
@@ -910,8 +915,14 @@ class Glm53RuntimeTests(unittest.TestCase):
         replay, backend, mode = self._kda_metadata("_replay_metadata")
         backend._fused_state_indices_ok = False
         ring = torch.empty(2, dtype=torch.int32)
-        backend.replayssm_ring_indices_list = [None, ring]
-        backend._fill_replayssm_ring_indices = Mock(return_value=ring)
+        backend.request_units_list = [None, ring]
+        backend._fill_request_source = Mock(
+            side_effect=lambda bs, rows, num_padding=0: (
+                rows,
+                backend.request_units_list[bs - 1],
+                None,
+            )
+        )
         backend.replayssm_write_pos_list = None
         backend.state_indices_list = [None, torch.empty(2, dtype=torch.int32)]
         offsets = torch.empty(3, dtype=torch.int32)
@@ -933,8 +944,8 @@ class Glm53RuntimeTests(unittest.TestCase):
                 ragged_verify_layout=layout,
             )
             self.assertIs(meta.query_start_loc, offsets)
-            self.assertIs(meta.replayssm_ring_indices, ring)
-            self.assertEqual(backend._fill_replayssm_ring_indices.call_args.args[2], padding)
+            self.assertIs(meta.request_units, ring)
+            self.assertEqual(backend._fill_request_source.call_args.args[2], padding)
             return offsets.tolist()
 
         self.assertEqual(run(None, capture=True), [0, 4, 8])
@@ -967,9 +978,14 @@ class Glm53RuntimeTests(unittest.TestCase):
         )
         backend._replayssm_request_ring = lambda: True
         backend._ring_ids = NS(ids=lambda rows: rows - 2)
+        backend._request_source = lambda rows: (
+            rows,
+            backend._ring_ids.ids(rows),
+            None,
+        )
         current = batch.ragged_verify_layout.qo_indptr_device
         meta = forward(backend, batch)
-        self.assertEqual(meta.replayssm_ring_indices.tolist(), [3, 5])
+        self.assertEqual(meta.request_units.tolist(), [3, 5])
         self.assertEqual(meta.mamba_cache_indices.tolist(), [15, 17])
         self.assertIs(meta.query_start_loc, current)
         legacy = NS(qo_indptr_device=torch.tensor([0, 3, 6]))
@@ -1002,19 +1018,25 @@ class Glm53RuntimeTests(unittest.TestCase):
     def test_kda_commit_uses_forward_or_explicit_slots(self):
         import torch
 
-        saved = NS(working=torch.tensor([7]), track=torch.tensor([6]), ring=torch.tensor([2]))
-        reused = NS(working=torch.tensor([4]), track=torch.tensor([5]), ring=torch.tensor([1]))
+        saved = NS(
+            working=torch.tensor([7]), track=torch.tensor([6]), request_units=torch.tensor([2])
+        )
+        reused = NS(
+            working=torch.tensor([4]), track=torch.tensor([5]), request_units=torch.tensor([1])
+        )
         resolve, relay, fold = Mock(return_value=saved), Mock(return_value=reused), Mock()
         pool = NS(
             replayssm_spec_fold=True,
             replayssm_is_kda=True,
+            replayssm_is_mamba2=False,
+            verify_scratch_by_request_unit=False,
             use_hcu_kda=True,
             replayssm_request_ring=True,
             replayssm_cache_base=None,
             get_speculative_mamba2_params_all_layers=Mock(),
         )
-        # The copy is the v1.0.0 text: it reads the pool through the layer router,
-        # asks the built megakernel first and commits the PLE state after the fold.
+        # The copy reads the pool through the layer router, asks the built
+        # megakernel first and commits the PLE state after the fold.
         worker = NS(
             model_runner=NS(
                 model_config=None,
@@ -1023,12 +1045,17 @@ class Glm53RuntimeTests(unittest.TestCase):
                 attn_backend=NS(forward_state_slots=resolve),
             )
         )
-        batch = NS(forward_mode=NS(is_idle=lambda: False), mamba_track_indices=torch.tensor([1]))
+        batch = NS(
+            forward_mode=NS(is_idle=lambda: False),
+            mamba_track_indices=torch.tensor([1]),
+            req_pool_indices=torch.tensor([3]),
+        )
         commit = load_function(
             "speculative_kda.py",
             "commit_mamba_states_after_verify",
             mambaish_config=Mock(),
             pp_spec_stable_rows_enabled=lambda: False,
+            verify_scratch_source_rows=lambda **kwargs: None,
             STATE_PART="state",
             built_megakernel=lambda model: None,
             SupportsRecurrentCommit=type("Built", (), {}),
@@ -1051,7 +1078,7 @@ class Glm53RuntimeTests(unittest.TestCase):
                 kw = fold.call_args.kwargs
                 self.assertEqual(kw["state_batch_indices"].item(), expected.working.item())
                 self.assertEqual(kw["mamba_track_indices"].item(), expected.track.item())
-                self.assertEqual(kw["ring_indices"].item(), expected.ring.item())
+                self.assertEqual(kw["ring_indices"].item(), expected.request_units.item())
         resolve.assert_called_once_with(1, batch.mamba_track_indices)
         relay.assert_not_called()
 
@@ -1094,6 +1121,7 @@ class Glm53RuntimeTests(unittest.TestCase):
                 query_start_loc=torch.tensor([0, 2]),
                 mamba_cache_indices=slots,
                 replayssm_ring_indices=rows,
+                request_units=rows,
                 retrieve_next_token=None,
                 retrieve_next_sibling=None,
                 retrieve_parent_token=None,
