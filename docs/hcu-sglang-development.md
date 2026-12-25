@@ -19,6 +19,7 @@
 - [2026-12-22 MiniMax M3.1 DSpark eager预热准入](#2026-12-22-minimax-m31-dspark-eager预热准入)
 - [2026-12-22 MiniMax M3.1 编码媒体保护与 URL 超时](#2026-12-22-minimax-m31-编码媒体保护与-url-超时)
 - [2026-12-22 MiniMax M3.1 推测输出 reasoning 计数](#2026-12-22-minimax-m31-推测输出-reasoning-计数)
+- [2026-12-22 MiniMax M3.1 Mooncake 注册失败保护](#2026-12-22-minimax-m31-mooncake-注册失败保护)
 - [2026-12-22 MiniMax W4A8 的 Mori EP](#2026-12-22-minimax-w4a8-的-mori-ep)
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 
@@ -2884,3 +2885,12 @@ HTTP usage 和生成预算不变；停用、其他模型和未越界路径继续
 
 新增 CPU 契约覆盖长度、stop-string、跨步匹配和 EOS 边界。该验证不替代完整 scheduler、
 真实 GPU/PD 服务、模型精度或性能评测。
+
+## 2026-12-22 MiniMax M3.1 Mooncake 注册失败保护
+
+为 Mooncake 缓冲区批量注册增加失败闭锁：仅整数零视为成功，其他返回值立即停止初始化，
+避免服务在部分注册状态下继续运行。实现不吞原异常、不自动重试或补注册，也不改变 region
+过滤、去重、引擎初始化、传输参数或 RDMA 配置；关闭时保留原函数。
+
+新增 CPU 契约覆盖成功、失败返回值、异常、恢复和模型准入。该验证不替代真实 Mooncake、
+完整 MR/PD 链路、精度或性能评测。
