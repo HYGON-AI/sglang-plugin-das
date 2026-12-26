@@ -1558,12 +1558,9 @@ class SchedulerDisaggregationPrefillMixin:
                 self.on_idle()
 
             self.process_disagg_prefill_inflight_queue()
-            if getattr(
-                self,
-                "_mooncake_final_poll_timeout_ms",
-                envs.SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS.get(),
-            ) > 0:
-                self.maybe_supplemental_poll_final_chunks()
+            # Always drain final-chunk rooms. The helper clears the room set even
+            # when supplemental polling is disabled (timeout <= 0).
+            self.maybe_supplemental_poll_final_chunks()
 
             # Update last_batch
             self.last_batch = batch
@@ -1693,12 +1690,9 @@ class SchedulerDisaggregationPrefillMixin:
                 self.on_idle()
 
             self.process_disagg_prefill_inflight_queue()
-            if getattr(
-                self,
-                "_mooncake_final_poll_timeout_ms",
-                envs.SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS.get(),
-            ) > 0:
-                self.maybe_supplemental_poll_final_chunks()
+            # Always drain final-chunk rooms. The helper clears the room set even
+            # when supplemental polling is disabled (timeout <= 0).
+            self.maybe_supplemental_poll_final_chunks()
 
             # Run sample of the current batch
             # It depends on the result of the last batch (e.g., grammar), so we run it after the last batch is processed.
