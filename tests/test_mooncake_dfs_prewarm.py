@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -18,7 +19,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hcu_sglang.mem_cache import (
-    cpu_cache_methods,
+    dsa_layer_split_linker,
     mooncake_compat,
     mooncake_dfs_integration,
     mooncake_reads,
@@ -360,6 +361,102 @@ class TestPrepareDfsUnifiedBufferHook(unittest.TestCase):
                 prepare.assert_called_once_with(4)
                 self.assertTrue(any("late allocation" in line for line in logs.output))
 
+    def test_file_based_standalone_configs_and_config_path_skip_prepare(self):
+        base_memory = dict(
+            enable_unified_cache_external_linker=True,
+            unified_cache_external_linker_backend="mooncake",
+            enable_hierarchical_cache=False,
+            hicache_storage_backend=None,
+        )
+        device = SimpleNamespace(device="cuda", gpu_id=2)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            json_standalone = tmp / "standalone.json"
+            json_standalone.write_text(
+                json.dumps({"standalone_storage": True, "client_server_address": "127.0.0.1:50052"}),
+                encoding="utf-8",
+            )
+            json_embedded = tmp / "embedded.json"
+            json_embedded.write_text(
+                json.dumps({"standalone_storage": False, "master_server_address": "127.0.0.1:50051"}),
+                encoding="utf-8",
+            )
+            toml_standalone = tmp / "standalone.toml"
+            toml_standalone.write_text(
+                'standalone_storage = true\nclient_server_address = "127.0.0.1:50052"\n',
+                encoding="utf-8",
+            )
+            yaml_standalone = tmp / "standalone.yaml"
+            yaml_standalone.write_text(
+                "standalone_storage: true\nclient_server_address: 127.0.0.1:50052\n",
+                encoding="utf-8",
+            )
+
+            skip_cases = [
+                ("at_json", {**base_memory, "unified_cache_external_linker_config": f"@{json_standalone}"}, {}),
+                ("at_toml", {**base_memory, "unified_cache_external_linker_config": f"@{toml_standalone}"}, {}),
+                ("at_yaml", {**base_memory, "unified_cache_external_linker_config": f"@{yaml_standalone}"}, {}),
+                ("at_missing", {**base_memory, "unified_cache_external_linker_config": f"@{tmp / 'missing.json'}"}, {}),
+                ("fallback_hicache_cfg", {**base_memory, "hicache_storage_backend_extra_config": f"@{json_standalone}"}, {}),
+                ("env_config_path_standalone", base_memory, {"SGLANG_HICACHE_MOONCAKE_CONFIG_PATH": str(json_standalone)}),
+                ("env_config_path_missing", base_memory, {"SGLANG_HICACHE_MOONCAKE_CONFIG_PATH": str(tmp / "nope.json")}),
+            ]
+            for label, mem_fields, env in skip_cases:
+                with self.subTest(case=label):
+                    prepare = Mock(return_value=0)
+                    clean_env = dict(os.environ)
+                    clean_env.pop("SGLANG_HICACHE_MOONCAKE_CONFIG_PATH", None)
+                    clean_env.pop("MOONCAKE_STANDALONE_STORAGE", None)
+                    clean_env.update(env)
+                    with (
+                        patch.dict(os.environ, clean_env, clear=True),
+                        patch.dict(
+                            sys.modules,
+                            {
+                                "sglang.srt.runtime_context": _runtime_context_module(
+                                    SimpleNamespace(**mem_fields), device
+                                ),
+                                "mooncake.store": SimpleNamespace(
+                                    prepare_dfs_unified_buffer=prepare
+                                ),
+                            },
+                        ),
+                    ):
+                        mooncake_dfs_integration.before_init_model_worker(SimpleNamespace())
+                    prepare.assert_not_called()
+
+            run_cases = [
+                ("env_config_path_embedded", base_memory, {"SGLANG_HICACHE_MOONCAKE_CONFIG_PATH": str(json_embedded)}),
+                (
+                    "extra_config_master_overrides_env",
+                    {**base_memory, "unified_cache_external_linker_config": f"@{json_embedded}"},
+                    {"MOONCAKE_STANDALONE_STORAGE": "1"},
+                ),
+            ]
+            for label, mem_fields, env in run_cases:
+                with self.subTest(case=label):
+                    prepare = Mock(return_value=0)
+                    clean_env = dict(os.environ)
+                    clean_env.pop("SGLANG_HICACHE_MOONCAKE_CONFIG_PATH", None)
+                    clean_env.pop("MOONCAKE_STANDALONE_STORAGE", None)
+                    clean_env.update(env)
+                    with (
+                        patch.dict(os.environ, clean_env, clear=True),
+                        patch.dict(
+                            sys.modules,
+                            {
+                                "sglang.srt.runtime_context": _runtime_context_module(
+                                    SimpleNamespace(**mem_fields), device
+                                ),
+                                "mooncake.store": SimpleNamespace(
+                                    prepare_dfs_unified_buffer=prepare
+                                ),
+                            },
+                        ),
+                    ):
+                        mooncake_dfs_integration.before_init_model_worker(SimpleNamespace())
+                    prepare.assert_called_once_with(2)
+
 
 class TestDfsH2dWarmupCapabilityAndThreads(unittest.TestCase):
     def test_compat_negotiates_dfs_h2d_warmup(self):
@@ -369,9 +466,17 @@ class TestDfsH2dWarmupCapabilityAndThreads(unittest.TestCase):
             warmup_dfs_h2d=lambda dev: 0,
             get_capabilities=lambda: {"features": {"dfs_h2d_warmup": False}},
         )
+        legacy_standalone = SimpleNamespace(
+            warmup_dfs_h2d=lambda dev: 0,
+            get_capabilities=lambda: {
+                "client_mode": "standalone",
+                "features": {"dfs_prefetch": False},
+            },
+        )
         self.assertFalse(mooncake_compat.supports_feature(legacy, "dfs_h2d_warmup"))
         self.assertTrue(mooncake_compat.supports_feature(supported, "dfs_h2d_warmup"))
         self.assertFalse(mooncake_compat.supports_feature(standalone, "dfs_h2d_warmup"))
+        self.assertFalse(mooncake_compat.supports_feature(legacy_standalone, "dfs_h2d_warmup"))
 
     def test_load_thread_warms_before_consuming_first_task_and_constructor_waits(self):
         for outcome in (0, -1, RuntimeError("warm-up failed")):
@@ -462,41 +567,80 @@ class TestDfsH2dWarmupCapabilityAndThreads(unittest.TestCase):
                 self.assertEqual(threads, [linker.load_thread.ident])
                 self.assertTrue(consumed.is_set())
 
-    def test_load_thread_skips_only_when_warmup_device_supplied_not_arbitrary_args(self):
-        called = []
+    def test_capabilities_error_skips_warmup_without_breaking_init(self):
+        def broken_caps():
+            raise RuntimeError("get_capabilities failed")
 
-        class _NativeWarmupLinker:
-            def load_thread_func(self, warmup_device=None, startup_ready=None):
-                pass
+        store = SimpleNamespace(
+            warmup_dfs_h2d=Mock(return_value=0),
+            get_capabilities=broken_caps,
+        )
+        linker = SimpleNamespace(storage=SimpleNamespace(store=store))
+        with (
+            patch.dict(sys.modules, {"torch": _fake_torch("6.2.0", 2)}),
+            patch("hcu_sglang.mem_cache.mooncake_reads.apply_storage_layout"),
+            patch("hcu_sglang.mem_cache.mooncake_prefetch.initialize"),
+            patch.object(
+                mooncake_reads,
+                "supports_feature",
+                side_effect=lambda target, feature: (
+                    mooncake_compat.supports_feature(target, feature)
+                    if feature == "dfs_h2d_warmup"
+                    else False
+                ),
+            ),
+            self.assertLogs(mooncake_reads.logger, level="WARNING") as logs,
+        ):
+            mooncake_reads.around_init(Mock(), linker, SimpleNamespace(), SimpleNamespace())
+        store.warmup_dfs_h2d.assert_not_called()
+        self.assertEqual(linker._hcu_mooncake_read_options, (False, False))
+        self.assertTrue(any("capability check failed" in line for line in logs.output))
 
-        linker = _NativeWarmupLinker()
-        linker.storage = SimpleNamespace(
-            store=SimpleNamespace(warmup_dfs_h2d=lambda d: called.append(d) or 0)
-        )
-        state = mooncake_reads._LoadThreadWarmupState(
-            device=2, entered=threading.Event(), ready=threading.Event()
-        )
-        linker._hcu_load_thread_warmup_state = state
-        mooncake_reads.before_load_thread_func(linker, warmup_device=2)
-        self.assertTrue(state.host_handled)
-        self.assertTrue(state.ready.is_set())
-        self.assertEqual(called, [])
+    def test_resolve_hip_device_prefers_runtime_context_gpu_id_and_warns_on_mismatch(self):
+        with patch.dict(
+            sys.modules,
+            {
+                "torch": _fake_torch("6.2.0", current_device=0),
+                "sglang.srt.runtime_context": _runtime_context_module(
+                    device=SimpleNamespace(device="cuda", gpu_id=5)
+                ),
+            },
+        ):
+            with self.assertLogs(mooncake_reads.logger, level="WARNING") as logs:
+                resolved = mooncake_reads._resolve_hip_device_id()
+        self.assertEqual(resolved, 5)
+        self.assertTrue(any("device mismatch" in line for line in logs.output))
 
-        class _ArbitraryArgLinker:
-            def load_thread_func(self, label):
-                pass
+    def test_worker_timeout_error_does_not_cancel_remaining_workers(self):
+        second_started = threading.Event()
+        second_finished = threading.Event()
+        calls = []
+        lock = threading.Lock()
 
-        other = _ArbitraryArgLinker()
-        other.storage = SimpleNamespace(
-            store=SimpleNamespace(warmup_dfs_h2d=lambda d: called.append(d) or 0)
-        )
-        other_state = mooncake_reads._LoadThreadWarmupState(
-            device=5, entered=threading.Event(), ready=threading.Event()
-        )
-        other._hcu_load_thread_warmup_state = other_state
-        mooncake_reads.before_load_thread_func(other, "worker-a")
-        self.assertFalse(other_state.host_handled)
-        self.assertEqual(called, [5])
+        def warmup(device):
+            with lock:
+                idx = len(calls)
+                calls.append(device)
+            if idx == 0:
+                raise TimeoutError("worker transient timeout")
+            second_started.set()
+            time.sleep(0.05)
+            second_finished.set()
+            return 0
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            linker = SimpleNamespace(
+                storage=SimpleNamespace(store=SimpleNamespace(warmup_dfs_h2d=warmup)),
+                load_io_executor=executor,
+                load_threads=2,
+            )
+            with self.assertLogs(mooncake_reads.logger, level="WARNING") as logs:
+                mooncake_reads._warm_load_io_pool(linker, 4)
+
+        self.assertTrue(second_started.is_set())
+        self.assertTrue(second_finished.is_set())
+        self.assertEqual(calls, [4, 4])
+        self.assertFalse(any("total deadline" in line for line in logs.output))
 
     def test_legacy_store_without_warmup_does_not_wait_on_missing_hook(self):
         stop = threading.Event()
@@ -736,96 +880,8 @@ class TestDfsH2dWarmupCapabilityAndThreads(unittest.TestCase):
                     self.assertEqual(seen, set())
 
 
-class TestHostForkCompatibilityAndRealHookAssembly(unittest.TestCase):
-    def test_mooncake_store_init_delegates_to_native_fork_signature(self):
-        native_calls = []
-
-        class _ForkMooncakeStore:
-            def __init__(
-                self,
-                storage_config=None,
-                mem_pool=None,
-                enable_client_http_server=None,
-                enable_dfs_prefetch=None,
-                dfs_health_config=None,
-            ):
-                native_calls.append((storage_config, enable_dfs_prefetch, dfs_health_config))
-
-        fake_mod = types.ModuleType("fake_mooncake_store")
-        fake_mod.MooncakeStore = _ForkMooncakeStore
-        cfg = SimpleNamespace(extra_config={})
-        with patch.dict(
-            sys.modules,
-            {
-                "fake_mooncake_store": fake_mod,
-                "hcu_sglang.utils.detection": SimpleNamespace(is_hcu=lambda: True),
-            },
-        ):
-            from hcu_sglang.mem_cache import cpu_cache
-
-            hook = cpu_cache._make_hook(
-                "fake_mooncake_store",
-                "MooncakeStore",
-                cpu_cache_methods.MooncakeStore,
-                "__init__",
-                (),
-            )
-            registry = _RealLikeHookRegistry()
-            registry.register("MS.__init__", hook, registry.HookType.AROUND)
-            registry.apply_to({"MS.__init__": (_ForkMooncakeStore, "__init__")})
-            inst = _ForkMooncakeStore(
-                cfg,
-                mem_pool=None,
-                enable_client_http_server=True,
-                enable_dfs_prefetch=True,
-                dfs_health_config={"probe_timeout_s": 25},
-            )
-        self.assertEqual(native_calls, [(cfg, True, {"probe_timeout_s": 25})])
-        self.assertIs(inst._hcu_storage_config, cfg)
-
-        # Native fork store exposing DFS health APIs keeps its own warmup manager.
-        native_store = SimpleNamespace(
-            store=SimpleNamespace(probe_dfs_read=lambda: 0, probe_dfs_write=lambda: 0, set_dfs_access_policy=lambda *a: 0),
-            get_local_dfs_health_policy=lambda: (True, True),
-        )
-        orig_warmup = Mock(return_value="native-ok")
-        with patch.object(mooncake_dfs_integration, "distributed_dfs_enabled", return_value=True):
-            self.assertEqual(
-                mooncake_dfs_integration.around_warmup(orig_warmup, native_store),
-                "native-ok",
-            )
-        orig_warmup.assert_called_once_with(native_store)
-        self.assertFalse(hasattr(native_store, "_hcu_dfs_health"))
-
-        # Official v0.5.22 signature still fails loud on unknown keywords.
-        class _OfficialMooncakeStore:
-            def __init__(self, storage_config=None, mem_pool=None, enable_client_http_server=None):
-                pass
-
-        fake_mod.MooncakeStore = _OfficialMooncakeStore
-        with patch.dict(
-            sys.modules,
-            {
-                "fake_mooncake_store": fake_mod,
-                "hcu_sglang.utils.detection": SimpleNamespace(is_hcu=lambda: True),
-            },
-        ):
-            from hcu_sglang.mem_cache import cpu_cache
-
-            hook = cpu_cache._make_hook(
-                "fake_mooncake_store",
-                "MooncakeStore",
-                cpu_cache_methods.MooncakeStore,
-                "__init__",
-                (),
-            )
-            registry = _RealLikeHookRegistry()
-            registry.register("MS.__init__", hook, registry.HookType.AROUND)
-            registry.apply_to({"MS.__init__": (_OfficialMooncakeStore, "__init__")})
-            with self.assertRaises(TypeError):
-                _OfficialMooncakeStore(unknown_kwarg=123)
-
-    def test_real_hook_assembly_official_v0522_prepare_then_warm_all_threads(self):
+class TestOfficialV0522HookAssembly(unittest.TestCase):
+    def test_simulated_hook_assembly_official_v0522_prepare_then_warm_all_threads(self):
         events = []
         warmed_threads = set()
         lock = threading.Lock()
@@ -923,160 +979,22 @@ class TestHostForkCompatibilityAndRealHookAssembly(unittest.TestCase):
                 linker.load_queue.put(None)
                 linker.load_thread.join(timeout=10)
 
-    def test_real_hook_assembly_spark_fork_without_plan_a_and_with_plan_a(self):
-        for host_has_plan_a in (False, True):
-            with self.subTest(host_has_plan_a=host_has_plan_a):
-                warmed_by_thread: dict[int, int] = {}
-                lock = threading.Lock()
-                synced = threading.Event()
-                read_done = threading.Event()
-                read_outcomes = []
+    def test_apply_storage_layout_ignores_empty_tag(self):
+        storage = SimpleNamespace(mla_suffix="cp0_pp0", mha_suffix="cp0_pp0")
+        dsa_layer_split_linker.apply_storage_layout(
+            SimpleNamespace(pool_group=SimpleNamespace(storage_layout_tag=""), storage=storage)
+        )
+        self.assertEqual(storage.mla_suffix, "cp0_pp0")
+        self.assertEqual(storage.mha_suffix, "cp0_pp0")
 
-                def warmup(device):
-                    with lock:
-                        tid = threading.get_ident()
-                        warmed_by_thread[tid] = warmed_by_thread.get(tid, 0) + 1
-                    return 0
-
-                class _FakeEvent:
-                    def synchronize(self):
-                        synced.set()
-
-                if not host_has_plan_a:
-                    class _SparkLinker:
-                        def __init__(self, server_args, params):
-                            self.storage = SimpleNamespace(
-                                store=SimpleNamespace(warmup_dfs_h2d=warmup)
-                            )
-                            self.host_prefetch_enabled = False
-                            self.load_queue = Queue()
-                            self.load_threads = 3
-                            self.load_io_executor = ThreadPoolExecutor(max_workers=3)
-                            self.load_thread = threading.Thread(
-                                target=self.load_thread_func, daemon=True
-                            )
-                            self.load_thread.start()
-
-                        def load_thread_func(self):
-                            while True:
-                                task = self.load_queue.get()
-                                if task is None:
-                                    return
-                                idx, pending, ready_event = task
-                                ok = self.load_layer_wise(
-                                    idx, pending, ready_event=ready_event
-                                )
-                                read_outcomes.append(ok)
-                                read_done.set()
-
-                        def load_layer_wise(
-                            self, counter_index, request_transfers, *, request_ids=None, ready_event=None
-                        ):
-                            if ready_event is not None:
-                                ready_event.synchronize()
-                            return True
-                else:
-                    class _SparkLinker:
-                        def __init__(self, server_args, params):
-                            self.storage = SimpleNamespace(
-                                store=SimpleNamespace(warmup_dfs_h2d=warmup)
-                            )
-                            self.host_prefetch_enabled = False
-                            self.load_queue = Queue()
-                            self.load_threads = 3
-                            self.load_io_executor = ThreadPoolExecutor(max_workers=3)
-                            ready = threading.Event()
-                            self.load_thread = threading.Thread(
-                                target=self.load_thread_func,
-                                kwargs={"warmup_device": 4, "startup_ready": ready},
-                                daemon=True,
-                            )
-                            self.load_thread.start()
-                            ready.wait(timeout=10)
-                            self._warm_load_io_pool(4)
-
-                        def _warm_load_io_pool(self, device):
-                            barrier = threading.Barrier(self.load_threads)
-
-                            def run():
-                                barrier.wait(timeout=5)
-                                return self.storage.store.warmup_dfs_h2d(device)
-
-                            futs = [
-                                self.load_io_executor.submit(run)
-                                for _ in range(self.load_threads)
-                            ]
-                            for fut in futs:
-                                fut.result(timeout=10)
-
-                        def load_thread_func(self, warmup_device=None, startup_ready=None):
-                            try:
-                                if warmup_device is not None:
-                                    self.storage.store.warmup_dfs_h2d(warmup_device)
-                            finally:
-                                if startup_ready is not None:
-                                    startup_ready.set()
-                            while True:
-                                task = self.load_queue.get()
-                                if task is None:
-                                    return
-                                idx, pending, ready_event = task
-                                ok = self.load_layer_wise(
-                                    idx, pending, ready_event=ready_event
-                                )
-                                read_outcomes.append(ok)
-                                read_done.set()
-
-                        def load_layer_wise(
-                            self, counter_index, request_transfers, *, request_ids=None, ready_event=None
-                        ):
-                            if ready_event is not None:
-                                ready_event.synchronize()
-                            return True
-
-                registry = _RealLikeHookRegistry()
-                registry.register("L.__init__", mooncake_reads.around_init, registry.HookType.AROUND)
-                registry.register(
-                    "L.load_thread_func",
-                    mooncake_reads.before_load_thread_func,
-                    registry.HookType.BEFORE,
-                )
-                registry.register(
-                    "L.load_layer_wise",
-                    mooncake_reads.around_load_layer_wise,
-                    registry.HookType.AROUND,
-                )
-                registry.apply_to(
-                    {
-                        "L.__init__": (_SparkLinker, "__init__"),
-                        "L.load_thread_func": (_SparkLinker, "load_thread_func"),
-                        "L.load_layer_wise": (_SparkLinker, "load_layer_wise"),
-                    }
-                )
-
-                with (
-                    patch.dict(sys.modules, {"torch": _fake_torch("6.2.0", 4)}),
-                    patch("hcu_sglang.mem_cache.mooncake_reads.apply_storage_layout"),
-                    patch("hcu_sglang.mem_cache.mooncake_prefetch.initialize") as init_prefetch,
-                ):
-                    linker = _SparkLinker(SimpleNamespace(), SimpleNamespace())
-                    try:
-                        # Exactly 1 warm-up per thread (1 load_thread + 3 IO workers = 4 total).
-                        self.assertEqual(len(warmed_by_thread), 4)
-                        self.assertEqual(list(warmed_by_thread.values()), [1, 1, 1, 1])
-                        self.assertIn(linker.load_thread.ident, warmed_by_thread)
-                        self.assertIsNone(linker._hcu_mooncake_read_options)
-                        init_prefetch.assert_not_called()
-
-                        # First formal read with ready_event succeeds and preserves GPU fence sync.
-                        linker.load_queue.put((0, [("r1", [])], _FakeEvent()))
-                        self.assertTrue(read_done.wait(timeout=10))
-                        self.assertTrue(synced.is_set())
-                        self.assertEqual(read_outcomes, [True])
-                    finally:
-                        linker.load_queue.put(None)
-                        linker.load_thread.join(timeout=10)
-                        linker.load_io_executor.shutdown(wait=True)
+        dsa_layer_split_linker.apply_storage_layout(
+            SimpleNamespace(
+                pool_group=SimpleNamespace(storage_layout_tag="dsals_v1_tag"),
+                storage=storage,
+            )
+        )
+        self.assertEqual(storage.mla_suffix, "cp0_pp0_dsals_v1_tag")
+        self.assertEqual(storage.mha_suffix, "cp0_pp0_dsals_v1_tag")
 
     def test_hooks_are_registered_and_listed_in_alignment_contract(self):
         registered = []

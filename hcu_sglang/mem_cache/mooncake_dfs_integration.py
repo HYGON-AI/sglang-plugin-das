@@ -102,11 +102,6 @@ def _warmup(original, store, manager=None):
 
 
 def around_warmup(original, store):
-    if (
-        getattr(store, "_dfs_health_manager", None) is not None
-        or callable(getattr(store, "get_local_dfs_health_policy", None))
-    ):
-        return _warmup(original, store)
     if not distributed_dfs_enabled():
         return _warmup(original, store)
     if not supports_feature(store.store, "dfs_health"):
@@ -297,39 +292,113 @@ def _is_truthy_env(name):
     return value is not None and value.strip().lower() in ("1", "true", "yes", "on", "enable")
 
 
-def _parse_standalone_override(raw_config):
-    parsed = None
+def _load_extra_config(raw_config):
+    if raw_config is None:
+        return "empty", None
     if isinstance(raw_config, dict):
-        parsed = raw_config
-    elif isinstance(raw_config, str):
+        return "ok", raw_config
+    if isinstance(raw_config, str):
         text = raw_config.strip()
-        if text.startswith("{"):
-            try:
+        if not text:
+            return "empty", None
+        try:
+            if text.startswith("@"):
+                path = text[1:]
+                ext = os.path.splitext(path)[1].lower()
+                if ext == ".json":
+                    with open(path, "r", encoding="utf-8") as fin:
+                        parsed = json.load(fin)
+                elif ext == ".toml":
+                    import tomllib
+
+                    with open(path, "rb") as fin:
+                        parsed = tomllib.load(fin)
+                elif ext in (".yaml", ".yml"):
+                    import yaml
+
+                    with open(path, "r", encoding="utf-8") as fin:
+                        parsed = yaml.safe_load(fin)
+                else:
+                    raise ValueError(f"unsupported config extension {ext!r}")
+            else:
                 parsed = json.loads(text)
-            except Exception:
-                return None
-    if isinstance(parsed, dict) and "standalone_storage" in parsed:
-        return bool(parsed["standalone_storage"])
+        except Exception as exc:
+            logger.warning(
+                "Mooncake unified DFS buffer pre-allocation skipped: unable to "
+                "inspect extra config %r: %s",
+                raw_config,
+                exc,
+            )
+            return "unknown", None
+        if isinstance(parsed, dict):
+            return "ok", parsed
+        logger.warning(
+            "Mooncake unified DFS buffer pre-allocation skipped: unexpected "
+            "extra config type %s",
+            type(parsed).__name__,
+        )
+        return "unknown", None
+    return "unknown", None
+
+
+def _path_uses_embedded_mooncake(raw_config):
+    status, extra = _load_extra_config(raw_config)
+    if status == "unknown":
+        return False
+    if status == "ok":
+        if extra.get("standalone_storage"):
+            return False
+        if (
+            extra.get("master_server_address") is not None
+            or extra.get("client_server_address") is not None
+        ):
+            return not bool(extra.get("standalone_storage", False))
+    config_path = os.environ.get("SGLANG_HICACHE_MOONCAKE_CONFIG_PATH")
+    if config_path:
+        try:
+            with open(config_path, "r", encoding="utf-8") as fin:
+                file_cfg = json.load(fin)
+        except Exception as exc:
+            logger.warning(
+                "Mooncake unified DFS buffer pre-allocation skipped: unable to "
+                "read SGLANG_HICACHE_MOONCAKE_CONFIG_PATH=%r: %s",
+                config_path,
+                exc,
+            )
+            return False
+        if not isinstance(file_cfg, dict):
+            return False
+        return not bool(file_cfg.get("standalone_storage", False))
+    return not _is_truthy_env("MOONCAKE_STANDALONE_STORAGE")
+
+
+def _first_present(*values):
+    for value in values:
+        if value is not None:
+            return value
     return None
 
 
-def _standalone_storage_enabled(config, server_args, external_mooncake, hicache_mooncake):
-    candidates = []
+def _uses_embedded_mooncake(config, server_args, external_mooncake, hicache_mooncake):
+    hicache_raw = _first_present(
+        getattr(config, "hicache_storage_backend_extra_config", None),
+        getattr(server_args, "hicache_storage_backend_extra_config", None)
+        if server_args is not None
+        else None,
+    )
     if external_mooncake:
-        candidates.extend((
+        external_raw = _first_present(
             getattr(config, "unified_cache_external_linker_config", None),
-            getattr(server_args, "unified_cache_external_linker_config", None) if server_args is not None else None,
-        ))
-    if hicache_mooncake:
-        candidates.extend((
-            getattr(config, "hicache_storage_backend_extra_config", None),
-            getattr(server_args, "hicache_storage_backend_extra_config", None) if server_args is not None else None,
-        ))
-    for raw in candidates:
-        override = _parse_standalone_override(raw)
-        if override is not None:
-            return override
-    return _is_truthy_env("MOONCAKE_STANDALONE_STORAGE")
+            getattr(server_args, "unified_cache_external_linker_config", None)
+            if server_args is not None
+            else None,
+            hicache_raw,
+        )
+        if _path_uses_embedded_mooncake(external_raw):
+            return True
+    if hicache_mooncake and _path_uses_embedded_mooncake(hicache_raw):
+        return True
+    return False
 
 
 def _is_multi_rank_or_multi_gpu(scheduler, parallel, server_args):
@@ -414,7 +483,7 @@ def _resolve_prepare_dfs_gpu_id(scheduler):
     if not (external_mooncake or hicache_mooncake):
         return None
 
-    if _standalone_storage_enabled(config, server_args, external_mooncake, hicache_mooncake):
+    if not _uses_embedded_mooncake(config, server_args, external_mooncake, hicache_mooncake):
         return None
     buf_env = os.environ.get("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES")
     if buf_env is not None and buf_env.strip() == "0":

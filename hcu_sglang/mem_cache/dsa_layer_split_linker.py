@@ -174,7 +174,7 @@ def around_build_direct_linker_pool_group(original, strategy, *, kvcache, params
 
 def apply_storage_layout(linker):
     tag = getattr(getattr(linker, "pool_group", None), "storage_layout_tag", None)
-    if tag is not None:
+    if tag:
         storage = linker.storage
         storage.mla_suffix += "_" + tag
         storage.mha_suffix += "_" + tag

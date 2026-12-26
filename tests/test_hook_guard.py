@@ -183,17 +183,6 @@ class HookGuardTests(unittest.TestCase):
         finally:
             hook_logger.filters = saved
 
-    def test_apply_hooks_forwards_extra_arguments(self):
-        received = []
-
-        def apply_with_prefixes(cls, *args, **kwargs):
-            received.append((args, kwargs))
-
-        self.registry.apply_hooks = classmethod(apply_with_prefixes)
-        hook_guard.install()
-        self.registry.apply_hooks(only_prefixes=("sglang.srt",))
-        self.assertEqual(received, [((), {"only_prefixes": ("sglang.srt",)})])
-
     def test_apply_hooks_still_propagates_real_errors(self):
         """A non-target failure inside apply_hooks must not be swallowed."""
         hook_guard.install()
