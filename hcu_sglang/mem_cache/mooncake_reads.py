@@ -1,5 +1,5 @@
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import os
 import threading
@@ -23,6 +23,8 @@ class _LoadThreadWarmupState:
     device: int
     entered: threading.Event
     ready: threading.Event
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    abandoned: bool = False
 
 
 def _is_positive_int(value):
@@ -220,7 +222,10 @@ def before_load_thread_func(linker, *args, **kwargs) -> None:
     state = getattr(linker, "_hcu_load_thread_warmup_state", None)
     if state is None:
         return
-    state.entered.set()
+    with state.lock:
+        if state.abandoned:
+            return
+        state.entered.set()
     try:
         store = getattr(getattr(linker, "storage", None), "store", None)
         if not _supports_optional_feature(store, "dfs_h2d_warmup"):
@@ -269,23 +274,38 @@ def around_init(original, linker, server_args, params, **kwargs):
     can_warmup = warmup_device is not None and _supports_optional_feature(
         store, "dfs_h2d_warmup"
     )
-    if can_warmup:
-        if warmup_state is not None:
-            load_thread = getattr(linker, "load_thread", None)
-            if isinstance(load_thread, threading.Thread) and load_thread.is_alive():
-                if warmup_state.entered.wait(timeout=POOL_SPINUP_TIMEOUT_S):
-                    if not warmup_state.ready.wait(timeout=LOAD_IO_WARMUP_TIMEOUT_S):
-                        raise RuntimeError(
-                            f"Mooncake load-thread H2D warm-up timed out after "
-                            f"{LOAD_IO_WARMUP_TIMEOUT_S}s; load thread is blocked "
-                            f"and cannot serve reads."
-                        )
-                else:
+    if warmup_state is not None:
+        load_thread = getattr(linker, "load_thread", None)
+        thread_alive = isinstance(load_thread, threading.Thread) and load_thread.is_alive()
+        if can_warmup and thread_alive:
+            entered = warmup_state.entered.wait(timeout=POOL_SPINUP_TIMEOUT_S)
+            if not entered:
+                with warmup_state.lock:
+                    if not warmup_state.entered.is_set():
+                        warmup_state.abandoned = True
+                    else:
+                        entered = True
+                if not entered:
                     logger.warning(
                         "Mooncake load-thread H2D warm-up hook did not run within %ss; "
-                        "the first load may carry the initialization cost.",
+                        "skipping load-thread warm-up so it cannot run unsupervised.",
                         POOL_SPINUP_TIMEOUT_S,
                     )
+        else:
+            with warmup_state.lock:
+                if not warmup_state.entered.is_set():
+                    warmup_state.abandoned = True
+                    entered = False
+                else:
+                    entered = True
+        if entered:
+            if not warmup_state.ready.wait(timeout=LOAD_IO_WARMUP_TIMEOUT_S):
+                raise RuntimeError(
+                    f"Mooncake load-thread H2D warm-up timed out after "
+                    f"{LOAD_IO_WARMUP_TIMEOUT_S}s; load thread is blocked "
+                    f"and cannot serve reads."
+                )
+    if can_warmup:
         _warm_load_io_pool(linker, warmup_device)
     linker._hcu_mooncake_read_options = (
         page_wise, _supports_optional_feature(linker.storage.store, "read_layout")

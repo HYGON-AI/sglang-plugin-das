@@ -294,7 +294,7 @@ def _standalone_env_enabled():
         return bool(envs.MOONCAKE_STANDALONE_STORAGE.get())
     except Exception:
         value = os.environ.get("MOONCAKE_STANDALONE_STORAGE")
-        return value is not None and value.strip().lower() in ("true", "1", "yes", "y")
+        return value is not None and value.lower() in ("true", "1", "yes", "y")
 
 
 def _has_store_address(cfg):
@@ -379,6 +379,11 @@ def _path_uses_embedded_mooncake(raw_config):
             )
             return False
         return not bool(file_cfg.get("standalone_storage", False))
+    if (
+        "MOONCAKE_MASTER" not in os.environ
+        and "MOONCAKE_CLIENT" not in os.environ
+    ):
+        return False
     return not _standalone_env_enabled()
 
 
