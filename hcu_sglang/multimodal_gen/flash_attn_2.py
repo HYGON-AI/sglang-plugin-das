@@ -27,18 +27,20 @@ def _can_use_strided_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> b
         or not q.is_cuda
         or q.device != k.device
         or q.device != v.device
-        or not (q.dtype == k.dtype == v.dtype == torch.bfloat16)
+        or not (q.dtype == k.dtype == v.dtype)
+        or q.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
         or q.ndim != 3
-        or q.shape[1:] != (7, 128)
+        or q.shape[2] != 128
         or not q.shape[0]
         or q.shape[0] % 64
         or not (q.shape == k.shape == v.shape)
-        or not (q.stride() == k.stride() == v.stride() == (2688, 384, 1))
+        or not (q.stride() == k.stride() == v.stride() == (q.shape[1] * 384, 384, 1))
         or get_gcn_arch(q.device.index).partition(":")[0] != "gfx938"
     ):
         return False
     base = q.data_ptr()
-    return base % 16 == 0 and k.data_ptr() == base + 256 and v.data_ptr() == base + 512
+    offset = q.element_size() * 128
+    return base % 16 == 0 and k.data_ptr() == base + offset and v.data_ptr() == base + 2 * offset
 
 
 class HcuFlashAttention2Backend(FlashAttention2Backend):
@@ -63,6 +65,20 @@ class HcuFlashAttention2Impl(FlashAttention2Impl):
             and re.fullmatch(r"blocks\.[0-9]+\.attn", kwargs.get("prefix") or "") is not None
         )
 
+    def get_ulysses_packer(self, q, world_size):
+        if not self._fp8_qkv:
+            return None
+        if (
+            q.dtype != torch.bfloat16
+            or q.shape[1:] != (world_size * 7, 128)
+            or q.shape[0] * world_size % 64
+            or get_gcn_arch(q.device.index).partition(":")[0] != "gfx938"
+        ):
+            return NotImplemented
+        from hcu_sglang.multimodal_gen.ulysses_triton import pack_fp8
+
+        return pack_fp8
+
     def forward_varlen(
         self,
         query: torch.Tensor,
@@ -80,7 +96,7 @@ class HcuFlashAttention2Impl(FlashAttention2Impl):
         packed = (self._strided_qkv or self._fp8_qkv) and _can_use_strided_qkv(
             query, key, value
         )
-        if packed and self._fp8_qkv:
+        if packed and self._fp8_qkv and query.dtype == torch.bfloat16 and query.shape[1] == 7:
             qkv = query.as_strided((*query.shape[:2], 384), query.stride())
             limit = torch.finfo(torch.float8_e4m3fn).max
             query, key, value = qkv.clamp(-limit, limit).to(torch.float8_e4m3fn).split(128, -1)

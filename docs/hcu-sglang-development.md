@@ -107,6 +107,10 @@
 
 - [2026-12-24 DeepSeek-V4.1 单机 DP8 MegaMoE 视觉输入](#2026-12-24-deepseek-v41-单机-dp8-megamoe-视觉输入)
 
+- [2026-12-23 MiniMax-H3 与通用 Ulysses 通信重叠](#2026-12-23-minimax-h3-与通用-ulysses-通信重叠)
+- [2026-12-24 单一分组配置与后端验证](#2026-12-24-单一分组配置与后端验证)
+- [2026-12-26 MiniMax-H3 QK RMSNorm 与 RoPE 融合](#2026-12-26-minimax-h3-qk-rmsnorm-与-rope-融合)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 - [2026-12-15 LTX-2.3 VAE 空间分块并行解码](#2026-12-15-ltx-23-vae-空间分块并行解码)
 - [2026-12-24 W4A8 专家权重延迟转置](#2026-12-24-w4a8-专家权重延迟转置)
@@ -8128,6 +8132,93 @@ torch_sdpa，关闭 Cache-DiT 和 torch.compile。B1，1920×1088，121 帧，24
 
 提交前通过 L0、16 项后端测试和 18 组 CPU 检查。CPU 检查模拟设备和 FA2 调用，覆盖开关组合、层名、裁剪和布局回退。用 FFmpeg 完整解码了已有的 5、10、15 秒样片。10 秒和 15 秒未核验逐层 FP8 调用，本次未重新生成视频或评估画质。
 
+## 2026-12-23 MiniMax-H3 与通用 Ulysses 通信重叠
+
+SGLang 1.0.0，插件基线 `5da498c`，adapter 源码基线 `a9d12c5`。已有 5 秒样例的 rank 0 轨迹中，2,500 次 FP8 FA2 的输入交换、注意力、输出交换依次执行，耗时中位数分别为 1.636、13.397、0.627 ms。该轨迹仅用于定位串行区间。
+
+### 调度与计算接口
+
+`ulysses_overlap.pipelined_attention(q, k, v, group, attend, groups=2, pack=pack_qkv)` 可独立使用。Q、K、V 是形状相同、设备和类型一致的 `[本地行数, 总头数, 头维度]` 张量。总头数须能被通信组大小整除。调度器将每个目标 rank 的头按比例划分为若干非空组，例如 7 个头可分为 3+4 或 2+2+3。输入交换按组异步发起。取得一组完整序列后立即调用 `attend(q, k, v)` 并异步发回结果，允许后续输入交换和先前输出交换与计算并行。回调在各头间须相互独立，返回保持行数和头数的三维张量。所有 rank 必须使用一致的分组、打包和计算配置。
+
+默认打包仅调整布局，保留输入精度。可选打包回调接收 `(q, k, v, world_size, start, count)`，返回按目标 rank 连续存放的 `[world_size, 本地行数, count, 3 * 头维度]` 张量。回调自行决定传输类型。单字节元素按字节交换，接收后保留原类型。输出沿用计算结果的类型。`ulysses_triton.py` 提供原精度打包、可选 E4M3FN 打包以及两组输出重排，多组重排走 PyTorch。
+
+### MiniMax-H3 接入与分组配置（2026-12-24 更新）
+
+`minimax_h3_ulysses.py` 接入 SGLang 的集合通信入口，由上游 `_minimax_h3_group_attend` 适配当前稠密注意力后端和原始序列边界。新调度器没有模型或注意力库依赖。目前自动接入 MiniMax-H3 的推理路径。稀疏注意力、Ring、门控压缩、非零 dropout、编译、图捕获以及不兼容的分组沿用原路径。每层首次执行或形状、类型、分组、后端或主机端序列边界变化时与同后端的串行结果逐元素比对。组内 MIN 检查失败时，所有 rank 返回参考结果并停用该层的新增路径。
+
+- [分组配置](configuration.md#minimax-h3-的-ulysses-通信与计算重叠) 只读取 SGLang 的 `SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS`。默认值 `-1` 自动尝试两组。此前依赖独立开关默认关闭的任务应显式设为 `0` 或 `1`。原有两个布尔开关均已移除。
+- `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FA2_FP8` 只控制原有 FA2 计算精度。关闭时 BF16 QKV 直接交换。开启且符合原有 gfx938、每卡 7 头、维度 128、全局行数按 64 对齐的主干条件时，FA2 选择融合打包器，按原有范围裁剪后转换为 FP8，输入载荷减半。由后端拒绝的形状走原路径。其他后端无需实现该选择接口。
+
+### 2026-12-24 单一分组配置与后端验证
+
+本轮在插件 `5da498c` 及已有工作区改动上整合。SGLang 1.0.0 wheel 的 `commit_id` 为空，实际运行加载镜像内的 adapter `g692cb2`，本地 adapter 源码未修改。测试环境为 DTK 26.10、PyTorch 2.13.0、AITER 0.1.9、FlashAttention 2.8.4 和共享的 8 张 gfx938。
+
+1. `minimax_h3_ulysses.py` 从框架读取分组数，按设备、输入和后端的实际 `forward_varlen` 实现判断可用性。保留上游的序列边界和计算回调。分组校验失败后，后续调用返回 `None`，让 H3 调用方直接执行串行分支，避免原生 AITER 分组再次接管。
+2. `ulysses_overlap.py` 按组排队执行两次异步 All-to-All 和中间的 Attention 回调，逐组释放已消费的接收缓冲。调度器不判断后端名称。`flash_attn_2.py` 通过可选打包接口选择 FP8 转换。默认打包保留输入精度。
+3. 本镜像中的 `aiter.jit.core` 缺少 SGLang 原生 AITER 模块导入所需的 `ENABLE_CK`。HCU 在这种情况下通过 `attention.py` 选择 `aiter_triton.py`，复用 AITER Triton 的变长接口。具备该符号的安装保留 SGLang 的后端选择。未修改框架或 AITER 包。
+4. CPU 通过 Gloo 的 2、4、8 进程检查。`--sglang` 另用实际 H3 入口、SDPA 和 Gloo，替代硬件检测与 SP 组配置，验证默认、0、1、2、3、7、8 组。仅在 rank 3 注入偏差后，全部 8 个 rank 在当次和下一次调用都返回串行结果。
+
+每种后端均在 8 卡上通过 1,024 tokens 的两组、三组和 37,760 tokens 的两组检查。分组同步、异步和串行各运行三轮，检查回调头数、输入类型、结果有限性和逐元素相等。以下计时只覆盖长序列的 `_minimax_h3_attention_core_impl`，不含投影与整模推理。每卡输入为 BF16 的 `[4720, 3, 56, 128]`，全局序列边界为 `[0, 37752, 37760]`，固定种子 42 加 rank。三种路径按六种排列各测五次，取每轮最慢 rank 的平均耗时，再取六轮中位数。
+
+| 后端 | 串行 ms | 同步分组 ms | 异步分组 ms | 各卡通信与主计算核重叠占通信时间的中位数 |
+|---|---:|---:|---:|---:|
+| FA2 FP8 | 17.326 | 16.093 | 15.315 | 70.33% |
+| FA2 BF16 | 28.021 | 28.466 | 27.999 | 49.91% |
+| Torch SDPA | 28.114 | 28.583 | 28.097 | 50.93% |
+| AITER Triton | 46.378 | 46.929 | 47.220 | 30.51% |
+
+FA2 FP8 的总耗时下降约 11.6%，其中异步调度相对相同打包的同步分组再下降约 4.8%。BF16 与 SDPA 基本持平。AITER 在这个形状慢约 1.8%，可以设置分组数为 0。96 份轨迹覆盖上述 12 种组合。长序列四种路径在每个 rank 上都出现实际重叠，短序列部分 rank 未观察到重叠。运行时有设备库解压错误和已退役的 custom AR 导入提示，测试完成且主计算核和 RCCL 核均有轨迹。未验证整模生成、端到端加速或其他设备。
+
+本轮 CPU 回归覆盖 Diffusion、MiniMax-H3 和离线导览，86 项通过，32 项跳过。结构检查及导览快照检查通过，浏览器已验证搜索、目录跳转及 1360 和 390 像素宽的布局。启动脚本已通过容器入口解析及环境变量传递检查，未启动完整模型服务。图捕获仅验证分支判断，未执行整模 Graph 回放。
+
+### 2026-12-24 同步 main 后的提交验证
+
+以插件 `4403825` 和 adapter `820f344` 为基线。插件提交包含 Ulysses 分组调度、Triton 打包与重排、FA2 和 AITER 接入、测试与导览。adapter 沿用原有实现。注册测试补齐了 main 新增的三个视频 Hook，分别检查 AITER 有无 `ENABLE_CK` 时的注册目标。
+
+在 SGLang 1.0.0 的 CPU 模式下，相关 pytest 回归通过 75 项，跳过 31 项设备测试。Gloo 的 2、4、8 进程结果与串行 SDPA 逐元素相同。向单个进程注入偏差后，8 个进程都返回串行结果，下一次调用仍走串行。L0、导览快照及浏览器宽窄屏导航检查通过。本次未复测 GPU 性能或整模生成，上表计时来自同步前的验证。
+
+### 通用实现验证
+
+从插件仓库根目录运行。长序列比较串行、分组同步和分组异步三种路径，短序列按两组和三组验证。正式性能比较应使用独占设备。
+
+```bash
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+HIP_VISIBLE_DEVICES=-1 ROCR_VISIBLE_DEVICES=-1 GLOO_SOCKET_IFNAME=lo \
+  python3 tests/runtime/minimax_h3_ulysses_cpu.py --sglang
+AllTOAll_STREAM_WITH_COMPUTE=1 torchrun --standalone --nproc-per-node=8 \
+  tests/runtime/minimax_h3_ulysses_gpu.py --tokens 37760 --mode fp8 bf16 sdpa aiter \
+  --groups -1 --trace artifacts/h3-overlap/full
+for groups in 2 3; do
+  AllTOAll_STREAM_WITH_COMPUTE=1 torchrun --standalone --nproc-per-node=8 \
+    tests/runtime/minimax_h3_ulysses_gpu.py --tokens 1024 --mode bf16 fp8 sdpa aiter \
+    --groups "$groups" --trace "artifacts/h3-overlap/small-$groups" --trace-only
+done
+```
+
+`--groups` 仅用于测试，覆盖测试进程的分组环境变量，串行参照固定为 0。`--trace-only` 保留数值校验，初始化时跳过未使用的额外设备通信器。每个 rank 采集三轮，`--with-stack` 输出 `overlap-rank-<rank>-stack.json`，记录 Python 调用栈及输入形状。指定多个模式时按模式划分输出目录。
+
+### 2026-12-23 整合前的验证记录
+
+- 共享的 8 张 BW1100 上，37,760 tokens 的 BF16 FA2、FP8 FA2 及 1,024 tokens 的 BF16 FA2、FP8 FA2、PyTorch SDPA 均通过三轮逐元素校验。校验同时检查分组是否实际执行及回调所收精度。40 份轨迹的输入交换类型分别为 BF16 或 FP8 字节，输出为 BF16。长序列两种精度的全部 rank 均观察到通信与主计算核重叠。短序列 SDPA 的 8 个 rank 中有 7 个观察到重叠。共享环境下未重新评估性能增益。
+- Gloo 的 2、4、8 进程测试覆盖 FP32、FP16、BF16、32/64/128 维头及 2/3 组，均与串行 SDPA 逐元素相同。CPU 使用最多 64 行的独立分段验证通信布局。
+- gfx938 通过 9 项重叠测试，覆盖非连续输入、非整块尾部、传输精度、异步顺序及校验回退。CPU 环境通过 3 项 QK Norm 测试和 48 项扩散测试，另有 2 项扩散测试依赖 HIP 跳过。注册测试同步了基线已有的 7 个扩散目标及 FP8 重量化目标。未验证其他模型、其他实卡拓扑和整模出片。
+
+### 早期 FP8 专用实现的独立计时
+
+以下数字仅适用于重构前的 FP8 专用实现。
+
+8 张 BW1100 上，初版用 `torch.cat` 打包，串行 17.326 ms，异步 17.747 ms。改用 Triton 将目标 rank 重排、裁剪和 FP8 转换合入一个内核，输出重排也由单个内核完成。最终在同一进程组内比较三种实现。每个 rank 生成形状为 `[4720, 3, 56, 128]` 的随机 BF16 QKV，种子为 42 加 rank，全局序列边界为 `[0, 37752, 37760]`。三轮校验交替使用原输入和取负输入，8 个 rank 上两种分组输出均为有限值，与串行 FP8 逐元素相等，未触发回退。三种实现按六种排列各测一轮，每轮每种连续调用五次，以设备事件测量平均耗时，取最慢 rank 的值，再取六轮中位数。
+
+| 注意力核心实现 | 每次耗时 | 相对串行耗时降幅 |
+| --- | ---: | ---: |
+| 原串行 FP8 FA2 | 17.331 ms | — |
+| 3 + 4 头、融合打包、FP8 传输、同步等待 | 16.057 ms | 7.3% |
+| 相同分组与打包、异步通信重叠 | 15.289 ms | 11.8% |
+
+相同分组下，异步比同步少 0.769 ms，降幅 4.8%。另外采集三轮轨迹，每张卡有 12 个 RCCL 核和 6 个 FP8 FA2 核。按各卡 RCCL 核与 FA2 核的重叠时间除以 RCCL 核总时长，范围为 66.8% 至 76.6%，中位数为 69.0%。该比例包含并发执行时的资源竞争，不能直接换算为节省时间。
+
+计时覆盖 `_minimax_h3_attention_core_impl` 中的打包、双向交换、FA2 和输出重排。未测投影、其他 DiT 算子、整模出片速度和视频质量。测试进程记录了 AITER 后端 Hook 加载失败和设备库解压错误，所测 FA2 路径已通过内核轨迹及数值校验确认。
+
 ## MiniMax-H3-Image FP32 参考图 padding 融合
 
 `SGLANG_HCU_MINIMAX_H3_IMAGE_REFERENCE_PADDING=1` 在单张 gfx936 的 2048×2048、
@@ -8343,3 +8434,61 @@ B 比 A1、A2 分别节省 15.5% 和 23.9%。A2 与 B 的页缓存清理耗时�
 保留原有 HIP、DSpark 和线性草稿链检查。缺少模块绑定时补齐 `_hip`，对每个需要恢复的实例调用上游 `init_sparse_backend`，初始化成功后设置 `is_hip`。沿用 SGLang 的推测解码参数。
 
 基于 main 的 `6e3d66b`，在 SGLang 1.0.0 和 gfx938 环境运行 MiniMax M3.1 相关单测，60 项通过，覆盖逐实例初始化、非 DSpark 跳过和分叉草稿拒绝。八卡模型捕图和请求验证在 #420 发布线完成，本分支核对修复与测试文件一致，未重复整模测试。
+
+## 2026-12-26 MiniMax-H3 QK RMSNorm 与 RoPE 融合
+
+HCU 的 `sgl_kernel.rotary` 以 FP32 计算旋转乘积与加减，写回时才舍入至 BF16。原融合核对每个乘积提前舍入，导致预热时逐元素校验失败。
+插件基于 SGLang 1.0.0 同名文件实现 [Triton 融合内核](../hcu_sglang/kernels/ops/diffusion/norm/aten_head_rmsnorm_triton.py)，沿用 RMSNorm 的归约顺序和 BF16 输出，旋转乘积和加减保留 FP32 精度，未旋转通道直接写回。
+
+[MiniMax-H3 注册入口](../hcu_sglang/multimodal_gen/minimax_h3.py) 通过扩散插件的 AROUND Hook 接入模型模块的 `aten_head_rmsnorm`。
+模型继续负责布局、类型检查和 `BitExactFusionGate` 首次精度校验。内核通过 `x.stride(-3)` 直接读取非连续 Q/K 视图。
+非 HCU、缺少 `torch.version.__hcu_version__` 标记或无 RoPE 缓存时，Hook 调用传入的原函数。
+原有 `SGLANG_HCU_H3_VIDEO=qk` 专用路径的优先级不变。
+
+### 精简内核前的设备验证
+
+在 gfx938、SGLang 1.0.0、DTK 2610、HCU adapter g692cb2 上启用 `hcu_diffusion`，确认模型从宿主包加载，融合核从插件加载。
+注册与分发测试共 16 项通过，含开启 `HCU_PLUGIN_RUN_GPU_TESTS=1` 的 HCU 对照。
+实际模型函数使用 17 和 4720 个 token、56 个头、头维度 128、旋转维度 96 的非连续 BF16 Q/K 输入，
+结果与 PyTorch RMSNorm 和 HCU RoPE 逐元素相同，V 保持不变。已验证构建出的 wheel 包含内核与注册代码。
+
+FL2VA 在 8 张 gfx938 上使用 TP 1、Ulysses 8、FA2 FP8 和非连续 QKV。
+同一 5 秒 768P 请求、种子 42、50 步生成的 MP4 与迁移前逐字节相同。
+另采集 3 个去噪步的 GPU trace，每卡命中 `_aten_head_rmsnorm_kernel` 300 次，独立 `_rope_neox_kernel` 0 次。
+未验证其他硬件、图回放和可选的 `qk.so` 分支。
+
+精简时将构建标记判断移到模型 Hook。此前的 Triton CPU 解释器对比覆盖连续与非连续 Q/K、旋转维度 96 和 128，精简前后结果相同。gfx938 离线编译的机器码段在旋转维度 96 的整块和尾行配置、维度 128 的整块配置下逐字节相同。
+
+### 本次提交验证
+
+基于 `2332d71` 单独导出融合内核、模型 Hook、目标清单和测试。在 Python 3.12、SGLang 1.0.0、DTK 2610 环境中执行以下检查。
+
+- 设置 `SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu`，用 unittest 运行 `test_minimax_h3_*.py`、`test_diffusion_plugin_registration.py` 和 `test_build_guide.py`，47 项通过，6 项设备测试跳过。
+- 在 CPU 进程中禁用 FlashAttention 设备扩展，使用宿主模型和扩散注册表检查目标签名及重复注册。模拟 HCU 检测和内核调用，确认模型调用进入插件。
+- Triton CPU 解释器的 BF16 转换默认截断。分别按截断语义和在测试进程中使用 PyTorch BF16 舍入进行对照，连续与非连续 Q/K 在 2 和 17 个 token、56 个头、旋转维度 96 和 128 下均与对应参考逐元素一致，输入 QKV 未变。
+- 两种旋转维度的整块及尾行配置均通过 gfx938 离线编译。构建 wheel 后逐字节核对了内核和注册文件。
+
+### gfx938 实卡复测
+
+从提交快照单独导出插件，使用 SGLang 1.0.0、DTK 2610、PyTorch 2.13.0 和 HCU adapter g692cb2。开启 `HCU_PLUGIN_RUN_GPU_TESTS=1` 后重新运行上述三组测试，53 项全部通过，其中包括首次检查时跳过的 6 项设备测试。
+
+- 通过 `hcu_diffusion` 加载模型 Hook，实际调用宿主 `_apply_qk_norm_rope`。BF16 输入为 56 头、头维 128。17 个 token 覆盖连续与非连续 Q/K、旋转维度 96 和 128，4720 个 token 覆盖非连续 Q/K、旋转维度 96。五组输出均与 PyTorch RMSNorm 加 HCU RoPE 逐元素一致，融合检查通过，输入 QKV 未改变。
+- 对 4720 个 token 的同一份 Q 输入，直接调用宿主原融合核有 7,818,985 个元素与参考不同，最大绝对误差为 0.0625。插件融合核的差异元素数为 0。
+- 单卡捕获融合算子，旋转维度 96 和 128 各回放 3 次。每次更换 QKV、权重、旋转缓存和位置，Q/K 结果均与参考逐元素一致。未验证整模图回放。
+- 在同一张卡和同一组非连续 `[4720, 56, 128]` Q/K 上，切换宿主 `BitExactFusionGate.disabled`，分别调用已验证的融合路径和回退路径。确认输出逐元素一致后各预热 10 次，按交替顺序用设备事件测量 12 轮，每轮 30 次。每轮平均单次耗时的中位数从 2.997 ms 降至 0.348 ms，算子加速约 8.62 倍。
+
+### FL2VA 八卡整模复测
+
+使用 TP 1、SP/Ulysses 8、Ring 1、FA2 FP8、非连续 QKV 和自动流水分组。服务预热后，按同一橘猫提示词、5 秒、768P、16:9、种子 42 发起 50 步生成请求，再单独采集 3 步去噪的 GPU trace。
+
+| 插件版本 | 50 步去噪耗时 | 服务端推理耗时 | 50 步输出 |
+|---|---:|---:|---|
+| 父提交 `2332d71` | 86.65 秒 | 91.72 秒 | 基线 |
+| 融合版第 1 次 | 80.75 秒 | 85.87 秒 | 与基线逐字节一致 |
+| 融合版第 2 次 | 78.97 秒 | 84.16 秒 | 与基线逐字节一致 |
+
+三份 MP4 的 SHA-256 均为 `98e8c40daaa0469f4fec5cb64aade95c6a61b379455e05d31bfd1d9a57a40242`。服务端耗时来自 `inference_time_s`。基线仅测一次，融合版测两次，共享节点的负载有变化，耗时仅供本轮对照。
+
+父提交在预热时因逐元素校验不一致而回退。两次 3 步采样中，每卡独立 `_rope_neox_kernel` 均执行 300 次，融合核 0 次。融合版通过首次校验，三次采样中每卡 `_aten_head_rmsnorm_kernel` 均执行 300 次，独立 RoPE 0 次。
+
+3 步采样的输出存在一次差异。父提交两份 MP4 一致，融合版后两份与它们逐字节一致。融合版首次采样的音频与基线一致，解码视频从第 30 帧开始有差异，全片平均 PSNR 为 50.77 dB。差异原因尚未定位，不能由内核命中推断所有请求都能逐字节复现。

@@ -51,6 +51,19 @@ set +a
 
 本仓 `hcu_sglang` 已包含来源插件的配置开关和 `hcu` 入口；具体以当前代码为准，不假定存在统一的 `HCU_DISABLE_OPS` 或额外配置服务。
 
+### MiniMax-H3 的 Ulysses 通信与计算重叠
+
+加载本版 `hcu_diffusion` 后，所有 rank 用同一个 SGLang 整数配置 `SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS`。启动前在各节点设置相同的值。
+
+| 取值 | HCU 上 MiniMax-H3 的行为 |
+|---|---|
+| 未设置或 `-1` | 自动尝试两组，若每卡 7 个头则拆成 3 + 4 |
+| `0` 或 `1` | 关闭分组，保留串行输入交换、Attention 和输出交换 |
+| `2` 到每卡头数 | 按指定组数划分，允许不等宽。例如 7 个头分 3 组时为 2 + 2 + 3 |
+| 大于每卡头数 | 分组无效，交还 SGLang |
+
+只在 Ulysses 稠密推理、各头可独立计算且支持 `forward_varlen` 时使用。Ring、图捕获和不兼容的输入沿用原路径。每层首次使用新配置时，所有 rank 核对分组与串行输出。任意 rank 检查失败时，该层返回参考值，后续保持串行。FA2 的 FP8 开关独立控制精度。
+
 ### Diffusion 在线 FP8 权重粒度
 
 ```bash

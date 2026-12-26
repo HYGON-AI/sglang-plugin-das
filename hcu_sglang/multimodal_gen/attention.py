@@ -109,6 +109,8 @@ def around_rocm_backend_selection(
     original: Callable[..., str], cls, selected_backend, head_size: int, dtype
 ) -> str:
     backend_name = getattr(selected_backend, "name", None)
+    if backend_name == "AITER" and _use_triton_aiter():
+        return "hcu_sglang.multimodal_gen.aiter_triton.HcuAiterBackend"
     if is_hcu() and backend_name == "SAGE_ATTN":
         if (backend := _hcu_sage_backend()) is not None:
             return backend
@@ -139,6 +141,18 @@ def around_rocm_backend_selection(
     return original(cls, selected_backend, head_size, dtype)
 
 
+def _use_triton_aiter() -> bool:
+    if not is_hcu():
+        return False
+    try:
+        core = importlib.import_module("aiter.jit.core")
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"aiter", "aiter.jit", "aiter.jit.core"}:
+            raise
+        return False
+    return not hasattr(core, "ENABLE_CK")
+
+
 def around_aiter_forward_varlen(
     original: Callable[..., Any],
     attention_impl,
@@ -151,9 +165,13 @@ def around_aiter_forward_varlen(
     cu_seqlens_host=None,
 ):
     import aiter
-    from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER_GFX942
+    from sglang.multimodal_gen.runtime.platforms import aiter as platform_aiter
 
-    if not is_hcu() or USE_AITER_GFX942 or hasattr(aiter, "flash_attn_varlen_func"):
+    if (
+        not is_hcu()
+        or getattr(platform_aiter, "USE_AITER_GFX942", False)
+        or hasattr(aiter, "flash_attn_varlen_func")
+    ):
         return original(
             attention_impl,
             query,
@@ -164,6 +182,14 @@ def around_aiter_forward_varlen(
             cu_seqlens_host=cu_seqlens_host,
         )
 
+    return triton_aiter_varlen(
+        attention_impl, query, key, value, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+    )
+
+
+def triton_aiter_varlen(
+    attention_impl, query, key, value, *, cu_seqlens, max_seqlen, cu_seqlens_host=None
+):
     attention_func = importlib.import_module(
         "aiter.ops.triton.mha"
     ).flash_attn_varlen_func
@@ -180,6 +206,7 @@ def around_aiter_forward_varlen(
         max_seqlen_k=max_seqlen,
         softmax_scale=attention_impl.softmax_scale,
         causal=attention_impl.causal,
+        dropout_p=getattr(attention_impl, "dropout_p", 0.0),
         config={
             "BLOCK_M": 128,
             "BLOCK_N": 64,
@@ -276,12 +303,13 @@ def register_hooks(registry=None) -> None:
         around_rocm_backend_selection,
         HookType.AROUND,
     )
-    HookRegistry.register(
-        "sglang.multimodal_gen.runtime.layers.attention.backends.aiter."
-        "AITerImpl.forward_varlen",
-        around_aiter_forward_varlen,
-        HookType.AROUND,
-    )
+    if registry is None or not _use_triton_aiter():
+        HookRegistry.register(
+            "sglang.multimodal_gen.runtime.layers.attention.backends.aiter."
+            "AITerImpl.forward_varlen",
+            around_aiter_forward_varlen,
+            HookType.AROUND,
+        )
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.layers.attention.turbo_layer."
         "MinimalA2AAttnOp.forward",
