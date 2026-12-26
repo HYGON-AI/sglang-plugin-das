@@ -8,6 +8,22 @@ import torch
 
 from hcu_sglang.utils.detection import get_gcn_arch, is_hcu
 
+_HCU_ROPE_FP32 = getattr(torch.version, "__hcu_version__", None) is not None
+
+
+def around_aten_head_rmsnorm(
+    original, x, weight, eps, cos_sin_cache=None, positions=None
+):
+    if cos_sin_cache is None or not _HCU_ROPE_FP32 or not is_hcu():
+        return original(x, weight, eps, cos_sin_cache, positions)
+
+    from hcu_sglang.kernels.ops.diffusion.norm.aten_head_rmsnorm_triton import (
+        aten_head_rmsnorm,
+    )
+
+    return aten_head_rmsnorm(x, weight, eps, cos_sin_cache, positions)
+
+
 def around_apply_qk_norm(
     original: Callable[..., Any], q, k, q_norm, k_norm, head_dim: int
 ):
@@ -85,6 +101,11 @@ def register_hooks(registry=None) -> None:
 
         HookRegistry = registry
         minimax_h3_teacache.register_hooks(registry, HookType)
+        HookRegistry.register(
+            "sglang.multimodal_gen.runtime.models.dits.minimax_h3.aten_head_rmsnorm",
+            around_aten_head_rmsnorm,
+            HookType.AROUND,
+        )
         HookRegistry.register(
             "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
             "_minimax_h3_collective_pipelined_attention",
