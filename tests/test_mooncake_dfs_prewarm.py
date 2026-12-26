@@ -747,42 +747,33 @@ class TestDfsH2dWarmupCapabilityAndThreads(unittest.TestCase):
             if hasattr(linker, "load_thread"):
                 linker.load_thread.join(timeout=5)
 
-    def test_constructor_capability_error_still_waits_for_entered_load_thread_warmup(self):
-        entered = threading.Event()
-        release = threading.Event()
-        calls = {"n": 0}
-        lock = threading.Lock()
+    def test_constructor_capability_error_abandons_entered_hook_and_serves_reads(self):
+        consumed = threading.Event()
+        warmup = Mock(return_value=0)
 
-        def flaky_caps():
-            with lock:
-                calls["n"] += 1
-                idx = calls["n"]
-            if idx == 2:
-                raise RuntimeError("transient capability failure on constructor thread")
-            return {"client_mode": "embedded", "features": {"dfs_h2d_warmup": True}}
+        def broken_caps():
+            raise RuntimeError("transient capability failure on constructor thread")
 
-        def stalled_warmup(_device):
-            entered.set()
-            release.wait(timeout=5)
-            return 0
-
-        class _FlakyBlockedLinker:
+        class _FlakyCapsLinker:
             def __init__(self, server_args, params):
                 self.storage = SimpleNamespace(
                     store=SimpleNamespace(
-                        warmup_dfs_h2d=stalled_warmup,
-                        get_capabilities=flaky_caps,
+                        warmup_dfs_h2d=warmup,
+                        get_capabilities=broken_caps,
                     )
                 )
+                self.load_queue = Queue()
                 self.load_thread = threading.Thread(
                     target=self.load_thread_func, daemon=True
                 )
                 self.load_thread.start()
-                if not entered.wait(timeout=5):
-                    raise AssertionError("load thread did not enter warmup")
+                if not self._hcu_load_thread_warmup_state.entered.wait(timeout=5):
+                    raise AssertionError("load thread did not enter hook")
 
             def load_thread_func(self):
-                return
+                task = self.load_queue.get(timeout=5)
+                if task == "work":
+                    consumed.set()
 
         registry = _RealLikeHookRegistry()
         registry.register("L.__init__", mooncake_reads.around_init, registry.HookType.AROUND)
@@ -793,24 +784,71 @@ class TestDfsH2dWarmupCapabilityAndThreads(unittest.TestCase):
         )
         registry.apply_to(
             {
-                "L.__init__": (_FlakyBlockedLinker, "__init__"),
-                "L.load_thread_func": (_FlakyBlockedLinker, "load_thread_func"),
+                "L.__init__": (_FlakyCapsLinker, "__init__"),
+                "L.load_thread_func": (_FlakyCapsLinker, "load_thread_func"),
             }
         )
 
-        linker = _FlakyBlockedLinker.__new__(_FlakyBlockedLinker)
+        with (
+            patch.dict(sys.modules, {"torch": _fake_torch("6.2.0", 1)}),
+            patch("hcu_sglang.mem_cache.mooncake_reads.apply_storage_layout"),
+            patch("hcu_sglang.mem_cache.mooncake_prefetch.initialize"),
+            self.assertLogs(mooncake_reads.logger, level="WARNING"),
+        ):
+            linker = _FlakyCapsLinker(SimpleNamespace(), SimpleNamespace())
+        try:
+            self.assertTrue(linker._hcu_load_thread_warmup_state.abandoned)
+            linker.load_queue.put("work")
+            self.assertTrue(consumed.wait(timeout=5))
+            warmup.assert_not_called()
+        finally:
+            linker.load_thread.join(timeout=5)
+
+    def test_late_constructor_failure_after_load_thread_start_never_runs_warmup(self):
+        warmup = Mock(return_value=0)
+        exited = threading.Event()
+
+        class _LateFailingLinker:
+            def __init__(self, server_args, params):
+                self.storage = SimpleNamespace(store=SimpleNamespace(warmup_dfs_h2d=warmup))
+                self.load_thread = threading.Thread(
+                    target=self.load_thread_func, daemon=True
+                )
+                self.load_thread.start()
+                if not self._hcu_load_thread_warmup_state.entered.wait(timeout=5):
+                    raise AssertionError("load thread did not enter hook")
+                raise RuntimeError("offload thread start failed")
+
+            def load_thread_func(self):
+                exited.set()
+
+        registry = _RealLikeHookRegistry()
+        registry.register("L.__init__", mooncake_reads.around_init, registry.HookType.AROUND)
+        registry.register(
+            "L.load_thread_func",
+            mooncake_reads.before_load_thread_func,
+            registry.HookType.BEFORE,
+        )
+        registry.apply_to(
+            {
+                "L.__init__": (_LateFailingLinker, "__init__"),
+                "L.load_thread_func": (_LateFailingLinker, "load_thread_func"),
+            }
+        )
+
+        linker = _LateFailingLinker.__new__(_LateFailingLinker)
         try:
             with (
-                patch.object(mooncake_reads, "LOAD_IO_WARMUP_TIMEOUT_S", 0.05),
-                patch.dict(sys.modules, {"torch": _fake_torch("6.2.0", 1)}),
+                patch.dict(sys.modules, {"torch": _fake_torch("6.2.0", 2)}),
                 patch("hcu_sglang.mem_cache.mooncake_reads.apply_storage_layout"),
                 patch("hcu_sglang.mem_cache.mooncake_prefetch.initialize"),
-                self.assertLogs(mooncake_reads.logger, level="WARNING"),
             ):
-                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                with self.assertRaisesRegex(RuntimeError, "offload thread start failed"):
                     linker.__init__(SimpleNamespace(), SimpleNamespace())
+            self.assertTrue(linker._hcu_load_thread_warmup_state.abandoned)
+            self.assertTrue(exited.wait(timeout=5))
+            warmup.assert_not_called()
         finally:
-            release.set()
             if hasattr(linker, "load_thread"):
                 linker.load_thread.join(timeout=5)
 
@@ -1340,7 +1378,7 @@ class TestOfficialV0522HookAssembly(unittest.TestCase):
         class _RejectingNativeStore:
             def setup(self, *args, **kwargs):
                 setup_calls.append((args, kwargs))
-                return -1600
+                return -1601
 
             warmup_dfs_h2d = warmup
 
@@ -1368,7 +1406,7 @@ class TestOfficialV0522HookAssembly(unittest.TestCase):
         prepare.assert_called_once_with(3)
 
         rc = mooncake_compat.setup_store(native_store, ("localhost",), {})
-        self.assertEqual(rc, -1600)
+        self.assertEqual(rc, -1601)
         self.assertEqual(len(setup_calls), 1)
 
         class _FailingLinker:

@@ -22,6 +22,7 @@ LOAD_IO_WARMUP_TIMEOUT_S = 300
 class _LoadThreadWarmupState:
     device: int
     entered: threading.Event
+    proceed: threading.Event
     ready: threading.Event
     lock: threading.Lock = field(default_factory=threading.Lock)
     abandoned: bool = False
@@ -227,8 +228,15 @@ def before_load_thread_func(linker, *args, **kwargs) -> None:
             return
         state.entered.set()
     try:
+        if not state.proceed.wait(timeout=POOL_SPINUP_TIMEOUT_S):
+            with state.lock:
+                state.abandoned = True
+            return
+        with state.lock:
+            if state.abandoned:
+                return
         store = getattr(getattr(linker, "storage", None), "store", None)
-        if not _supports_optional_feature(store, "dfs_h2d_warmup"):
+        if store is None or not callable(getattr(store, "warmup_dfs_h2d", None)):
             return
         status = store.warmup_dfs_h2d(state.device)
         if status != 0:
@@ -261,7 +269,9 @@ def around_init(original, linker, server_args, params, **kwargs):
         object.__setattr__(server_args, "mooncake_page_wise_load_threshold", 1)
     warmup_device = _resolve_hip_device_id()
     warmup_state = (
-        _LoadThreadWarmupState(warmup_device, threading.Event(), threading.Event())
+        _LoadThreadWarmupState(
+            warmup_device, threading.Event(), threading.Event(), threading.Event()
+        )
         if warmup_device is not None else None
     )
     if warmup_state is not None:
@@ -274,6 +284,7 @@ def around_init(original, linker, server_args, params, **kwargs):
         if warmup_state is not None:
             with warmup_state.lock:
                 warmup_state.abandoned = True
+            warmup_state.proceed.set()
         raise
     apply_storage_layout(linker)
     store = getattr(getattr(linker, "storage", None), "store", None)
@@ -284,6 +295,7 @@ def around_init(original, linker, server_args, params, **kwargs):
         load_thread = getattr(linker, "load_thread", None)
         thread_alive = isinstance(load_thread, threading.Thread) and load_thread.is_alive()
         if can_warmup and thread_alive:
+            warmup_state.proceed.set()
             entered = warmup_state.entered.wait(timeout=POOL_SPINUP_TIMEOUT_S)
             if not entered:
                 with warmup_state.lock:
@@ -297,20 +309,17 @@ def around_init(original, linker, server_args, params, **kwargs):
                         "skipping load-thread warm-up so it cannot run unsupervised.",
                         POOL_SPINUP_TIMEOUT_S,
                     )
+            if entered:
+                if not warmup_state.ready.wait(timeout=LOAD_IO_WARMUP_TIMEOUT_S):
+                    raise RuntimeError(
+                        f"Mooncake load-thread H2D warm-up timed out after "
+                        f"{LOAD_IO_WARMUP_TIMEOUT_S}s; load thread is blocked "
+                        f"and cannot serve reads."
+                    )
         else:
             with warmup_state.lock:
-                if not warmup_state.entered.is_set():
-                    warmup_state.abandoned = True
-                    entered = False
-                else:
-                    entered = True
-        if entered:
-            if not warmup_state.ready.wait(timeout=LOAD_IO_WARMUP_TIMEOUT_S):
-                raise RuntimeError(
-                    f"Mooncake load-thread H2D warm-up timed out after "
-                    f"{LOAD_IO_WARMUP_TIMEOUT_S}s; load thread is blocked "
-                    f"and cannot serve reads."
-                )
+                warmup_state.abandoned = True
+            warmup_state.proceed.set()
     if can_warmup:
         _warm_load_io_pool(linker, warmup_device)
     linker._hcu_mooncake_read_options = (
