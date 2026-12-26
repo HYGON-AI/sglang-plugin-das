@@ -20,6 +20,7 @@ _FEATURE_METHODS = {
         "dfs_prefetch_arena_available",
         "disable_dfs_prefetch",
     ),
+    "dfs_h2d_warmup": ("warmup_dfs_h2d",),
     "read_layout": ("batch_get_into_layouts",),
     "service_metrics": ("set_service_endpoint",),
 }

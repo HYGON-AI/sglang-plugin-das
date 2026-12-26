@@ -7036,3 +7036,13 @@ Windows 全量单测在源码审计和文档测试中出现失败，限时重跑
 插件基线为 `ebecbc838d`。DAS 本地远端跟踪引用 `origin/feature/optimize_main` 指向 `6115f0e913`。DAS 的普通 Prefill 循环在接收新请求前调用 Scheduler 的 `_process_deferred_reqs`，该方法消费由 DAS forward ingress 写入的队列。本次远端只读查询没有返回该分支引用，源码对照使用本地保留的提交。
 
 插件普通 Prefill 循环根据宿主是否提供该方法决定是否执行回放，并保留已有的 forward ingress 开关和回放顺序。社区宿主继续使用 `ingest_requests()`。CPU 回归在修复前复现了 `AttributeError`，修复后覆盖社区宿主及 DAS 回放启用、关闭两种情况。3 组定向单测共 23 项通过。真实 HCU 多 rank PD 服务和请求传输待部署后复验。
+
+## 2026-12-26 Mooncake DFS 统一缓冲区早分配与 H2D 提交线程预热（方案 A）
+
+插件基线为 `6d45742`。为适配 Mooncake / `mooncake-private-ext` 主线方案 A（匿名内存 `hipHostRegister` 统一 DFS 缓冲区与按线程/流预热 AHE H2D 路径），在插件侧补齐两项启动机制并保持对旧版 Mooncake wheel 的向后兼容：
+
+- 在 `hcu_sglang/mem_cache/mooncake_dfs_integration.py` 注册 `HookType.BEFORE` 于 `sglang.srt.managers.scheduler.Scheduler.init_model_worker`，在模型权重加载前、大页尚未碎片化时对启用 Mooncake 外部直连或 Mooncake HiCache 的 `"cuda"` 进程 best-effort 调用 `mooncake.store.prepare_dfs_unified_buffer(gpu_id)`；旧包缺少接口或调用失败仅告警并回退晚分配，不阻断启动。
+- 在 `hcu_sglang/mem_cache/mooncake_compat.py` 增加 `dfs_h2d_warmup`（`warmup_dfs_h2d`）能力协商；在 `hcu_sglang/mem_cache/mooncake_reads.py` 注册 `HookType.BEFORE` 于 `MooncakeDirectLinker.load_thread_func` 并在 `around_init` 同步等待，确保 `load_thread` 在消费首条任务前使用主线程解析的 HIP 设备号完成 H2D 预热；若宿主存在懒创建的 `load_io_executor` 线程池，通过仅门控线程创建、不门控预热执行的 `threading.Barrier` 促使全部 worker 线程创建并各自执行 `warmup_dfs_h2d`。
+- 在 `tests/contracts/hcu_source_alignment_targets.json` 补齐两个新增 Hook 目标。
+
+本机（macOS Python 3.14，无 PyTorch/HIP）验证通过：`python3 ci/l0_gate.py` 通过（948 个 Python 文件，0 误报）；12 组定向单测共 131 项（含新增 `tests/test_mooncake_dfs_prewarm.py` 14 项），124 项通过、7 项因缺少可选依赖跳过；2 个新增 Hook 目标已通过 `tools/validate_hook_signatures.py` 辅助函数对照 `sglang-das`、`sglang-das-dsv41-l4` 与 `sglang-das-spark` 宿主源码核实存在且签名一致。真实 HCU 设备上的 THP 覆盖率、O_DIRECT 读取、AHE 流预热耗时与多 rank 启动尚待部署容器实测。

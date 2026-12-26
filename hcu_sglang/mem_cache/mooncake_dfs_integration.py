@@ -266,6 +266,106 @@ def before_decode_check(manager):
     )
 
 
+def _resolve_prepare_dfs_gpu_id(scheduler):
+    memory = None
+    device_ctx = None
+    try:
+        from sglang.srt.runtime_context import get_device, get_memory
+    except Exception:
+        get_device = get_memory = None
+    if callable(get_memory):
+        try:
+            memory = get_memory()
+        except ValueError:
+            memory = None
+    if callable(get_device):
+        try:
+            device_ctx = get_device()
+        except ValueError:
+            device_ctx = None
+
+    server_args = getattr(scheduler, "server_args", None)
+    config = memory if memory is not None else (server_args if server_args is not None else scheduler)
+    external_enabled = getattr(scheduler, "enable_unified_cache_external_linker", None)
+    if external_enabled is None:
+        external_enabled = getattr(config, "enable_unified_cache_external_linker", False)
+    external_mooncake = (
+        bool(external_enabled)
+        and getattr(config, "unified_cache_external_linker_backend", None) == "mooncake"
+    )
+    hicache_enabled = getattr(scheduler, "enable_hierarchical_cache", None)
+    if hicache_enabled is None:
+        hicache_enabled = getattr(config, "enable_hierarchical_cache", False)
+    hicache_mooncake = (
+        bool(hicache_enabled)
+        and getattr(config, "hicache_storage_backend", None) == "mooncake"
+    )
+    if not (external_mooncake or hicache_mooncake):
+        return None
+
+    device = getattr(device_ctx, "device", None) if device_ctx is not None else None
+    if device is None:
+        device = getattr(scheduler, "device", None)
+    if device is None and server_args is not None:
+        device = getattr(server_args, "device", None)
+    if device != "cuda":
+        return None
+
+    gpu_id = getattr(device_ctx, "gpu_id", None) if device_ctx is not None else None
+    if gpu_id is None:
+        gpu_id = getattr(scheduler, "gpu_id", None)
+    if gpu_id is None:
+        try:
+            import torch
+
+            gpu_id = torch.cuda.current_device()
+        except Exception:
+            logger.warning(
+                "Mooncake unified DFS buffer pre-allocation skipped: unable to resolve gpu_id",
+                exc_info=True,
+            )
+            return None
+    return int(gpu_id)
+
+
+def before_init_model_worker(scheduler):
+    gpu_id = _resolve_prepare_dfs_gpu_id(scheduler)
+    if gpu_id is None:
+        return
+    try:
+        from mooncake.store import prepare_dfs_unified_buffer
+    except Exception as exc:
+        logger.warning(
+            "Mooncake unified DFS buffer pre-allocation unavailable: %s", exc
+        )
+        return
+    try:
+        tic = time.perf_counter()
+        ret = prepare_dfs_unified_buffer(gpu_id)
+        elapsed = time.perf_counter() - tic
+        if ret == 0:
+            logger.info(
+                "Mooncake unified DFS buffer prepared for gpu %s in %.2fs (ret=%s)",
+                gpu_id,
+                elapsed,
+                ret,
+            )
+        else:
+            logger.warning(
+                "Mooncake unified DFS buffer pre-allocation returned %s for gpu %s "
+                "in %.2fs, falling back to the late allocation",
+                ret,
+                gpu_id,
+                elapsed,
+            )
+    except Exception as exc:
+        logger.warning(
+            "Mooncake unified DFS buffer pre-allocation failed, falling back "
+            "to the late allocation: %s",
+            exc,
+        )
+
+
 def register_hooks():
     from hcu_sglang.utils.detection import is_hcu
 
@@ -279,6 +379,11 @@ def register_hooks():
     store = store_module + ".MooncakeStore"
     store_init = _make_hook(store_module, "MooncakeStore", MooncakeStore, "__init__", ())
     for target, fn, kind in (
+        (
+            "sglang.srt.managers.scheduler.Scheduler.init_model_worker",
+            before_init_model_worker,
+            HookType.BEFORE,
+        ),
         (store + ".__init__", store_init, HookType.AROUND),
         (store + ".warmup", around_warmup, HookType.AROUND),
         (store + ".close", around_close, HookType.AROUND),

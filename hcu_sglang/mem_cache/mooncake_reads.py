@@ -1,8 +1,10 @@
 import logging
 import os
+import threading
 import time
 from collections import ChainMap
 from copy import copy
+from typing import NamedTuple
 
 from hcu_sglang.mem_cache import external_linker_config
 from hcu_sglang.mem_cache.mooncake_compat import supports_feature
@@ -10,6 +12,96 @@ from hcu_sglang.mem_cache.mooncake_dfs_integration import observe_timeout
 from hcu_sglang.mem_cache.dsa_layer_split_linker import apply_storage_layout
 
 logger = logging.getLogger(__name__)
+
+POOL_SPINUP_TIMEOUT_S = 30
+LOAD_IO_WARMUP_TIMEOUT_S = 300
+
+
+class _LoadThreadWarmupState(NamedTuple):
+    device: int
+    entered: threading.Event
+    ready: threading.Event
+
+
+def _resolve_hip_device_id():
+    try:
+        import torch
+    except ImportError:
+        return None
+    if getattr(getattr(torch, "version", None), "hip", None) is None:
+        return None
+    try:
+        return int(torch.cuda.current_device())
+    except Exception:
+        logger.warning(
+            "Failed to resolve current HIP device for Mooncake DFS H2D warm-up",
+            exc_info=True,
+        )
+        return None
+
+
+def _warm_load_io_pool(linker, device: int) -> None:
+    executor = getattr(linker, "load_io_executor", None)
+    if executor is None:
+        return
+    store = getattr(getattr(linker, "storage", None), "store", None)
+    if store is None or not supports_feature(store, "dfs_h2d_warmup"):
+        return
+    workers = getattr(linker, "load_threads", None)
+    if not isinstance(workers, int) or isinstance(workers, bool) or workers <= 0:
+        workers = getattr(executor, "_max_workers", None)
+    if not isinstance(workers, int) or isinstance(workers, bool) or workers <= 0:
+        return
+
+    barrier = threading.Barrier(workers)
+
+    def warm() -> int:
+        try:
+            barrier.wait(timeout=POOL_SPINUP_TIMEOUT_S)
+        except threading.BrokenBarrierError:
+            pass
+        return store.warmup_dfs_h2d(device)
+
+    futures = [executor.submit(warm) for _ in range(workers)]
+    for future in futures:
+        try:
+            status = future.result(timeout=LOAD_IO_WARMUP_TIMEOUT_S)
+            if status != 0:
+                logger.warning(
+                    "Mooncake load-io H2D warm-up failed (rc=%s); the first "
+                    "load on that thread carries the initialization cost.",
+                    status,
+                )
+        except Exception:
+            logger.warning(
+                "Mooncake load-io H2D warm-up did not finish; the first "
+                "load on that thread carries the initialization cost.",
+                exc_info=True,
+            )
+
+
+def before_load_thread_func(linker, *args, **kwargs) -> None:
+    state = getattr(linker, "_hcu_load_thread_warmup_state", None)
+    if state is None:
+        return
+    state.entered.set()
+    try:
+        if args or kwargs.get("warmup_device") is not None:
+            return
+        store = getattr(getattr(linker, "storage", None), "store", None)
+        if store is None or not supports_feature(store, "dfs_h2d_warmup"):
+            return
+        status = store.warmup_dfs_h2d(state.device)
+        if status != 0:
+            logger.warning(
+                "Mooncake load-thread H2D warm-up failed (rc=%s); the "
+                "first load carries the initialization cost instead.",
+                status,
+            )
+    except Exception:
+        logger.warning("Mooncake load-thread H2D warm-up failed", exc_info=True)
+    finally:
+        state.ready.set()
 
 
 class _SessionReadOS:
@@ -28,10 +120,36 @@ def around_init(original, linker, server_args, params, **kwargs):
     if getattr(server_args, "mooncake_page_wise_load_threshold", 1) <= 0:
         server_args = copy(server_args)
         object.__setattr__(server_args, "mooncake_page_wise_load_threshold", 1)
+    warmup_device = _resolve_hip_device_id()
+    warmup_state = (
+        _LoadThreadWarmupState(warmup_device, threading.Event(), threading.Event())
+        if warmup_device is not None else None
+    )
+    if warmup_state is not None:
+        linker._hcu_load_thread_warmup_state = warmup_state
     result = external_linker_config.with_linker_config(
         original, linker, server_args, params, **kwargs
     )
     apply_storage_layout(linker)
+    store = getattr(getattr(linker, "storage", None), "store", None)
+    if warmup_state is not None:
+        load_thread = getattr(linker, "load_thread", None)
+        if isinstance(load_thread, threading.Thread) and load_thread.is_alive():
+            if warmup_state.entered.wait(timeout=POOL_SPINUP_TIMEOUT_S):
+                if not warmup_state.ready.wait(timeout=LOAD_IO_WARMUP_TIMEOUT_S):
+                    logger.warning(
+                        "Mooncake load-thread H2D warm-up timed out after %ss; "
+                        "continuing initialization.",
+                        LOAD_IO_WARMUP_TIMEOUT_S,
+                    )
+            elif store is not None and supports_feature(store, "dfs_h2d_warmup"):
+                logger.warning(
+                    "Mooncake load-thread H2D warm-up hook did not run within %ss; "
+                    "the first load may carry the initialization cost.",
+                    POOL_SPINUP_TIMEOUT_S,
+                )
+        if store is not None and supports_feature(store, "dfs_h2d_warmup"):
+            _warm_load_io_pool(linker, warmup_device)
     linker._hcu_mooncake_read_options = (
         page_wise, supports_feature(linker.storage.store, "read_layout")
     )
@@ -341,6 +459,7 @@ def register_hooks():
     external_linker_config.register_hooks(HookRegistry, HookType.AROUND)
     direct = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.MooncakeDirectLinker"
     HookRegistry.register(direct + ".__init__", around_init, HookType.AROUND)
+    HookRegistry.register(direct + ".load_thread_func", before_load_thread_func, HookType.BEFORE)
     HookRegistry.register(direct + ".load", around_load, HookType.AROUND)
     HookRegistry.register(direct + ".cancel_queued_load", around_cancel_queued_load, HookType.AROUND)
     HookRegistry.register(direct + ".load_layer_wise", around_load_layer_wise, HookType.AROUND)
