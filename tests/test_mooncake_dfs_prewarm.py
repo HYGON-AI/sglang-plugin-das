@@ -138,7 +138,9 @@ class TestPrepareDfsUnifiedBufferHook(unittest.TestCase):
             with self.assertLogs(mooncake_dfs_integration.logger, level="INFO") as logs:
                 mooncake_dfs_integration.before_init_model_worker(scheduler)
         prepare.assert_called_once_with(5)
-        self.assertTrue(any("prepared for gpu 5" in line for line in logs.output))
+        self.assertTrue(
+            any("preparation returned 0 for gpu 5" in line for line in logs.output)
+        )
 
     def test_legacy_das_uses_ps_gpu_id_instead_of_default_current_device_zero(self):
         prepare = Mock(return_value=0)
@@ -230,8 +232,20 @@ class TestPrepareDfsUnifiedBufferHook(unittest.TestCase):
             ({**base_memory, "unified_cache_external_linker_backend": "umbp"}, SimpleNamespace(device="cuda", gpu_id=0), {}),
             (base_memory, SimpleNamespace(device="cpu", gpu_id=0), {}),
             (base_memory, SimpleNamespace(device="cuda", gpu_id=0), {"MOONCAKE_STANDALONE_STORAGE": "1"}),
+            (base_memory, SimpleNamespace(device="cuda", gpu_id=0), {"MOONCAKE_STANDALONE_STORAGE": "y"}),
+            (base_memory, SimpleNamespace(device="cuda", gpu_id=0), {"MOONCAKE_STANDALONE_STORAGE": "Y"}),
             (
-                {**base_memory, "unified_cache_external_linker_config": '{"standalone_storage": true}'},
+                {
+                    **base_memory,
+                    "unified_cache_external_linker_config": (
+                        '{"standalone_storage": true, "client_server_address": "127.0.0.1:50052"}'
+                    ),
+                },
+                SimpleNamespace(device="cuda", gpu_id=0),
+                {},
+            ),
+            (
+                {**base_memory, "unified_cache_external_linker_config": "   "},
                 SimpleNamespace(device="cuda", gpu_id=0),
                 {},
             ),
@@ -381,6 +395,8 @@ class TestPrepareDfsUnifiedBufferHook(unittest.TestCase):
                 json.dumps({"standalone_storage": False, "master_server_address": "127.0.0.1:50051"}),
                 encoding="utf-8",
             )
+            json_no_addr = tmp / "empty.json"
+            json_no_addr.write_text("{}", encoding="utf-8")
             toml_standalone = tmp / "standalone.toml"
             toml_standalone.write_text(
                 'standalone_storage = true\nclient_server_address = "127.0.0.1:50052"\n',
@@ -399,6 +415,8 @@ class TestPrepareDfsUnifiedBufferHook(unittest.TestCase):
                 ("at_missing", {**base_memory, "unified_cache_external_linker_config": f"@{tmp / 'missing.json'}"}, {}),
                 ("fallback_hicache_cfg", {**base_memory, "hicache_storage_backend_extra_config": f"@{json_standalone}"}, {}),
                 ("env_config_path_standalone", base_memory, {"SGLANG_HICACHE_MOONCAKE_CONFIG_PATH": str(json_standalone)}),
+                ("env_config_path_empty_str", base_memory, {"SGLANG_HICACHE_MOONCAKE_CONFIG_PATH": ""}),
+                ("env_config_path_no_addr", base_memory, {"SGLANG_HICACHE_MOONCAKE_CONFIG_PATH": str(json_no_addr)}),
                 ("env_config_path_missing", base_memory, {"SGLANG_HICACHE_MOONCAKE_CONFIG_PATH": str(tmp / "nope.json")}),
             ]
             for label, mem_fields, env in skip_cases:
@@ -432,6 +450,18 @@ class TestPrepareDfsUnifiedBufferHook(unittest.TestCase):
                     {**base_memory, "unified_cache_external_linker_config": f"@{json_embedded}"},
                     {"MOONCAKE_STANDALONE_STORAGE": "1"},
                 ),
+                (
+                    "addressless_extra_does_not_override_file",
+                    {**base_memory, "unified_cache_external_linker_config": '{"standalone_storage": true}'},
+                    {"SGLANG_HICACHE_MOONCAKE_CONFIG_PATH": str(json_embedded)},
+                ),
+                (
+                    "addressless_extra_does_not_override_env",
+                    {**base_memory, "unified_cache_external_linker_config": '{"standalone_storage": true}'},
+                    {},
+                ),
+                ("env_bool_non_official_on", base_memory, {"MOONCAKE_STANDALONE_STORAGE": "on"}),
+                ("env_bool_non_official_enable", base_memory, {"MOONCAKE_STANDALONE_STORAGE": "enable"}),
             ]
             for label, mem_fields, env in run_cases:
                 with self.subTest(case=label):
@@ -456,6 +486,29 @@ class TestPrepareDfsUnifiedBufferHook(unittest.TestCase):
                     ):
                         mooncake_dfs_integration.before_init_model_worker(SimpleNamespace())
                     prepare.assert_called_once_with(2)
+
+            prepare = Mock(return_value=0)
+            bad_inline = '{"tenant_id": "secret-tenant-token", broken'
+            with (
+                patch.dict(
+                    sys.modules,
+                    {
+                        "sglang.srt.runtime_context": _runtime_context_module(
+                            SimpleNamespace(
+                                **{**base_memory, "unified_cache_external_linker_config": bad_inline}
+                            ),
+                            device,
+                        ),
+                        "mooncake.store": SimpleNamespace(
+                            prepare_dfs_unified_buffer=prepare
+                        ),
+                    },
+                ),
+                self.assertLogs(mooncake_dfs_integration.logger, level="WARNING") as logs,
+            ):
+                mooncake_dfs_integration.before_init_model_worker(SimpleNamespace())
+            prepare.assert_not_called()
+            self.assertFalse(any("secret-tenant-token" in line for line in logs.output))
 
 
 class TestDfsH2dWarmupCapabilityAndThreads(unittest.TestCase):
@@ -573,6 +626,7 @@ class TestDfsH2dWarmupCapabilityAndThreads(unittest.TestCase):
 
         store = SimpleNamespace(
             warmup_dfs_h2d=Mock(return_value=0),
+            batch_get_into_layouts=Mock(return_value=[]),
             get_capabilities=broken_caps,
         )
         linker = SimpleNamespace(storage=SimpleNamespace(store=store))
@@ -580,21 +634,65 @@ class TestDfsH2dWarmupCapabilityAndThreads(unittest.TestCase):
             patch.dict(sys.modules, {"torch": _fake_torch("6.2.0", 2)}),
             patch("hcu_sglang.mem_cache.mooncake_reads.apply_storage_layout"),
             patch("hcu_sglang.mem_cache.mooncake_prefetch.initialize"),
-            patch.object(
-                mooncake_reads,
-                "supports_feature",
-                side_effect=lambda target, feature: (
-                    mooncake_compat.supports_feature(target, feature)
-                    if feature == "dfs_h2d_warmup"
-                    else False
-                ),
-            ),
             self.assertLogs(mooncake_reads.logger, level="WARNING") as logs,
         ):
             mooncake_reads.around_init(Mock(), linker, SimpleNamespace(), SimpleNamespace())
         store.warmup_dfs_h2d.assert_not_called()
         self.assertEqual(linker._hcu_mooncake_read_options, (False, False))
-        self.assertTrue(any("capability check failed" in line for line in logs.output))
+        self.assertTrue(any("dfs_h2d_warmup capability check failed" in line for line in logs.output))
+        self.assertTrue(any("read_layout capability check failed" in line for line in logs.output))
+
+    def test_load_thread_warmup_timeout_fails_fast(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def stalled_warmup(_device):
+            entered.set()
+            release.wait(timeout=5)
+            return 0
+
+        class _BlockedLinker:
+            def __init__(self, server_args, params):
+                self.storage = SimpleNamespace(
+                    store=SimpleNamespace(warmup_dfs_h2d=stalled_warmup)
+                )
+                self.load_thread = threading.Thread(
+                    target=self.load_thread_func, daemon=True
+                )
+                self.load_thread.start()
+
+            def load_thread_func(self):
+                return
+
+        registry = _RealLikeHookRegistry()
+        registry.register("L.__init__", mooncake_reads.around_init, registry.HookType.AROUND)
+        registry.register(
+            "L.load_thread_func",
+            mooncake_reads.before_load_thread_func,
+            registry.HookType.BEFORE,
+        )
+        registry.apply_to(
+            {
+                "L.__init__": (_BlockedLinker, "__init__"),
+                "L.load_thread_func": (_BlockedLinker, "load_thread_func"),
+            }
+        )
+
+        linker = _BlockedLinker.__new__(_BlockedLinker)
+        try:
+            with (
+                patch.object(mooncake_reads, "LOAD_IO_WARMUP_TIMEOUT_S", 0.05),
+                patch.dict(sys.modules, {"torch": _fake_torch("6.2.0", 1)}),
+                patch("hcu_sglang.mem_cache.mooncake_reads.apply_storage_layout"),
+                patch("hcu_sglang.mem_cache.mooncake_prefetch.initialize"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "timed out"):
+                    linker.__init__(SimpleNamespace(), SimpleNamespace())
+            self.assertTrue(entered.is_set())
+        finally:
+            release.set()
+            if hasattr(linker, "load_thread"):
+                linker.load_thread.join(timeout=5)
 
     def test_resolve_hip_device_prefers_runtime_context_gpu_id_and_warns_on_mismatch(self):
         with patch.dict(

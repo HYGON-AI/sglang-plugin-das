@@ -45,14 +45,15 @@ def _parse_device_id(value):
     return None
 
 
-def _supports_dfs_h2d_warmup(store) -> bool:
+def _supports_optional_feature(store, feature: str) -> bool:
     if store is None:
         return False
     try:
-        return supports_feature(store, "dfs_h2d_warmup")
+        return supports_feature(store, feature)
     except Exception:
         logger.warning(
-            "Mooncake DFS H2D warm-up capability check failed; skipping warm-up.",
+            "Mooncake %s capability check failed; using fallback path.",
+            feature,
             exc_info=True,
         )
         return False
@@ -125,7 +126,7 @@ def _warm_load_io_pool(linker, device: int) -> None:
     if executor is None:
         return
     store = getattr(getattr(linker, "storage", None), "store", None)
-    if not _supports_dfs_h2d_warmup(store):
+    if not _supports_optional_feature(store, "dfs_h2d_warmup"):
         return
     workers = _resolve_pool_workers(linker, executor)
     if workers <= 0:
@@ -222,7 +223,7 @@ def before_load_thread_func(linker, *args, **kwargs) -> None:
     state.entered.set()
     try:
         store = getattr(getattr(linker, "storage", None), "store", None)
-        if not _supports_dfs_h2d_warmup(store):
+        if not _supports_optional_feature(store, "dfs_h2d_warmup"):
             return
         status = store.warmup_dfs_h2d(state.device)
         if status != 0:
@@ -265,17 +266,19 @@ def around_init(original, linker, server_args, params, **kwargs):
     )
     apply_storage_layout(linker)
     store = getattr(getattr(linker, "storage", None), "store", None)
-    can_warmup = warmup_device is not None and _supports_dfs_h2d_warmup(store)
+    can_warmup = warmup_device is not None and _supports_optional_feature(
+        store, "dfs_h2d_warmup"
+    )
     if can_warmup:
         if warmup_state is not None:
             load_thread = getattr(linker, "load_thread", None)
             if isinstance(load_thread, threading.Thread) and load_thread.is_alive():
                 if warmup_state.entered.wait(timeout=POOL_SPINUP_TIMEOUT_S):
                     if not warmup_state.ready.wait(timeout=LOAD_IO_WARMUP_TIMEOUT_S):
-                        logger.warning(
-                            "Mooncake load-thread H2D warm-up timed out after %ss; "
-                            "continuing initialization.",
-                            LOAD_IO_WARMUP_TIMEOUT_S,
+                        raise RuntimeError(
+                            f"Mooncake load-thread H2D warm-up timed out after "
+                            f"{LOAD_IO_WARMUP_TIMEOUT_S}s; load thread is blocked "
+                            f"and cannot serve reads."
                         )
                 else:
                     logger.warning(
@@ -285,7 +288,7 @@ def around_init(original, linker, server_args, params, **kwargs):
                     )
         _warm_load_io_pool(linker, warmup_device)
     linker._hcu_mooncake_read_options = (
-        page_wise, supports_feature(linker.storage.store, "read_layout")
+        page_wise, _supports_optional_feature(linker.storage.store, "read_layout")
     )
     from hcu_sglang.mem_cache.mooncake_prefetch import initialize
     from hcu_sglang.mem_cache.mooncake_metrics import MooncakeLoadMetrics

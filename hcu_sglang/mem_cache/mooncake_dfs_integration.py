@@ -287,23 +287,34 @@ def _parse_gpu_id(value):
     return None
 
 
-def _is_truthy_env(name):
-    value = os.environ.get(name)
-    return value is not None and value.strip().lower() in ("1", "true", "yes", "on", "enable")
+def _standalone_env_enabled():
+    try:
+        from sglang.srt.environ import envs
+
+        return bool(envs.MOONCAKE_STANDALONE_STORAGE.get())
+    except Exception:
+        value = os.environ.get("MOONCAKE_STANDALONE_STORAGE")
+        return value is not None and value.strip().lower() in ("true", "1", "yes", "y")
+
+
+def _has_store_address(cfg):
+    return (
+        cfg.get("master_server_address") is not None
+        or cfg.get("client_server_address") is not None
+    )
 
 
 def _load_extra_config(raw_config):
-    if raw_config is None:
+    if raw_config is None or raw_config == "":
         return "empty", None
     if isinstance(raw_config, dict):
         return "ok", raw_config
     if isinstance(raw_config, str):
-        text = raw_config.strip()
-        if not text:
-            return "empty", None
+        is_file = raw_config.startswith("@")
+        source = raw_config[1:] if is_file else "inline config"
         try:
-            if text.startswith("@"):
-                path = text[1:]
+            if is_file:
+                path = raw_config[1:]
                 ext = os.path.splitext(path)[1].lower()
                 if ext == ".json":
                     with open(path, "r", encoding="utf-8") as fin:
@@ -321,12 +332,12 @@ def _load_extra_config(raw_config):
                 else:
                     raise ValueError(f"unsupported config extension {ext!r}")
             else:
-                parsed = json.loads(text)
+                parsed = json.loads(raw_config)
         except Exception as exc:
             logger.warning(
                 "Mooncake unified DFS buffer pre-allocation skipped: unable to "
-                "inspect extra config %r: %s",
-                raw_config,
+                "inspect extra config (%s): %s",
+                source,
                 exc,
             )
             return "unknown", None
@@ -345,16 +356,10 @@ def _path_uses_embedded_mooncake(raw_config):
     status, extra = _load_extra_config(raw_config)
     if status == "unknown":
         return False
-    if status == "ok":
-        if extra.get("standalone_storage"):
-            return False
-        if (
-            extra.get("master_server_address") is not None
-            or extra.get("client_server_address") is not None
-        ):
-            return not bool(extra.get("standalone_storage", False))
-    config_path = os.environ.get("SGLANG_HICACHE_MOONCAKE_CONFIG_PATH")
-    if config_path:
+    if status == "ok" and _has_store_address(extra):
+        return not bool(extra.get("standalone_storage", False))
+    if "SGLANG_HICACHE_MOONCAKE_CONFIG_PATH" in os.environ:
+        config_path = os.environ["SGLANG_HICACHE_MOONCAKE_CONFIG_PATH"]
         try:
             with open(config_path, "r", encoding="utf-8") as fin:
                 file_cfg = json.load(fin)
@@ -366,10 +371,15 @@ def _path_uses_embedded_mooncake(raw_config):
                 exc,
             )
             return False
-        if not isinstance(file_cfg, dict):
+        if not isinstance(file_cfg, dict) or not _has_store_address(file_cfg):
+            logger.warning(
+                "Mooncake unified DFS buffer pre-allocation skipped: config "
+                "file %r lacks store server address",
+                config_path,
+            )
             return False
         return not bool(file_cfg.get("standalone_storage", False))
-    return not _is_truthy_env("MOONCAKE_STANDALONE_STORAGE")
+    return not _standalone_env_enabled()
 
 
 def _first_present(*values):
@@ -557,10 +567,9 @@ def before_init_model_worker(scheduler):
         elapsed = time.perf_counter() - tic
         if ret == 0:
             logger.info(
-                "Mooncake unified DFS buffer prepared for gpu %s in %.2fs (ret=%s)",
+                "Mooncake unified DFS buffer preparation returned 0 for gpu %s in %.2fs",
                 gpu_id,
                 elapsed,
-                ret,
             )
         else:
             logger.warning(
