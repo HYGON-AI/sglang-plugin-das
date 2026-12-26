@@ -472,10 +472,11 @@ def around_release(original, wrapper, rid):
 
 def around_finish(original, wrapper):
     rids = tuple(wrapper.inflight_load_rids)
-    result = original(wrapper)
-    for rid in rids:
-        before_release(wrapper, rid)
-    return result
+    try:
+        return original(wrapper)
+    finally:
+        for rid in rids:
+            before_release(wrapper, rid)
 
 
 def around_reset(original, linker):
