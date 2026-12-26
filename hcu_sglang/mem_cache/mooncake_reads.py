@@ -1,10 +1,12 @@
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from dataclasses import dataclass
+import inspect
 import logging
 import os
 import threading
 import time
 from collections import ChainMap
 from copy import copy
-from typing import NamedTuple
 
 from hcu_sglang.mem_cache import external_linker_config
 from hcu_sglang.mem_cache.mooncake_compat import supports_feature
@@ -17,10 +19,44 @@ POOL_SPINUP_TIMEOUT_S = 30
 LOAD_IO_WARMUP_TIMEOUT_S = 300
 
 
-class _LoadThreadWarmupState(NamedTuple):
+@dataclass
+class _LoadThreadWarmupState:
     device: int
     entered: threading.Event
     ready: threading.Event
+    host_handled: bool = False
+
+
+def _fn_parameter_names(fn):
+    if not callable(fn):
+        return ()
+    try:
+        return tuple(inspect.signature(fn).parameters)
+    except (TypeError, ValueError):
+        return ()
+
+
+def _host_has_native_l4_reads(linker_or_fn):
+    fn = (
+        linker_or_fn
+        if callable(linker_or_fn)
+        else getattr(type(linker_or_fn), "load_layer_wise", None)
+    )
+    params = _fn_parameter_names(fn)
+    return "ready_event" in params or "request_ids" in params
+
+
+def _host_has_native_load_thread_warmup(linker):
+    fn = getattr(type(linker), "load_thread_func", None)
+    return "warmup_device" in _fn_parameter_names(fn)
+
+
+def _host_has_native_io_pool_warmup(linker):
+    return callable(getattr(linker, "_warm_load_io_pool", None))
+
+
+def _is_positive_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _resolve_hip_device_id():
@@ -40,6 +76,29 @@ def _resolve_hip_device_id():
         return None
 
 
+def _resolve_pool_workers(linker, executor):
+    declared = getattr(linker, "load_threads", None)
+    pool_max = getattr(executor, "_max_workers", None)
+    has_declared = _is_positive_int(declared)
+    has_pool_max = _is_positive_int(pool_max)
+    if has_declared and has_pool_max:
+        if declared != pool_max:
+            logger.warning(
+                "Mooncake load-io pool max_workers=%d differs from load_threads=%d; "
+                "warming max_workers=%d threads.",
+                pool_max,
+                declared,
+                pool_max,
+            )
+            return pool_max
+        return declared
+    if has_pool_max:
+        return pool_max
+    if has_declared:
+        return declared
+    return 0
+
+
 def _warm_load_io_pool(linker, device: int) -> None:
     executor = getattr(linker, "load_io_executor", None)
     if executor is None:
@@ -47,37 +106,90 @@ def _warm_load_io_pool(linker, device: int) -> None:
     store = getattr(getattr(linker, "storage", None), "store", None)
     if store is None or not supports_feature(store, "dfs_h2d_warmup"):
         return
-    workers = getattr(linker, "load_threads", None)
-    if not isinstance(workers, int) or isinstance(workers, bool) or workers <= 0:
-        workers = getattr(executor, "_max_workers", None)
-    if not isinstance(workers, int) or isinstance(workers, bool) or workers <= 0:
+    workers = _resolve_pool_workers(linker, executor)
+    if workers <= 0:
         return
 
     barrier = threading.Barrier(workers)
+    warmed_threads = set()
+    state_lock = threading.Lock()
+    barrier_broken = False
 
     def warm() -> int:
+        nonlocal barrier_broken
         try:
             barrier.wait(timeout=POOL_SPINUP_TIMEOUT_S)
         except threading.BrokenBarrierError:
-            pass
+            with state_lock:
+                barrier_broken = True
+        with state_lock:
+            warmed_threads.add(threading.get_ident())
         return store.warmup_dfs_h2d(device)
 
-    futures = [executor.submit(warm) for _ in range(workers)]
-    for future in futures:
+    futures = []
+    for _ in range(workers):
         try:
-            status = future.result(timeout=LOAD_IO_WARMUP_TIMEOUT_S)
+            futures.append(executor.submit(warm))
+        except Exception:
+            logger.warning(
+                "Mooncake load-io H2D warm-up task submission failed; aborting "
+                "barrier and continuing startup.",
+                exc_info=True,
+            )
+            barrier.abort()
+            break
+
+    deadline = time.monotonic() + LOAD_IO_WARMUP_TIMEOUT_S
+    for index, future in enumerate(futures):
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            status = future.result(timeout=remaining)
             if status != 0:
                 logger.warning(
                     "Mooncake load-io H2D warm-up failed (rc=%s); the first "
                     "load on that thread carries the initialization cost.",
                     status,
                 )
+        except (TimeoutError, FuturesTimeoutError):
+            unfinished = 0
+            for pending in futures[index:]:
+                if not pending.done():
+                    pending.cancel()
+                    if not pending.done():
+                        unfinished += 1
+            logger.warning(
+                "Mooncake load-io H2D warm-up reached total deadline (%ss) "
+                "with %d task(s) still running; continuing initialization.",
+                LOAD_IO_WARMUP_TIMEOUT_S,
+                unfinished,
+            )
+            break
         except Exception:
             logger.warning(
                 "Mooncake load-io H2D warm-up did not finish; the first "
                 "load on that thread carries the initialization cost.",
                 exc_info=True,
             )
+
+    if barrier_broken:
+        with state_lock:
+            covered = len(warmed_threads)
+        if covered < workers:
+            logger.warning(
+                "Mooncake load-io H2D warm-up barrier broke: warmed %d/%d distinct workers.",
+                covered,
+                workers,
+            )
+
+
+def _host_supplied_warmup_device(linker, args, kwargs) -> bool:
+    if kwargs.get("warmup_device") is not None:
+        return True
+    if not args:
+        return False
+    params = _fn_parameter_names(getattr(type(linker), "load_thread_func", None))
+    positional = [name for name in params if name != "self"]
+    return bool(positional) and positional[0] == "warmup_device" and args[0] is not None
 
 
 def before_load_thread_func(linker, *args, **kwargs) -> None:
@@ -86,7 +198,8 @@ def before_load_thread_func(linker, *args, **kwargs) -> None:
         return
     state.entered.set()
     try:
-        if args or kwargs.get("warmup_device") is not None:
+        if _host_supplied_warmup_device(linker, args, kwargs):
+            state.host_handled = True
             return
         store = getattr(getattr(linker, "storage", None), "store", None)
         if store is None or not supports_feature(store, "dfs_h2d_warmup"):
@@ -120,10 +233,11 @@ def around_init(original, linker, server_args, params, **kwargs):
     if getattr(server_args, "mooncake_page_wise_load_threshold", 1) <= 0:
         server_args = copy(server_args)
         object.__setattr__(server_args, "mooncake_page_wise_load_threshold", 1)
+    host_native_load_warmup = _host_has_native_load_thread_warmup(linker)
     warmup_device = _resolve_hip_device_id()
     warmup_state = (
         _LoadThreadWarmupState(warmup_device, threading.Event(), threading.Event())
-        if warmup_device is not None else None
+        if warmup_device is not None and not host_native_load_warmup else None
     )
     if warmup_state is not None:
         linker._hcu_load_thread_warmup_state = warmup_state
@@ -132,24 +246,37 @@ def around_init(original, linker, server_args, params, **kwargs):
     )
     apply_storage_layout(linker)
     store = getattr(getattr(linker, "storage", None), "store", None)
-    if warmup_state is not None:
-        load_thread = getattr(linker, "load_thread", None)
-        if isinstance(load_thread, threading.Thread) and load_thread.is_alive():
-            if warmup_state.entered.wait(timeout=POOL_SPINUP_TIMEOUT_S):
-                if not warmup_state.ready.wait(timeout=LOAD_IO_WARMUP_TIMEOUT_S):
+    can_warmup = (
+        warmup_device is not None
+        and store is not None
+        and supports_feature(store, "dfs_h2d_warmup")
+    )
+    if can_warmup:
+        if warmup_state is not None:
+            load_thread = getattr(linker, "load_thread", None)
+            if isinstance(load_thread, threading.Thread) and load_thread.is_alive():
+                if warmup_state.entered.wait(timeout=POOL_SPINUP_TIMEOUT_S):
+                    if not warmup_state.ready.wait(timeout=LOAD_IO_WARMUP_TIMEOUT_S):
+                        logger.warning(
+                            "Mooncake load-thread H2D warm-up timed out after %ss; "
+                            "continuing initialization.",
+                            LOAD_IO_WARMUP_TIMEOUT_S,
+                        )
+                else:
                     logger.warning(
-                        "Mooncake load-thread H2D warm-up timed out after %ss; "
-                        "continuing initialization.",
-                        LOAD_IO_WARMUP_TIMEOUT_S,
+                        "Mooncake load-thread H2D warm-up hook did not run within %ss; "
+                        "the first load may carry the initialization cost.",
+                        POOL_SPINUP_TIMEOUT_S,
                     )
-            elif store is not None and supports_feature(store, "dfs_h2d_warmup"):
-                logger.warning(
-                    "Mooncake load-thread H2D warm-up hook did not run within %ss; "
-                    "the first load may carry the initialization cost.",
-                    POOL_SPINUP_TIMEOUT_S,
-                )
-        if store is not None and supports_feature(store, "dfs_h2d_warmup"):
+        host_handled_pool = (
+            _host_has_native_io_pool_warmup(linker)
+            or (warmup_state is not None and warmup_state.host_handled)
+        )
+        if not host_handled_pool:
             _warm_load_io_pool(linker, warmup_device)
+    if _host_has_native_l4_reads(linker) or getattr(linker, "host_prefetch_enabled", None) is not None:
+        linker._hcu_mooncake_read_options = None
+        return result
     linker._hcu_mooncake_read_options = (
         page_wise, supports_feature(linker.storage.store, "read_layout")
     )
@@ -382,18 +509,20 @@ def _load_layer_wise(original, linker, counter_index, request_transfers):
 
 def around_load(original, linker, rid, transfers):
     queued = original(linker, rid, transfers)
-    if queued:
+    started = getattr(linker, "_hcu_load_started", None)
+    if queued and started is not None:
         pending = linker.pending_loads[rid]
         tokens = len({key for transfer in pending for key in transfer.keys}) * linker.page_size
-        linker._hcu_load_started[id(pending)] = pending, tokens, time.perf_counter()
+        started[id(pending)] = pending, tokens, time.perf_counter()
     return queued
 
 
 def around_cancel_queued_load(original, linker, rid):
-    pending = linker.pending_loads.get(rid)
+    started = getattr(linker, "_hcu_load_started", None)
+    pending = linker.pending_loads.get(rid) if started is not None else None
     cancelled = original(linker, rid)
     if pending is not None and cancelled:
-        linker._hcu_load_started.pop(id(pending), None)
+        started.pop(id(pending), None)
     return cancelled
 
 
@@ -429,9 +558,14 @@ def _record_completed_loads(linker, request_transfers, success):
             logger.warning("Failed to record native Mooncake restored tokens", exc_info=True)
 
 
-def around_load_layer_wise(original, linker, counter_index, request_transfers):
-    if getattr(linker, "_hcu_mooncake_read_options", None) is None:
-        return original(linker, counter_index, request_transfers)
+def around_load_layer_wise(original, linker, counter_index, request_transfers, *args, **kwargs):
+    if (
+        getattr(linker, "_hcu_mooncake_read_options", None) is None
+        or args
+        or kwargs
+        or _host_has_native_l4_reads(original)
+    ):
+        return original(linker, counter_index, request_transfers, *args, **kwargs)
     transfers = [
         item[1] if isinstance(item, tuple) and isinstance(item[0], str) else item
         for item in request_transfers

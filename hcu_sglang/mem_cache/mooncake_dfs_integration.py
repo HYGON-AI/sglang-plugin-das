@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import time
@@ -101,6 +102,11 @@ def _warmup(original, store, manager=None):
 
 
 def around_warmup(original, store):
+    if (
+        getattr(store, "_dfs_health_manager", None) is not None
+        or callable(getattr(store, "get_local_dfs_health_policy", None))
+    ):
+        return _warmup(original, store)
     if not distributed_dfs_enabled():
         return _warmup(original, store)
     if not supports_feature(store.store, "dfs_health"):
@@ -266,13 +272,102 @@ def before_decode_check(manager):
     )
 
 
+def _parse_gpu_id(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        for prefix in ("cuda:", "hip:"):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                break
+        if text.isdigit():
+            return int(text)
+    logger.warning(
+        "Mooncake unified DFS buffer pre-allocation skipped: invalid gpu_id %r",
+        value,
+    )
+    return None
+
+
+def _is_truthy_env(name):
+    value = os.environ.get(name)
+    return value is not None and value.strip().lower() in ("1", "true", "yes", "on", "enable")
+
+
+def _parse_standalone_override(raw_config):
+    parsed = None
+    if isinstance(raw_config, dict):
+        parsed = raw_config
+    elif isinstance(raw_config, str):
+        text = raw_config.strip()
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except Exception:
+                return None
+    if isinstance(parsed, dict) and "standalone_storage" in parsed:
+        return bool(parsed["standalone_storage"])
+    return None
+
+
+def _standalone_storage_enabled(config, server_args, external_mooncake, hicache_mooncake):
+    candidates = []
+    if external_mooncake:
+        candidates.extend((
+            getattr(config, "unified_cache_external_linker_config", None),
+            getattr(server_args, "unified_cache_external_linker_config", None) if server_args is not None else None,
+        ))
+    if hicache_mooncake:
+        candidates.extend((
+            getattr(config, "hicache_storage_backend_extra_config", None),
+            getattr(server_args, "hicache_storage_backend_extra_config", None) if server_args is not None else None,
+        ))
+    for raw in candidates:
+        override = _parse_standalone_override(raw)
+        if override is not None:
+            return override
+    return _is_truthy_env("MOONCAKE_STANDALONE_STORAGE")
+
+
+def _is_multi_rank_or_multi_gpu(scheduler, parallel, server_args):
+    ps = getattr(scheduler, "ps", None)
+    for source in (parallel, ps, server_args, scheduler):
+        if source is None:
+            continue
+        for size_field in ("tp_size", "pp_size", "dp_size", "attn_cp_size"):
+            size = getattr(source, size_field, None)
+            if isinstance(size, int) and not isinstance(size, bool) and size > 1:
+                return True
+        for rank_field in ("tp_rank", "pp_rank", "dp_rank", "attn_cp_rank"):
+            rank = getattr(source, rank_field, None)
+            if isinstance(rank, int) and not isinstance(rank, bool) and rank > 0:
+                return True
+    try:
+        import torch
+
+        if torch.cuda.device_count() > 1:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _resolve_prepare_dfs_gpu_id(scheduler):
     memory = None
     device_ctx = None
+    parallel = None
+    disagg = None
     try:
         from sglang.srt.runtime_context import get_device, get_memory
     except Exception:
         get_device = get_memory = None
+    try:
+        from sglang.srt.runtime_context import get_disagg, get_parallel
+    except Exception:
+        get_disagg = get_parallel = None
     if callable(get_memory):
         try:
             memory = get_memory()
@@ -283,6 +378,16 @@ def _resolve_prepare_dfs_gpu_id(scheduler):
             device_ctx = get_device()
         except ValueError:
             device_ctx = None
+    if callable(get_parallel):
+        try:
+            parallel = get_parallel()
+        except ValueError:
+            parallel = None
+    if callable(get_disagg):
+        try:
+            disagg = get_disagg()
+        except ValueError:
+            disagg = None
 
     server_args = getattr(scheduler, "server_args", None)
     config = memory if memory is not None else (server_args if server_args is not None else scheduler)
@@ -296,14 +401,29 @@ def _resolve_prepare_dfs_gpu_id(scheduler):
     hicache_enabled = getattr(scheduler, "enable_hierarchical_cache", None)
     if hicache_enabled is None:
         hicache_enabled = getattr(config, "enable_hierarchical_cache", False)
+    decode_offload_source = disagg if disagg is not None else (
+        server_args if server_args is not None else scheduler
+    )
+    decode_offload = bool(
+        getattr(decode_offload_source, "disaggregation_decode_enable_offload_kvcache", False)
+    )
     hicache_mooncake = (
-        bool(hicache_enabled)
+        (bool(hicache_enabled) or decode_offload)
         and getattr(config, "hicache_storage_backend", None) == "mooncake"
     )
     if not (external_mooncake or hicache_mooncake):
         return None
 
+    if _standalone_storage_enabled(config, server_args, external_mooncake, hicache_mooncake):
+        return None
+    buf_env = os.environ.get("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES")
+    if buf_env is not None and buf_env.strip() == "0":
+        return None
+
+    ps = getattr(scheduler, "ps", None)
     device = getattr(device_ctx, "device", None) if device_ctx is not None else None
+    if device is None:
+        device = getattr(ps, "device", None) if ps is not None else None
     if device is None:
         device = getattr(scheduler, "device", None)
     if device is None and server_args is not None:
@@ -311,25 +431,48 @@ def _resolve_prepare_dfs_gpu_id(scheduler):
     if device != "cuda":
         return None
 
-    gpu_id = getattr(device_ctx, "gpu_id", None) if device_ctx is not None else None
-    if gpu_id is None:
-        gpu_id = getattr(scheduler, "gpu_id", None)
-    if gpu_id is None:
-        try:
-            import torch
+    raw_gpu_id = None
+    for candidate in (
+        getattr(device_ctx, "gpu_id", None) if device_ctx is not None else None,
+        getattr(ps, "gpu_id", None) if ps is not None else None,
+        getattr(scheduler, "gpu_id", None),
+    ):
+        if candidate is not None:
+            raw_gpu_id = candidate
+            break
 
-            gpu_id = torch.cuda.current_device()
-        except Exception:
-            logger.warning(
-                "Mooncake unified DFS buffer pre-allocation skipped: unable to resolve gpu_id",
-                exc_info=True,
-            )
-            return None
-    return int(gpu_id)
+    if raw_gpu_id is not None:
+        return _parse_gpu_id(raw_gpu_id)
+
+    if _is_multi_rank_or_multi_gpu(scheduler, parallel, server_args):
+        logger.warning(
+            "Mooncake unified DFS buffer pre-allocation skipped: rank gpu_id "
+            "unavailable before model load in multi-GPU/multi-rank environment"
+        )
+        return None
+
+    try:
+        import torch
+
+        return _parse_gpu_id(torch.cuda.current_device())
+    except Exception:
+        logger.warning(
+            "Mooncake unified DFS buffer pre-allocation skipped: unable to resolve gpu_id",
+            exc_info=True,
+        )
+        return None
 
 
 def before_init_model_worker(scheduler):
-    gpu_id = _resolve_prepare_dfs_gpu_id(scheduler)
+    try:
+        gpu_id = _resolve_prepare_dfs_gpu_id(scheduler)
+    except Exception as exc:
+        logger.warning(
+            "Mooncake unified DFS buffer pre-allocation skipped due to target "
+            "resolution error: %s",
+            exc,
+        )
+        return
     if gpu_id is None:
         return
     try:

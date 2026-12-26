@@ -171,9 +171,9 @@ def install() -> None:
             logger.debug("hcu hook guard: skip %s (%s)", target, exc)
             return None
 
-    def guarded_apply_hooks(cls):
+    def guarded_apply_hooks(cls, *args, **kwargs):
         try:
-            return raw_apply_hooks(cls)
+            return raw_apply_hooks(cls, *args, **kwargs)
         finally:
             _report()
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import replace
 from importlib import import_module
 from importlib.util import find_spec
+import inspect
 from types import FunctionType
 
 from hcu_sglang.mem_cache import cpu_cache_methods
@@ -88,6 +89,22 @@ def _bind(source, namespace):
     return bound
 
 
+_NATIVE_MOONCAKE_INIT_MARKERS = ("enable_dfs_prefetch", "dfs_health_config")
+
+
+def _mooncake_store_init_uses_native(original, bound, kwargs):
+    if not callable(original):
+        return False
+    try:
+        native_params = inspect.signature(original).parameters
+        donor_params = inspect.signature(bound).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(name in native_params for name in _NATIVE_MOONCAKE_INIT_MARKERS):
+        return True
+    return any(name not in donor_params and name in native_params for name in kwargs)
+
+
 def _make_hook(module_name, class_name, donor, method, helpers):
     if donor is cpu_cache_methods.StorageAttachment and method == "__init__":
         return _storage_attachment_init
@@ -123,6 +140,8 @@ def _make_hook(module_name, class_name, donor, method, helpers):
             args[0]._hcu_storage_config = (
                 args[1] if len(args) > 1 else kwargs.get("storage_config")
             )
+            if _mooncake_store_init_uses_native(original, bound, kwargs):
+                return original(*args, **kwargs)
         return bound(*args, **kwargs)
 
     return around
