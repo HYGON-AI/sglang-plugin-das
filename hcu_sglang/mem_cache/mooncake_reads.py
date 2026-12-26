@@ -266,9 +266,15 @@ def around_init(original, linker, server_args, params, **kwargs):
     )
     if warmup_state is not None:
         linker._hcu_load_thread_warmup_state = warmup_state
-    result = external_linker_config.with_linker_config(
-        original, linker, server_args, params, **kwargs
-    )
+    try:
+        result = external_linker_config.with_linker_config(
+            original, linker, server_args, params, **kwargs
+        )
+    except BaseException:
+        if warmup_state is not None:
+            with warmup_state.lock:
+                warmup_state.abandoned = True
+        raise
     apply_storage_layout(linker)
     store = getattr(getattr(linker, "storage", None), "store", None)
     can_warmup = warmup_device is not None and _supports_optional_feature(

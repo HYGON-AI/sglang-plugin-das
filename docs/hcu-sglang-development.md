@@ -7046,3 +7046,12 @@ Windows 全量单测在源码审计和文档测试中出现失败，限时重跑
 - 在 `hcu_sglang/mem_cache/dsa_layer_split_linker.py` 中 `apply_storage_layout` 跳过空字符串 `storage_layout_tag`，避免拼接尾随下划线；在 `tests/contracts/hcu_source_alignment_targets.json` 补齐两个新增 Hook 目标。
 
 本机（macOS Python 3.14，无 PyTorch/HIP/SGLang）验证通过：`python3 ci/l0_gate.py` 通过（948 个 Python 文件，0 错误）；15 组定向单测（`test_mooncake_dfs_prewarm`、`test_mooncake_dfs_health`、`test_mooncake_l4_load_back`、`test_mooncake_l4_metrics`、`test_mooncake_l4_reads`、`test_mooncake_package_compatibility`、`test_mooncake_pp_boundary`、`test_mooncake_queued_prefetch_batch`、`test_cpu_cache_sources`、`test_dsa_layer_split_linker`、`test_mla_mamba_direct_linker`、`test_pp_linker_failure_consensus`、`test_hook_guard`、`test_plugin_layout`、`test_generated_source_comments`）共 154 项（含 `tests/test_mooncake_dfs_prewarm.py` 28 项，覆盖模拟 `HookRegistry` 包装链装配、环境变量与文件配置优先级及日志脱敏、纯环境缺地址跳过、多卡缺卡号保护、旧版 standalone 能力兜底、`dfs_h2d_warmup`/`read_layout` 能力异常降级、`load_thread` 阻塞超时快速失败、构造侧单次能力异常不绕过等待、迟入 Hook `abandoned` 防未监督预热、worker 自身 `TimeoutError` 与总 deadline 区分、submit 异常 + `barrier.abort()` 及空 layout tag 保护），147 项通过、7 项因缺少可选依赖跳过。真实 HCU 设备上的 THP 覆盖率、O_DIRECT 读取、AHE 流预热耗时与多 rank 启动尚待部署容器实测。
+
+## 2026-12-26 Mooncake DFS 方案 B（`io_uring` `FOLL_PIN` 与 fail-closed）插件兼容核验
+
+在同分支 `c91dec9` 之上核对 `mooncake`（`feat/v0.3.14-l4-dfs-userptr-prewarm`）与 `mooncake-private-ext`（`feat/main-dfs-userptr-prewarm`，默认 `MC_STORE_DFS_PIN_MODE=auto`）方案 B 的兼容行为：
+
+- 方案 B 保持 C ABI 与 Python `prepare_dfs_unified_buffer` / `warmup_dfs_h2d` 接口不变；插件不拦截或改写 `MC_STORE_DFS_PIN_MODE`，由底层 AHE provider 决定 `auto`/`mlock`/`required` 策略。
+- 当早分配 `prepare_dfs_unified_buffer` 返回非 `0` 时，`before_init_model_worker` 仅告警并交由 `MooncakeStore.setup()` 执行晚分配；若 provider 触发 fail-closed（`FileStorage` 抛异常 -> `setup()` 返回非 `0`），`mooncake_compat.setup_store` 不重试、`mooncake_reads.around_init` 原子置 `warmup_state.abandoned = True` 并原样向外传播异常，不执行任何 H2D 预热或静默降级。
+
+本机（macOS Python 3.14，无 PyTorch/HIP/SGLang）验证通过：`python3 ci/l0_gate.py` 通过（948 个 Python 文件，0 错误）；上述 15 组定向单测共 156 项（含 `tests/test_mooncake_dfs_prewarm.py` 30 项，新增 fail-closed 传播与 `MC_STORE_DFS_PIN_MODE` 透传 2 项），149 项通过、7 项跳过。真实 HCU 设备上的 `io_uring` `VmPin` 计数、`auto` 回退及 `required` fail-closed 仍待容器实测。

@@ -1332,6 +1332,101 @@ class TestOfficialV0522HookAssembly(unittest.TestCase):
         self.assertIn(scheduler_target, contract)
         self.assertIn(load_thread_target, contract)
 
+    def test_provider_fail_closed_setup_error_propagates_without_retry_or_warmup(self):
+        prepare = Mock(return_value=-1)
+        warmup = Mock(return_value=0)
+        setup_calls = []
+
+        class _RejectingNativeStore:
+            def setup(self, *args, **kwargs):
+                setup_calls.append((args, kwargs))
+                return -1600
+
+            warmup_dfs_h2d = warmup
+
+        native_store = _RejectingNativeStore()
+        memory = SimpleNamespace(
+            enable_unified_cache_external_linker=True,
+            unified_cache_external_linker_backend="mooncake",
+            enable_hierarchical_cache=False,
+            hicache_storage_backend=None,
+        )
+        device = SimpleNamespace(device="cuda", gpu_id=3)
+
+        with (
+            patch.dict(os.environ, {"MOONCAKE_MASTER": "127.0.0.1:50051"}, clear=False),
+            patch.dict(
+                sys.modules,
+                {
+                    "sglang.srt.runtime_context": _runtime_context_module(memory, device),
+                    "mooncake.store": SimpleNamespace(prepare_dfs_unified_buffer=prepare),
+                },
+            ),
+            self.assertLogs(mooncake_dfs_integration.logger, level="WARNING"),
+        ):
+            mooncake_dfs_integration.before_init_model_worker(SimpleNamespace())
+        prepare.assert_called_once_with(3)
+
+        rc = mooncake_compat.setup_store(native_store, ("localhost",), {})
+        self.assertEqual(rc, -1600)
+        self.assertEqual(len(setup_calls), 1)
+
+        class _FailingLinker:
+            def __init__(self, server_args, params):
+                self.storage = SimpleNamespace(store=native_store)
+                raise RuntimeError("Mapped unified DFS buffer allocation rejected")
+
+        linker = _FailingLinker.__new__(_FailingLinker)
+        with (
+            patch.dict(sys.modules, {"torch": _fake_torch("6.2.0", 3)}),
+            patch("hcu_sglang.mem_cache.mooncake_reads.apply_storage_layout"),
+            patch("hcu_sglang.mem_cache.mooncake_prefetch.initialize") as init_prefetch,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "allocation rejected"):
+                mooncake_reads.around_init(
+                    _FailingLinker.__init__, linker, SimpleNamespace(), SimpleNamespace()
+                )
+        warmup.assert_not_called()
+        init_prefetch.assert_not_called()
+        self.assertTrue(linker._hcu_load_thread_warmup_state.abandoned)
+
+    def test_prewarm_hook_preserves_provider_pin_mode_env(self):
+        memory = SimpleNamespace(
+            enable_unified_cache_external_linker=True,
+            unified_cache_external_linker_backend="mooncake",
+            enable_hierarchical_cache=False,
+            hicache_storage_backend=None,
+        )
+        device = SimpleNamespace(device="cuda", gpu_id=1)
+        for mode in (None, "auto", "mlock", "required"):
+            with self.subTest(mode=mode):
+                observed = []
+
+                def prepare(gpu_id):
+                    observed.append((gpu_id, os.environ.get("MC_STORE_DFS_PIN_MODE")))
+                    return 0
+
+                env = dict(os.environ)
+                env["MOONCAKE_MASTER"] = "127.0.0.1:50051"
+                env.pop("SGLANG_HICACHE_MOONCAKE_CONFIG_PATH", None)
+                env.pop("MOONCAKE_STANDALONE_STORAGE", None)
+                if mode is None:
+                    env.pop("MC_STORE_DFS_PIN_MODE", None)
+                else:
+                    env["MC_STORE_DFS_PIN_MODE"] = mode
+                with (
+                    patch.dict(os.environ, env, clear=True),
+                    patch.dict(
+                        sys.modules,
+                        {
+                            "sglang.srt.runtime_context": _runtime_context_module(memory, device),
+                            "mooncake.store": SimpleNamespace(prepare_dfs_unified_buffer=prepare),
+                        },
+                    ),
+                ):
+                    mooncake_dfs_integration.before_init_model_worker(SimpleNamespace())
+                self.assertEqual(observed, [(1, mode)])
+
 
 if __name__ == "__main__":
     unittest.main()
