@@ -46,6 +46,7 @@ UNCONDITIONAL_TARGETS = {
     'sglang.multimodal_gen.runtime.layers.attention.layer.USPAttention._forward_with_replicated_kv_prefix_split',
     'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.__init__',
     'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward',
+    'sglang.multimodal_gen.runtime.layers.linear.UnquantizedLinearMethod.apply',
     'sglang.multimodal_gen.runtime.layers.quantization.fp8.Fp8LinearMethod.apply',
     'sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader.TransformerLoader.load_state_dict_model',
     'sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader.inspect_minimax_h3_safetensors',
@@ -66,17 +67,27 @@ UNCONDITIONAL_TARGETS = {
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3FinalLayer.forward',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3MLP.forward',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm',
+    'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm_rope',
+    'sglang.multimodal_gen.runtime.models.dits.minimax_h3._minimax_h3_attention_core_impl',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_gate',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_rmsnorm_scale_shift',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_scale_shift',
+    'sglang.multimodal_gen.runtime.models.dits.minimax_h3._silu_mul',
+    'sglang.multimodal_gen.runtime.models.dits.minimax_h3.aten_head_rmsnorm',
     'sglang.multimodal_gen.runtime.models.dits.qwen_image21.QwenImage21Attention.__init__',
     'sglang.multimodal_gen.runtime.models.dits.wanvideo.WanTransformer3DModel.__init__',
+    'sglang.multimodal_gen.runtime.models.vaes.minimax_h3.MiniMaxH3ImageVAE._run_tile_tasks',
+    'sglang.multimodal_gen.runtime.models.vaes.minimax_h3.MiniMaxH3ImageVAE.decode_image_raw',
+    'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.conv.BaseConv3d._apply_padding',
     'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae.AutoencoderKL.setup_forward',
     'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.processor.VAEProcessor.convert_numpy_to_tensor',
     'sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor.PipelineExecutor.profile_execution',
     'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.text_connector.LTX2TextConnectorStage.forward',
     'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop.MiniMaxH3DenoiseBranch.forward_kwargs',
+    'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._profile_denoising_step',
     'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._run_full_loop',
+    'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage.forward',
+    'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.visual_encoding.MiniMaxH3VisualEncodingStage._encode_reference_image',
     'sglang.multimodal_gen.runtime.platforms.cuda.CudaPlatformBase.get_attn_backend_cls_str',
     'sglang.multimodal_gen.runtime.platforms.rocm.RocmPlatform.get_attn_backend_cls_str',
     'sglang.multimodal_gen.runtime.platforms.rocm_platform_plugin',
@@ -96,6 +107,10 @@ def fp8_routes(weight_scale='stock', per_token='stock'):
 
 class DiffusionPluginRegistrationTests(unittest.TestCase):
     def setUp(self):
+        self.aiter_core = ModuleType('aiter.jit.core')
+        self.aiter_core.ENABLE_CK = True
+        aiter_jit = ModuleType('aiter.jit')
+        aiter_jit.core = self.aiter_core
         self.srt_calls = []
         self.diffusion_calls = []
         srt_calls, diffusion_calls = self.srt_calls, self.diffusion_calls
@@ -124,6 +139,8 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         self.platforms = ModuleType('sglang.multimodal_gen.runtime.platforms')
         self.platforms.current_platform = SimpleNamespace(is_rocm=lambda: True)
         self.modules = patch.dict('sys.modules', {
+            aiter_jit.__name__: aiter_jit,
+            self.aiter_core.__name__: self.aiter_core,
             self.srt.__name__: self.srt,
             self.diffusion.__name__: self.diffusion,
             self.platforms.__name__: self.platforms,
@@ -135,11 +152,19 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         with fp8_routes():  # the unconditional inventory; the routes have their own test below
             multimodal_gen.register()
         self.assertEqual(self.srt_calls, [])
-        self.assertEqual(len(self.diffusion_calls), 60)
+        self.assertEqual(len(self.diffusion_calls), len(UNCONDITIONAL_TARGETS))
         targets = {call[0] for call in self.diffusion_calls}
         self.assertEqual(targets, UNCONDITIONAL_TARGETS)
         self.assertTrue(all(callable(call[1]) for call in self.diffusion_calls))
 
+        self.assertIn(
+            (
+                "sglang.multimodal_gen.runtime.models.dits.minimax_h3.aten_head_rmsnorm",
+                minimax_h3.around_aten_head_rmsnorm,
+                self.srt.HookType.AROUND,
+            ),
+            self.diffusion_calls,
+        )
         self.assertIn(
             (
                 "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
@@ -229,7 +254,11 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
     def test_existing_srt_registration_stays_in_the_srt_registry(self):
         minimax_h3.register_hooks()
         qknorm_rope.register_hooks()
-        self.assertEqual(len(self.srt_calls), 20)
+        self.assertEqual(len(self.srt_calls), 28)
+        self.assertNotIn(
+            'sglang.multimodal_gen.runtime.models.dits.minimax_h3.aten_head_rmsnorm',
+            {call[0] for call in self.srt_calls},
+        )
         self.assertLessEqual(
             {
                 'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae.AutoencoderKL.setup_forward',
@@ -272,7 +301,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward',
             targets,
         )
-        self.assertEqual(len(targets), 58)
+        self.assertEqual(len(targets), len(UNCONDITIONAL_TARGETS) - 2)
         self.assertEqual(self.srt_calls, [])
 
     def test_registry_reset_allows_registration_again(self):
@@ -281,7 +310,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             self.diffusion.HookRegistry._hooks.clear()
             self.diffusion_calls.clear()
             multimodal_gen.register()
-        self.assertEqual(len(self.diffusion_calls), 60)
+        self.assertEqual(len(self.diffusion_calls), len(UNCONDITIONAL_TARGETS))
 
     def test_foreign_hooks_on_the_same_target_are_preserved(self):
         target = 'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm'

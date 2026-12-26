@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from contextlib import nullcontext
+import os
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -12,6 +13,58 @@ from hcu_sglang.multimodal_gen import minimax_h3, minimax_h3_dit_qknorm_rope, qk
 
 
 class MiniMaxH3QKNormDispatchTests(unittest.TestCase):
+    def test_aten_head_rmsnorm_only_intercepts_hcu_rope(self):
+        target = "hcu_sglang.kernels.ops.diffusion.norm.aten_head_rmsnorm_triton"
+        original, fused = Mock(), Mock()
+        args = (object(), object(), 1e-5)
+        cache, positions = object(), object()
+        with (
+            patch.dict("sys.modules", {target: SimpleNamespace(aten_head_rmsnorm=fused)}),
+            patch.object(minimax_h3, "is_hcu", return_value=False) as hcu,
+            patch.object(minimax_h3, "_HCU_ROPE_FP32", True),
+        ):
+            run = minimax_h3.around_aten_head_rmsnorm
+            self.assertIs(run(original, *args, cache, positions), original.return_value)
+            original.assert_called_once_with(*args, cache, positions)
+            hcu.return_value = True
+            with patch.object(minimax_h3, "_HCU_ROPE_FP32", False):
+                self.assertIs(run(original, *args, cache, positions), original.return_value)
+                original.assert_called_with(*args, cache, positions)
+            self.assertIs(run(original, *args), original.return_value)
+            original.assert_called_with(*args, None, None)
+            fused.assert_not_called()
+            original.reset_mock()
+            result = run(original, *args, cos_sin_cache=cache, positions=positions)
+            self.assertIs(result, fused.return_value)
+            fused.assert_called_once_with(*args, cache, positions)
+            original.assert_not_called()
+
+    @unittest.skipUnless(os.getenv("HCU_PLUGIN_RUN_GPU_TESTS") == "1", "requires HCU")
+    @torch.inference_mode()
+    def test_aten_head_rmsnorm_matches_hcu_rotary_embedding(self):
+        from sgl_kernel import rotary_embedding
+
+        rng = torch.Generator(device="cuda").manual_seed(42)
+        kwargs = dict(device="cuda", dtype=torch.bfloat16, generator=rng)
+        q, k, v = torch.randn(17, 3, 56, 128, **kwargs).unbind(1)
+        weights = torch.randn(2, 128, **kwargs)
+        cache = torch.randn(17, 96, **kwargs)
+        positions = torch.randperm(17, device="cuda", generator=rng)
+        v_before = v.clone()
+        expected = [
+            torch.nn.functional.rms_norm(x, (128,), w, 1e-5)
+            for x, w in zip((q, k), weights)
+        ]
+        rotary_embedding(positions, *(x.view(17, -1) for x in expected), 128, cache, True)
+        original = Mock(side_effect=AssertionError("unexpected dispatch to upstream"))
+        for x, weight, ref in zip((q, k), weights, expected):
+            result = minimax_h3.around_aten_head_rmsnorm(
+                original, x, weight, 1e-5, cache, positions
+            )
+            self.assertTrue(result.is_contiguous())
+            self.assertTrue(torch.equal(result, ref))
+        self.assertTrue(torch.equal(v, v_before))
+
     def test_qk_norm_uses_upstream_probe_on_gfx936(self):
         query = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=torch.device("cuda:2"))
         key = SimpleNamespace(dtype=torch.bfloat16)
