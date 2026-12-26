@@ -20,6 +20,7 @@ _FEATURE_METHODS = {
         "dfs_prefetch_arena_available",
         "disable_dfs_prefetch",
     ),
+    "dfs_h2d_warmup": ("warmup_dfs_h2d",),
     "read_layout": ("batch_get_into_layouts",),
     "service_metrics": ("set_service_endpoint",),
 }
@@ -41,8 +42,11 @@ def _declared_capabilities(store):
 
 def supports_feature(store, feature: str) -> bool:
     """Use explicit declarations when available, then check callable APIs."""
-    declared = _declared_capabilities(store).get("features", {})
+    capabilities = _declared_capabilities(store)
+    declared = capabilities.get("features", {})
     if isinstance(declared, dict) and declared.get(feature) is False:
+        return False
+    if feature == "dfs_h2d_warmup" and capabilities.get("client_mode") == "standalone":
         return False
     if not all(
         callable(getattr(store, name, None)) for name in _FEATURE_METHODS[feature]
