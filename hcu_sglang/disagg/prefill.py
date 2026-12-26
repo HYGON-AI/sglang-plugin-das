@@ -1325,11 +1325,21 @@ class SchedulerDisaggregationPrefillMixin:
 
     def maybe_supplemental_poll_final_chunks(self: Scheduler) -> List[Req]:
         """Give newly submitted final chunks one bounded chance to finish."""
-        final_rooms = getattr(self, "_disagg_final_chunk_rooms", set())
-        self._disagg_final_chunk_rooms = set()
-        timeout_ms = envs.SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS.get()
-        if timeout_ms <= 0 or not final_rooms:
+        timeout_ms = getattr(self, "_mooncake_final_poll_timeout_ms", None)
+        if timeout_ms is None:
+            try:
+                timeout_ms = envs.SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS.get()
+            except Exception:
+                timeout_ms = 0
+        if timeout_ms <= 0:
+            final_rooms = getattr(self, "_disagg_final_chunk_rooms", None)
+            if final_rooms:
+                final_rooms.clear()
             return []
+        final_rooms = getattr(self, "_disagg_final_chunk_rooms", None)
+        if not final_rooms:
+            return []
+        self._disagg_final_chunk_rooms = set()
 
         remaining_rooms = {
             req.bootstrap_room
@@ -1411,14 +1421,10 @@ class SchedulerDisaggregationPrefillMixin:
         checkpoint_kv_cache(req, cache)
 
     def release_aborted_prefill_waiting_req(self: Scheduler, req: Req) -> None:
-        self.clear_pending_chunk_send(req)
-        sender = getattr(req, "disagg_kv_sender", None)
-        if sender is not None and hasattr(sender, "abort"):
-            sender.abort()
-        maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
-        if req.kv.holds_kv or req.kv.holds_mamba:
-            release_kv_cache(req, self.tree_cache, checkpoint=False)
-        req.pending_bootstrap = False
+        req.external_kv_response_sent = True
+        req.external_kv_linker_released = True
+        if req not in self.disagg_prefill_inflight_queue:
+            self.disagg_prefill_inflight_queue.append(req)
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def resolve_waiting_queue_bootstrap(self: Scheduler) -> None:
@@ -1469,7 +1475,8 @@ class SchedulerDisaggregationPrefillMixin:
         last_batch: Optional[ScheduleBatch],
         should_retry_storage_prefetch: bool = True,
     ) -> NextBatchPlan:
-        self._begin_scheduler_iteration()
+        if getattr(self, "enable_waiting_queue_dfs_prefetch", False):
+            self._begin_scheduler_iteration()
         self.process_pending_chunked_abort()
         self._process_hicache_events(
             should_retry_storage_prefetch=should_retry_storage_prefetch
@@ -1513,10 +1520,14 @@ class SchedulerDisaggregationPrefillMixin:
     @torch.no_grad()
     def event_loop_normal_disagg_prefill(self: Scheduler) -> None:
         """A normal scheduler loop for prefill worker in disaggregation mode."""
+        process_deferred_reqs = getattr(self, "_process_deferred_reqs", None)
         while True:
             if self.gracefully_exit:
                 break
-            self._process_deferred_reqs()
+            if process_deferred_reqs is not None and getattr(
+                self, "_forward_ingress_enabled", True
+            ):
+                process_deferred_reqs()
 
             # Receive requests
             self.ingest_requests()
@@ -1547,6 +1558,8 @@ class SchedulerDisaggregationPrefillMixin:
                 self.on_idle()
 
             self.process_disagg_prefill_inflight_queue()
+            # Always drain final-chunk rooms. The helper clears the room set even
+            # when supplemental polling is disabled (timeout <= 0).
             self.maybe_supplemental_poll_final_chunks()
 
             # Update last_batch
@@ -1677,6 +1690,8 @@ class SchedulerDisaggregationPrefillMixin:
                 self.on_idle()
 
             self.process_disagg_prefill_inflight_queue()
+            # Always drain final-chunk rooms. The helper clears the room set even
+            # when supplemental polling is disabled (timeout <= 0).
             self.maybe_supplemental_poll_final_chunks()
 
             # Run sample of the current batch
@@ -1955,6 +1970,17 @@ class SchedulerDisaggregationPrefillMixin:
         self._write_pd_hidden_rows_for_batch(batch, result, send_owner_direct=True)
         return True
 
+    def abort_disagg_prefill_request(self: Scheduler, req: Req) -> None:
+        """Close publication now; the request's queue owns drained cleanup."""
+        if req.to_finish is None and req.finished_reason is None:
+            req.to_finish = FINISH_ABORT("Aborted by AbortReq.")
+        self.abort_external_kv_request(
+            req,
+            forward_drained=False,
+            sender_terminal=False,
+            emit_response=False,
+        )
+
     def prefill_abort_sender_terminal(self: Scheduler, req: Req) -> bool:
         """A failure on a peer rank does not prove the local sender stopped."""
         if req.disagg_kv_sender is None:
@@ -2018,7 +2044,8 @@ class SchedulerDisaggregationPrefillMixin:
                 self._external_kv_abort_rids.add(req.rid)
 
             if not req.external_kv_pending_chunk_cleared:
-                self.clear_pending_chunk_send(req)
+                if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    self.clear_pending_chunk_send(req)
                 req.external_kv_pending_chunk_cleared = True
 
             if not req.external_kv_linker_released:
@@ -2041,6 +2068,10 @@ class SchedulerDisaggregationPrefillMixin:
             ):
                 return False
 
+            notify_drained_abort = getattr(sender, "notify_drained_abort", None)
+            if notify_drained_abort is not None:
+                notify_drained_abort()
+
             if not req.external_kv_finish_state_applied:
                 if req.to_finish is not None:
                     req.update_finish_state()
@@ -2060,15 +2091,19 @@ class SchedulerDisaggregationPrefillMixin:
                 req.external_kv_finish_state_applied = True
 
             if not req.external_kv_metadata_released:
-                maybe_release_metadata_buffer(
-                    req,
-                    self.req_to_metadata_buffer_idx_allocator,
-                    getattr(
-                        getattr(self, "disagg_metadata_buffers", None),
-                        "pd_hidden_pool",
-                        None,
-                    ),
-                )
+                if self.disaggregation_mode in (
+                    DisaggregationMode.PREFILL,
+                    DisaggregationMode.DECODE,
+                ):
+                    maybe_release_metadata_buffer(
+                        req,
+                        self.req_to_metadata_buffer_idx_allocator,
+                        getattr(
+                            getattr(self, "disagg_metadata_buffers", None),
+                            "pd_hidden_pool",
+                            None,
+                        ),
+                    )
                 req.external_kv_metadata_released = True
 
             if not req.external_kv_cache_released:
@@ -2090,7 +2125,6 @@ class SchedulerDisaggregationPrefillMixin:
                 req.external_kv_response_sent = True
 
             self._external_kv_abort_rids.discard(req.rid)
-            self._external_kv_cleanup_rids.discard(req.rid)
             # The chunked protocol owner clears its marker after delivery.
             req.external_kv_cleanup_done = True
             return True
@@ -2450,7 +2484,7 @@ class SchedulerDisaggregationPrefillMixin:
         requeued_reqs: List[Req] = []
         # Check .poll() for the reqs in disagg_prefill_inflight_queue. If Success, respond to the client and remove it from the queue
         for req, poll in zip(self.disagg_prefill_inflight_queue, polls):
-            if req.external_kv_cleanup_done and req.external_kv_response_sent:
+            if req.external_kv_cleanup_done:
                 done_reqs.append(req)
                 continue
             # Check if this request was marked for external KV abort
@@ -2691,11 +2725,15 @@ class SchedulerDisaggregationPrefillMixin:
         except Exception as e:
             exc = e
             error_message += f" with exception {e}"
-        if getattr(exc, "is_from_another_rank", False):
-            logger.debug(error_message)
-        else:
-            logger.warning(error_message)
-        req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
+        if not getattr(req, "prefill_transfer_failure_reported", False):
+            req.prefill_transfer_failure_reported = True
+            if getattr(exc, "is_from_another_rank", False):
+                logger.debug(error_message)
+            else:
+                logger.warning(error_message)
+            req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
+            if self.metrics_reporter.enable_metrics:
+                self.metrics_collector.increment_transfer_failed_reqs()
 
         if req.to_finish is None and req.finished_reason is None:
             req.to_finish = FINISH_ABORT(
@@ -2711,8 +2749,6 @@ class SchedulerDisaggregationPrefillMixin:
         )
         if not cleanup_done:
             self._external_kv_abort_rids.add(req.rid)
-        if self.metrics_reporter.enable_metrics:
-            self.metrics_collector.increment_transfer_failed_reqs()
         return exc, cleanup_done
 
     def get_transferred_rids(
@@ -3393,6 +3429,12 @@ def register_hooks():
     native.SchedulerDisaggregationPrefillMixin.prefill_abort_sender_terminal = SchedulerDisaggregationPrefillMixin.prefill_abort_sender_terminal
     native.SchedulerDisaggregationPrefillMixin.prefill_abort_forward_drained = SchedulerDisaggregationPrefillMixin.prefill_abort_forward_drained
     native.SchedulerDisaggregationPrefillMixin.abort_external_kv_request = SchedulerDisaggregationPrefillMixin.abort_external_kv_request
+    native.SchedulerDisaggregationPrefillMixin.abort_disagg_prefill_request = SchedulerDisaggregationPrefillMixin.abort_disagg_prefill_request
+    HookRegistry.register(
+        "sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.release_aborted_prefill_waiting_req",
+        SchedulerDisaggregationPrefillMixin.release_aborted_prefill_waiting_req,
+        HookType.REPLACE,
+    )
     HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.process_batch_result_disagg_prefill", SchedulerDisaggregationPrefillMixin.process_batch_result_disagg_prefill, HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue", SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue, HookType.REPLACE)
     HookRegistry.register("sglang.srt.disaggregation.prefill.SchedulerDisaggregationPrefillMixin.handle_inflight_transfer_failure", SchedulerDisaggregationPrefillMixin.handle_inflight_transfer_failure, HookType.REPLACE)

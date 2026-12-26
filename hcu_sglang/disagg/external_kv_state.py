@@ -9,7 +9,6 @@ def after_init_chunked_prefill(result, scheduler):
         return result
     for name, factory in (
         ("_external_kv_abort_rids", set),
-        ("_external_kv_cleanup_rids", set),
         ("_external_kv_chunked_abort_reqs", dict),
     ):
         if not hasattr(scheduler, name):

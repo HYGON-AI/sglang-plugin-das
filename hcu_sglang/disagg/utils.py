@@ -276,6 +276,28 @@ def _all_reduce_polls(polls: List[int], group: dist.ProcessGroup) -> List[int]:
     return tensor_to_reduce.tolist()
 
 
+def _all_reduce_decode_polls(polls, decode_reqs, group, staging_failures=()):
+    # Active peers must win MIN over a locally proven drained abort.
+    abort_ready = int(KVPoll.Success)
+    success = abort_ready + 1
+    encoded = list(polls)
+    for i, poll in enumerate(polls):
+        if poll == KVPoll.Success:
+            encoded[i] = success
+        elif poll == KVPoll.Failed and i not in staging_failures:
+            is_ready = getattr(decode_reqs[i].kv_receiver, "is_drained_abort_ready", None)
+            if is_ready is not None and is_ready():
+                encoded[i] = abort_ready
+
+    reduced = _all_reduce_polls(encoded, group)
+    for i, poll in enumerate(reduced):
+        if poll == abort_ready:
+            reduced[i] = int(KVPoll.Failed)
+        elif poll == success:
+            reduced[i] = int(KVPoll.Success)
+    return reduced
+
+
 def poll_and_all_reduce(
     pollers,
     gloo_group: dist.ProcessGroup,
@@ -288,6 +310,8 @@ def poll_and_all_reduce(
     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
     if decode_reqs is not None and metadata_buffers is not None:
         _apply_metadata_gate(polls, decode_reqs, metadata_buffers)
+    if decode_reqs is not None:
+        return _all_reduce_decode_polls(polls, decode_reqs, gloo_group)
     return _all_reduce_polls(polls, gloo_group)
 
 
@@ -323,6 +347,7 @@ def poll_and_all_reduce_with_staging(
     if pollers is None:
         pollers = [dr.kv_receiver for dr in decode_reqs]
     raw_polls = _poll_with_failure_injection(pollers)
+    staging_failures = set()
     for i, decode_req in enumerate(decode_reqs):
         if decode_req.kv_receiver.require_staging and staging_handler.is_failed(
             decode_req
@@ -330,6 +355,7 @@ def poll_and_all_reduce_with_staging(
             # Staging completion timed out; KVPoll.Failed == 0 propagates
             # through the MIN all_reduce.
             raw_polls[i] = int(KVPoll.Failed)
+            staging_failures.add(i)
             continue
         if raw_polls[i] == int(KVPoll.Success):
             if decode_req.kv_receiver.require_staging and not staging_handler.is_done(
@@ -339,7 +365,7 @@ def poll_and_all_reduce_with_staging(
     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
     if metadata_buffers is not None:
         _apply_metadata_gate(raw_polls, decode_reqs, metadata_buffers)
-    return _all_reduce_polls(raw_polls, gloo_group)
+    return _all_reduce_decode_polls(raw_polls, decode_reqs, gloo_group, staging_failures)
 
 
 #########################
@@ -2437,9 +2463,7 @@ _poll_with_failure_injection_pp = _NATIVE._poll_with_failure_injection_pp
 _is_fake_transfer = _NATIVE._is_fake_transfer
 _apply_metadata_gate = _NATIVE._apply_metadata_gate
 _all_reduce_polls = _NATIVE._all_reduce_polls
-poll_and_all_reduce = _NATIVE.poll_and_all_reduce
 poll_and_all_reduce_attn_cp_tp_group = _NATIVE.poll_and_all_reduce_attn_cp_tp_group
-poll_and_all_reduce_with_staging = _NATIVE.poll_and_all_reduce_with_staging
 ReqToMetadataIdxAllocator = _NATIVE.ReqToMetadataIdxAllocator
 TransferBackend = _NATIVE.TransferBackend
 KVClassType = _NATIVE.KVClassType

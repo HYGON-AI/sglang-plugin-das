@@ -26,7 +26,7 @@ class CpuCacheSourcesTests(unittest.TestCase):
         self.tree = ast.parse(self.source)
 
     def test_extracted_definitions_retain_source_bytes(self):
-        self.assertEqual(len(self.manifest["definitions"]), 28)
+        self.assertEqual(len(self.manifest["definitions"]), 26)
         for row in self.manifest["definitions"]:
             with self.subTest(symbol=row["owned_symbol"]):
                 cls, name = row["owned_symbol"].split(".")
@@ -37,6 +37,22 @@ class CpuCacheSourcesTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(body.encode()).hexdigest(),
                                  row.get("adapted_definition_sha256", row["source_definition_sha256"]))
                 self.assertFalse(any(isinstance(n, ast.Name) and n.id == "super" for n in ast.walk(node)))
+
+    def test_wrapper_uses_effective_prefetch_capability_from_linker(self):
+        wrapper_init = FunctionType(cpu_cache_methods.UnifiedCacheLinkerWrapper.__init__.__code__, {
+            "_EXTERNAL_LINKER_SUPPORTED_COMPONENTS": set(),
+            "ComponentType": SimpleNamespace(SWA="swa"),
+        })
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                cache = SimpleNamespace(tree_components=(), tree_core=SimpleNamespace(),
+                                        components={}, _components_tuple=())
+                backend = SimpleNamespace(_hcu_waiting_queue_prefetch_enabled=enabled)
+                wrapper = SimpleNamespace()
+                wrapper_init(wrapper, cache, backend)
+                self.assertIs(wrapper._waiting_queue_prefetch_enabled, enabled)
+                self.assertFalse(wrapper.host_prefetch_hits)
+                self.assertFalse(wrapper.pending_host_prefetch_submissions)
 
     def test_dfs_registration_binds_only_the_mooncake_store_constructor(self):
         store_module = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store"
@@ -71,7 +87,6 @@ class CpuCacheSourcesTests(unittest.TestCase):
             "MooncakeBaseStore": cpu_cache_methods.MooncakeBaseStore,
             "MooncakeHostTensorAllocator": allocator_type,
             "DEFAULT_TENANT_ID": "default",
-            "_get_mooncake_client_http_setup_kwargs": lambda *args: {},
             "logger": Mock(),
         })
         storage = SimpleNamespace(
@@ -100,6 +115,22 @@ class CpuCacheSourcesTests(unittest.TestCase):
             config.standalone_storage = False
             constructor(receiver, storage, None, False)
             self.assertEqual(setup.call_args.args[1][3], buffer_size)
+            with patch.dict("os.environ", {"MOONCAKE_CLIENT_METRICS_PORT_BASE": "12000"}):
+                constructor(receiver, storage, None, True)
+            self.assertEqual(setup.call_args.args[2]["client_http_port"], 0)
+            config.enable_ssd_offload = True
+            config.ssd_offload_path = "/unavailable-dfs"
+            with (
+                patch.dict("os.environ", {
+                    "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "distributed_storage_backend",
+                }),
+                patch("hcu_sglang.mem_cache.mooncake_dfs_integration.os.makedirs",
+                      side_effect=PermissionError) as mkdir,
+            ):
+                constructor(receiver, storage, None, False)
+            mkdir.assert_not_called()
+            self.assertEqual(setup.call_args.args[2]["ssd_offload_path"], "/unavailable-dfs")
+            self.assertTrue(setup.call_args.args[2]["enable_ssd_offload"])
             config.standalone_storage = True
             constructor(receiver, storage, SimpleNamespace(allocator=allocator_type()), False)
             native.setup_dummy.assert_called_once_with(128, buffer_size, "localhost:5678")

@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 def mha(layers=2, pages=5):
     pool = object.__new__(HCUMHATokenToKVPool)
     pool.page_size = 4
+    pool.head_num, pool.head_dim, pool.v_head_dim = 2, 3, 3
     pool.quant_method = UnquantizedKVCacheMethod()
     pool.k_buffer = [torch.arange(pages * 2 * 4 * 3, dtype=torch.float32).reshape(pages, 2, 4, 3) + i * 1000 for i in range(layers)]
     pool.v_buffer = [buffer.clone() + 500 for buffer in pool.k_buffer]
@@ -206,6 +207,7 @@ class QwenDirectLinkerTests(unittest.TestCase):
         from sglang.srt.plugins.hook_registry import HookRegistry
         from sglang.srt.mem_cache.unified_cache import unified_cache_linker
         from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang.srt.mem_cache import qsa_kv_pool
 
         expected = [
             'sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler.resolve_hybrid_device_pool_group',
@@ -213,9 +215,14 @@ class QwenDirectLinkerTests(unittest.TestCase):
             'sglang.srt.mem_cache.storage.mooncake_store.mooncake_store.MooncakeStore._get_hybrid_page_component_keys',
             'sglang.srt.mem_cache.unified_cache.components.mamba.MambaComponent.build_external_linker_transfer',
             'sglang.srt.mem_cache.unified_cache.components.mamba.MambaComponent.update_external_linker_load',
+            'sglang.srt.speculative.base_spec_worker.BaseSpecWorker._build_hicache_draft_plan',
+            'sglang.srt.mem_cache.qsa_kv_pool.QSATokenToKVPool.get_qsa_compressed_k_buffer',
+            'sglang.srt.mem_cache.memory_pool.HybridReqToTokenPool.get_ngram_context',
         ]
         contract = json.loads((Path(__file__).parent / 'contracts/hcu_source_alignment_targets.json').read_text())
         self.assertTrue(set(expected).issubset(contract['expected_hook_targets']))
+        if hasattr(qsa_kv_pool, "QwenDSATokenToKVPool"):
+            expected.append('sglang.srt.mem_cache.qsa_kv_pool.QwenDSATokenToKVPool.get_dsa_index_k_buffer')
         for value in (None, '0', '1'):
             with self.subTest(legacy_environment=value), patch.dict(os.environ), patch('hcu_sglang.utils.detection.is_hcu', return_value=True), patch.object(HookRegistry, 'register') as register, patch.object(unified_cache_linker, '_EXTERNAL_LINKER_SUPPORTED_COMPONENTS', {ComponentType.FULL}):
                 os.environ.pop('SGLANG_HCU_QWEN_L3_DIRECT', None)

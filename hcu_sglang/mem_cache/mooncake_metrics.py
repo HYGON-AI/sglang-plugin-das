@@ -1,9 +1,12 @@
 import asyncio
 import contextvars
+import ipaddress
 import json
 import logging
 import re
+import weakref
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 from hcu_sglang.mem_cache.mooncake_client_metrics import (
     MAX_SNAPSHOT_BYTES,
@@ -41,9 +44,20 @@ def _collectors():
                   (*RANK_LABELS, "result")),
         Histogram("sglang:waiting_queue_prefetch_ready_lead_seconds", "Ready-to-claim interval",
                   RANK_LABELS),
-        Counter("sglang:l4_prefetched_tokens_total", "Restored external KV tokens", RANK_LABELS),
+    )
+
+
+@lru_cache(maxsize=1)
+def _load_collectors():
+    from prometheus_client import Counter, Histogram
+
+    labels = (*RANK_LABELS, "source")
+    return (
+        Counter("sglang:l4_prefetched_tokens_total", "Restored external KV tokens", labels),
         Histogram("sglang:l4_prefetch_duration_seconds", "External KV load duration",
-                  (*RANK_LABELS, "result")),
+                  (*labels, "result")),
+        Histogram("sglang:l4_prefetched_tokens_per_request", "Restored KV tokens per request",
+                  labels, buckets=(16, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)),
     )
 
 
@@ -71,43 +85,76 @@ class MooncakeLoadMetrics:
         _collectors()[3].labels(**self.labels).observe(lead)
 
     def load(self, tokens, duration, success):
-        _collectors()[5].labels(**self.labels, result="success" if success else "failure").observe(duration)
+        token_total, elapsed, per_request = _load_collectors()
+        labels = {**self.labels, "source": "mooncake"}
+        elapsed.labels(**labels, result="success" if success else "failure").observe(duration)
         if success:
-            _collectors()[4].labels(**self.labels).inc(tokens)
+            token_total.labels(**labels).inc(tokens)
+            per_request.labels(**labels).observe(tokens)
+
+
+def _get_service_endpoint(args):
+    from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
+
+    multi_node = getattr(args, "nnodes", 1) > 1
+    host = (
+        NetworkAddress.parse(args.dist_init_addr).host
+        if multi_node else (getattr(args, "host", None) or "0.0.0.0").strip("[]")
+    )
+    address = ipaddress.ip_address(NetworkAddress.resolve_host(host))
+    if address.is_unspecified and not multi_node:
+        address = ipaddress.ip_address(get_local_ip_auto())
+    port = int(getattr(args, "port", None))
+    if address.is_unspecified or not 1 <= port <= 65535:
+        raise ValueError("Cannot resolve a concrete SGLang service IP:business-port")
+    return NetworkAddress(str(address), port).to_host_port_str()
 
 
 def after_warmup(result, store):
-    from sglang.srt.utils.network import NetworkAddress
-    import torch
-
     args = _server_args()
-    if not getattr(args, "enable_metrics", False):
+    if args is None:
         return result
-    dist_addr = getattr(args, "dist_init_addr", None)
-    host = NetworkAddress.parse(dist_addr).host if dist_addr else getattr(args, "host", None)
-    if host in (None, "", "0.0.0.0", "::"):
-        host = "127.0.0.1"
-    endpoint = NetworkAddress(host, args.port).to_host_port_str()
+    try:
+        endpoint = _get_service_endpoint(args)
+    except (TypeError, ValueError) as error:
+        logger.warning("Cannot identify SGLang service for Mooncake metrics: %s", error)
+        return result
     native = store.store
     register = getattr(native, "set_service_endpoint", None)
     if callable(register):
         try:
             rc = register(endpoint)
             if rc:
-                logger.warning("Mooncake Master service metrics registration returned %s", rc)
+                logger.warning(
+                    "Failed to register Mooncake Master service metrics for %s (code %s); "
+                    "continuing cache initialization. A shared client daemon retains its original "
+                    "endpoint; use separate daemons per service for correct metric attribution.",
+                    endpoint,
+                    rc,
+                )
         except Exception:
             logger.warning("Mooncake Master service metrics registration failed", exc_info=True)
-    if not store.config.standalone_storage:
+    else:
+        logger.warning("Mooncake Master service metrics require set_service_endpoint support")
+    if (
+        getattr(args, "enable_metrics", False)
+        and not store.config.standalone_storage
+        and getattr(store, "_hcu_client_metrics_finalizer", None) is None
+    ):
+        import torch
+
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        store._hcu_client_metrics_reporter = start_client_metrics_reporter(native, args, endpoint, rank)
+        reporter = start_client_metrics_reporter(native, args, endpoint, rank)
+        if reporter is not None:
+            store._hcu_client_metrics_finalizer = weakref.finalize(store, reporter.close)
     return result
 
 
 def before_close(store):
-    reporter = getattr(store, "_hcu_client_metrics_reporter", None)
-    if reporter is not None:
-        reporter.close()
-        store._hcu_client_metrics_reporter = None
+    finalize = getattr(store, "_hcu_client_metrics_finalizer", None)
+    if finalize is not None:
+        finalize()
+        store._hcu_client_metrics_finalizer = None
 
 
 def around_http_metrics(original, app):
@@ -124,22 +171,35 @@ def around_http_metrics(original, app):
 
 
 def around_log_filter(original, access_filter, record):
+    path = getattr(record, "path", None)
+    status = getattr(record, "status_code", None)
     if isinstance(record.args, tuple) and len(record.args) == 5:
         _, _, path, _, status = record.args
-        if str(path).split("?", 1)[0] == SNAPSHOT_PATH and str(status) == "204":
+    request_line = getattr(record, "request_line", None)
+    if isinstance(request_line, str):
+        parts = request_line.split()
+        if len(parts) >= 2:
+            path = parts[1]
+    if str(status) == "204" and isinstance(path, str):
+        if path.startswith(("http://", "https://")):
+            try:
+                path = urlsplit(path).path
+            except ValueError:
+                return original(access_filter, record)
+        if path.split("?", 1)[0] == SNAPSHOT_PATH:
             return False
     return original(access_filter, record)
 
 
 def after_log_config(result, uvicorn_logging_config, server_args=None):
-    if getattr(server_args, "enable_metrics", False):
-        name = "sglang_uvicorn_access_path_filter"
-        uvicorn_logging_config.setdefault("filters", {}).setdefault(
-            name, {"()": "sglang.srt.utils.common.UvicornAccessLogFilter"}
-        )
-        handler = uvicorn_logging_config.get("handlers", {}).get("access")
-        if handler is not None and name not in handler.setdefault("filters", []):
-            handler["filters"].append(name)
+    name = "sglang_uvicorn_access_path_filter"
+    uvicorn_logging_config.setdefault("filters", {}).setdefault(
+        name, {"()": "sglang.srt.utils.common.UvicornAccessLogFilter"}
+    )
+    for group, target in (("handlers", "access"), ("loggers", "uvicorn.access")):
+        options = uvicorn_logging_config.get(group, {}).get(target)
+        if options is not None and name not in options.setdefault("filters", []):
+            options["filters"].append(name)
     return result
 
 

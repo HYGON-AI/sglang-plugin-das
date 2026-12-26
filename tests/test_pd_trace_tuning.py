@@ -23,6 +23,21 @@ P = module('hcu_sglang/disagg/prefill_pairing.py', 'prefill_pairing_test')
 R = module('hcu_sglang/models/qwen/qsa_tp_rows.py', 'qsa_tp_rows_test')
 
 
+def prefill_loop(name, **namespace):
+    tree = ast.parse((ROOT / 'hcu_sglang/disagg/prefill.py').read_text(encoding='utf-8'))
+    owner = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                 and node.name == 'SchedulerDisaggregationPrefillMixin')
+    function = next(node for node in owner.body if isinstance(node, ast.FunctionDef)
+                    and node.name == name)
+    function.decorator_list = []
+    future = ast.ImportFrom(
+        module='__future__', names=[ast.alias(name='annotations')], level=0
+    )
+    source = ast.Module(body=[future, function], type_ignores=[])
+    exec(compile(ast.fix_missing_locations(source), 'actual-prefill-loop', 'exec'), namespace)
+    return namespace[name]
+
+
 class TraceTuningTests(unittest.TestCase):
     def test_tp_row_partition_preserves_effective_fallback(self):
         objects=[object()for _ in range(7)]
@@ -55,17 +70,53 @@ class TraceTuningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             T.row_chunk_size(-1,39296,65536,4,original)
 
+    def test_normal_prefill_loop_with_optional_forward_ingress(self):
+        loop = prefill_loop(
+            'event_loop_normal_disagg_prefill',
+            envs=SimpleNamespace(SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS=SimpleNamespace(get=lambda: 0)),
+        )
+        for mode in ('community', 'das_enabled', 'das_disabled'):
+            with self.subTest(mode=mode):
+                events = []
+                scheduler = SimpleNamespace(
+                    gracefully_exit=False,
+                    _engine_paused=False,
+                    running_batch=None,
+                    last_batch=None,
+                    chunked_req=None,
+                    ngram_embedding_manager=SimpleNamespace(
+                        prepare_for_forward=lambda batch, **kwargs: batch,
+                    ),
+                    ingest_requests=lambda: events.append('ingest'),
+                    _admit_prefill_bootstrapped_reqs=lambda: events.append('admit'),
+                    get_next_disagg_prefill_batch_to_run=lambda **kwargs: SimpleNamespace(
+                        running_batch=None, batch_to_run=None,
+                    ),
+                    on_idle=lambda: events.append('idle'),
+                )
+
+                def finish_iteration():
+                    events.append('process_inflight')
+                    scheduler.gracefully_exit = True
+
+                scheduler.process_disagg_prefill_inflight_queue = finish_iteration
+                if mode != 'community':
+                    scheduler._forward_ingress_enabled = mode == 'das_enabled'
+                    scheduler._process_deferred_reqs = lambda: events.append('replay')
+
+                loop(scheduler)
+                expected = ['ingest', 'admit', 'idle', 'process_inflight']
+                if mode == 'das_enabled':
+                    expected.insert(0, 'replay')
+                self.assertEqual(events, expected)
+
     def test_real_overlap_loop_drains_each_result_once(self):
-        tree = ast.parse((ROOT/'hcu_sglang/disagg/prefill.py').read_text())
-        owner = next(n for n in tree.body if isinstance(n,ast.ClassDef)
-                     and n.name=='SchedulerDisaggregationPrefillMixin')
-        function = next(n for n in owner.body if isinstance(n,ast.FunctionDef)
-                        and n.name=='event_loop_overlap_disagg_prefill')
-        function.decorator_list = []
-        source = ast.Module(body=[ast.ImportFrom(module='__future__',names=[ast.alias(name='annotations')],level=0),function],type_ignores=[])
-        ns = dict(deque=deque,torch=SimpleNamespace(empty=lambda *a,**k:None,int32='int32'))
-        exec(compile(ast.fix_missing_locations(source),'actual-prefill-loop','exec'),ns)
-        loop = ns[function.name]
+        loop = prefill_loop(
+            'event_loop_overlap_disagg_prefill',
+            deque=deque,
+            torch=SimpleNamespace(empty=lambda *a, **k: None, int32="int32"),
+            envs=SimpleNamespace(SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS=SimpleNamespace(get=lambda: 0)),
+        )
         for mode, ready in [('off',True),('ready',False),('ready',True),('wait',False)]:
             with self.subTest(mode=mode,ready=ready):
                 events=[]

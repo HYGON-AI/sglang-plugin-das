@@ -348,8 +348,9 @@ def register_hooks() -> None:
         return
     from hcu_sglang.mem_cache import dsa_cache_layer_split
     dsa_cache_layer_split.register_hooks()
-    from hcu_sglang.mem_cache import dsa_layer_split_integration
+    from hcu_sglang.mem_cache import dsa_layer_split_integration, dsa_layer_split_linker
     dsa_layer_split_integration.register_hooks()
+    dsa_layer_split_linker.register_hooks()
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     _install_compat_members()

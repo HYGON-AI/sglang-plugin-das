@@ -11,6 +11,7 @@ from functools import lru_cache
 
 import torch
 
+from hcu_sglang.layers import glm53_das
 from hcu_sglang.utils.detection import is_hcu
 from sglang.srt.environ import envs
 
@@ -182,6 +183,9 @@ def fp8_gemm(qinput, x_scale, weight, weight_scale, output, *, fallback=None):
     )
 
     backend = get_attn_backend() if has_forward_context() else None
+    skinny = glm53_das.operation("SKINNY_GEMM", "try_skinny_fp8")
+    if skinny is not None and skinny(qinput, x_scale, weight, weight_scale, output):
+        return
     gemm = hcu_gemm()
     if gemm is not None and getattr(backend, "_glm53_model", False):
         if gemm.try_skinny_fp8(qinput, x_scale, weight, weight_scale, output):
@@ -245,6 +249,11 @@ def absorb_bmm(attn, x, weight, out=None):
         result = try_glm_absorb_bmm(x, weight, out)
         if result is not None:
             return result
+    skinny = glm53_das.operation("SKINNY_BMM", "try_bmm_bf16")
+    if skinny is not None:
+        result = skinny(x, weight, out)
+        if result is not None:
+            return result
     gemm = hcu_gemm()
     if gemm is not None and getattr(attn, "_hcu_glm_gemm", False):
         result = gemm.try_bmm_bf16(x, weight, out)
@@ -264,7 +273,8 @@ def _channel_fp8_absorb():
 
 
 def around_q_bmm(original, attn, q_nope, *, is_capture_mode):
-    if not getattr(attn, "_hcu_glm_gemm", False) or not (
+    if not (getattr(attn, "_hcu_glm_gemm", False)
+            or glm53_das.operation("SKINNY_BMM", "try_bmm_bf16")) or not (
         attn.w_kc.dtype == torch.bfloat16
         or (attn.w_kc.dtype == torch.float32 and _channel_fp8_absorb())
     ):
@@ -281,7 +291,8 @@ def around_q_bmm(original, attn, q_nope, *, is_capture_mode):
 
 
 def around_v_bmm(original, attn, attn_output):
-    if not getattr(attn, "_hcu_glm_gemm", False) or not (
+    if not (getattr(attn, "_hcu_glm_gemm", False)
+            or glm53_das.operation("SKINNY_BMM", "try_bmm_bf16")) or not (
         attn.w_vc.dtype == torch.bfloat16
         or (attn.w_vc.dtype == torch.float32 and _channel_fp8_absorb())
     ):
@@ -442,6 +453,11 @@ def prepare_norm_stage(stage, batch):
 
 def mark_decoder(layer):
     attn = layer.self_attn
+    if getattr(attn, "use_dsa", False) and glm53_das.enabled("NORM_QUANT"):
+        for norm in (getattr(layer, "input_layernorm", None),
+                     getattr(layer, "post_attention_layernorm", None)):
+            if norm is not None:
+                norm._hcu_norm_quant = True
     if not getattr(attn, "_lightop_glm_fusions", False):
         return
     if hasattr(layer, "attn_boundary"):
@@ -477,6 +493,9 @@ def around_attn_dispatch(original, attn, batch):
     if not (
         getattr(attn, "_lightop_glm_fusions", False)
         or getattr(attn, "_hcu_glm_gemm", False)
+        or glm53_das.operation("SKINNY_BMM", "try_bmm_bf16")
+        or glm53_das.operation("MLA_KV_FUSED", "rope_qout_kv_store")
+        or glm53_das.operation("MLA_QCAT", "rope_qout")
     ):
         return method
     from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import (
@@ -569,9 +588,11 @@ def around_lm_head(original, processor, hidden_states, lm_head, embedding_bias=N
     )
 
     gemm = hcu_gemm()
+    skinny = glm53_das.operation("SKINNY_LM_HEAD", "try_skinny_nn_bf16")
+    relayout = gemm is not None or glm53_das.enabled("LM_HEAD_NN", True)
     quant_method = getattr(lm_head, "quant_method", None)
     if (
-        gemm is None
+        (skinny is None and not relayout)
         or not model_matches(processor.config)
         or (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
         or should_apply_lm_head_quant_method(lm_head, quant_method)
@@ -581,7 +602,7 @@ def around_lm_head(original, processor, hidden_states, lm_head, embedding_bias=N
         or processor.rl_on_policy_target is not None
     ):
         return original(processor, hidden_states, lm_head, embedding_bias)
-    if not getattr(lm_head, "_hcu_nn_checked", False):
+    if relayout and not getattr(lm_head, "_hcu_nn_checked", False):
         lm_head._hcu_nn_checked = True
         weight = lm_head.weight
         if (
@@ -593,8 +614,10 @@ def around_lm_head(original, processor, hidden_states, lm_head, embedding_bias=N
         ):
             weight.data = weight.data.t().contiguous().t()
             torch.cuda.empty_cache()
-    if hidden_states.dtype == lm_head.weight.dtype:
-        logits = gemm.try_skinny_nn_bf16(hidden_states, lm_head.weight.T)
+    if skinny is None and gemm is not None:
+        skinny = gemm.try_skinny_nn_bf16
+    if skinny is not None and hidden_states.dtype == lm_head.weight.dtype:
+        logits = skinny(hidden_states, lm_head.weight.T)
         if logits is not None:
             return logits
     return original(processor, hidden_states, lm_head, embedding_bias)
@@ -620,12 +643,16 @@ def around_decoder_forward(original, layer, *args, **kwargs):
                     and weight.is_contiguous()
                 ):
                     weight.data = weight.data.t().contiguous().t()
+    if getattr(layer.self_attn, "use_dsa", False):
+        with glm53_das.quant_scope():
+            return original(layer, *args, **kwargs)
     return original(layer, *args, **kwargs)
 
 
 def register_hooks():
     if not is_hcu():
         return
+    glm53_das.register_hooks()
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from hcu_sglang.layers.attention.current_dsa.glm53_decode_mla import (
         around_rocm_prepare,

@@ -557,9 +557,9 @@ class Req(N.Req):
         token_ids_to_match = self.full_untruncated_fill_ids
         key_limit: N.Optional[int] = self._compute_max_prefix_len(input_len)
 
-        # PP0 owns the canonical external-cache boundary. Apply it only while
-        # admitting the request; cache insertion performs its own rematch and
-        # must be allowed to see KV computed after that original boundary.
+        # Keep the external-cache boundary stable while admitting the request
+        # on every PP stage. Cache insertion performs its own rematch and must
+        # be allowed to see KV computed after that original boundary.
         if (
             tree_cache is not None
             and self.external_cache_hit_length is not None

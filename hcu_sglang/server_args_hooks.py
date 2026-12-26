@@ -234,8 +234,14 @@ def after_add_cli_args(result: Any, parser: Any) -> Any:
             parser.add_argument(flag, type=int, default=None)
     if "--mooncake-enable-page-wise-load" not in existing:
         parser.add_argument("--mooncake-enable-page-wise-load", action="store_true")
+    if "--unified-cache-external-linker-config" not in existing:
+        parser.add_argument(
+            "--unified-cache-external-linker-config",
+            help="External linker configuration as a JSON object or @JSON/YAML/TOML file.",
+        )
     if "--mooncake-page-wise-load-threshold" not in existing:
-        parser.add_argument("--mooncake-page-wise-load-threshold", type=int, default=10)
+        parser.add_argument("--mooncake-page-wise-load-threshold", type=int, default=10,
+                            help="Deprecated compatibility option. Reads are selected by session source.")
     for flag, options in (
         ("--mooncake-enable-waiting-queue-dfs-prefetch", {"action": "store_true"}),
         ("--mooncake-waiting-queue-dfs-prefetch-max-requests", {"type": int, "default": 8}),
@@ -307,6 +313,9 @@ def after_from_cli_args(result: Any, cls: Any, args: Any) -> Any:
     from hcu_sglang.mem_cache.mooncake_dfs_health import _HEALTH_CONFIG_SOURCES
 
     configure_from_cli(result, args)
+    linker_config = getattr(args, "unified_cache_external_linker_config", None)
+    if linker_config is not None and not hasattr(result, "unified_cache_external_linker_config"):
+        result.unified_cache_external_linker_config = linker_config
     for arg_name, _, _ in _HEALTH_CONFIG_SOURCES.values():
         value = getattr(args, arg_name, None)
         if value is not None:
@@ -343,6 +352,14 @@ _RESOLUTION_REGISTERED = False
 
 
 def _validate_external_linker_cache(view):
+    if (
+        getattr(view, "unified_cache_external_linker_config", None) is not None
+        and not view.enable_unified_cache_external_linker
+    ):
+        raise ValueError(
+            "--unified-cache-external-linker-config requires "
+            "--enable-unified-cache-external-linker."
+        )
     if view.enable_unified_cache_external_linker and view.disable_radix_cache:
         raise ValueError(
             "--enable-unified-cache-external-linker requires radix cache; "
