@@ -299,7 +299,11 @@ def apply_fp8_linear(
         use_per_token_if_dynamic
         and not per_tensor_weights
         and not per_tensor_activations
-        and (N.USE_ROWWISE_TORCH_SCALED_MM or N._use_aiter)
+        # v1.0.1 renames the aiter gate to _use_aiter_ck (fp8_utils.py:3619-3624).
+        # The rowwise_scale_layout_supported conjunct of the upstream condition is
+        # trivially true here: this body only runs on HCU (non-HCU defers to the
+        # upstream apply_fp8_linear), and it is `not _is_xpu or (...)`.
+        and (N.USE_ROWWISE_TORCH_SCALED_MM or N._use_aiter_ck)
     ):
         # into this sector means use dynamic per-token-per-channel quant
         # per-token scale quant for input matrix, every row(one token) have one scale factor

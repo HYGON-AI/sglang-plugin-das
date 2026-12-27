@@ -12,6 +12,7 @@ from types import ModuleType, SimpleNamespace as S
 import unittest
 from unittest.mock import Mock, patch
 
+import msgspec
 import torch
 
 
@@ -81,6 +82,8 @@ def registered_runtime(*, mode="decode", enabled=False, lifecycle=False, hcu=Tru
     worker.DSparkWorkerV2 = type("NativeWorker", (), {})
     injector = ModuleType("dspark_injector_fixture")
     injector.TargetHiddenKvInjector = type("NativeInjector", (), {})
+    verify = ModuleType("dspark_verify_fixture")
+    verify.TargetVerifyExecutor = type("NativeVerifyExecutor", (), {})
     config_module = ModuleType("dspark_config_fixture")
     envs = S(**{name: S(get=lambda value=value: value) for name, value in {
         "SGLANG_DSPARK_FP32_LM_HEAD": False,
@@ -98,13 +101,14 @@ def registered_runtime(*, mode="decode", enabled=False, lifecycle=False, hcu=Tru
     )
     namespace = dict(
         __name__="dspark_loading_fixture",
-        torch=torch, nn=torch.nn, builtins=builtins, dis=dis, types=types,
+        torch=torch, nn=torch.nn, builtins=builtins, dis=dis, types=types, msgspec=msgspec,
         contextmanager=contextmanager, nullcontext=nullcontext,
-        M=native, W=worker, I=injector, C=config_module, _REGISTERED=False,
+        M=native, W=worker, I=injector, V=verify, C=config_module, _REGISTERED=False,
         is_hcu=lambda: hcu, _is_hcu=hcu, _is_cuda=False, _is_npu=False,
         envs=envs, logger=Mock(), TpModelWorker=type("TpModelWorker", (), {}),
         DeepseekV4ForCausalLMDSpark=NativeDraft,
         is_shared_experts_fusion_disabled=lambda: True,
+        sglang_has_kv_storage=lambda: True,
         parse_dspark_draft_config=lambda **kwargs: draft_config,
         get_dspark_sample_from_anchor=lambda config: False,
         model_parallel_is_initialized=lambda: False,
@@ -128,6 +132,7 @@ def registered_runtime(*, mode="decode", enabled=False, lifecycle=False, hcu=Tru
         namespace[name] = unexercised_global(name)
     wanted = {
         "_ModelMethods", "_InjectorMethods", "_WorkerMethods",
+        "_VerifyExecutorMethods", "_TargetVerifyResult",
         "_required_globals", "_bind", "register_hooks",
     }
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"), filename=str(SOURCE))
@@ -138,7 +143,7 @@ def registered_runtime(*, mode="decode", enabled=False, lifecycle=False, hcu=Tru
         names=[ast.alias(name="annotations")], level=0), *nodes], type_ignores=[])
     ast.fix_missing_locations(module)
     exec(compile(module, str(SOURCE), "exec"), namespace)
-    for owner in ("_ModelMethods", "_InjectorMethods", "_WorkerMethods"):
+    for owner in ("_ModelMethods", "_InjectorMethods", "_WorkerMethods", "_VerifyExecutorMethods"):
         for function in vars(namespace[owner]).values():
             if isinstance(function, types.FunctionType):
                 for name in namespace["_required_globals"](function.__code__):

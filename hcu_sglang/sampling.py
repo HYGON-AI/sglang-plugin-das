@@ -20,12 +20,13 @@ def around_forward(
     logits = logits_output.next_token_logits
     if logits.shape[0] == 0 and is_hcu():
         from sglang.srt.layers import sampler as native
+        from sglang.srt.utils.async_probe import maybe_detect_nan
 
-        native.maybe_detect_nan(logits, "sampler: next_token_logits")
+        maybe_detect_nan(logits, "sampler: next_token_logits")
         native._trace_e2e_sampler(
             "forward_enter",
             logits_shape=tuple(logits.shape),
-            all_greedy=sampling_info.is_all_greedy,
+            all_greedy=sampling_info.facts.all_greedy,
         )
         return torch.empty((0,), dtype=torch.int64, device=logits.device)
     return original(

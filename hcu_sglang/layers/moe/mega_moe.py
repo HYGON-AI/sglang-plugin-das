@@ -37,10 +37,14 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
-from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
-from sglang.srt.utils import is_hip, is_sm100_supported
+from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
 from hcu_sglang.utils.detection import is_hcu
+
+# sglang v1.0.1 dropped the module-level ``_device_sm`` constant from
+# deepseek_common.utils (v1.0.0 utils.py:50); v1.0.1 code calls
+# ``get_device_sm()`` (sglang/srt/utils/device.py:850) directly instead.
+_device_sm = get_device_sm()
 
 
 if TYPE_CHECKING:
@@ -524,7 +528,11 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
             raise RuntimeError("The standalone HCU INT8 MegaMoE path requires eager execution")
         if getattr(moe.experts, "_mega_moe_hcu_int4_weights", False):
             raise RuntimeError("HCU INT4 MegaMoE requires --disable-cuda-graph")
-        if getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False):
+        if (
+            getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False)
+            and getattr(moe.experts, "_mega_moe_hcu_runtime", None)
+            != _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM
+        ):
             raise RuntimeError("HCU W4A8 MegaMoE requires disabled CUDA graphs")
         # deepgemm.mega supports capture with the graph's static padded rows;
         # topk masks the non-token rows. Keep the same prepared weights/runtime
@@ -620,9 +628,20 @@ def forward_mega_moe(
 
     shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
 
+    fuse_shared_add = (
+        _is_hcu
+        and shared_output is not None
+        and os.getenv("SGLANG_HCU_FUSE_MEGA_MOE_SHARED_ADD", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    )
     with mega_stream_ctx:
         y = _run_mega_routed(
-            moe, hidden_states, forward_batch, input_ids_global, num_tokens
+            moe,
+            hidden_states,
+            forward_batch,
+            input_ids_global,
+            num_tokens,
+            apply_routed_scaling_factor=not fuse_shared_add,
         )
 
     if fork_mega_moe:
@@ -631,6 +650,23 @@ def forward_mega_moe(
             y.record_stream(current_stream)
 
     if shared_output is not None:
+        if fuse_shared_add:
+            routed_scale = (
+                1.0
+                if getattr(
+                    moe.topk, "topk_config", moe.topk
+                ).apply_routed_scaling_factor_on_output
+                else float(moe.routed_scaling_factor)
+            )
+            if (
+                routed_scale != 1.0
+                and shared_output.shape == y.shape
+                and shared_output.dtype == y.dtype
+            ):
+                shared_output.add_(y, alpha=routed_scale)
+                return shared_output
+            if routed_scale != 1.0:
+                y.mul_(routed_scale)
         y.add_(shared_output)
     return y
 
@@ -641,6 +677,7 @@ def _run_mega_routed(
     forward_batch: Optional[ForwardBatch],
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
+    apply_routed_scaling_factor: bool = True,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
 
@@ -653,7 +690,8 @@ def _run_mega_routed(
             else None
         )
         dispatch_info = (
-            None if getattr(moe.experts, "_skip_expert_location", False)
+            getattr(moe.experts, "_draft_dispatch_info", None)
+            if getattr(moe.experts, "_skip_expert_location", False)
             else ExpertLocationDispatchInfo.init_new(layer_id=moe.layer_id)
         )
         from hcu_sglang.multimodal.dsv41.vl_routing import batch_uses_vl_routing
@@ -703,11 +741,14 @@ def _run_mega_routed(
         routed_scaling_factor=(
             1.0
             if (
-                getattr(
-                    moe.topk, "topk_config", moe.topk
-                ).apply_routed_scaling_factor_on_output
-                if _is_hcu
-                else moe.experts.should_fuse_routed_scaling_factor_in_topk
+                not apply_routed_scaling_factor
+                or (
+                    getattr(
+                        moe.topk, "topk_config", moe.topk
+                    ).apply_routed_scaling_factor_on_output
+                    if _is_hcu
+                    else moe.experts.should_fuse_routed_scaling_factor_in_topk
+                )
             )
             else float(moe.routed_scaling_factor)
         ),
@@ -1067,7 +1108,11 @@ def _run_deep_gemm_hcu_w4a8_mega_moe(
     import deepgemm.mega
 
     tokens, hidden = hidden_states.shape
-    if tokens:
+    if tokens or getattr(buf, "_w4a8_mls", None) is not None:
+        if topk_ids is None:
+            topk_ids = torch.empty((0, buf.num_topk), dtype=torch.int32, device=hidden_states.device)
+        if topk_weights is None:
+            topk_weights = torch.empty((0, buf.num_topk), dtype=torch.float32, device=hidden_states.device)
         deepgemm.mega.mega_moe_preprocess(
             hidden_states.to(torch.bfloat16).contiguous(),
             topk_ids.contiguous(),
@@ -1132,7 +1177,7 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
         raise ValueError(
             "W4A8 MegaMoE supports offline EPLB via --init-expert-location; online EPLB is unsupported"
         )
-    if not cuda_graph_fully_disabled():
+    if runtime != _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM and not cuda_graph_fully_disabled():
         raise ValueError("W4A8 MegaMoE prefill currently requires --disable-cuda-graph")
     if runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM:
         from deepgemm.mega import tile256_gate_up
@@ -1164,6 +1209,43 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
         setattr(
             experts, name, torch.nn.Parameter(scale.data * 16.0, requires_grad=False)
         )
+    if (
+        runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM
+        and experts.w13_weight.is_cuda
+        and experts.w2_weight.device == experts.w13_weight.device
+    ):
+        import deepgemm.mega as _dg_mega
+
+        if hasattr(_dg_mega, "set_megamoe_w4a8_mls_max_tokens"):
+            _dg_mega.set_megamoe_w4a8_mls_max_tokens(
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+            )
+        if getattr(_dg_mega, "w4a8_mls_build_enabled", lambda **_: False)(tile256=True) and hasattr(
+            getattr(_dg_mega, "_C", None), "w4a8_mls_repack_weights"
+        ):
+            l1_w = experts.w13_weight.data
+            l2_w = experts.w2_weight.data
+            if (
+                l1_w.dim() == 3
+                and l2_w.dim() == 3
+                and l1_w.shape[1] % 2 == 0
+                and l2_w.shape[1] == l1_w.shape[2] * 2
+                and l2_w.shape[2] * 2 == l1_w.shape[1] // 2
+                and (l1_w.shape[2] * 2) >= 256
+                and (l1_w.shape[2] * 2) % 256 == 0
+                and (l1_w.shape[1] // 2) >= 256
+                and (l1_w.shape[1] // 2) % 256 == 0
+            ):
+                w13_ob, w13s_ob, w2_ob, w2s_ob = _dg_mega._C.w4a8_mls_repack_weights(
+                    l1_w,
+                    experts.w13_weight_scale.data,
+                    l2_w,
+                    experts.w2_weight_scale.data,
+                )
+                experts.w13_weight = torch.nn.Parameter(w13_ob, requires_grad=False)
+                experts.w13_weight_scale = torch.nn.Parameter(w13s_ob, requires_grad=False)
+                experts.w2_weight = torch.nn.Parameter(w2_ob, requires_grad=False)
+                experts.w2_weight_scale = torch.nn.Parameter(w2s_ob, requires_grad=False)
     experts.mega_l1_weights = (experts.w13_weight, experts.w13_weight_scale)
     experts.mega_l2_weights = (experts.w2_weight, experts.w2_weight_scale)
     metadata = get_global_expert_location_metadata()

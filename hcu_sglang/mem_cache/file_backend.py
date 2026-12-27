@@ -21,32 +21,12 @@ class HiCacheFile(_NativeHiCacheFile):
             or file_path
         )
 
-        tp_rank, tp_size, pp_rank, pp_size, model_name, is_mla_model = (
-            storage_config.tp_rank,
-            storage_config.tp_size,
-            storage_config.pp_rank,
-            storage_config.pp_size,
-            storage_config.model_name,
-            storage_config.is_mla_model,
-        )
+        self._init_config_suffix(storage_config)
+        tp_rank = storage_config.tp_rank
         attn_cp_rank = storage_config.attn_cp_rank
-        attn_cp_size = storage_config.attn_cp_size
-        model_name = "-".join(model_name.split("/")) if model_name else ""
-        enable_pp = pp_size > 1
-        shard_suffix = f"_{pp_size}_{pp_rank}" if enable_pp else ""
-        # Under NSA context parallel each CP rank holds a disjoint slice of every
-        # page, so give each rank its own file key to avoid a cross-rank write race.
-        if attn_cp_size > 1:
-            shard_suffix += f"_cp{attn_cp_rank}_{attn_cp_size}"
-        # MLA KV is replicated across TP ranks and shares one file per page;
-        # TP-sharded state is keyed by tp_config_suffix instead.
-        self.tp_config_suffix = f"_{model_name}_{tp_rank}_{tp_size}{shard_suffix}"
-        self.config_suffix = (
-            f"_{model_name}{shard_suffix}" if is_mla_model else self.tp_config_suffix
-        )
 
         if not os.path.exists(self.file_path) and tp_rank == 0 and attn_cp_rank == 0:
-            os.makedirs(self.file_path)
+            os.makedirs(self.file_path, exist_ok=True)
             logger.info(f"Created HiCacheFile storage directory at {self.file_path}")
 
         # Metadata cache positive lookup toggle & TTL
@@ -79,15 +59,21 @@ class HiCacheFile(_NativeHiCacheFile):
         # module, so a top-level import here would be circular.
         from sglang.srt.mem_cache.storage.file.lru_file_evictor import LRUFileEvictor
 
-        # Each rank creates and evicts its TP-sharded files; rank 0 also owns
-        # the shared MLA files.
-        owned_suffixes = (self.tp_config_suffix,)
-        if is_mla_model and tp_rank == 0:
-            owned_suffixes += (self.config_suffix,)
+        if self._unified_suffixes is not None:
+            owned_suffixes = (
+                self._unified_suffixes if storage_config.is_storage_writer else ()
+            )
+        else:
+            # Each rank owns its TP-sharded state; selected DCP writers
+            # also own their shared MLA shard files.
+            owned_suffixes = (self.tp_config_suffix,)
+            if storage_config.is_rank_replicated and storage_config.is_storage_writer:
+                owned_suffixes += (self.config_suffix,)
         self._evictor = LRUFileEvictor(
             self.file_path,
             owned_suffixes=owned_suffixes,
             tp_rank=tp_rank,
+            allow_eviction=not storage_config.kv_sharded_store,
             extra_config=storage_config.extra_config,
             on_evict=(
                 self.metadata_cache.remove if self.metadata_cache is not None else None

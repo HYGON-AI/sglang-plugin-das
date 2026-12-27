@@ -380,17 +380,42 @@ class TestWeightLayoutStamp(unittest.TestCase):
 
 def test_wire_rejects_layout_mismatch_and_replies_with_rank_extra_state():
     import socket
+    import msgspec
     from hcu_sglang.weight_cache.daemon import WeightCacheDaemon
-    from hcu_sglang.weight_cache.protocol import CacheConfig
+    from hcu_sglang.weight_cache.protocol import LoadSpec
     from hcu_sglang.weight_cache.transport import TorchIpcTransportBackend
-    from sglang.srt.weight_cache.protocol import recv_msg, send_msg
+    from sglang.srt.weight_cache.protocol import PROTOCOL_VERSION, recv_msg, send_msg
 
-    fields = dict.fromkeys(CacheConfig.__struct_fields__, 0)
-    fields.update(model_path="/weights", quant_method="compressed-tensors",
-                  weight_layout_stamp="layout-A")
+    # v1.0.1 wire: the fingerprint is a LoadSpec (dict over the socket) and
+    # every fetch_state must carry the protocol version.
+    fields = dict.fromkeys(LoadSpec.__struct_fields__, "")
+    fields.update(
+        checkpoint_id="/weights",
+        role="target",
+        quant_method="compressed-tensors",
+        weight_layout_stamp="layout-A",
+    )
+    for name in (
+        "tp_size", "pp_size", "dp_size", "ep_size", "moe_dp_size",
+        "attn_dp_size", "attn_cp_size", "attn_dcp_size", "moe_cp_size",
+        "tp_rank", "pp_rank", "moe_dp_rank", "moe_ep_rank",
+        "ep_num_redundant_experts", "snapshot_revision",
+    ):
+        fields[name] = 0
+    for name in (
+        "enable_dp_lm_head", "enable_eplb", "enable_fp32_lm_head",
+    ):
+        fields[name] = False
+    for name in (
+        "draft_model_idx", "moe_dense_tp_size", "pp_layer_partition",
+        "init_expert_location", "flashinfer_cutedsl_swap_ab",
+        "rocm_moe_weight_layout",
+    ):
+        fields[name] = None
+    config = msgspec.to_builtins(LoadSpec(**fields))
     daemon = object.__new__(WeightCacheDaemon)
     daemon.gpu_id = 1
-    daemon.config = CacheConfig(**fields)
+    daemon.config = config
     daemon.state_entries = {"linear.scale": {"shape": [64, 1], "handle": "rank1"}}
     daemon.extra_state = {"host": {"embed": {"nbytes": 16}}, "scalars": []}
     daemon.preloaded_weights_bytes = 1024
@@ -399,7 +424,8 @@ def test_wire_rejects_layout_mismatch_and_replies_with_rank_extra_state():
     def fetch(stamp):
         server, client = socket.socketpair()
         with server, client:
-            send_msg(client, {"type": "fetch_state", "config": {**fields, "weight_layout_stamp": stamp}})
+            send_msg(client, {"type": "fetch_state", "protocol_version": PROTOCOL_VERSION,
+                              "config": {**config, "weight_layout_stamp": stamp}})
             daemon._handle_connection(server)
             return recv_msg(client)
 

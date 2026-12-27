@@ -1012,10 +1012,23 @@
       "target": "hcu_sglang/layers/attention/index_topk_share.py",
       "source": "python/sglang/srt/layers/attention/index_topk_share.py",
       "source_sha256": "c66979b1a295344ff70c68db5531c84b86828412224b80c41b2af0921b5e5174",
-      "target_sha256": "612778ad393537a51dbf7328f3e2718443d653eb3fbdddbcfee141678de4a607",
+      "target_sha256": "5783e5bdc685012fcaa60f681c399463ba1285a3d2e2e469500a261d73f22138",
       "adapter_suffix": "\n\ndef register_hooks() -> None:\n    from hcu_sglang.utils.detection import is_hcu\n\n    if not is_hcu():\n        return\n    from sglang.srt.layers.attention import index_topk_share as native\n    from sglang.srt.plugins.hook_registry import HookRegistry, HookType\n\n    if not hasattr(native, \"write_mtp_seed\"):\n        native.write_mtp_seed = write_mtp_seed\n    HookRegistry.register(\n        \"sglang.srt.layers.attention.index_topk_share.IndexTopKShareState\",\n        IndexTopKShareState,\n        HookType.REPLACE,\n    )\n    HookRegistry.register(\n        \"sglang.srt.layers.attention.index_topk_share.write_mtp_seed\",\n        write_mtp_seed,\n        HookType.REPLACE,\n    )\n",
       "source_header_lines": [],
-      "reverse_replacements": [],
+      "reverse_replacements": [
+        [
+          "from sglang.srt.model_executor.forward_context import get_attn_backend\n",
+          ""
+        ],
+        [
+          "        if topk_indices is not None and self.should_publish:\n            if is_cp_active(self._forward_batch):\n                topk_indices = cp_gather_after_forward(\n                    topk_indices, self._forward_batch\n                )\n            elif getattr(self._forward_batch, \"npu_indexer_topk_is_local\", False):\n                shard = getattr(self._forward_batch, \"npu_indexer_query_shard\", None)\n                if shard is not None:\n                    topk_indices = shard.gather(topk_indices, shard.total)\n\n        self._topk_indices = topk_indices\n",
+          "        if (\n            topk_indices is not None\n            and self.should_publish\n            and is_cp_active(self._forward_batch)\n        ):\n            topk_indices = cp_gather_after_forward(topk_indices, self._forward_batch)\n        self._topk_indices = topk_indices\n"
+        ],
+        [
+          "    select = forward_batch.spec_info.dsa_seed_topk_select\n    src = topk_indices[: seed_buf.shape[0]] if select is None else topk_indices[select]\n    backend = get_attn_backend().resolve(forward_batch.forward_mode)\n    prepare_seed = getattr(backend, \"prepare_mtp_seed_indices\", None)\n",
+          "    from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import (\n        resolve_attn_backend,\n    )\n\n    select = forward_batch.spec_info.dsa_seed_topk_select\n    src = topk_indices[: seed_buf.shape[0]] if select is None else topk_indices[select]\n    prepare_seed = getattr(\n        resolve_attn_backend(forward_batch), \"prepare_mtp_seed_indices\", None\n    )\n"
+        ]
+      ],
       "source_declaration": "\u6765\u6e90\u65e0\u58f0\u660e"
     },
     {
@@ -1275,7 +1288,7 @@
       "target": "hcu_sglang/layers/quantization/quant_ops.py",
       "source": "python/sglang/srt/layers/quantization/compressed_tensors/quant_ops.py",
       "source_sha256": "3bca0050f22b43b6cc084f6f2f6ff1a9e73fc094e2247307463d0b5d796e23da",
-      "target_sha256": "feecdfbcd773e8da6aaa06193320c214ceaf784bc7608e47a15eef6e1994cf55",
+      "target_sha256": "be8b94dce1c10ee8a56640906a40cce6db708b8d811f83b1672dc68e88f5d9ed",
       "reverse_replacements": [
         [
           "import os\n",
@@ -1291,6 +1304,10 @@
         ],
         [
           "    if dsv41_prefill:\n        output = _dsv41_prefill_scaled_mm(\n            a, b, scale_a, scale_b, out_dtype, bias, best_config\n        )\n        if output is not None:\n            return output\n",
+          ""
+        ],
+        [
+          "    if bias is None and out_dtype == torch.bfloat16 and a.dtype == torch.int8:\n        from .dsv41_decode_gemm import try_scaled_mm\n\n        result = try_scaled_mm(a, b, scale_a, scale_b)\n        if result is not None:\n            return result\n\n",
           ""
         ],
         [
@@ -1403,8 +1420,12 @@
       "target": "hcu_sglang/mem_cache/cp_cache_layer_split/transfer.py",
       "source": "python/sglang/srt/mem_cache/cp_cache_layer_split/transfer.py",
       "source_sha256": "5eb6b333d33fc6c629c25c68aad1513d96cf83ed172b0cd234744f5bdfa98216",
-      "target_sha256": "100d947f4a87afb98bd5c70209ae9f6acadaa4a1ddee4f09a177b69603c05cf1",
+      "target_sha256": "7342692ca5835f00a14b1edd107bdf200d70e5c4f21dc6f4ef11ce9d5f6f8b09",
       "reverse_replacements": [
+        [
+          "from hcu_sglang.disagg.protocol import StateType",
+          "from sglang.srt.disaggregation.base.conn import StateType"
+        ],
         [
           "def window_transfer_buf_infos(window):\n    \"\"\"One PD item is a whole request ring, including its position tags.\n\n    Exclude the zero/sink page. The destination's request slot can differ\n    from the source's; both use the same page-aligned ring capacity.\n    \"\"\"\n    data_ptrs, data_lens, item_lens = [], [], []\n    pages_per_slot = window.capacity // window.page_size\n    for buf in window.state.kv_buffer:\n        item_bytes = pages_per_slot * buf[0].nbytes\n        data_ptrs.append(buf.data_ptr())\n        data_lens.append(window.num_slots * item_bytes)\n        item_lens.append(item_bytes)\n    for tags in window.tags:\n        item_bytes = window.capacity * tags.element_size()\n        data_ptrs.append(tags.data_ptr())\n        data_lens.append(window.num_slots * item_bytes)\n        item_lens.append(item_bytes)\n    return data_ptrs, data_lens, item_lens\n\n\n",
           ""
@@ -1652,7 +1673,7 @@
     },
     {
       "target": "hcu_sglang/mem_cache/dsa_cache_layer_split.py",
-      "target_sha256": "bdfcccfd77c62030a44f153e8554c72edc16c4097f4d2d5de267a385e8c8bd22",
+      "target_sha256": "c0f34ee48075a40132daa811e59b1535a44ce7c00696fe85583dc15fbd010e08",
       "definition_contract": "tests/contracts/runtime_reviewed_definitions.json",
       "sources": [
         {

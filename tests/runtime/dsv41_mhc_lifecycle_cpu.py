@@ -57,16 +57,22 @@ def runtime(official, *, hcu=True, enabled=True, invariant=False, deterministic=
     backend = S(mega_mhc_prepare_fn=Mock(side_effect=lambda fn: fn.clone() + 10))
     provider = Mock()
     entries = {
+        "sglang.kernels.ops.layernorm.mhc": dict(mhc_combine=Mock()),
+        "sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode": dict(
+            MAX_ROWS=2048, mhc_post_combine_norm_decode=Mock()),
+        "sglang.kernels.ops.quantization.fp8_kernel": dict(create_per_token_group_quant_fp8_output_scale=Mock()),
+        "sglang.srt.model_executor.runner_utils.prefill_graph": dict(is_in_prefill_graph_scope=lambda: False),
         "sglang.kernels.ops.layernorm.mhc_mega": dict(mhc_mega_boundary=Mock()),
         "sglang.kernels.ops.layernorm.mhc_post_split_h": dict(mhc_post_split_h=Mock()),
         "sglang.srt.environ": dict(envs=envs),
         "sglang.srt.hardware_backend.npu.utils": dict(is_npu_arch35=lambda: False),
         "sglang.srt.layers.layernorm": dict(RMSNorm=Norm),
-        "sglang.srt.layers.quantization.mxfp8_input": dict(Mxfp8SwizzledInput=type("Mxfp8Input", (), {})),
+        "sglang.srt.layers.quantization.mxfp8_input": dict(Mxfp8SwizzledInput=type("Mxfp8Input", (), {}),
+            deepgemm_mxfp8_linear_input=Mock(), deepgemm_pair_takes_flashinfer=Mock()),
         "sglang.srt.model_executor.forward_batch_info": dict(ForwardBatch=type("ForwardBatch", (), {})),
         "sglang.srt.model_executor.runner": dict(compile_in_capture_mode=lambda f: f),
         "sglang.srt.models.deepseek_v2": dict(MoEOutput=type("MoEOutput", (), {})),
-        "sglang.srt.runtime_context": dict(get_platform=lambda: platform,
+        "sglang.srt.runtime_context": dict(get_platform=lambda: platform, get_forward=Mock(),
             get_parallel=lambda: S(attn_dp_size=1), get_exec=lambda: S(deterministic=S(
                 enable_deterministic_inference=deterministic))),
         "sglang.srt.utils": dict(is_gfx95_supported=lambda: False,
@@ -127,7 +133,7 @@ class MhcLifecycleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.official = Path(os.environ["SGLANG_MHC_OFFICIAL_ROOT"]) / "python/sglang/srt/models/deepseek_v4_mhc.py"
-        expected = "bf2d1eeacaf864f7df1f554bd897834b31b01a76641b0d33684517203d557734"
+        expected = "452514802bfb0f296f64fa0677c2f302eb9a3634dfdff5b674b96d57290435c7"
         if hashlib.sha256(cls.official.read_bytes()).hexdigest() != expected:
             raise RuntimeError("Pinned native mHC source differs")
 

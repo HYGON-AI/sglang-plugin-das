@@ -33,7 +33,6 @@ def init_disaggregation(self):
     self.disagg_decode_prealloc_queue = None
     self.disagg_decode_transfer_queue = None
 
-    self.disaggregation_mode = native.DisaggregationMode(native.get_disagg().disaggregation_mode)
     self.transfer_backend = native.TransferBackend(
         native.get_disagg().disaggregation_transfer_backend
     )
@@ -129,6 +128,9 @@ def init_disaggregation(self):
         if self.draft_worker is not None
         else None
     )
+    # DFLASH draft KV rings are not part of the HCU PD transfer path; the
+    # v1.0.1 queue constructors require the argument, so pass it empty.
+    draft_kv_ring = None
 
     if self.spec_algorithm.carries_draft_hidden_states():
         # Derive the rank-uniform PD wire schema from config because only the
@@ -221,6 +223,7 @@ def init_disaggregation(self):
             max_total_num_tokens=self.max_total_num_tokens,
             num_reserved_decode_tokens=native.get_disagg().num_reserved_decode_tokens,
             transfer_backend=self.transfer_backend,
+            draft_kv_ring=draft_kv_ring,
         )
 
     elif self.disaggregation_mode == native.DisaggregationMode.PREFILL:
@@ -251,6 +254,7 @@ def init_disaggregation(self):
             scheduler=self,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
             transfer_backend=self.transfer_backend,
+            draft_kv_ring=draft_kv_ring,
         )
         # The prefill requests that are in the middle of kv sending
         self.disagg_prefill_inflight_queue: native.List[native.Req] = []

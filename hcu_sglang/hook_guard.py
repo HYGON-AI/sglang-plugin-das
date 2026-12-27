@@ -58,6 +58,9 @@ _M31_MOE = "sglang.srt.models.minimax_m3.MiniMaxM3MoE.forward_deepep"
 _M31_DECODE = "sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2._forward_decode"
 
 SAFE_AROUND_PAIRS: dict[str, str] = {
+    "sglang.srt.speculative.eagle_utils.eagle_sample":
+        "The penalty hook adjusts verify rows and commits the returned tokens. "
+        "The GLM sampling policy always delegates within its scoped context.",
     "sglang.srt.layers.attention.flashattention_backend.FlashAttentionBackend.prepare_paged_mha_query":
         "outer descale fill always calls through first; inner keeps unscaled BF16 queries "
         "for FP8 KV without RoPE and delegates otherwise",
@@ -70,6 +73,15 @@ SAFE_AROUND_PAIRS: dict[str, str] = {
     "sglang.srt.layers.quantization.w8a8_int8.W8A8Int8MoEMethod.process_weights_after_loading":
         "LightOp runner vs use_int8_w8a8_deepgemm (DeepGEMM runner plus DeepEP); "
         "both delegate on other routes",
+    "sglang.srt.layers.layernorm.RMSNorm.forward_cuda":
+        "outer GLM-5.3 add-RMS returns early only when try_add_rms already computed the "
+        "norm in place (no residual-add extras, no quant linear, no capture, marked "
+        "owner) and calls original otherwise; the inner HCU hook owns every other call",
+    "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors."
+    "CompressedTensorsLinearMethod.apply":
+        "outer int8 hook returns original when the caller passes no quant args, so the "
+        "inner fp8 hook keeps the fp8 schemes; with quant args it applies the scheme "
+        "itself and the fp8 hook hands non-fp8 schemes back to the same int8 logic",
     _LM_HEAD:
         "optional GEMM provider gets first refusal on bias-free BF16, then GLM skinny "
         "GEMM without FP32 vs channelwise FP8 with FP32; all delegate for out buffers",

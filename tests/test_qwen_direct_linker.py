@@ -179,9 +179,13 @@ class QwenDirectLinkerTests(unittest.TestCase):
         kv, params = fixture()
         group = q.build_qwen_pool_group(kv, params, 4)
         from contextlib import nullcontext
+        from types import MethodType
+
         store = NS(mem_pool_host=group, mla_suffix='tp0_schema',
                    request_context=lambda **_: nullcontext(),
+                   use_probe_key=False,
                    _request_context_from_extra_info=MooncakeStore._request_context_from_extra_info)
+        store._batch_exist_pool_pages = MethodType(MooncakeStore._batch_exist_pool_pages, store)
         store._get_hybrid_page_component_keys = lambda keys, transfer: q.around_component_keys(None, store, keys, transfer)
         store._tag_keys = lambda keys: keys
         store._batch_exist = Mock(return_value=[1, 1, 1, 1, 1, 0, 1, 0])

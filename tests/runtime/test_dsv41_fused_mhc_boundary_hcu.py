@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -23,10 +24,15 @@ class TestDsv41FusedMhcBoundaryHcu(unittest.TestCase):
             def is_target_verify(self):
                 return self._v
 
-        self.assertFalse(hcu_hip.fused_boundary_allowed(SimpleNamespace(forward_mode=Mode()), None))
-        self.assertTrue(hcu_hip.fused_boundary_allowed(SimpleNamespace(forward_mode=Mode(d=True)), None))
-        self.assertTrue(hcu_hip.fused_boundary_allowed(SimpleNamespace(forward_mode=Mode(v=True)), None))
-        self.assertFalse(hcu_hip.fused_boundary_allowed(SimpleNamespace(forward_mode=Mode(d=True)), object()))
+        # The gate is a no-op (always True) off HCU; pin the HCU branch so the
+        # batch/tail rules are checked wherever the suite runs.
+        with patch.object(hcu_hip, "_is_hcu", True):
+            self.assertFalse(hcu_hip.fused_boundary_allowed(SimpleNamespace(forward_mode=Mode()), None))
+            self.assertTrue(hcu_hip.fused_boundary_allowed(SimpleNamespace(forward_mode=Mode(d=True)), None))
+            self.assertTrue(hcu_hip.fused_boundary_allowed(SimpleNamespace(forward_mode=Mode(v=True)), None))
+            self.assertFalse(hcu_hip.fused_boundary_allowed(SimpleNamespace(forward_mode=Mode(d=True)), object()))
+        with patch.object(hcu_hip, "_is_hcu", False):
+            self.assertTrue(hcu_hip.fused_boundary_allowed(SimpleNamespace(forward_mode=Mode()), object()))
 
     def test_rmsnorm_per_token_fp8_with_sinkhorn_matches_unfused(self):
         if not torch.cuda.is_available():

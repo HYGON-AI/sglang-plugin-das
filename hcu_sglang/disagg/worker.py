@@ -55,15 +55,17 @@ def transfer_worker(
             # the predicate the abort ack relies on. The flag survives
             # re-enqueue on defer.
             if not kv_chunk.staging_counted:
-                self._staging_outstanding[kv_chunk.room] += 1
+                self._add_staging_outstanding(kv_chunk.room, 1)
                 kv_chunk.staging_counted = True
 
             if kv_chunk.source_event is not None:
                 kv_chunk.source_event.synchronize()
                 kv_chunk.source_event = None
-            # Under overlap scheduling an early cached-prefix send can
-            # precede completion of the previous prefill forward. Wait on
-            # the worker, not the scheduler, before reading source KV.
+            # Under overlap scheduling or PP a send can precede completion
+            # of the prefill forward that writes its source KV (an early
+            # cached-prefix send under overlap, or an intermediate chunk
+            # under PP). Wait on the worker, not the scheduler, before
+            # reading source KV.
             # A room that already failed skips the wait; the status check
             # below then drops the chunk, including on an abort during it.
             if kv_chunk.wait_event is not None:
@@ -104,7 +106,7 @@ def transfer_worker(
                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
                         thread_finish_flag=True,
                     )
-                self._staging_outstanding.pop(kv_chunk.room, None)
+                self._pop_staging_outstanding(kv_chunk.room)
                 self._notify_transfer_waiters()
                 if self.enable_deferred_decode_kv_release:
                     # Skipped => nothing written for this aborted room; ack.
@@ -669,21 +671,27 @@ def transfer_worker(
                 queue.put(kv_chunk)
                 continue
 
-            self._staging_outstanding[kv_chunk.room] -= 1
+            # A room started anew since this chunk was counted no longer
+            # counts it: the decrement and the report find nothing.
+            self._add_staging_outstanding(kv_chunk.room, -1, if_counted=True)
             if self.enable_deferred_decode_kv_release:
                 # In-flight write finished; if aborted and nothing outstanding,
                 # the pages are idle -> release the held ack.
                 self._maybe_ack_drained_abort(kv_chunk.room)
+            # Tear down only when no chunk is still outstanding and the room
+            # has concluded: already cleared, Success, or a Failed *last*
+            # chunk. A non-last Failed chunk keeps the room (more chunks may
+            # follow), not on the last chunk alone since an earlier deferred
+            # chunk may still need to transfer.
+            # Read the status once: the scheduler can clear a Failed room
+            # between two reads.
+            status = self.request_status.get(kv_chunk.room)
             if self._staging_outstanding.get(kv_chunk.room, 0) <= 0 and (
-                kv_chunk.room not in self.request_status
-                or self.check_status(kv_chunk.room) == KVPoll.Success
-                or (
-                    kv_chunk.is_last_chunk
-                    and self.check_status(kv_chunk.room) == KVPoll.Failed
-                )
+                status is None
+                or status == KVPoll.Success
+                or (kv_chunk.is_last_chunk and status == KVPoll.Failed)
             ):
-                if kv_chunk.room in self.transfer_infos:
-                    self.transfer_infos.pop(kv_chunk.room)
+                self.transfer_infos.pop(kv_chunk.room, None)
                 self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
                 if self.enable_staging:
                     # Purge prefetch bookkeeping for the finished room.
@@ -695,7 +703,7 @@ def transfer_worker(
                 # Publish worker cleanup last: deferred allocation must not
                 # acknowledge Success while this worker can still erase
                 # bookkeeping for a subsequent transfer using the same room.
-                self._staging_outstanding.pop(kv_chunk.room, None)
+                self._pop_staging_outstanding(kv_chunk.room)
 
             self._source_drain.complete(kv_chunk)
             self._notify_transfer_waiters()

@@ -27,7 +27,7 @@
     },
     {
       "target": "hcu_sglang/models/qwen/qsa_mtp_ring.py",
-      "target_sha256": "716bff1a433d16352632af9bacea74e89ef79a425b46e01a4c18e92dd8814f39",
+      "target_sha256": "05a555b852977cc1917d60dea543093d847447718eafdf7227e21af2e1665126",
       "sources": [
         {
           "source": "python/sglang/srt/mem_cache/qsa_kv_pool.py",

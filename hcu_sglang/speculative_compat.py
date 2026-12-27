@@ -173,7 +173,7 @@ def register_hooks() -> None:
     )
     HookRegistry.register(
         "sglang.srt.speculative.dspark_components.dspark_draft_sampler."
-        "DsparkDraftSampler.stage_sampling_params",
+        "DsparkDraftSampler.prepare_step",
         around_inference_only,
         HookType.AROUND,
     )
@@ -211,3 +211,9 @@ def register_hooks() -> None:
         commit_mamba_states_after_verify,
         HookType.AROUND,
     )
+    # Upstream v1.0.1 dropped `_make_num_token_non_padded` (DraftBlockProposer
+    # preallocates `_num_token_non_padded` in __init__ and refills it in
+    # `_fill_dp_moe_sync_metadata` only on value change) and reworked
+    # `_fill_dp_moe_sync_metadata` itself with the same pinned-ring H2D staging
+    # the plugin's fast path used to provide (`_stage_dp_meta`), so both hooks
+    # are gone.

@@ -7,7 +7,7 @@ from inspect import Parameter, signature
 import torch
 from sglang.kernels.ops.embeddings.engram_hash import MODE_EXTEND, MODE_VERIFY
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import MM_PAD_SHIFT_VALUE
+from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 
 
 @cache

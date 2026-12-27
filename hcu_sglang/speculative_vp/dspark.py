@@ -8,7 +8,7 @@ from hcu_sglang.speculative_vp.config import vp_size
 
 
 def initialize_vp(self):
-    if not self._hosts_draft or self._is_lifecycle_only_pp_prefill_rank:
+    if not self._hosts_draft or getattr(self, "_is_lifecycle_only_pp_prefill_rank", False):
         return
     from hcu_sglang.speculative_vp.config import vp_size as configured_size
     draft_size = configured_size()
@@ -192,7 +192,9 @@ def around_compute_base_logits_post_hc(original, self, x_post_hc, *, vp_padded_r
     return helper.project_logits(self.stages[-1].norm(x_post_hc), padded_rows=vp_padded_rows)
 
 
-def around_compute_lm_head(original, self, hidden_states, lm_head, embedding_bias=None):
+def around_compute_lm_head(original, self, hidden_states, lm_head, embedding_bias=None, **kwargs):
+    if "out" in kwargs:
+        return original(self, hidden_states, lm_head, embedding_bias, **kwargs)
     helper = getattr(self, "target_lm_head_vp", None)
     if helper is None:
         return original(self, hidden_states, lm_head, embedding_bias)
@@ -217,13 +219,12 @@ def register_hooks():
     from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
     DeepseekV4ForCausalLMDSpark.enable_draft_lm_head_vp = enable_draft_lm_head_vp
     owner = "sglang.srt.models.deepseek_v4_dspark.DeepseekV4ForCausalLMDSpark"
-    for name, fn in (("compute_base_logits", around_compute_base_logits),
-                     ("_logits_from_x_post_hc", around_compute_base_logits_post_hc)):
-        HookRegistry.register(owner + "." + name, fn, HookType.AROUND)
+    HookRegistry.register(owner + ".compute_base_logits", around_compute_base_logits, HookType.AROUND)
     HookRegistry.register("sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2.alloc_memory_pool",
                           around_alloc, HookType.AROUND)
-    HookRegistry.register("sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
-                          around_compute_lm_head, HookType.AROUND)
+    if int(os.environ.get("SGLANG_DSPARK_TARGET_LM_HEAD_VP_SIZE", "1")) > 1:
+        HookRegistry.register("sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
+                              around_compute_lm_head, HookType.AROUND)
     from . import dspark_sampler
     HookRegistry.register("sglang.srt.speculative.dspark_components.dspark_draft_sampler.DsparkDraftSampler.__call__",
                           dspark_sampler.around_sampler_call, HookType.AROUND)
