@@ -16,7 +16,23 @@ def register() -> None:
 
 
 def _register() -> None:
+    from hcu_sglang.serve_defaults import apply_minimax_m31_serve_defaults
+
+    apply_minimax_m31_serve_defaults()
+    os.environ.setdefault("SGLANG_HTTP_SERVER_APP_PATH", "hcu_sglang.http_worker:app")
+
+    from hcu_sglang.models import minimax_m31_media_limits
+    from hcu_sglang.models import minimax_m31_reasoning_budget
+    from hcu_sglang.models import minimax_m31_request_policy
+
+    minimax_m31_media_limits.register_hooks()
+    minimax_m31_reasoning_budget.register_hooks()
+    minimax_m31_request_policy.register_hooks()
+
     if os.getenv("HCU_PLUGIN_MINIMAX_M31_QUANT", "1") == "1":
+        from hcu_sglang.environ import register_plugin_fields
+
+        register_plugin_fields()
         from sglang.srt.arg_groups.choices import (
             QUANTIZATION_CHOICES,
             add_quantization_method_choices,
@@ -80,7 +96,9 @@ def _register() -> None:
         deepep_current.register_hooks()
         deepep_fp8.register_ep_runtime_hooks()
         minimax_m31_mori.register_hooks()
-        deepep_graph.register_minimax_hooks()
+        # hcu_sglang.deepep_graph only defines register_hooks(); the earlier
+        # register_minimax_hooks() call named a function that never existed.
+        deepep_graph.register_hooks()
         minimax_m31_shared_overlap.register_hooks()
 
     if os.getenv("M31_DIAG_DECODE") == "1":
