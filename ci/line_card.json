@@ -1,18 +1,21 @@
 {
-  "line": "main",
-  "kind": "development",
+  "line": "release/sglang_v1.0.1",
+  "kind": "release",
   "sglang": "1.0.1",
   "upstream_ref": "v1.0.1",
   "upstream_sha": "48602b700b00aab999a28a1925c8012bec4c604a",
   "base_image": "10.16.1.152:5000/hcu/base_env/sglang:1.0.0.dev0-ubuntu22.04-dtk2610-py3.12-20261223-2203",
-  "environment": "main tracks latest sglang release tag (v1.0.1); daily 1.0.0.dev0 image packages replaced by adapter-das main + upstream v1.0.1 + plugin main",
+  "environment": "daily 1.0.0.dev0 image packages replaced by adapter-das main@cc34fd1e + upstream sglang v1.0.1@48602b70 + sglang-plugin-das main@8bc5fdd6 (three trees), validated in container debug_lzg_v101_1225 on nmz20; full pytest evidence predates the merge commit 4c36186d (MiniMax HIP verify port + deferred W4A8 transpose), container re-verification pending",
+  "cut_from_main": "8bc5fdd6cdd9023e1f261a5ee29b50410f8c7d74",
+  "cut_at": "2026-12-27",
+  "adapter_line": "adapter-das:release/sglang_v1.0.1@cc34fd1ede9ca90b5f71019af50105d0a0f17126",
   "validation": {
     "L0": "pass",
-    "L1": "not-run",
-    "L1.5": "not-run",
+    "L1": "pass",
+    "L1.5": "pass",
     "L1.6": "not-run",
     "coverage": "not-run",
     "L2": "not-run"
   },
-  "validated_at": "2026-12-24"
+  "validated_at": "2026-12-25"
 }
