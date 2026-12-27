@@ -304,6 +304,15 @@ def _restore_hip_verify(_result, backend, runner):
         return
     if spec.speculative_eagle_topk != 1:
         raise ValueError("MiniMax HIP DSpark verification requires a linear draft chain")
+    # main #421: the HCU path builds MiniMaxBF16SparseAttnBackend (the adapter
+    # masks is_hip()), so the ROCm subclass never runs
+    # _init_platform_extensions; initialize its verify state here. On v1.0.1
+    # that state lives in minimax_sparse.rocm_backend.init_sparse_backend.
+    from sglang.srt.layers.attention.minimax_sparse.rocm_backend import (
+        init_sparse_backend,
+    )
+
+    init_sparse_backend(backend, spec)
     backend.is_hip = True
 
 
