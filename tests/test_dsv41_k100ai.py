@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -29,6 +29,8 @@ def _functions(path, *names):
 _backend = "models/deepseek/current_v4/hcu_backend/"
 kernels = _functions(
     _backend + "lightop_indexer.py",
+    "_skip_k100_fp4_schedule",
+    "lightop_paged_indexer_available",
     "get_paged_mqa_logits_schedule",
     "_int32_lens",
     "_num_cus",
@@ -120,6 +122,50 @@ class TestOutputBuffer(unittest.TestCase):
 
 
 class TestPagedSchedule(unittest.TestCase):
+    @patch.dict(os.environ, clear=True)
+    def test_default_keeps_lightop_planner_on_k100(self):
+        op = Mock()
+        with (
+            patch.object(torch.cuda, "get_device_properties") as properties,
+            patch.object(kernels, "_num_cus", return_value=8),
+            patch.object(kernels, "_lightop_modules", return_value=(op, None)),
+        ):
+            properties.return_value.gcnArchName = "gfx928"
+            schedule = kernels.get_paged_mqa_logits_schedule(torch.tensor([64]))
+            self.assertIs(schedule, op.get_paged_mqa_logits_fp4_metadata.return_value)
+            properties.assert_not_called()
+
+    def test_only_opted_in_k100_can_omit_legacy_metadata(self):
+        op = SimpleNamespace(
+            paged_mqa_logits_fp4=Mock(),
+            get_paged_mqa_logits_fp4_metadata=Mock(),
+            dsv41_candidate_block_table=Mock(),
+        )
+        attention = SimpleNamespace(PAGED_MQA_LOGITS_FP4_ABI=2)
+        flags = Mock()
+        flags.SGLANG_DSV41_HCU_INT8_INDEXER.get.return_value = False
+        flags.SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER.get.return_value = True
+        with (
+            patch.object(kernels, "envs", flags, create=True),
+            patch.object(kernels, "logger", Mock(), create=True),
+            patch.object(kernels, "_REQUIRED_ABI", 2, create=True),
+            patch.object(kernels, "_lightop_modules", return_value=(op, attention)),
+            patch.object(torch.cuda, "get_device_properties") as properties,
+        ):
+            available = kernels.lightop_paged_indexer_available.__wrapped__
+            for arch, flag, expected in (
+                ("gfx928", "0", False),
+                ("gfx936", "1", False),
+                ("gfx928", "1", True),
+            ):
+                with (
+                    self.subTest(arch=arch, flag=flag),
+                    patch.dict(os.environ, SGLANG_HCU_K100_SKIP_FP4_SCHEDULE=flag),
+                ):
+                    properties.return_value.gcnArchName = arch
+                    self.assertIs(available(), expected)
+
+    @patch.dict(os.environ, SGLANG_HCU_K100_SKIP_FP4_SCHEDULE="1")
     def test_gfx928_bypasses_unsupported_planner(self):
         with (
             patch.object(kernels, "_is_hcu", True),
@@ -133,6 +179,7 @@ class TestPagedSchedule(unittest.TestCase):
             self.assertIsNone(kernels.get_paged_mqa_logits_schedule(torch.tensor([1])))
             planner.assert_not_called()
 
+    @patch.dict(os.environ, SGLANG_HCU_K100_SKIP_FP4_SCHEDULE="1")
     def test_explicit_deepgemm_uses_its_own_planner_on_k100(self):
         lens = torch.tensor([11, 23], dtype=torch.int32)
         with (
@@ -153,6 +200,7 @@ class TestPagedSchedule(unittest.TestCase):
             self.assertEqual(planner.call_args.args[1:], (64, 8, 2))
             lightop.assert_not_called()
 
+    @patch.dict(os.environ, SGLANG_HCU_K100_SKIP_FP4_SCHEDULE="1")
     def test_gfx936_keeps_native_metadata(self):
         lens = torch.tensor([64], dtype=torch.int32)
         with (
@@ -175,6 +223,26 @@ class TestPagedSchedule(unittest.TestCase):
 
 
 class TestPagedPrefill(unittest.TestCase):
+    @patch.dict(os.environ, clear=True)
+    def test_default_keeps_dense_prefill_and_candidate_blocks(self):
+        attention = ModuleType("lightop.attention")
+        attention.fp8_fp4_mqa_logits = SimpleNamespace(supports_candidate_blocks=True)
+        with (
+            patch.dict(sys.modules, {"lightop.attention": attention}),
+            patch.object(torch.cuda, "get_device_properties") as properties,
+        ):
+            properties.return_value.gcnArchName = "gfx928"
+            self.assertFalse(backend._use_gfx928_paged_prefill())
+            self.assertTrue(backend._hcu_candidate_logits_available())
+            properties.assert_not_called()
+
+    @patch.dict(os.environ, SGLANG_HCU_K100_PAGED_PREFILL="1")
+    def test_paged_prefill_does_not_select_other_devices(self):
+        with patch.object(torch.cuda, "get_device_properties") as properties:
+            for arch in ("gfx936", "gfx938", "gfx950"):
+                properties.return_value.gcnArchName = arch
+                self.assertFalse(backend._use_gfx928_paged_prefill())
+
     def test_adjacent_requests_and_chunk_boundary(self):
         scores = torch.arange(192, dtype=torch.float32).repeat(257, 1)
         offsets = torch.full((257,), 63, dtype=torch.int32)
@@ -189,6 +257,7 @@ class TestPagedPrefill(unittest.TestCase):
         self.assertEqual(result[-1, 0], 63)
         self.assertTrue(torch.isneginf(result[-1, 1:]).all())
 
+    @patch.dict(os.environ, SGLANG_HCU_K100_PAGED_PREFILL="1")
     def test_candidate_blocks_are_not_requested_on_k100(self):
         with (
             patch.object(backend, "_is_hcu", True),
@@ -198,6 +267,7 @@ class TestPagedPrefill(unittest.TestCase):
                 return_value=SimpleNamespace(gcnArchName="gfx928:xnack+"),
             ),
         ):
+            self.assertTrue(backend._use_gfx928_paged_prefill())
             self.assertFalse(backend._hcu_candidate_logits_available())
 
 
@@ -218,6 +288,13 @@ class TestMHCPost(unittest.TestCase):
             result = hip.hc_post(SimpleNamespace(mult=mult), x, residual, None, None)
             return result, split
 
+    @patch.dict(os.environ, clear=True)
+    def test_default_keeps_k100_fallback(self):
+        result, split = self._run("gfx928", 3)
+        self.assertIsNone(result)
+        split.assert_not_called()
+
+    @patch.dict(os.environ, SGLANG_HCU_K100_MHC_SPLIT_H="1")
     def test_gfx928_split_and_empty_batch(self):
         result, split = self._run("gfx928:xnack-", 3)
         self.assertEqual(result.shape, (3, 4, 5120))
@@ -226,6 +303,7 @@ class TestMHCPost(unittest.TestCase):
         self.assertEqual(result.shape, (0, 4, 5120))
         split.assert_not_called()
 
+    @patch.dict(os.environ, SGLANG_HCU_K100_MHC_SPLIT_H="1")
     def test_other_shapes_and_devices_do_not_select_split(self):
         for args in (("gfx936", 3), ("gfx928", 3, 4096), ("gfx928", 3, 5120, 2)):
             result, split = self._run(*args)

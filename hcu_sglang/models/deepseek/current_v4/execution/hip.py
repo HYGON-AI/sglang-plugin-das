@@ -8,6 +8,7 @@ boundary in deepseek_v4_fused_mhc."""
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -317,11 +318,12 @@ def init_decoder_layer(layer, quant_config) -> None:
 def hc_post(cfg, x, residual, post, comb) -> Optional[torch.Tensor]:
     """V4.1's gfx950 hc_post at 768-4096 rows: the split-H kernel with 2048-wide blocks,
     whose ordinary stores preserve locality for the following mHC reader.
-    On K100 AI, avoid the precompiled AITER path for V4.1's HC=4 shape."""
+    On K100 AI, optionally bypass AITER for V4.1's HC=4 shape."""
     if (
         _is_hcu
         and cfg.mult == 4
         and x.shape[1] == 5120
+        and os.environ.get("SGLANG_HCU_K100_MHC_SPLIT_H") == "1"
         and torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0]
         == "gfx928"
     ):

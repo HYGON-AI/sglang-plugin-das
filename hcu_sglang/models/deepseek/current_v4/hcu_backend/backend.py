@@ -319,6 +319,7 @@ def _unpad_gfx928_logits(scores, offset, lengths, width, output=None):
 def _use_gfx928_paged_prefill(device=None):
     return (
         _is_hcu
+        and os.environ.get("SGLANG_HCU_K100_PAGED_PREFILL") == "1"
         and torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
         == "gfx928"
     )

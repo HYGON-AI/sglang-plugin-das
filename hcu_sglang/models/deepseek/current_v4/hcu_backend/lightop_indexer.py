@@ -20,6 +20,7 @@ the path is graph capturable.
 from __future__ import annotations
 import functools
 import logging
+import os
 from typing import Optional, Tuple
 import torch
 from sglang.srt.environ import envs
@@ -73,6 +74,15 @@ def candidate_block_mask(logits: torch.Tensor, seq_lens: torch.Tensor, topk_bloc
     (_, attention) = _lightop_modules()
     return attention.dsv41_select_candidate_blocks(logits, _int32_lens(seq_lens), topk_blocks)
 
+def _skip_k100_fp4_schedule(device=None) -> bool:
+    return (
+        _is_hcu
+        and os.environ.get("SGLANG_HCU_K100_SKIP_FP4_SCHEDULE") == "1"
+        and torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+        == "gfx928"
+    )
+
+
 @functools.cache
 def lightop_paged_indexer_available() -> bool:
     """True when the paged fp4 decode indexer can run on LightOp: HCU, the flag
@@ -103,10 +113,7 @@ def lightop_paged_indexer_available() -> bool:
     (op, attention) = mods
     abi = getattr(attention, 'PAGED_MQA_LOGITS_FP4_ABI', 1)
     required = ["paged_mqa_logits_fp4", "dsv41_candidate_block_table"]
-    if (
-        not hasattr(op, "get_paged_mqa_logits_fp4_metadata")
-        and torch.cuda.get_device_properties().gcnArchName.split(":")[0] != "gfx928"
-    ):
+    if not _skip_k100_fp4_schedule():
         required.append("get_paged_mqa_logits_metadata")
     missing = [name for name in required if not hasattr(op, name)]
     if abi < _REQUIRED_ABI or missing:
@@ -235,9 +242,7 @@ def get_paged_mqa_logits_schedule(context_lens: torch.Tensor, rows_per_request: 
     if _fp4_paged_logits_backend() == 'deepgemm':
         dg = _deepgemm_module()
         return dg.get_paged_mqa_logits_fp4_metadata(lens, _SCHEDULE_BLOCK_KV, _num_cus(lens.device.index), rows_per_request)
-    if _is_hcu and torch.cuda.get_device_properties(
-        context_lens.device
-    ).gcnArchName.split(":")[0] == "gfx928":
+    if _skip_k100_fp4_schedule(context_lens.device):
         return None
     (op, attention) = _lightop_modules()
     if hasattr(op, 'get_paged_mqa_logits_fp4_metadata'):

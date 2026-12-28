@@ -453,6 +453,11 @@ For HCU LP expert dispatch, `SGLANG_LPLB_HIP_SOLVER=device` selects the on-devic
 | `SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE` | 0 | 允许符合条件的 BF16 专家路由使用融合算子。静态映射返回 BF16 logits，动态映射返回 FP32 logits。 |
 | `SGLANG_DSV41_INT8_SERVICE_OPT` | 0 | 为满足条件的 INT8 投影选择服务端实现。 |
 | `SGLANG_DSV41_HCU_INT8_INDEXER` | 0 | 选择 INT8 Indexer。涉及缓存布局，修改后重启各角色。 |
+| `SGLANG_HCU_K100_MHC_SPLIT_H` | 0 | 仅在 gfx928 上为 mult=4、宽度 5120 的 mHC Post 启用 Split-H。 |
+| `SGLANG_HCU_K100_PAGED_PREFILL` | 0 | 仅在 gfx928 上将稠密 FP4 Prefill 转为分页计算，同时停用候选块筛选。 |
+| `SGLANG_HCU_K100_SKIP_FP4_SCHEDULE` | 0 | 仅在 gfx928 的 LightOp FP4 Decode 中跳过元数据规划。DeepGEMM 仍使用自己的规划器。 |
+| `SGLANG_HCU_K100_WO_A` | 0 | 仅在 gfx928 上为符合条件的 INT8 wo_a 投影启用专用实现。 |
+| `SGLANG_HCU_K100_ROUTE_GEMV` | 0 | 仅在 gfx928 上为符合条件的路由专家启用 GEMV。 |
 | `SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER` | 0 | 为满足条件的 Verify 请求启用紧凑 KV 读取。 |
 | `SGLANG_HCU_DSV41_W4A8_HIPC_TUNING` | 0 | 允许 W4A8 HIPC 使用调优配置。 |
 | `SGLANG_DSV4_CP_OUTPUT_INPLACE` | 1 | 已完成的等长 round-robin all-gather 在独占输出上重排。带显式 gather index 的 tail 和 graph capture 保留原路径。 |
