@@ -6,6 +6,7 @@ MiniMax-M3 本轮非 PD 验证入口与修复范围见 [验证记录](minimax-m3
 
 ## 时间索引
 
+- [2026-12-28 MiniMax-H3 在 gfx92a 上的 QK Norm 与 RoPE 融合](#2026-12-28-minimax-h3-在-gfx92a-上的-qk-norm-与-rope-融合)
 - [2026-12-25 V4.1 FP4 Decode DeepSelect](#2026-12-25-v41-fp4-decode-deepselect)
 - [2026-12-24 W4A8 专家权重延迟转置](#2026-12-24-w4a8-专家权重延迟转置)
 - [2026-12-22 Qwen4 LM Head TP4 分片](#2026-12-22-qwen4-lm-head-tp4-分片)
@@ -8848,3 +8849,9 @@ BW1100 另通过安装后的插件 wheel 和 MiniMax-H3 注意力核心的合成
 - 插件分支已基于 `upstream/release/sglang_v0.5.22`（`2987e69`，含 PR #347 `376b994`）重放全部 5 笔本地提交（保留 PR #347 的 verify dedup / candidate TopK / EPLB waterfill 及本地 draft static EPLB、mHC `tf32`、hybrid GEMM、DeepGEMM FP4 与 AITER PR #60 gather）。
 - `SGLANG_DSV41_SWIGLU_QUANT_BACKEND`（`lightop` / `aiter`，默认 `lightop`）：迁移 LightOp PR #261（`c7a7524a`）多波 `d=2304` SwiGLU INT8 量化算子至 `aiter-das`（`module_dsv4_swiglu_quant`），通过 `hcu_sglang/layers/moe/swiglu_quant_backend.py` 保留 `lightop` 路径。
 - 迁移 LightOp PR #261 + `lightop-mhc-c7a7524a.patch`（`packed120::hc_boundary_v8_18` 与 `sinkhorn_int8_gfx938_q11`）至 `aiter-das`（`module_dsv4_mhc_gfx938`），插件内 `mhc.py` 与 `mhc_boundary_hip.py` 直接路由至 `aiter.ops.dsv4_mhc_gfx938`（不保留 `lightop` mHC 路径），由 `SGLANG_HCU_DSV41_MHC_BLOCK32`、`SGLANG_HCU_LIGHTOP_MHC_BOUNDARY`、`SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN` 与 `SGLANG_HCU_MHC_PACK120` 控制。
+
+## 2026-12-28 MiniMax-H3 在 gfx92a 上的 QK Norm 与 RoPE 融合
+
+在 `minimax_h3.py` 和 `qknorm_rope.py` 的架构判断中加入 `gfx92a`，沿用 `gfx936` 的分发逻辑。短序列的 BF16 Q/K 归一化仍检查上游内核能力。Q/K 归一化与 RoPE 联合探测仅在 MiniMax-H3 Attention 构造期间有效。上游探测失败时保留原有回退路径，四头内核的适用范围不变。
+
+在 SGLang 0.5.22 上，修改前新增的两个 `gfx92a` 子用例均失败。修改后 `test_minimax_h3_qknorm_dispatch.py` 与 `test_diffusion_plugin_registration.py` 共 12 项通过，覆盖设备后缀、`gfx936` 原路径、`gfx938` 回退和构造异常后的状态恢复。搭配支持 `gfx92a` 的 HCU Adapter，在单卡上单独对照 BF16 融合内核与 PyTorch 参考计算，短序列长度为 37，RoPE 序列长度为 17 和 37760，Q、K 的相对 L2 误差均低于 0.01，V 保持不变。本次未复测整模性能和多卡生成。

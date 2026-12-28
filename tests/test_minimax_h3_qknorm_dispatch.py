@@ -12,7 +12,12 @@ from hcu_sglang.multimodal_gen import minimax_h3, minimax_h3_dit_qknorm_rope, qk
 
 
 class MiniMaxH3QKNormDispatchTests(unittest.TestCase):
-    def test_qk_norm_uses_upstream_probe_on_gfx936(self):
+    def test_qk_norm_uses_upstream_probe_on_supported_arches(self):
+        for name in ("gfx936:sramecc+", "gfx92a:sramecc+:xnack-"):
+            with self.subTest(arch=name):
+                self._check_qk_norm_probe(name)
+
+    def _check_qk_norm_probe(self, name):
         query = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=torch.device("cuda:2"))
         key = SimpleNamespace(dtype=torch.bfloat16)
         q_norm, k_norm = Mock(), Mock()
@@ -24,7 +29,7 @@ class MiniMaxH3QKNormDispatchTests(unittest.TestCase):
             patch.object(minimax_h3, "get_gcn_arch") as arch,
             patch.dict("sys.modules", {target: SimpleNamespace(can_use_fused_inplace_qknorm=probe)}),
         ):
-            arch.return_value = "gfx936:sramecc+"
+            arch.return_value = name
             probe.return_value = True
             result = minimax_h3.around_apply_qk_norm(original, query, key, q_norm, k_norm, 128)
             self.assertIs(result, original.return_value)

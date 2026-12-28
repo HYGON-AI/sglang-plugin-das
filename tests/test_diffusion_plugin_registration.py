@@ -157,7 +157,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             ),
         )
 
-    def test_h3_qknorm_probe_is_scoped_to_gfx936_constructor(self):
+    def test_h3_qknorm_probe_is_scoped_to_supported_h3_constructors(self):
         qknorm_rope.register_hooks(self.diffusion.HookRegistry)
         hooks = {target.rsplit(".", 1)[1]: hook for target, hook, _ in self.diffusion_calls}
         probe = hooks["can_use_fused_inplace_qknorm_rope"]
@@ -171,7 +171,11 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             patch.object(qknorm_rope.torch.cuda, "current_device", return_value=2),
             patch.object(qknorm_rope, "get_gcn_arch") as arch,
         ):
-            for name, expected in (("gfx936:sramecc+", True), ("gfx938", False)):
+            for name, expected in (
+                ("gfx936:sramecc+", True),
+                ("gfx92a:sramecc+:xnack-", True),
+                ("gfx938", False),
+            ):
                 with self.subTest(arch=name):
                     arch.return_value = name
                     attention = SimpleNamespace()
