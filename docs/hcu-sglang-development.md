@@ -7055,3 +7055,9 @@ Windows 全量单测在源码审计和文档测试中出现失败，限时重跑
 - 当早分配 `prepare_dfs_unified_buffer` 返回非 `0` 时，`before_init_model_worker` 仅告警并交由 `MooncakeStore.setup()` 执行晚分配；若 provider 触发 fail-closed（`FileStorage` 抛异常 -> `setup()` 返回 `DFS_SERVICE_UNAVAILABLE=-1601`），`mooncake_compat.setup_store` 不重试、`mooncake_reads.around_init` 通过 `abandoned=True` + `proceed.set()` 原样向外传播异常，即使 `original()` 在 `load_thread` 启动后才失败也绝不执行 H2D 预热。
 
 本机（macOS Python 3.14，无 PyTorch/HIP/SGLang）验证通过：`python3 ci/l0_gate.py` 通过（948 个 Python 文件，0 错误）；15 组定向单测（`test_mooncake_dfs_prewarm`、`test_mooncake_dfs_health`、`test_mooncake_l4_load_back`、`test_mooncake_l4_metrics`、`test_mooncake_l4_reads`、`test_mooncake_package_compatibility`、`test_mooncake_pp_boundary`、`test_mooncake_queued_prefetch_batch`、`test_cpu_cache_sources`、`test_dsa_layer_split_linker`、`test_mla_mamba_direct_linker`、`test_pp_linker_failure_consensus`、`test_hook_guard`、`test_plugin_layout`、`test_generated_source_comments`）共 157 项（含 `tests/test_mooncake_dfs_prewarm.py` 31 项，覆盖 `DFS_SERVICE_UNAVAILABLE=-1601` fail-closed 传播、`MC_STORE_DFS_PIN_MODE` 透传、构造后段异常零预热、单点能力探测异常降级消费、迟入 Hook `abandoned` 及常规阻塞快速失败），150 项通过、7 项因缺少可选依赖跳过。真实 HCU 设备上的 `io_uring` `VmPin` 计数、`auto` 回退、`required` fail-closed、THP 覆盖率、O_DIRECT 读取与多 rank 启动尚待部署容器实测。
+
+## 2026-12-28 Mooncake 加载线程预热门控异常处理
+
+基线 `d1870e916d`。将加载线程预热许可前的构造、布局设置和能力检查纳入同一个 `finally` 清理范围。退出该范围时如果尚未发出预热许可，在锁内标记 `abandoned` 并唤醒等待线程。初始化异常继续原样传播。
+
+修复前，布局设置抛出异常和能力检查被中断均可复现加载线程仍在等待。修复后，两种情况下加载线程都及时结束等待，原生 H2D 预热未被调用。DFS 预热和 L4 读取共 54 项定向测试通过。真实 HCU 环境未复验。

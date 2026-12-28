@@ -280,46 +280,41 @@ def around_init(original, linker, server_args, params, **kwargs):
         result = external_linker_config.with_linker_config(
             original, linker, server_args, params, **kwargs
         )
-    except BaseException:
+        apply_storage_layout(linker)
+        store = getattr(getattr(linker, "storage", None), "store", None)
+        can_warmup = warmup_device is not None and _supports_optional_feature(
+            store, "dfs_h2d_warmup"
+        )
         if warmup_state is not None:
-            with warmup_state.lock:
-                warmup_state.abandoned = True
-            warmup_state.proceed.set()
-        raise
-    apply_storage_layout(linker)
-    store = getattr(getattr(linker, "storage", None), "store", None)
-    can_warmup = warmup_device is not None and _supports_optional_feature(
-        store, "dfs_h2d_warmup"
-    )
-    if warmup_state is not None:
-        load_thread = getattr(linker, "load_thread", None)
-        thread_alive = isinstance(load_thread, threading.Thread) and load_thread.is_alive()
-        if can_warmup and thread_alive:
-            warmup_state.proceed.set()
-            entered = warmup_state.entered.wait(timeout=POOL_SPINUP_TIMEOUT_S)
-            if not entered:
-                with warmup_state.lock:
-                    if not warmup_state.entered.is_set():
-                        warmup_state.abandoned = True
-                    else:
-                        entered = True
+            load_thread = getattr(linker, "load_thread", None)
+            thread_alive = isinstance(load_thread, threading.Thread) and load_thread.is_alive()
+            if can_warmup and thread_alive:
+                warmup_state.proceed.set()
+                entered = warmup_state.entered.wait(timeout=POOL_SPINUP_TIMEOUT_S)
                 if not entered:
-                    logger.warning(
-                        "Mooncake load-thread H2D warm-up hook did not run within %ss; "
-                        "skipping load-thread warm-up so it cannot run unsupervised.",
-                        POOL_SPINUP_TIMEOUT_S,
-                    )
-            if entered:
-                if not warmup_state.ready.wait(timeout=LOAD_IO_WARMUP_TIMEOUT_S):
-                    raise RuntimeError(
-                        f"Mooncake load-thread H2D warm-up timed out after "
-                        f"{LOAD_IO_WARMUP_TIMEOUT_S}s; load thread is blocked "
-                        f"and cannot serve reads."
-                    )
-        else:
+                    with warmup_state.lock:
+                        if not warmup_state.entered.is_set():
+                            warmup_state.abandoned = True
+                        else:
+                            entered = True
+                    if not entered:
+                        logger.warning(
+                            "Mooncake load-thread H2D warm-up hook did not run within %ss; "
+                            "skipping load-thread warm-up so it cannot run unsupervised.",
+                            POOL_SPINUP_TIMEOUT_S,
+                        )
+                if entered:
+                    if not warmup_state.ready.wait(timeout=LOAD_IO_WARMUP_TIMEOUT_S):
+                        raise RuntimeError(
+                            f"Mooncake load-thread H2D warm-up timed out after "
+                            f"{LOAD_IO_WARMUP_TIMEOUT_S}s; load thread is blocked "
+                            f"and cannot serve reads."
+                        )
+    finally:
+        if warmup_state is not None and not warmup_state.proceed.is_set():
             with warmup_state.lock:
                 warmup_state.abandoned = True
-            warmup_state.proceed.set()
+                warmup_state.proceed.set()
     if can_warmup:
         _warm_load_io_pool(linker, warmup_device)
     linker._hcu_mooncake_read_options = (

@@ -852,6 +852,50 @@ class TestDfsH2dWarmupCapabilityAndThreads(unittest.TestCase):
             if hasattr(linker, "load_thread"):
                 linker.load_thread.join(timeout=5)
 
+    def test_failure_before_warmup_permission_releases_load_thread(self):
+        for target, failure in (
+            ("apply_storage_layout", RuntimeError("storage layout failed")),
+            ("supports_feature", KeyboardInterrupt("capability probe interrupted")),
+        ):
+            with self.subTest(target=target):
+                warmup = Mock(return_value=0)
+                store = SimpleNamespace(warmup_dfs_h2d=warmup)
+                linker = SimpleNamespace()
+
+                def constructor(linker, server_args, params):
+                    linker.storage = SimpleNamespace(store=store)
+                    linker.load_thread = threading.Thread(
+                        target=mooncake_reads.before_load_thread_func,
+                        args=(linker,),
+                        daemon=True,
+                    )
+                    linker.load_thread.start()
+                    self.assertTrue(linker._hcu_load_thread_warmup_state.entered.wait(5))
+
+                try:
+                    with (
+                        patch.object(mooncake_reads, "_resolve_hip_device_id", return_value=2),
+                        patch.object(mooncake_reads, "apply_storage_layout"),
+                        patch.object(mooncake_reads, target, side_effect=failure),
+                        self.assertRaises(type(failure)) as caught,
+                    ):
+                        mooncake_reads.around_init(
+                            constructor, linker, SimpleNamespace(), SimpleNamespace()
+                        )
+                    self.assertIs(caught.exception, failure)
+                    state = linker._hcu_load_thread_warmup_state
+                    self.assertTrue(state.abandoned)
+                    self.assertTrue(state.proceed.is_set())
+                    self.assertTrue(state.ready.wait(5))
+                    warmup.assert_not_called()
+                finally:
+                    if hasattr(linker, "load_thread"):
+                        state = linker._hcu_load_thread_warmup_state
+                        with state.lock:
+                            state.abandoned = True
+                            state.proceed.set()
+                        linker.load_thread.join(timeout=5)
+
     def test_late_load_thread_hook_is_abandoned_and_does_not_run_unsupervised(self):
         allow_enter = threading.Event()
         consumed = threading.Event()
