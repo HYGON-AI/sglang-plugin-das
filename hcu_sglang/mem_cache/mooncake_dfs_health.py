@@ -174,7 +174,7 @@ class MooncakeDfsHealthManager:
         try:
             while time.monotonic() < deadline:
                 self.probe_once()
-                if self.local_policy() == (True, True) and time.monotonic() < deadline:
+                if self.local_policy() == (True, True):
                     if self._effective_policy != (True, True):
                         self._apply_policy(True, True)
                     break

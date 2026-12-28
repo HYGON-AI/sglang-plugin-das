@@ -50,6 +50,38 @@ class MooncakeDfsHealthManagerTest(unittest.TestCase):
         self.assertEqual(native.policies[-1], (False, False))
         manager.close()
 
+    def test_dfs_only_warmup_uses_final_probe_result_after_retry_deadline(self):
+        for read_code in (0, -1):
+            with self.subTest(read_code=read_code):
+                native = _FakeStore([read_code], [0])
+                manager = MooncakeDfsHealthManager(
+                    native, {"success_threshold": 1}, defer_policy_application=True,
+                )
+                self.addCleanup(manager.close)
+                now = 0.0
+                probe_once = manager.probe_once
+
+                def finish_probe_after_deadline():
+                    nonlocal now
+                    snapshot = probe_once()
+                    now = 2.0
+                    return snapshot
+
+                clock = SimpleNamespace(monotonic=lambda: now, sleep=lambda _: None)
+                with (
+                    patch("hcu_sglang.mem_cache.mooncake_dfs_health.time", clock),
+                    patch.object(manager, "probe_once", side_effect=finish_probe_after_deadline) as probe,
+                ):
+                    if read_code == 0:
+                        with manager.dfs_only_warmup_policy(1.0):
+                            self.assertEqual(native.policies, [(False, False), (True, True)])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "requires healthy DFS reads and writes"):
+                            with manager.dfs_only_warmup_policy(1.0):
+                                self.fail("warmup ran with unhealthy DFS")
+                    probe.assert_called_once_with()
+                self.assertEqual(native.policies[-1], (False, False))
+
     def test_warmup_resolves_health_settings_for_both_store_entry_points(self):
         from unittest.mock import Mock
 
