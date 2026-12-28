@@ -15,6 +15,9 @@ def register_hooks() -> None:
     from hcu_sglang.models import registry
 
     registry.register_hooks()
+    from hcu_sglang.models.hy4_flash import hooks
+
+    hooks.register_hooks()
     n = register_function_replaces_from_path(
         "sglang.srt.models.utils",
         ("enable_fused_set_kv_buffer",),
