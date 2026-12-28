@@ -1,5 +1,6 @@
 from __future__ import annotations
 import ast
+import copy
 from pathlib import Path
 import unittest
 from types import SimpleNamespace
@@ -61,6 +62,48 @@ _normalize_quantization_config = _parts(
 _needs_lightop_topk_fallback = _parts(
     "layers/moe/topk_source.py", {"_needs_lightop_topk_fallback"}, {}
 )._needs_lightop_topk_fallback
+
+
+class TestDFlyTargetLayers(unittest.TestCase):
+    def setUp(self):
+        self.target_layers = _parts(
+            "models/hy4_flash/draft_config.py",
+            {"_target_layers", "_dfly_key", "_is_int"},
+            dict(copy=copy),
+        )._target_layers
+        self.layout = SimpleNamespace(allow_layer0_sparse=True)
+        self.config = SimpleNamespace(
+            num_hidden_layers=4, layer_types=["deepseek_sparse_attention"] * 4
+        )
+
+    def test_sparse_kv_requires_one_layer_per_draft_layer(self):
+        for layers in (3, 0, True, None, [1], [0, 4], [False, 1]):
+            with self.subTest(layers=layers):
+                self.config.dfly_target_kv_layers = layers
+                with self.assertRaisesRegex(
+                    ValueError, "dfly_target_kv_layers"
+                ) as error:
+                    self.target_layers(
+                        self.config, "target_kv_layers", 2, layout=self.layout
+                    )
+                self.assertIn(repr(layers), str(error.exception))
+
+    def test_sparse_kv_accepts_layer_zero_and_index_still_broadcasts(self):
+        for layers in ([0, 3], (0, 3)):
+            self.config.dfly_target_kv_layers = layers
+            self.assertEqual(
+                self.target_layers(
+                    self.config, "target_kv_layers", 2, layout=self.layout
+                ),
+                (0, 3),
+            )
+        self.config.dfly_target_index_layer = 1
+        self.assertEqual(
+            self.target_layers(
+                self.config, "target_index_layer", 2, layout=self.layout
+            ),
+            (1, 1),
+        )
 
 
 class IntegrationTests(unittest.TestCase):

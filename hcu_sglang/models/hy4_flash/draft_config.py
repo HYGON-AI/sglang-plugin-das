@@ -824,8 +824,6 @@ def _target_layers(
         layers = [layers] * num_layers
     n = text_config.num_hidden_layers
     start = 0 if layout.allow_layer0_sparse else 1
-    if layout.allow_layer0_sparse:
-        layers = tuple(layers or ())
     if (
         not isinstance(layers, (list, tuple))
         or len(layers) != num_layers
@@ -833,7 +831,10 @@ def _target_layers(
     ):
         if layout.allow_layer0_sparse:
             kind = "kv" if name == "target_kv_layers" else "index"
-            raise ValueError(f"DFly needs one target {kind} layer per draft layer")
+            raise ValueError(
+                f"DFly needs one target {kind} layer per draft layer "
+                f"(dfly_{name}), got {layers!r}"
+            )
         raise ValueError(
             f"HYV4 DFly dfly_{name} needs one target layer in [1, "
             f"{n}) per draft layer ({num_layers}), got {layers!r}"
