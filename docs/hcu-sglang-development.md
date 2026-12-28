@@ -139,6 +139,8 @@
 
 - [2026-12-24 跨 DP Decode Graph 准入与 DeepEP 状态](#2026-12-24-跨-dp-decode-graph-准入与-deepep-状态)
 
+- [2026-12-28 DeepSeek-V4.1 单机 DP8 与 CP8 的 MegaMoE 视觉输入](#2026-12-28-deepseek-v41-单机-dp8-与-cp8-的-megamoe-视觉输入)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 - [2026-12-15 LTX-2.3 VAE 空间分块并行解码](#2026-12-15-ltx-23-vae-空间分块并行解码)
 - [2026-12-23 MiniMax-H3 与通用 Ulysses 通信重叠](#2026-12-23-minimax-h3-与通用-ulysses-通信重叠)
@@ -9547,3 +9549,29 @@ DTK 可以把多条普通逻辑流映射到同一硬件队列。只设置 `prior
 | 15 秒，27296 | 5 步，开关各一轮 | 62.221 → 61.931 | 52.047 → 51.714 |
 
 八卡均为主流队列 1、打包流队列 6、优先级 0。各卡打包流句柄跨请求不变。5 秒和 15 秒开启时每卡分别命中 500 和 250 层，关闭时均为 0。15 秒开关两组每卡 OutProj 均命中 hipBLASLt 250 次。每种时长内原始 MP4 的 SHA-256 一致。服务端耗时分别降低 1.63% 和 0.47%。15 秒仅一组短步数对照，未验证 50 步收益、进程外重映射、并发请求或其他 DTK 版本。
+
+## 2026-12-28 DeepSeek-V4.1 单机 DP8 与 CP8 的 MegaMoE 视觉输入
+
+单机 IFB 使用 MegaMoE 时，V4.1 会跳过视觉编码器。将主分支 #414 的 DP8 开关移植到 1.0.0，并为 CP8 的交错切分新增独立开关。两者均默认关闭，仅适用于 HCU 上 PP1、TP8、EP8 和 DeepGEMM MegaMoE 的组合。
+
+- Attention DP8、CP1 使用 `SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION=1`。
+- Attention DP1、CP8 使用 `SGLANG_HCU_DSV41_CP8_MEGAMOE_VISION=1`，同时指定 `--enable-prefill-cp --cp-strategy interleave`。
+
+`hcu_sglang/environ.py` 注册开关。`current_v4/execution/core.py` 在单机拓扑检查时按配置加载视觉塔，仍在 CP 切分前生成图像嵌入。主模型首次加载权重时检查视觉编码器、投影、图像参数和视觉路由偏置。缺失时启动失败。保留原有分离部署、其他通信后端和草稿模型加载逻辑。
+
+单机 8 × 144 GiB HCU 使用 DeepSeek-V4.1-Flash-1214 Channel FP8 W8A8，在 SGLang 1.0.0 镜像内仅替换上述两个运行时文件。DP8 使用 DSpark 5，CP8 使用 32K 分块和每卡 4096 token 的 MegaMoE 容量。关闭对应开关并重启即可恢复原来的视觉支持范围。
+
+在 20261227-2203 镜像的 DeepGEMM 2.1.0（`g0bf1ba`）中，每卡容量设为 4096 时，短输入可能出现重复输出。未改动插件的纯文本服务也能复现。独立八卡 FP8 MegaMoE 对照中，每卡 1、3、8、32 个 token 的输出与 BF16 参考的余弦相似度约 0.28～0.32。CP8 启动时设置 `DG_MEGA_CFG_ACTUAL=0`，按容量选择内核。抽测 25 种形状（每卡 1～4096 个 token），余弦相似度均高于 0.9988，相同输入跨卡和重复执行的结果一致。插件不强制设置此变量。
+
+EvalScope 1.16.0 通过 OpenAI 兼容接口流式评测。每套跑一轮，使用 `seed=42`、`reasoning_effort=max`、`temperature=1.0`、`top_p=0.95` 和 `repetition_penalty=1.05`。服务保留模型原生上下文 1,048,576。
+
+| EvalScope | Max tokens | Decode · DP8EP8 | Prefill · CP8EP8 |
+|---|---:|---:|---:|
+| HumanEval | 32,768 | 163/164 (99.39%) | 163/164 (99.39%) |
+| GPQA Diamond | 65,536 | 186/198 (93.94%) | 186/198 (93.94%) |
+| RealWorldQA | 49,152 | 643/765 (84.05%) | 640/765 (83.66%) |
+| MathVista testmini | 98,304 | 856/1,000 (85.60%) | 853/1,000 (85.30%) |
+
+逐条核对 4,254 条预测、判分与汇总报告，无缺题、重复或请求错误。DP8 在 HumanEval、GPQA Diamond、RealWorldQA 各有一题达到输出上限，CP8 在 GPQA Diamond 有一题达到上限。四题均未输出最终答案，按错误保留，单题复查不替换原分。
+
+两种配置均通过图文并发检查。CP8 的 32,768、32,769 和 65,543 token 检索请求均正确返回指定内容。`tests/runtime/test_dsv41_megamoe_vision.py` 覆盖开关、拓扑、权重检查和原有分支。`test_dsv41_mm_padding.py` 使用两组特征生成不同的图像占位值。本地 L0 和导览检查通过，镜像内视觉开关、图像占位和 CP 尾部布局共 13 项测试全部通过。 既有编码器和分离部署 CPU 测试依赖的宿主源码指纹不匹配，未执行。合入后新镜像、多机分离部署及其他量化配置尚待验证。

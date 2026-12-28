@@ -279,6 +279,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_FIX_MTP_HC_HIDDEN": (EnvBool, False),
     "SGLANG_HACK_SKIP_FP4_FP8_GEMM": (EnvBool, False),
     "SGLANG_HCU_MEGA_MOE_RUNTIME": (EnvStr, "deep_gemm"),
+    "SGLANG_HCU_DSV41_CP8_MEGAMOE_VISION": (EnvBool, False),
     "SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION": (EnvBool, False),
     "SGLANG_HCU_DSV41_PREFILL_COMM_OVERLAP": (EnvBool, True),
     "SGLANG_HCU_PREFILL_JIT_TOPK_RAGGED": (EnvBool, False),
