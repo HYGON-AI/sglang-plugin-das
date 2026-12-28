@@ -9668,3 +9668,27 @@ python3 -m unittest discover -s tests -v
 ```
 
 BW1101 单卡 gfx938，Python 3.10、PyTorch 2.11.0+dtk2604、Triton 3.6.0、海光 SGLang 1.0.0。测试从独立目录加载该分支的插件代码。模型条件和嵌套作用域 2/2、注册检查 4/4 通过。CPU 全仓测试使用 Python 3.12，基线 977 项，本分支 979 项。两者均出现 4 个失败、37 个错误、148 个跳过，失败和错误的用例名单相同。该 CPU 环境缺少 sglang、aiter 和 compressed_tensors 等依赖，完整测试未全绿。未测整模精度、服务吞吐或完整 adapter 组合。具体结果见[交付记录](delivery-validation.md)。
+
+## 2026-12-26 MiniMax-H3 dense W8A8 可选后端
+
+基于 release/sglang_v1.0.0 的 f7bd84e，使用 SGLang 168f85b、Humming dbf00ee 和 gfx936。仅调整 H3 INT8 接口，保留原注册链、adapter、模型格式、行量化和融合逻辑。
+
+- 在启动进程设置 `SGLANG_MINIMAX_H3_INT8_GEMM_BACKEND=humming`，使 Humming 包可导入。使用既有 WHOLE 开关控制整矩阵和 SwiGLU FC2，分块也经过同一分发。未设置或设为 legacy 时保留 LightOP 及原生回退。无 bias 的 eager 推理按 Humming 能力检查后以 raw 格式调用 dense HIP 接口，运行错误直接抛出。重启服务切换配置。
+- Humming dense INT8 BF16 计算 acc × (sx × sw)。原有序路径计算 (acc × sx) × sw。随机 M/N/K=4784/5376/7168 同输入实测有 138 个 BF16 元素不同，最大绝对差 0.25。实验后端不能视为逐元素等价替换。
+- 参考镜像 525f261581df，HCU_ADAPTER_HOST=sglang、GPU_ARCHS=gfx936、HCU_PLUGIN_RUN_GPU_TESTS=1，运行 tests/test_minimax_h3_{humming_gemm,lightop_gemm,quant_fusions}.py 共 44 项通过。夹具按 v1.0.0 注册 HCU QK-Norm 并通过 MINIMAX_H3_NORM_MODULATE.mount 启用融合。Humming 自带套件的 decode overlap 模拟对象缺少 plan.spec，独立复现，未修改依赖。未验证其他架构和 Humming 图捕获。
+
+### gfx936 调优与加载时打包
+
+同一分支为无 bias 的 H3 INT8 线性层增加可选 N32 预打包。设置 `SGLANG_MINIMAX_H3_INT8_GEMM_BACKEND=humming`、`SGLANG_MINIMAX_H3_HUMMING_PREPACK=1` 和 `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM_WHOLE=1`，将 `HUMMING_TUNE_CONFIG` 指向与架构及版本匹配的外部模型配置，设置 `HUMMING_TUNE_STRICT=1` 并重启。加载时用 pack_w8a8_n32 替换符合条件的运行时权重，常规行量化、affine 和 SwiGLU 复用同一格式，checkpoint 不变。预打包限 eager 推理，已打包层不支持训练、图捕获或在线切换格式。回滚需关闭预打包并以 legacy 重载模型。
+
+- Humming full 在 gfx936 80CU 上验证 4 类投影 × 2 种 M，外部配置 ID 48749341。8 组随机同输入 INT8/BF16 结果与调优前 Humming 逐元素一致。上述三份 plugin 测试新增预打包 DiT block 复用用例后 45 项通过。小尺寸测试不命中实际配置，另用真实形状验证调度和服务命中。
+- T2VA、SpargeAttn 0.7、TeaCache 15/49 步计算，每组完整预热一次、正式五次。LightOP / 调优且预打包的 Humming 总耗时中位数，单卡 125.038 / 119.813 秒，8 卡 21.587 / 21.100 秒。8 卡解码波动使总耗时间隔重叠。同一卡数下正式视频哈希与原 Humming 一致，与 LightOP 不同。保持默认关闭。
+
+## 2026-12-28 MiniMax-H3 W8A8 有序反量化
+
+本节更新 12 月 26 日的实验路径；旧版视频与耗时仅作历史记录。基于 plugin f7bd84e 的 H3 分支与 Humming main d18a937，修改 `minimax_h3_int8_gemm.py`、GEMM 与融合测试及本文。未改 adapter、量化参数、行填充、切片顺序或 checkpoint。
+
+- 选择 `SGLANG_MINIMAX_H3_INT8_GEMM_BACKEND=humming` 时，无 bias 的 gfx936 eager 推理在预打包前检查接口和形状。N、K 均需为 64 的倍数并满足 N32 限制。缺包、旧接口或不满足条件的原始权重沿用 legacy 分发；已经预打包的层不能直接回退，需关闭预打包并重载。执行错误不以旧舍入方式重试。
+- raw 与 mmac_n32 都传 `input_scale_first=True`。与 `gemm_w8a8_smooth` 有序路径一致，INT8 点积转 FP32 后先乘逐行 sx，再乘逐输出通道 sw，最后转 BF16。两条路径共享调用入口；默认后端仍为 legacy。
+- 在镜像 fdc92e380731、gfx936 80 CU 上将本分支与 Humming 源码放在 Python 搜索路径前部，设置 `HCU_ADAPTER_HOST=sglang GPU_ARCHS=gfx936 HCU_PLUGIN_RUN_GPU_TESTS=1`，执行 `python3 -m pytest -q tests/test_minimax_h3_{humming_gemm,lightop_gemm,quant_fusions}.py`，47 项通过。覆盖分块、整矩阵、affine、SwiGLU FC2、预打包复用、旧接口和不支持的 N。
+- 独立分发对照关闭 adapter，开启 LightOP、WHOLE 和 Humming 预打包。seed 17，M ∈ {4784, 38272}，(N,K) ∈ {(21504,5376), (5376,7168), (28672,5376), (5376,14336)}。对同一 INT8 输入及权重、FP32 行和通道尺度比较 BF16 位模式。默认调度 16/16、外部配置严格模式 16/16 均与 LightOP 一致；严格模式 16 次均记录 external。本版完整视频与耗时见后续 VAE 对照中的原生 VAE 基线；未验证图捕获或其他架构。
