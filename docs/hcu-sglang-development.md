@@ -8636,3 +8636,11 @@ BW1101 单卡 gfx938，Python 3.10、PyTorch 2.11.0+dtk2604、Triton 3.6.0、海
 - raw 与 mmac_n32 都传 `input_scale_first=True`。与 `gemm_w8a8_smooth` 有序路径一致，INT8 点积转 FP32 后先乘逐行 sx，再乘逐输出通道 sw，最后转 BF16。两条路径共享调用入口；默认后端仍为 legacy。
 - 在镜像 fdc92e380731、gfx936 80 CU 上将本分支与 Humming 源码放在 Python 搜索路径前部，设置 `HCU_ADAPTER_HOST=sglang GPU_ARCHS=gfx936 HCU_PLUGIN_RUN_GPU_TESTS=1`，执行 `python3 -m pytest -q tests/test_minimax_h3_{humming_gemm,lightop_gemm,quant_fusions}.py`，47 项通过。覆盖分块、整矩阵、affine、SwiGLU FC2、预打包复用、旧接口和不支持的 N。
 - 独立分发对照关闭 adapter，开启 LightOP、WHOLE 和 Humming 预打包。seed 17，M ∈ {4784, 38272}，(N,K) ∈ {(21504,5376), (5376,7168), (28672,5376), (5376,14336)}。对同一 INT8 输入及权重、FP32 行和通道尺度比较 BF16 位模式。默认调度 16/16、外部配置严格模式 16/16 均与 LightOP 一致；严格模式 16 次均记录 external。本版完整视频与耗时见后续 VAE 对照中的原生 VAE 基线；未验证图捕获或其他架构。
+
+## 2026-12-28 MiniMax-H3 视频 VAE Decode 融合 bias
+
+`minimax_h3.py` 按启动环境变量 `SGLANG_MINIMAX_H3_VAE_HUMMING=1` 注册 VAELoader.load_customized 的 AFTER 钩子。`minimax_h3_vae_humming.py` 仅在 gfx936、MiniMaxH3VideoVAE、video_vae 和已转 FP16 的匹配模块上替换 QKV、FFN w1。默认关闭；缺少 Humming main 71babfb 的融合 bias 接口则保留原生实现。关闭开关并重载可回滚；仅用于 eager 推理，不支持打包后保存 checkpoint、训练或在线切换精度。
+
+- 在 snapshot 前将权重按 N32 预打包，FP16 bias 转 FP32。M=1797、K=2048，N=6144/16384 分别指定 bias_group_m=8/15，FP32 累加后先加 bias 再转 FP16。其他行数解包后走原生 linear；w2、to_out、音频和 DiT 不改动。通过日志 H3 VAE Humming packed 和 hit 区分加载与实际调用。
+- 同一 1227 派生镜像 fcf8f2d4eb8a、gfx936，设置 HCU_ADAPTER_HOST=sglang、GPU_ARCHS=gfx936、HCU_PLUGIN_RUN_GPU_TESTS=1，运行 `python3 -m pytest -q tests/test_minimax_h3_{vae_humming,vae_ownership,humming_gemm,lightop_gemm,quant_fusions}.py`，54 项通过。T2VA、TeaCache、SpargeAttn 0.7、seed 0，单卡预热一次正式一次，72 层打包、两个目标均命中，Decode 15.472 → 14.136 秒，总耗时 119.798 → 118.662 秒，与同卡数原 VAE 基线 MP4 SHA256 一致。八卡同样各一次，8 个 rank 均命中两组投影，Decode 3.506 → 2.975 秒，总耗时 20.731 → 19.991 秒，请求、TeaCache 跳步及 MP4 哈希与八卡基线一致。两次服务日志的 OOM 分配警告计数为 14 与 0，单次耗时差异不能全部归因于内核。未验证其他模型和图捕获。
+- 合并后复核：Humming main 71babfb 上重跑上述五份测试，54 项通过。可选 VAELoader 钩子单独列入合同，不改变默认注册集合。L0 与离线导览快照检查通过。上述端到端数据来自合并前 2fe26bf，未在合并后重跑。

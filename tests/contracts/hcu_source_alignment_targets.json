@@ -1017,6 +1017,9 @@
     "sglang.srt.weight_cache.ipc_loader.IpcModelLoader.load_model",
     "uvicorn.run"
   ],
+  "minimax_h3_vae_humming_opt_in_hook_targets": [
+    "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader.VAELoader.load_customized"
+  ],
   "named_resolution_hooks": [
     "handle_a2a_moe",
     "handle_attention_backend_compatibility",
