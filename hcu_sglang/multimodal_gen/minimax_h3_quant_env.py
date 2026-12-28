@@ -2,6 +2,7 @@ _DEFAULTS = {
     "SGLANG_MINIMAX_H3_QUANT_OPTIMIZE": "true",
     "SGLANG_MINIMAX_H3_INT8_ENABLE": "true",
     "SGLANG_MINIMAX_H3_INT8_FUSION": "true",
+    "SGLANG_MINIMAX_H3_HUMMING_PREPACK": "false",
     "SGLANG_MINIMAX_H3_FP8_OPTIMIZE": "true",
     "SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM": "false",
     "SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM_WHOLE": "false",
@@ -15,3 +16,14 @@ def __getattr__(name):
         raise AttributeError(name)
     from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
     return get_bool_env_var(name, _DEFAULTS[name])
+
+
+def int8_gemm_backend():
+    import os
+
+    backend = os.environ.get("SGLANG_MINIMAX_H3_INT8_GEMM_BACKEND", "legacy")
+    if backend not in ("legacy", "humming"):
+        raise ValueError(
+            f"Invalid SGLANG_MINIMAX_H3_INT8_GEMM_BACKEND={backend!r}, expected legacy or humming"
+        )
+    return backend

@@ -12,7 +12,7 @@ import triton.language as tl
 from torch.nn import Parameter
 from triton.language.extra import libdevice
 
-from hcu_sglang.multimodal_gen import minimax_h3_lightop_gemm, minimax_h3_modulation
+from hcu_sglang.multimodal_gen import minimax_h3_int8_gemm, minimax_h3_modulation
 from hcu_sglang.multimodal_gen import minimax_h3_quant_env as envs
 from sglang.multimodal_gen.runtime.layers.linear import LinearMethodBase
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
@@ -250,10 +250,21 @@ class MiniMaxH3QuantLinearMethod(LinearMethodBase):
 
 
 class MiniMaxH3Int8LinearMethod(MiniMaxH3QuantLinearMethod):
+    def process_weights_after_loading(self, layer):
+        super().process_weights_after_loading(layer)
+        if self.fused:
+            minimax_h3_int8_gemm.prepack_layer(layer)
+
     def apply(self, layer, x, bias=None):
         params = minimax_h3_modulation.consume_affine_input(layer, x)
         shape = x.shape
         rows = x.reshape(-1, shape[-1]).contiguous()
+        if minimax_h3_int8_gemm.is_packed(layer.weight):
+            if bias is not None or _row_quant_block_size(rows, "int8") is None:
+                raise ValueError("Packed MiniMax-H3 requires supported BF16 rows without bias")
+            qx, sx = quant_rows(rows) if params is None else quant_affine_rows(rows, *params)
+            result = minimax_h3_int8_gemm.packed_gemm(qx, layer.weight, sx, layer.weight_scale_inv)
+            return result[: rows.shape[0]].reshape(*shape[:-1], layer.weight_scale_inv.numel())
         result = linear(
             rows,
             layer.weight,
@@ -528,15 +539,15 @@ def linear(x, qw, sw, bias=None, *, mode="both", chunk=4096, input_affine=None):
         and bias is None
         and envs.SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM_WHOLE
         and _row_quant_block_size(x, "int8") is not None
-        and minimax_h3_lightop_gemm.lightop_gemm_enabled(qw)
+        and minimax_h3_int8_gemm.int8_gemm_enabled(qw)
     ):
         qx, sx = (
             quant_rows(x) if input_affine is None else quant_affine_rows(x, *input_affine)
         )
-        result = minimax_h3_lightop_gemm.try_lightop_gemm(qx, qw, sx, sw)
+        result = minimax_h3_int8_gemm.try_int8_gemm(qx, qw, sx, sw)
         if result is not None:
             # Quantization pads M; slicing rows preserves contiguous layout
-            # and shares Lightop's allocation without a destination copy.
+            # and shares the GEMM allocation without a destination copy.
             return result[:m]
         # Unsupported GEMM keeps the original bounded-chunk fallback.
         del qx, sx
@@ -549,7 +560,7 @@ def linear(x, qw, sw, bias=None, *, mode="both", chunk=4096, input_affine=None):
             else:
                 shift, scale, indices = input_affine
                 qx, sx = quant_affine_rows(part, shift, scale, indices[lo : lo + len(part)])
-            result = minimax_h3_lightop_gemm.try_lightop_gemm(qx, qw, sx, sw, bias)
+            result = minimax_h3_int8_gemm.try_int8_gemm(qx, qw, sx, sw, bias)
             if result is not None:
                 out[lo : lo + len(part)].copy_(result[: len(part)])
                 continue
