@@ -4,6 +4,7 @@
 
 ## 时间索引
 
+- [2026-12-28 GLM-5.4 TopK-2048](#2026-12-28-glm-54-topk-2048)
 
 - [2026-12-22 Qwen4 LM Head TP4 分片](#2026-12-22-qwen4-lm-head-tp4-分片)
 - [2026-12-15 Qwen4 LM Head 小矩阵补齐](#2026-12-15-qwen4-lm-head-小矩阵补齐)
@@ -8882,3 +8883,22 @@ B 比 A1、A2 分别节省 15.5% 和 23.9%。A2 与 B 的页缓存清理耗时�
 保留原有 HIP、DSpark 和线性草稿链检查。缺少模块绑定时补齐 `_hip`，对每个需要恢复的实例调用上游 `init_sparse_backend`，初始化成功后设置 `is_hip`。沿用 SGLang 的推测解码参数。
 
 基于 main 的 `6e3d66b`，在 SGLang 1.0.0 和 gfx938 环境运行 MiniMax M3.1 相关单测，60 项通过，覆盖逐实例初始化、非 DSpark 跳过和分叉草稿拒绝。八卡模型捕图和请求验证在 #420 发布线完成，本分支核对修复与测试文件一致，未重复整模测试。
+
+## 2026-12-28 GLM-5.4 TopK-2048
+
+从 GLM-5.4 v3.4.1 交接源码迁入 TopK-2048 HIP selector、Python 调用及工作区、独立基准和 CPU 契约测试。交接来源依次为 `bcc65cae`、`788c260d`、`8cc8042f`、`a1b84794`、`262fc969`、`69af0b26` 的 TopK 相关片段。基线为 Plugin main `93076c1`，依赖 SGLang 1.0.1。
+
+独立入口为 `hcu_sglang.glm54.topk.glm_top2048`。调用方提供 FP32 logits 和每行有效长度，PAGED 使用物理槽位映射，RAGGED 使用行偏移。HIP Graph 捕获前通过 `GlmTopKWorkspace.reserve` 预留 scratch 和输出。此批提供独立算子入口，服务接线随带 LoopLM 的宿主和 G128 KV 后端另行评审。默认保持现有 DSA 模型路径。
+
+在已配备 DTK 与 HIP PyTorch 的 gfx938 环境中，从源码仓根目录构建并运行独立基准。以 gfx936 为目标时编译目标架构随设备修改。符号检查和微基准不能替代服务层精度或性能验证。
+
+```bash
+mkdir -p hcu_sglang/glm54/lib
+hipcc --offload-arch=gfx938 -O3 -fPIC -shared \
+  hcu_sglang/glm54/kernels/wave3/csrc/indexer_topk_v3.hip \
+  -o hcu_sglang/glm54/lib/indexer_topk_v3.so
+python3 tools/bench_v33_topk.py --rows 6 --widths 131072 \
+  --sample-modes 0 --filter-pivots 0 --cases normal
+```
+
+本次执行 CPU TopK 契约测试、构建产物检查与 L0。当前移植的 HIP 编译、Graph replay 和整模型回归待在目标环境复验。交接版的 gfx938 profiler 记录覆盖分段 TopK 实际发射，证据对应交接锁定五仓。
