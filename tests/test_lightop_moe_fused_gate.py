@@ -18,6 +18,7 @@ def load_router():
     source = Path(__file__).resolve().parents[1] / "hcu_sglang/layers/moe/topk_source.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
     names = {
+        "_needs_lightop_topk_fallback",
         "_should_split_lightop_shared_experts",
         "select_experts",
         "biased_grouped_topk_gpu",
@@ -52,6 +53,7 @@ def load_router():
         _is_hip=True,
         _is_cuda=False,
         _is_musa=False,
+        _is_xpu=False,
         _is_npu=False,
         _use_aiter=False,
         _use_lightop=False,
@@ -270,6 +272,25 @@ class LightOpGateTests(unittest.TestCase):
                 9, False, 1, 1, 1, 2.5, False,
             )
         self.assertEqual(self.gate.call_args.args[4:6], (9, 1))
+
+    def test_hy41_top16_uses_generic_route(self):
+        logits = torch.linspace(-1, 1, 512).unsqueeze(0)
+        weights, ids = self.router["biased_grouped_topk_gpu"](
+            torch.zeros(1, 16), logits, torch.zeros(512),
+            16, True, 1, 1, 0, 1.0, False,
+        )
+        self.gate.assert_not_called()
+        self.assertEqual(ids[0].sort().values.tolist(), list(range(496, 512)))
+        torch.testing.assert_close(weights.sum(-1), torch.ones(1))
+
+    def test_top14_plus_two_shared_keeps_lightop(self):
+        weights, ids = self.router["biased_grouped_topk_gpu"](
+            torch.zeros(1, 16), torch.zeros(1, 512), torch.zeros(512),
+            16, True, 1, 1, 2, 2.5, True,
+        )
+        self.assertEqual(self.gate.call_args.args[4:6], (14, 0))
+        self.assertEqual(ids[0, -2:].tolist(), [512, 513])
+        self.assertTrue((weights[:, -2:] == 1).all())
 
     def test_other_supported_shapes(self):
         for experts, routed in ((128, 14), (192, 22), (288, 8), (384, 8), (512, 8)):

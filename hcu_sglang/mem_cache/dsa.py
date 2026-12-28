@@ -239,6 +239,7 @@ def resolve_configured_dsa_index_k_cache_mode(kvc):
         get_dsa_index_head_dim(hf_config),
         index_kpool=index_kpool,
         index_kpool_compress=get_dsa_index_kpool_compress(text),
+        hy4_flash=getattr(hf_config, "model_type", None) == "hy_v4_flash",
     )
 
 
