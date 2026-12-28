@@ -33,7 +33,7 @@ def around_apply_qk_norm(
         q.is_cuda
         and q.dtype == k.dtype == torch.bfloat16
         and not torch.compiler.is_compiling()
-        and get_gcn_arch(q.device.index).partition(":")[0] == "gfx936"
+        and get_gcn_arch(q.device.index).partition(":")[0] in ("gfx936", "gfx92a")
     ):
         from sglang.kernels.ops.layernorm.norm import can_use_fused_inplace_qknorm
 

@@ -28,7 +28,7 @@ def around_minimax_h3_attention_init(original, attention, *args, **kwargs):
         return original(attention, *args, **kwargs)
 
     arch = get_gcn_arch(torch.cuda.current_device()).partition(":")[0]
-    allow_fusion = arch == "gfx936"
+    allow_fusion = arch in ("gfx936", "gfx92a")
     token = _H3_FUSED_PROBE.set(allow_fusion)
     try:
         result = original(attention, *args, **kwargs)

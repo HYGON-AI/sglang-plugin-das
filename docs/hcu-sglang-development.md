@@ -5,6 +5,7 @@
 ## 时间索引
 
 - [2026-12-28 GLM-5.4 TopK-2048](#2026-12-28-glm-54-topk-2048)
+- [2026-12-28 MiniMax-H3 在 gfx92a 上的 QK Norm 与 RoPE 融合](#2026-12-28-minimax-h3-在-gfx92a-上的-qk-norm-与-rope-融合)
 
 - [2026-12-22 Qwen4 LM Head TP4 分片](#2026-12-22-qwen4-lm-head-tp4-分片)
 - [2026-12-15 Qwen4 LM Head 小矩阵补齐](#2026-12-15-qwen4-lm-head-小矩阵补齐)
@@ -9716,3 +9717,9 @@ export SGLANG_MINIMAX_H3_VAE_HUMMING=1
 - 基于 release 4f49109、Humming 71babfb、镜像 fdc92e380731，清除两个调优变量，按 12 月 28 日 seed 17 同输入对照复测。raw 与 mmac_n32 共 16/16 次调用的 schedule_id 与原配置一致，BF16 输出与 LightOP 逐位一致。未重跑端到端性能或图捕获。
 - 同一环境重跑 humming_gemm、lightop_gemm、quant_fusions 三份 MiniMax-H3 测试，48 项通过，覆盖异构设备、非目标形状和外部配置优先级的模拟分发；L0 和导览快照检查通过。
 - 简化开关后，在同一基础镜像移除独立预打包与 WHOLE 环境变量，重跑上述 16 组对照均通过；执行 `python3 -m pytest -q tests/test_minimax_h3_{humming_gemm,lightop_gemm,quant_fusions,vae_humming,vae_ownership}.py`，59 项通过，覆盖自动打包复用、跨 4096 行整矩阵调用及 legacy 回退。未重跑 E2E。
+
+## 2026-12-28 MiniMax-H3 在 gfx92a 上的 QK Norm 与 RoPE 融合
+
+在 `minimax_h3.py` 和 `qknorm_rope.py` 的架构判断中加入 `gfx92a`，沿用 `gfx936` 的分发逻辑。短序列的 BF16 Q/K 归一化仍检查上游内核能力。Q/K 归一化与 RoPE 联合探测仅在 MiniMax-H3 Attention 构造期间有效。上游探测失败时保留原有回退路径，四头内核的适用范围不变。
+
+在 SGLang 0.5.22 上，修改前新增的两个 `gfx92a` 子用例均失败。修改后 `test_minimax_h3_qknorm_dispatch.py` 与 `test_diffusion_plugin_registration.py` 共 12 项通过，覆盖设备后缀、`gfx936` 原路径、`gfx938` 回退和构造异常后的状态恢复。搭配支持 `gfx92a` 的 HCU Adapter，在单卡上单独对照 BF16 融合内核与 PyTorch 参考计算，短序列长度为 37，RoPE 序列长度为 17 和 37760，Q、K 的相对 L2 误差均低于 0.01，V 保持不变。本次未复测整模性能和多卡生成。
