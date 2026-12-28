@@ -256,27 +256,32 @@ def _vote_key(req):
     return f"hcu-bootstrap:{req.bootstrap_room}:{req.rid}"
 
 
-def move_bootstrapped(original, queue, dst):
+def move_bootstrapped(original, queue, dst, polls=None):
     from sglang.srt.disaggregation import prefill as p
 
     groups = _groups(queue.scheduler)
     if (queue.pp_size == 1 and not _active(groups)) or (
         queue.pp_size > 1 and _pp_store(queue) is None
     ):
-        return original(queue, dst)
+        # v1.0.1 move_bootstrapped(dst, polls=None): the caller may hand in a
+        # PP consensus poll it already synced; forward it untouched.
+        return original(queue, dst, polls)
     reqs = consensus_align_queue_items(queue.queue, groups)
-    if queue.pp_size > 1:
+    if queue.pp_size > 1 and polls is None:
         decisions = _pp_bootstrap(queue, reqs)
     else:
-        polls = (
-            p.poll_and_all_reduce_attn_cp_tp_group(
-                [r.disagg_kv_sender for r in reqs],
-                queue.scheduler.attn_cp_cpu_group,
-                queue.scheduler.attn_tp_cpu_group,
+        if polls is None:
+            polls = (
+                p.poll_and_all_reduce_attn_cp_tp_group(
+                    [r.disagg_kv_sender for r in reqs],
+                    queue.scheduler.attn_cp_cpu_group,
+                    queue.scheduler.attn_tp_cpu_group,
+                )
+                if reqs
+                else []
             )
-            if reqs
-            else []
-        )
+        # polls given by the caller were reduced in list(self.queue) order,
+        # which consensus_align_queue_items preserves.
         decisions = zip(reqs, polls, strict=True)
     ready = []
     for req, poll in decisions:

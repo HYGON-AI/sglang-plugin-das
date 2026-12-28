@@ -37,14 +37,23 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
     # object.__new__ stubs (SWA floor tests) skip __init__
     _dspark_draft_on_bf16 = False
+    _npu_low_ratio_bf16 = False
 
-    def __init__(self, kvc: KVCacheConfigurator):
+    def __init__(
+        self, kvc: KVCacheConfigurator, *, row_bytes: tuple[int, int] | None = None
+    ):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
         cfg = kvc.model_config
         self.qk_nope_head_dim = cfg.qk_nope_head_dim
         self.qk_rope_head_dim = cfg.qk_rope_head_dim
         self.indexer_head_dim = cfg.index_head_dim
         self.attn_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            self._npu_low_ratio_bf16 = not is_npu_arch35() and any(
+                ratio in (1, 2) for ratio in cfg.compress_ratios
+            )
         try:
             from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
                 is_unified_kv_fp8,
@@ -193,6 +202,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             self.low_ratio_bytes_per_full_token = (
                 owner_kv_bytes + replicated_indexer_bytes + staging_kv_bytes
             )
+
+        if row_bytes is not None:
+            self.kv_bytes, self.indexer_bytes_per_token = row_bytes
 
         # kvc.sliding_window_size is None on a runner without SWA layers.
         self._swa_ring_size = get_swa_ring_size(cfg.window_size, self.is_speculative)
@@ -561,9 +573,17 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
         num_req_slots = self._get_num_req_slots(max_running_requests)
         ring_size = self.ring_sizes[2]
-        # CompressStatePool allocates `size + ring_size + 1` rows, padded to the ratio.
+        row_alignment = 2
+        if self._npu_low_ratio_bf16:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
+                get_a3_c2_state_bank_count,
+            )
+
+            num_req_slots = get_a3_c2_state_bank_count(num_req_slots)
+            # A3 requests a 3-D view with state_cache_page_size=ring_size.
+            row_alignment = ring_size
         state_rows = num_req_slots * ring_size + ring_size + 1
-        state_rows = ceil_div(state_rows, 2) * 2
+        state_rows = ceil_align(state_rows, row_alignment)
         state_last_dim = 2 * self.attn_head_dim
         return state_rows * state_last_dim * torch.float32.itemsize * num_layers
 

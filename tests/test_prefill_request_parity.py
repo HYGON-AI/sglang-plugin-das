@@ -11,7 +11,8 @@ request of the release 1.0.0 image died on ``TypeError: Req.init_next_round_inpu
 got an unexpected keyword argument 'defer_cow_slot'``, and its constructor sets
 attributes the v1.0.0 scheduler, detokenizer and cache read. The copies are
 resynced from the v1.0.0 methods; these tests read the installed upstream without
-importing it.
+importing it. v1.0.1 moves ``Req`` to ``sglang/srt/managers/req.py``: the methods
+are read there, the names the copy reads through ``N`` still in ``schedule_batch``.
 """
 
 import ast
@@ -127,7 +128,9 @@ class ReqReplacementTests(unittest.TestCase):
         spec = importlib.util.find_spec("sglang")
         if spec is None:
             raise unittest.SkipTest("sglang is not installed: the upstream signatures are unknown")
-        cls.upstream = Path(next(iter(spec.submodule_search_locations))) / "srt" / "managers" / "schedule_batch.py"
+        managers = Path(next(iter(spec.submodule_search_locations))) / "srt" / "managers"
+        cls.upstream = managers / "req.py"
+        cls.alias_host = parse(managers / "schedule_batch.py")
         cls.host = parse(cls.upstream)
         cls.copy = parse(COPY)
 
@@ -170,7 +173,7 @@ class ReqReplacementTests(unittest.TestCase):
                              % sorted(expected - ours))
 
     def test_every_aliased_name_is_defined_by_the_host_module(self):
-        self.assertLessEqual(aliased_names(self.copy, "Req"), module_names(self.host),
+        self.assertLessEqual(aliased_names(self.copy, "Req"), module_names(self.alias_host),
                              "the copy reads a name through N that the host module no longer defines")
 
 

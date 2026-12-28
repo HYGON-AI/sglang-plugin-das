@@ -16,7 +16,7 @@ from unittest import mock
 import torch
 
 from hcu_sglang import mrope_delta as subject
-from sglang.srt.managers.schedule_batch import MultimodalInputs
+from sglang.srt.managers.req_types import MultimodalInputs
 from sglang.srt.model_executor import forward_batch_info as native
 from sglang.srt.plugins.hook_registry import HookRegistry
 

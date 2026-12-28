@@ -86,9 +86,21 @@ def _sage_forward_varlen(
     return output
 
 
+def _hcu_sparge_backend() -> str:
+    try:
+        from .hcu_sparge_attn import HcuSpargeAttentionBackend
+    except ModuleNotFoundError as exc:
+        if exc.name != "spas_sage_attn":
+            raise
+        raise ImportError("HCU sparge_attn requires the sparge-attn-das wheel") from exc
+    return f"{HcuSpargeAttentionBackend.__module__}.HcuSpargeAttentionBackend"
+
+
 def around_cuda_backend_selection(
     original: Callable[..., str], cls, selected_backend, head_size: int, dtype
 ) -> str:
+    if is_hcu() and getattr(selected_backend, "name", None) == "SPARGE_ATTN":
+        return _hcu_sparge_backend()
     if is_hcu() and getattr(selected_backend, "name", None) == "SAGE_ATTN":
         if (backend := _hcu_sage_backend()) is not None:
             return backend
@@ -109,6 +121,8 @@ def around_rocm_backend_selection(
     original: Callable[..., str], cls, selected_backend, head_size: int, dtype
 ) -> str:
     backend_name = getattr(selected_backend, "name", None)
+    if is_hcu() and backend_name == "SPARGE_ATTN":
+        return _hcu_sparge_backend()
     if is_hcu() and backend_name == "SAGE_ATTN":
         if (backend := _hcu_sage_backend()) is not None:
             return backend
@@ -137,59 +151,6 @@ def around_rocm_backend_selection(
             "hcu_sglang.multimodal_gen.flash_attn_2.HcuFlashAttention2Backend"
         )
     return original(cls, selected_backend, head_size, dtype)
-
-
-def around_aiter_forward_varlen(
-    original: Callable[..., Any],
-    attention_impl,
-    query,
-    key,
-    value,
-    *,
-    cu_seqlens,
-    max_seqlen: int,
-    cu_seqlens_host=None,
-):
-    import aiter
-    from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER_GFX942
-
-    if not is_hcu() or USE_AITER_GFX942 or hasattr(aiter, "flash_attn_varlen_func"):
-        return original(
-            attention_impl,
-            query,
-            key,
-            value,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-            cu_seqlens_host=cu_seqlens_host,
-        )
-
-    attention_func = importlib.import_module(
-        "aiter.ops.triton.mha"
-    ).flash_attn_varlen_func
-    cu_seqlens = cu_seqlens.to(
-        device=query.device, dtype=torch.int32
-    ).contiguous()
-    output = attention_func(
-        q=query.contiguous(),
-        k=key.contiguous(),
-        v=value.contiguous(),
-        cu_seqlens_q=cu_seqlens,
-        cu_seqlens_k=cu_seqlens,
-        max_seqlen_q=max_seqlen,
-        max_seqlen_k=max_seqlen,
-        softmax_scale=attention_impl.softmax_scale,
-        causal=attention_impl.causal,
-        config={
-            "BLOCK_M": 128,
-            "BLOCK_N": 64,
-            "waves_per_eu": 2,
-            "num_warps": 4,
-            "num_ctas": 1,
-            "num_stages": 1,
-        },
-    )
-    return output[0] if isinstance(output, tuple) else output
 
 
 def around_minimal_a2a_forward(
@@ -274,12 +235,6 @@ def register_hooks(registry=None) -> None:
         "sglang.multimodal_gen.runtime.platforms.rocm."
         "RocmPlatform.get_attn_backend_cls_str",
         around_rocm_backend_selection,
-        HookType.AROUND,
-    )
-    HookRegistry.register(
-        "sglang.multimodal_gen.runtime.layers.attention.backends.aiter."
-        "AITerImpl.forward_varlen",
-        around_aiter_forward_varlen,
         HookType.AROUND,
     )
     HookRegistry.register(

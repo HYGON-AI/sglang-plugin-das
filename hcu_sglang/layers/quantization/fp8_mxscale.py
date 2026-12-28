@@ -20,7 +20,10 @@ from torch.nn import Module
 from sglang.srt.layers.quantization import fp8_utils as N, fp8 as P
 from hcu_sglang.utils.detection import is_hcu
 
-if N._use_aiter:
+# v1.0.1 fp8_utils dropped module attr _use_aiter; the block-linear aiter gate
+# there is _use_aiter_ck (fp8_utils.py:92), which its own aiter import block
+# (fp8_utils.py:354) also uses — so mirror it here.
+if N._use_aiter_ck:
     from aiter.ops.quant import per_group_quant_hip
 
 _DENSE_MXSCALE = False
@@ -130,6 +133,7 @@ def aiter_w8a8_block_fp8_linear(
     weight_scale: torch.Tensor,
     input_scale: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
+    bpreshuffled: bool = False,
 ) -> torch.Tensor:
     # assert input_scale is None
     input_2d = input.view(-1, input.shape[-1])
@@ -142,8 +146,8 @@ def aiter_w8a8_block_fp8_linear(
 
     # dense linears converted from MXFP8 carry a rowwise-fp8 copy; its ptpc GEMM
     # beats the block-fp8 GEMMs at decode-sized M
+    ptpc_weight = getattr(weight, "_ptpc_weight", None)
     if input_scale is None:
-        ptpc_weight = getattr(weight, "_ptpc_weight", None)
         if (
             ptpc_weight is not None
             and input_2d.shape[0] <= N.MXFP8_DENSE_PTPC_DECODE_MAX_M
@@ -155,6 +159,16 @@ def aiter_w8a8_block_fp8_linear(
                 bias=bias,
             )
             return out.to(input.dtype).view(*output_shape)
+    elif ptpc_weight is not None and input_scale.shape == (input_2d.shape[0], 1):
+        # quantized per token by a fused producer, see fp8_input_quant_format
+        # (v1.0.1 fp8_utils.py:2261-2271)
+        out = N.apply_fp8_ptpc_linear(
+            input=(input_2d, input_scale),
+            weight=ptpc_weight,
+            weight_scale=weight._ptpc_scale,
+            bias=bias,
+        )
+        return out.view(*output_shape)
 
     # DeepSeek-V4 e8m0 mxscale route (SGLANG_DSV4_DENSE_MXSCALE): same
     # (16, 16)-preshuffled weight, e8m0 copy of its scale. A producer that
@@ -181,6 +195,18 @@ def aiter_w8a8_block_fp8_linear(
         return output.to(dtype=out_dtype).view(*output_shape)
 
     n, k = weight.shape
+    # gfx942: Fp8LinearMethod passes bpreshuffled for a weight it preshuffled
+    # at load (v1.0.1 fp8_utils.py:2301-2302).
+    use_bp_gemm = N._use_aiter_bpreshuffle_gfx95 or bpreshuffled
+
+    # decode-sized M on gfx950: the 1x128 activation quant fused into the GEMM
+    # (v1.0.1 fp8_utils.py:2304-2310)
+    if N._use_aiter_bpreshuffle_gfx95 and input_scale is None and bias is None:
+        from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx950 as smallm
+
+        out = smallm.try_smallm_fp8_bs_linear(input_2d, weight, weight_scale)
+        if out is not None:
+            return out.view(*output_shape)
 
     if N._use_aiter_bpreshuffle_gfx95:
         use_triton = N.use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k)
@@ -201,14 +227,14 @@ def aiter_w8a8_block_fp8_linear(
     if input_scale is not None:
         q_input = input_2d
         x_scale = input_scale
-        if N._use_aiter_bpreshuffle_gfx95 and not use_triton:
+        if use_bp_gemm and not use_triton:
             x_scale = N.materialize_bpreshuffle_fp8_scale(x_scale)
         # On ROCm >= 7.2, scale is in bpreshuffle's transposed layout.
         # Triton needs a row-major view, so adjust strides only. No copy.
         elif use_triton and N._use_aiter_bpreshuffle_gfx95:
             x_scale = N.view_aiter_fused_rms_transposed_fp8_scale(x_scale)
     else:
-        materialize_bpreshuffle_scale = N._use_aiter_bpreshuffle_gfx95 and not use_triton
+        materialize_bpreshuffle_scale = use_bp_gemm and not use_triton
         # No-copy bpreshuffle scale: emit it already transposed and stride-reinterpret
         # to the column-major bpreshuffle layout, instead of a .t().contiguous().t()
         # copy. Bit-identical for M>=2; M==1 keeps materialize (there the [1,G] and
@@ -228,7 +254,7 @@ def aiter_w8a8_block_fp8_linear(
 
     if use_triton:
         gemm_a8w8_blockscale_op = N.triton_gemm_a8w8_blockscale
-    elif N._use_aiter_bpreshuffle_gfx95:
+    elif use_bp_gemm:
         gemm_a8w8_blockscale_op = N.gemm_a8w8_blockscale_bpreshuffle
     else:
         gemm_a8w8_blockscale_op = N.ck_gemm_a8w8_blockscale
@@ -276,10 +302,17 @@ def _maybe_prepare_dense_mxscale(self, layer: Module) -> None:
             "Dense mxscale (e8m0 bpreshuffle GEMM) enabled for N=%d K=%d", n, k
         )
 
-def around_aiter_block_linear(original, input, weight, block_size, weight_scale, input_scale=None, bias=None):
+def around_aiter_block_linear(
+    original, input, weight, block_size, weight_scale,
+    input_scale=None, bias=None, bpreshuffled=False,
+):
     if not is_hcu():
-        return original(input, weight, block_size, weight_scale, input_scale, bias)
-    return aiter_w8a8_block_fp8_linear(input, weight, block_size, weight_scale, input_scale, bias)
+        return original(
+            input, weight, block_size, weight_scale, input_scale, bias, bpreshuffled
+        )
+    return aiter_w8a8_block_fp8_linear(
+        input, weight, block_size, weight_scale, input_scale, bias, bpreshuffled
+    )
 
 
 def register_hooks():

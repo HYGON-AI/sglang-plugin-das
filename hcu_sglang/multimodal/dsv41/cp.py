@@ -2,7 +2,7 @@ from __future__ import annotations
 
 
 def prepare_cp_inputs(model, forward_batch, **kwargs):
-    from sglang.srt.managers.schedule_batch import MM_PAD_SHIFT_VALUE
+    from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 
     ids = forward_batch.input_ids
     embeddings = kwargs.get("input_embeds")

@@ -355,6 +355,17 @@ def register_hooks():
     qwen4_kv_fp4.register_hooks()
     def register(target, fn, kind=HookType.AROUND):
         HookRegistry.register(target, fn, kind)
+    if envs.SGLANG_QWEN4_PAD_LM_HEAD.get():
+        from hcu_sglang.models.qwen.lm_head import around_compute_lm_head
+
+        register("sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head", around_compute_lm_head)
+    if envs.SGLANG_QWEN4_BLAS_HC_MIX.get():
+        register("sglang.srt.layers.hyperconnection.GatedResidual.__init__", hc_mix.after_init, HookType.AFTER)
+    if envs.SGLANG_QWEN4_ALIGN_GDN_IN_PROJ.get():
+        from hcu_sglang.models.qwen import gdn_alignment
+
+        register("sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.finalize_fused_in_proj", gdn_alignment.finalize)
+        register("sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_input_proj", gdn_alignment.project)
     register("sglang.srt.layers.hyperconnection.fused_hc_mix", hc_mix.around_fused_hc_mix)
     register("sglang.srt.layers.attention.hybrid_linear_attn_backend.fused_mamba_state_scatter_with_mask", state_scatter.around_state_scatter)
     register("sglang.srt.models.qwen4_exp.Qwen4ExpPinnedHostEmbedding", ple.Qwen4ExpPinnedHostEmbedding, HookType.REPLACE)
@@ -400,6 +411,7 @@ def register_hooks():
     register("sglang.srt.layers.attention.qsa.metadata.QSAIndexerMetadata.get_prefill_mqa_inputs", qsa.around_prefill_inputs)
     register("sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._forward_paged_attention", qsa_kv.around_paged_attention)
     register("sglang.srt.layers.attention.qsa.sparse_attn.pack_qsa_prefill_kv", qsa_kv.around_pack_prefill)
+    register("sglang.srt.layers.attention.qsa.sparse_attn.qwen_sparse_kv_extraction_compact_triton", qsa_kv.around_compact_kv)
     register("sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend.init_forward_metadata", fla_prefill.after_gdn_metadata, HookType.AFTER)
     register("sglang.kernels.ops.attention.fla.index.prepare_chunk_indices", fla_prefill.around_indices)
     register("sglang.kernels.ops.attention.fla.index.prepare_chunk_offsets", fla_prefill.around_offsets)

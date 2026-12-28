@@ -508,9 +508,12 @@ class MetadataBuffers:
         )
         return ret
 
-    def set_buf(self, req: Req):
-
-        self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]
+    def set_buf(self, req: Req, first_output_id: Optional[int] = None):
+        # first_output_id: the sampled first token, for a send made before the
+        # request's result appends it to output_ids.
+        self.output_ids[req.metadata_buffer_index][0] = (
+            req.output_ids[0] if first_output_id is None else first_output_id
+        )
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.
@@ -1021,10 +1024,11 @@ def setup_state_kv_args(
                     )
             window = getattr(token_to_kv_pool, "request_window", None)
             if window is not None:
+                from hcu_sglang.disagg.protocol import StateType as HCUStateType
                 from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import window_transfer_buf_infos
 
                 append_state_component(
-                    kv_args, StateType.DSV41_SWA_WINDOW, *window_transfer_buf_infos(window),
+                    kv_args, HCUStateType.DSV41_SWA_WINDOW, *window_transfer_buf_infos(window),
                     data_format=f"dsv41_swa_window_v1/{window.capacity}/{window.state.kv_layout.value}",
                 )
         elif isinstance(token_to_kv_pool, HybridLinearKVPool):

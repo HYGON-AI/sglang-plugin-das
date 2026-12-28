@@ -287,6 +287,11 @@ def flash_mla_with_kvcache_entrypoint(backend: str, **kwargs):
         return torch_native_flash_mla_with_kvcache(**kwargs)
 
     assert backend == "kernel", f"unsupported backend {backend!r}"
+    if kwargs.get("extra_k_cache") is not None and kwargs["k_cache"].dtype == torch.bfloat16:
+        from hcu_sglang.utils.detection import get_gcn_arch
+
+        if get_gcn_arch(kwargs["k_cache"].device.index).split(":", 1)[0] == "gfx936":
+            return torch_native_flash_mla_with_kvcache(**kwargs)
     import flash_mla
 
     return flash_mla.flash_mla_with_kvcache(**kwargs)
