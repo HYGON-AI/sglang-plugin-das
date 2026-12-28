@@ -502,8 +502,7 @@ class GlmLoopConfig(PretrainedConfig):
         self.image_end_token_id = image_end_token_id
         self.video_start_token_id = video_start_token_id
         self.video_end_token_id = video_end_token_id
-        self.tie_word_embeddings = tie_word_embeddings
-        super().__init__(**kwargs)
+        super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
         for key in self._MIRRORED_TEXT_KEYS:
             value = getattr(self.text_config, key)
             if value is not None:

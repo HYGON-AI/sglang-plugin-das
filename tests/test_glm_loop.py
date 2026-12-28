@@ -77,6 +77,31 @@ _mrope_head_layout = _parts(
 )._mrope_head_layout
 
 
+class TestLoopConfig(unittest.TestCase):
+    def test_wrapper_forwards_embedding_sharing_to_base_config(self):
+        class BaseConfig:
+            def __init__(self, tie_word_embeddings=False, **kwargs):
+                self.tie_word_embeddings = tie_word_embeddings
+
+        wrapper = _parts(
+            "models/glm_loop/config.py",
+            {"GlmLoopConfig", "_LOOP_LAYOUT_FIELDS"},
+            dict(
+                PretrainedConfig=BaseConfig,
+                GlmLoopTextConfig=SimpleNamespace,
+                GlmLoopVisionConfig=SimpleNamespace,
+            ),
+        ).GlmLoopConfig
+        for tied in (True, False):
+            with self.subTest(tied=tied):
+                config = wrapper(
+                    text_config=dict.fromkeys(wrapper._MIRRORED_TEXT_KEYS),
+                    tie_word_embeddings=tied,
+                )
+                self.assertIs(config.tie_word_embeddings, tied)
+                self.assertIs(config.text_config.tie_word_embeddings, tied)
+
+
 class LoopDispatchTests(unittest.TestCase):
     def test_original_architecture_survives_shape_failure(self):
         config = SimpleNamespace(
