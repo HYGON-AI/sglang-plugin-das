@@ -129,6 +129,7 @@ UNCONDITIONAL_TARGETS = {
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3.rmsnorm_indexed_scale_shift',
     'sglang.multimodal_gen.runtime.models.dits.qwen_image21.QwenImage21Attention.__init__',
     'sglang.multimodal_gen.runtime.models.dits.wanvideo.WanTransformer3DModel.__init__',
+    'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.base_module.try_fused_scaled_residual_add_exact',
     'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae.AutoencoderKL.setup_forward',
     'sglang.multimodal_gen.runtime.models.vaes.minimax_h3.MiniMaxH3ImageVAE._run_tile_tasks',
     'sglang.multimodal_gen.runtime.models.vaes.minimax_h3.MiniMaxH3ImageVAE.decode_image_raw',
@@ -333,11 +334,12 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
     def test_existing_srt_registration_stays_in_the_srt_registry(self):
         minimax_h3.register_hooks()
         qknorm_rope.register_hooks()
-        self.assertEqual(len(self.srt_calls), 29)
+        self.assertEqual(len(self.srt_calls), 30)
         targets = {call[0] for call in self.srt_calls}
         self.assertNotIn(H3_RMSNORM_TARGET, targets)
         self.assertLessEqual(
             {
+                'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.base_module.try_fused_scaled_residual_add_exact',
                 'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae.AutoencoderKL.setup_forward',
                 'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.processor.VAEProcessor.convert_numpy_to_tensor',
                 'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._run_full_loop',
