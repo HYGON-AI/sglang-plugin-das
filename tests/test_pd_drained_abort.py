@@ -597,7 +597,8 @@ class TestDrainedAbort(unittest.TestCase):
         fail(scheduler, req)
         fail(scheduler, req)
         self.assertEqual(scheduler.disagg_prefill_inflight_queue, [req])
-        self.assertTrue(kwargs["emit_response"])
+        self.assertEqual(scheduler.abort_external_kv_request.call_count, 3)
+        self.assertTrue(scheduler.abort_external_kv_request.call_args.kwargs["emit_response"])
 
 
 if __name__ == "__main__":
