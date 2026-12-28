@@ -185,6 +185,17 @@ def register_hooks(registry=None) -> None:
     from .minimax_h3_runtime import register_hooks as register_h3_video
     register_h3_video(HookRegistry, HookType.AROUND)
 
+    import os
+
+    if os.getenv("SGLANG_MINIMAX_H3_VAE_HUMMING") == "1":
+        from hcu_sglang.multimodal_gen.minimax_h3_vae_humming import after_vae_load
+
+        HookRegistry.register(
+            "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader.VAELoader.load_customized",
+            after_vae_load,
+            HookType.AFTER,
+        )
+
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.layers.linear.UnquantizedLinearMethod.apply",
         around_unquantized_linear_apply,
