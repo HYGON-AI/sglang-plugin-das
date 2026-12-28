@@ -32,7 +32,7 @@ class Dsv411214Fp4PluginGpuTests(unittest.TestCase):
         self.assertEqual(arch, "gfx946")
         self.assertTrue(detection.is_hcu())
         self.assertTrue(detection.is_hcu_native_fp8_supported())
-        flags = kernel_compat.after_get_default_target_flags(["-DUSE_ROCM"])
+        flags = kernel_compat.after_get_default_target_flags(["-DUSE_ROCM", "-DHIP_FP8_TYPE_E4M3=1"])
         self.assertTrue(
             any("HIP_FP8_TYPE_FNUZ=1" in str(f) for f in flags),
             f"expected -DHIP_FP8_TYPE_FNUZ=1 in {flags!r}",
@@ -146,14 +146,15 @@ class Dsv411214Fp4PluginGpuTests(unittest.TestCase):
     def test_flydsl_split_k_jit_compile_and_graph_safe_store(self):
         try:
             from hcu_sglang.models.deepseek.current_v4.hcu_backend import fp4_indexer_rope_hip
-            from sglang.kernels.ops.attention.deepseek_v4_rope import precompute_freqs_cis
+            from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
         except ImportError as exc:
             self.skipTest(f"SGLang host API drift: {exc}")
         torch.manual_seed(20261230)
         tokens, head_dim, rope_dim, page_size, num_pages = 16, 128, 64, 64, 2
         x = torch.randn((tokens, head_dim), device="cuda", dtype=torch.bfloat16)
-        norm_w = torch.ones((head_dim,), device="cuda", dtype=torch.float32)
-        freqs = precompute_freqs_cis(rope_dim, 256, 0, 10000.0, 1.0, 32, 1).to("cuda")
+        norm_w = torch.ones((head_dim,), device="cuda", dtype=torch.bfloat16)
+        freqs_c = precompute_freqs_cis(rope_dim, 256, 0, 10000.0, 1.0, 32, 1)
+        freqs = torch.view_as_real(freqs_c).reshape(256, rope_dim).contiguous().to(device="cuda", dtype=torch.float32)
         positions = torch.arange(tokens, device="cuda", dtype=torch.int64)
         loc = torch.arange(tokens, device="cuda", dtype=torch.int64)
         payload = torch.zeros((num_pages, 1, 4, page_size, 16), device="cuda", dtype=torch.uint8)
