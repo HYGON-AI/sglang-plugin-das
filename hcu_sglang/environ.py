@@ -54,10 +54,23 @@ def apply_qwen36_serve_defaults() -> None:
         logger.info("Applied HCU Qwen3.6 serve defaults: %s", ", ".join(defaults))
 
 
+class _DecodeGemmMode(EnvStr):
+    def parse(self, value: str) -> str:
+        value = value.strip().lower()
+        if value in ("blas", "hybrid"):
+            return value
+        if value in ("0", "false", "no", "n"):
+            return "blas"
+        if value in ("1", "true", "yes", "y", "blas+triton", "blas+手写"):
+            return "hybrid"
+        raise ValueError("expected blas or hybrid")
+
+
 _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_KDA_USE_TILELANG_VERIFY": (EnvBool, False),
     "SGLANG_KDA_REPLAYSSM_DEFER_COMMIT": (EnvBool, False),
     "SGLANG_HCU_KPOOL_EAGER_HEAD_GATE": (EnvBool, False),
+    "SGLANG_HCU_TOPK_SEGMENTED": (EnvBool, False),
     "SGLANG_OPT_HY4_IHC_TILELANG": (EnvBool, False),
     "SGLANG_HY4_LINEAR_GATE_CP_SHARD": (EnvBool, False),
     "SGLANG_ENABLE_HCU_CONCAT_MLA_ABSORB_Q": (EnvBool, False),
@@ -72,6 +85,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_OPT_WO_A_TOKEN_MAJOR": (EnvBool, False),
     "SGLANG_HCU_FUSE_INDEX_Q_ROPE_PACK": (EnvBool, False),
     "SGLANG_DSV41_INT8_SERVICE_OPT": (EnvBool, False),
+    "SGLANG_HCU_DSV41_DECODE_GEMM": (_DecodeGemmMode, "blas"),
     "SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE": (EnvBool, False),
 
     "SGLANG_MOE_C_NATIVE_SORT": (EnvBool, False),
@@ -79,6 +93,9 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_QWEN4_COMPACT_PREFILL": (EnvBool, False),
     "SGLANG_QWEN4_LOCAL_ROUTING": (EnvBool, False),
     "SGLANG_QWEN4_ROUTED_INT8": (EnvBool, False),
+    "SGLANG_QWEN4_PAD_LM_HEAD": (EnvBool, False),
+    "SGLANG_QWEN4_BLAS_HC_MIX": (EnvBool, False),
+    "SGLANG_QWEN4_ALIGN_GDN_IN_PROJ": (EnvBool, False),
     "SGLANG_QWEN4_SPLIT_HC_MIX": (EnvBool, False),
     "SGLANG_QWEN4_FLAT_STATE_SCATTER": (EnvBool, False),
     "SGLANG_QWEN4_PREFILL_DIAGNOSTICS": (EnvBool, False),
@@ -147,6 +164,9 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_LIGHTOP_KVALLOC_KERNEL": (EnvBool, False),
     "SGLANG_USE_FUSED_SILU_MUL_CLAMP_QUANT": (EnvBool, False),
     "SGLANG_HCU_FUSED_MHC_BOUNDARY": (EnvBool, False),
+    "SGLANG_HCU_DSV41_MHC_BLOCK32": (EnvBool, True),
+    "SGLANG_HCU_LIGHTOP_MHC_BOUNDARY": (EnvInt, 0),
+    "SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN": (EnvBool, False),
     "SGLANG_HCU_DSV41_W4A8_HIPC_TUNING": (EnvBool, False),
     "SGLANG_OPT_DSV41_SMALL_OP_FUSION": (EnvBool, False),
     "SGLANG_HCU_OPT_QNORM_STRIDED": (EnvBool, True),
@@ -208,6 +228,7 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER": (EnvBool, False),
     "SGLANG_DSV4_HCU_USE_LIGHTOP_BF16_GATHER": (EnvBool, True),
     "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP": (EnvBool, True),
+    "SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP": (EnvBool, False),
     "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP_MAX_QUERIES": (EnvInt, 8192),
     "SGLANG_DSPARK_SIMULATE_FOLD": (EnvBool, True),
     "SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED": (EnvBool, False),
@@ -216,6 +237,9 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_MEGA_MHC_OPT": (EnvBool, True),
     "SGLANG_HCU_HC_MIX_STATS_OPT": (EnvBool, True),
     "SGLANG_USE_LIGHTOP_PAGED_MQA_LOGITS_FP4": (EnvBool, True),
+    "SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND": (EnvStr, "lightop"),
+    "SGLANG_DSV4_HCU_BF16_GATHER_BACKEND": (EnvStr, "lightop"),
+    "SGLANG_DSV41_SWIGLU_QUANT_BACKEND": (EnvStr, "lightop"),
     "SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER": (EnvBool, True),
     "SGLANG_USE_LIGHTOP_DSV41_CANDIDATE_BLOCKS": (EnvBool, True),
     "SGLANG_HCU_OPT_INDEXER_PREP": (EnvBool, True),

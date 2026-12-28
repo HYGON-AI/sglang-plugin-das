@@ -12,13 +12,18 @@ def around_ipc_load(original_fn, loader, *, model_config, device_config):
     from .client import ChannelwiseIpcLoader
     from .protocol import _hcu_channelwise_fp8_round_trips_via_ipc, is_hcu_dsv41_w4a8_ipc
 
-    method, config = loader._resolve_engine_quant(model_config)
+    # v1.0.1 moved quant resolution off the loader instance into
+    # protocol.resolve_cache_quantization (ipc_loader.py:156).
+    from sglang.srt.weight_cache.protocol import resolve_cache_quantization
+
+    method, config = resolve_cache_quantization(model_config)
     if not ((method == "compressed-tensors" and _hcu_channelwise_fp8_round_trips_via_ipc(config)) or is_hcu_dsv41_w4a8_ipc(method, config, model_arch)):
         return original_fn(loader, model_config=model_config, device_config=device_config)
     client = ChannelwiseIpcLoader(load_config=loader.load_config, socket_path=loader.socket_path,
                                   weight_cache_mode=loader.weight_cache_mode,
                                   fallback_loader_cls=loader._fallback_loader_cls,
-                                  fallback_load_format=loader._fallback_load_format)
+                                  fallback_load_format=loader._fallback_load_format,
+                                  weight_cache_transport=loader.weight_cache_transport)
     model = client.load_model(model_config=model_config, device_config=device_config)
     loader.preloaded_weights_bytes = client.preloaded_weights_bytes
     return model
@@ -47,7 +52,8 @@ def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     if is_hcu():
-        HookRegistry.register("sglang.srt.weight_cache.ipc_loader.IpcModelLoader.load_model",
+        # v1.0.1 renamed IpcModelLoader to WeightCacheModelLoader (ipc_loader.py:94).
+        HookRegistry.register("sglang.srt.weight_cache.ipc_loader.WeightCacheModelLoader.load_model",
                               around_ipc_load, HookType.AROUND)
         HookRegistry.register("sglang.srt.model_executor.model_runner.ModelRunner.load_model",
                               around_model_runner_load_model, HookType.AROUND)

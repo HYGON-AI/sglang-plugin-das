@@ -179,25 +179,35 @@ class HookTests(unittest.TestCase):
         }):
             return S.around_select_decode_tokens(self.original, *args, **kwargs)
 
-    def test_default_uses_fa_with_deferred_expansion(self):
+    def test_deferred_expansion_and_multi_row_requests_stay_upstream(self):
+        # the fused selector returns expanded token positions for one row per
+        # request; a caller that expands itself, or a target-verify graph batch
+        # with several rows per request, gets the host's own selection
         selected = Tensor((2, 2051), INT32)
-        with patch.dict(sys.modules, fake_flash_attn(lambda *args: selected)):
-            result = self.run_hook(defer_expansion=True)
-        self.assertIs(result, selected)
-        self.assertEqual(self.calls, [])
+        for kwargs in ({"defer_expansion": True}, {"rows_per_request": 4},
+                       {"defer_expansion": True, "rows_per_request": 4}):
+            with self.subTest(kwargs=kwargs), patch.dict(
+                sys.modules, fake_flash_attn(lambda *args: selected)
+            ):
+                result = self.run_hook(**kwargs)
+            self.assertIs(result, self.sentinel)
+            self.assertEqual(self.calls[-1][1], {
+                "defer_expansion": kwargs.get("defer_expansion", False),
+                "rows_per_request": kwargs.get("rows_per_request", 1),
+            })
 
     def test_missing_package_delegates(self):
         with patch.dict(sys.modules, {"flash_attn": None}):
             result = self.run_hook(defer_expansion=True)
         self.assertIs(result, self.sentinel)
-        self.assertEqual(self.calls[-1][1], {"defer_expansion": True})
+        self.assertEqual(self.calls[-1][1], {"defer_expansion": True, "rows_per_request": 1})
 
     def test_missing_optional_export_delegates(self):
         modules = {"flash_attn": SimpleNamespace(flash_attn_interface=SimpleNamespace())}
         with patch.dict(sys.modules, modules):
             result = self.run_hook(defer_expansion=True)
         self.assertIs(result, self.sentinel)
-        self.assertEqual(self.calls[-1][1], {"defer_expansion": True})
+        self.assertEqual(self.calls[-1][1], {"defer_expansion": True, "rows_per_request": 1})
 
     def test_deterministic_flag_reaches_fa(self):
         values = []

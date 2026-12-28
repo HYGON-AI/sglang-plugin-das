@@ -11,7 +11,7 @@ vendor/迁移清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，
 
 ## 快速安装与使用
 
-在已安装匹配的官方 SGLang 0.5.22、Torch/DTK 和 HCU 依赖的 Python 环境中，从本仓库根目录安装：
+在已安装匹配的官方 SGLang 1.0.1、Torch/DTK 和 HCU 依赖的 Python 环境中，从本仓库根目录安装：
 
 ```bash
 python3 -m pip install --no-deps --no-build-isolation .
@@ -19,14 +19,14 @@ python3 -m pip install --no-deps --no-build-isolation .
 
 该命令构建 wheel 并安装到当前 Python 环境。已有 wheel 时，也可用 `python3 -m pip install --no-deps <wheel文件路径>` 安装。
 
-**上游版本**：本仓以官方 SGLang 0.5.22 为基线，同一份代码在 0.5.23 和 1.0.0 上同样可以加载并应用 Hook。上游拆分或搬移的模块一律先按新路径导入，失败时回退到 0.5.22 路径；上游已删除的内核改为显式报错并说明所需版本，不做静默替代。仍只在部分版本可用的路径：DeepSeek V4.1 的 mega-attention、boundary row transport 和 replay tail 依赖 0.5.23 起才有的上游模块，0.5.22 上调用即报 `ModuleNotFoundError`；GLM5-Next 的 TileLang fp8 index 只在 0.5.22 提供，0.5.23 起显式报错。
+**上游版本**：main 只追最新的官方 SGLang 正式 tag（当前 v1.0.1：`pyproject.toml` 依赖钉 `sglang==1.0.1`，包版本 `1.0.1.dev0`，线卡见 `ci/line_card.json`）；`release/sglang_v<tag>` 各对应一个 tag，规则见[治理](docs/governance.md)。上游拆分或搬移的模块按新路径导入；上游已删除的内核改为显式报错并说明所需版本，不做静默替代。新 tag 的适配与依赖钉、线卡在同一笔 MR 进 main。
 
-**尚未适配的路径**（启动时由 hook guard 汇总为一行 WARNING，或直接拒绝并点名版本）：
+**尚未适配的路径**（按上游版本记录；启动时由 hook guard 汇总为一行 WARNING，或直接拒绝并点名版本）：
 
-- 0.5.23 起上游改名或删除了 DeepSeek V4.x 索引与压缩内核的 18 个 Hook 目标（`sglang.kernels.ops.attention.dsv4*`、`sglang.srt.layers.attention.dsv4.*` 等），对应的 HCU 路径在 0.5.23 和 1.0.0 上不生效；DeepSeek V4.x 在这两个版本上未验证。
-- 1.0.0 删除了 P/D 分离的预分配、层配对与状态登记接口，改由 KVStorage 承担；`--disaggregation-mode` 在 1.0.0 上启动即拒绝，仅 0.5.22/0.5.23 支持。
-- `hicache_mem_layout=layout_hcu` 仅 0.5.22 支持，0.5.23 起启动即拒绝（上游改为按 buffer_info 建 MHA 主机池）。
-- 1.0.0 另删除了 pd-mux（`duplicate_tp_group`）、SWA 预算、DSA 主机池声明与 unified cache 预取阈值等接口，对应 Hook 同样不生效。
+- 0.5.23 起上游改名或删除了 DeepSeek V4.x 索引与压缩内核的 18 个旧 Hook 目标（`sglang.kernels.ops.attention.dsv4*`、`sglang.srt.layers.attention.dsv4.*` 等），对应旧 HCU 路径在 v1.0.1 上不生效；DSV4.1 的当前适配只完成静态迁移和本地单测，尚未做端到端验证。
+- v1.0.1 的 P/D 分离代码已静态迁移到 KVStorage 接口，但尚未做 PD 端到端验证，不能视为已验证支持。
+- `hicache_mem_layout=layout_hcu` 仅 0.5.22 支持，0.5.23 起（含 v1.0.1）启动即拒绝（上游改为按 buffer_info 建 MHA 主机池）。
+- 1.0.x 删除了 pd-mux（`duplicate_tp_group`）、SWA 预算、DSA 主机池声明与 unified cache 预取阈值等旧接口，对应旧 Hook 在 v1.0.1 上不再生效。
 
 以本地 Qwen3-0.6B 模型为例，将模型路径替换为实际目录：
 

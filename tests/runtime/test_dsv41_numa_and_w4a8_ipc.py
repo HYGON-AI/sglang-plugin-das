@@ -76,6 +76,25 @@ class TestDsv41W4a8IpcAndMegaMoeAndNuma(unittest.TestCase):
                     where="daemon",
                     model_arch="DeepseekV41ForCausalLM",
                 )
+            with (
+                mock.patch(
+                    "sglang.srt.runtime_context.get_exec",
+                    return_value=SimpleNamespace(moe=moe_ok),
+                ),
+                mock.patch(
+                    "sglang.srt.runtime_context.get_disagg",
+                    return_value=SimpleNamespace(disaggregation_mode="decode"),
+                ),
+                mock.patch.dict(
+                    os.environ, {"SGLANG_HCU_MEGA_MOE_RUNTIME": "deep_gemm"}
+                ),
+            ):
+                protocol.check_ipc_quant_support(
+                    "compressed-tensors",
+                    cfg,
+                    where="client",
+                    model_arch="DeepseekV41ForCausalLM",
+                )
                 s_base = protocol.compute_weight_layout_stamp(hcu_dsv41_w4a8=False)
                 s_w4a8 = protocol.compute_weight_layout_stamp(hcu_dsv41_w4a8=True)
                 self.assertNotEqual(s_base, s_w4a8)

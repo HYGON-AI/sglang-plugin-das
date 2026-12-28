@@ -39,12 +39,22 @@ def select_rows(original, indexer, q, keys, starts, ends, positions, lengths, *,
 
 def around_select_prefill_tokens(original, indexer, q, compressed_keys, row_starts,
                                  row_ends, query_positions, sequence_lengths_for_rows,
-                                 max_row_keys=None):
+                                 max_row_keys=None, *, defer_expansion=False):
+    # sglang v1.0.1 (qsa/qsa_indexer.py:458-466) adds keyword-only
+    # ``defer_expansion``: True makes the caller expect raw block indices of
+    # width block_topk (it expands them later, e.g. after the TP A2A exchange,
+    # qsa_indexer.py:873-901), while the plugin fast paths return already
+    # expanded token positions. So the fast paths only run for
+    # defer_expansion=False; the fallback forwards the flag to upstream.
     if max_row_keys is not None:
         from functools import partial
         original = partial(original, max_row_keys=max_row_keys)
+    if defer_expansion:
+        from functools import partial
+        original = partial(original, defer_expansion=True)
     if isinstance(compressed_keys, CompletePrefillInputs):
-        if (max_row_keys is None and row_starts is not None and row_ends is not None
+        if (not defer_expansion and max_row_keys is None
+                and row_starts is not None and row_ends is not None
                 and indexer.token_topk == indexer.block_topk * indexer.compress_ratio
                 and row_starts.numel() == q.shape[0]
                 and row_ends.numel() == q.shape[0]
@@ -69,6 +79,14 @@ def around_select_prefill_tokens(original, indexer, q, compressed_keys, row_star
                         sequence_lengths_for_rows)
     from hcu_sglang.models.qwen.qsa_select import PagedPrefillInputs, select_prefill
     if isinstance(compressed_keys, PagedPrefillInputs):
+        if defer_expansion:
+            # The fused paged selector returns expanded token positions; with
+            # defer_expansion the caller still wants raw block indices.
+            keys, starts, ends, _ = compressed_keys.original(
+                compressed_keys.metadata, compressed_keys.layer_id, compressed_keys.positions
+            )
+            return original(indexer, q, keys, starts, ends, query_positions,
+                            sequence_lengths_for_rows)
         return select_prefill(original, indexer, q, compressed_keys, query_positions,
                               sequence_lengths_for_rows)
     from sglang.srt.environ import envs

@@ -104,7 +104,6 @@ from sglang.srt.models.deepseek_v4 import (
     nn,
     nullcontext,
     prime_rope_cos_sin,
-    quant_blocks_shared_experts_fusion,
     should_async_load,
     should_skip_post_experts_all_reduce,
     time,
@@ -417,7 +416,10 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         self._init_hyper_connections()
         self.engram = None
         if engram_layout is not None and layer_id in engram_layout.layer_ids:
-            self.engram = Engram(
+            from hcu_sglang.layers.engram import select_engram
+
+            engram_cls = select_engram(config, Engram)
+            self.engram = engram_cls(
                 config,
                 layer_id,
                 engram_layout,
@@ -1177,7 +1179,6 @@ class DeepseekV4Model(NativeDeepseekV4Model):
         if (
             _is_hcu
             and cp_extend
-            and not _engram_takes_input_ids
             and self.engram_hasher is not None
             and hash_ids is not None
             and not forward_batch.forward_mode.is_idle()
@@ -1211,7 +1212,7 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                     engram_stream.wait_stream(torch.cuda.current_stream())
                     all_idx.record_stream(engram_stream)
                     with torch.cuda.stream(engram_stream):
-                        vals = eg.embed._owned_rows(all_idx) if all_idx.shape[0] > 0 else eg.embed._empty(all_idx)
+                        vals = eg.embed._owned_rows(all_idx) if all_idx.shape[0] > 0 else eg.embed.new_rows(all_idx)
                         ev = torch.cuda.Event()
                         ev.record(engram_stream)
                     vals.record_stream(engram_stream)
@@ -1312,6 +1313,7 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                             engram.k_weight,
                             engram.eps,
                             engram.clamp_value,
+                            *((input_ids, engram.image_token_id) if getattr(engram, "image_token_id", None) is not None else ()),
                         )
                     del eg_vals, _eg_idx_keepalive
                     if engram_prefetch_queue:
@@ -2090,7 +2092,12 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
             from hcu_sglang.multimodal.dsv41.cp import model_prepare_cp_inputs
 
             self.prepare_cp_inputs = MethodType(model_prepare_cp_inputs, self)
-        self.determine_num_fused_shared_experts()
+        if hasattr(self, "determine_num_fused_shared_experts"):
+            self.determine_num_fused_shared_experts()
+        else:
+            from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
+
+            self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
@@ -2252,7 +2259,7 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
         built."""
         # Need to disable if quant precision mismatch, even if
         # --enforce-shared-experts-fusion is specified
-        if quant_blocks_shared_experts_fusion(quant_config):
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
             return (
                 "Quantization keeps shared experts at a higher precision than the "
                 "routed experts, so they cannot be fused into the quantized "

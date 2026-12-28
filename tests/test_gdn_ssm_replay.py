@@ -333,11 +333,19 @@ class GdnSsmReplayTest(unittest.TestCase):
         backend = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "_HybridMethods")
         method = next(node for node in backend.body if isinstance(node, ast.FunctionDef)
                       and node.name == "update_mamba_state_after_mtp_verify")
-        namespace = {"pp_spec_stable_rows_enabled": lambda: False}
+        namespace = {
+            "pp_spec_stable_rows_enabled": lambda: False,
+            "verify_scratch_source_rows": lambda **kwargs: None,
+        }
         exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
 
         launches = Mock()
-        pool = SimpleNamespace(gdn_ssm_replay=True, get_speculative_mamba2_params_all_layers=Mock())
+        pool = SimpleNamespace(
+            gdn_ssm_replay=True,
+            replayssm_is_mamba2=False,
+            verify_scratch_by_request_unit=False,
+            get_speculative_mamba2_params_all_layers=Mock(),
+        )
         physical_track_slots = [7, 8]
         state_rows = [12, 34, 56]
         slots = SimpleNamespace(working=state_rows, track=physical_track_slots)

@@ -38,37 +38,53 @@ class GraphInitTests(unittest.TestCase):
         for hisparse in (None, False, True):
             for bf16 in (False, True):
                 for fp8_gather in (False, True):
-                    with self.subTest(hisparse=hisparse, bf16=bf16, fp8_gather=fp8_gather):
-                        namespace = load_graph_init()
-                        events = []
-                        coordinator = None if hisparse is None else SimpleNamespace(
-                            is_dsv41=hisparse,
-                            init_cuda_graph_state=Mock(side_effect=lambda _: events.append("hisparse")),
-                        )
-                        allocate = Mock(side_effect=lambda *args: events.append("workspace"))
-                        backend = SimpleNamespace(
-                            hisparse_coordinator=coordinator,
-                            _dsv4_bf16_flashmla_decode=bf16,
-                            _dsv41_fp8_decode_gather=fp8_gather,
-                            _allocate_dsv4_bf16_flashmla_workspace=allocate,
-                            c4_topk=512, max_context_len=131072,
-                            is_draft_runner=False, speculative_num_draft_tokens=5,
-                            device="cpu",
-                        )
-                        namespace["init_cuda_graph_state"](backend, 8, 40)
-                        if hisparse:
-                            coordinator.init_cuda_graph_state.assert_called_once_with(8)
-                            self.assertEqual(events[0], "hisparse")
-                        elif coordinator is not None:
-                            coordinator.init_cuda_graph_state.assert_not_called()
-                        self.assertEqual(allocate.call_count, 3 if bf16 and not fp8_gather else 0)
-                        self.assertEqual(backend.draft_extend_num_tokens_per_req, 5)
-                        self.assertEqual(backend.cuda_graph_metadata_of_bucket_and_bs, {"decode": {}, "verify": {}})
-                        namespace["maybe_create_verify_mask"].assert_called_once_with(
-                            is_draft_runner=False, skip_prefill=False, max_bs=8,
-                            max_context_len=131072, num_draft_tokens=5,
-                            device="cpu", is_read=False,
-                        )
+                    for compact_gather in (False, True):
+                        for lightop_gather in (False, True):
+                            with self.subTest(hisparse=hisparse, bf16=bf16, fp8_gather=fp8_gather,
+                                              compact_gather=compact_gather, lightop_gather=lightop_gather):
+                                namespace = load_graph_init()
+                                events = []
+                                coordinator = None if hisparse is None else SimpleNamespace(
+                                    is_dsv41=hisparse,
+                                    init_cuda_graph_state=Mock(side_effect=lambda _: events.append("hisparse")),
+                                )
+                                allocate = Mock(side_effect=lambda *args: events.append("workspace"))
+                                backend = SimpleNamespace(
+                                    hisparse_coordinator=coordinator,
+                                    _dsv4_bf16_flashmla_decode=bf16,
+                                    _dsv41_fp8_decode_gather=fp8_gather,
+                                    _dsv4_compact_gather_enabled=compact_gather,
+                                    _dsv4_lightop_bf16_gather=lightop_gather,
+                                    _allocate_dsv4_bf16_flashmla_workspace=allocate,
+                                    c4_topk=512, index_topk=2048, max_context_len=131072,
+                                    is_draft_runner=False, speculative_num_draft_tokens=5,
+                                    device="cpu",
+                                )
+                                namespace["init_cuda_graph_state"](backend, 8, 40)
+                                if hisparse:
+                                    coordinator.init_cuda_graph_state.assert_called_once_with(8)
+                                    self.assertEqual(events[0], "hisparse")
+                                elif coordinator is not None:
+                                    coordinator.init_cuda_graph_state.assert_not_called()
+                                swa = bf16 and compact_gather and lightop_gather
+                                combined = 3 if bf16 and (compact_gather or not fp8_gather) else 0
+                                self.assertEqual(allocate.call_count, combined + swa)
+                                kinds = [call.args[0] for call in allocate.call_args_list]
+                                self.assertEqual(kinds, ["swa"] * swa + ["combined"] * combined)
+                                tail = 2048 if compact_gather else 512
+                                sizes = [call.args[2] for call in allocate.call_args_list]
+                                self.assertEqual(
+                                    sizes,
+                                    [128] * swa
+                                    + ([128, 128 + tail, 128 + 1024] if combined else []),
+                                )
+                                self.assertEqual(backend.draft_extend_num_tokens_per_req, 5)
+                                self.assertEqual(backend.cuda_graph_metadata_of_bucket_and_bs, {"decode": {}, "verify": {}})
+                                namespace["maybe_create_verify_mask"].assert_called_once_with(
+                                    is_draft_runner=False, skip_prefill=False, max_bs=8,
+                                    max_context_len=131072, num_draft_tokens=5,
+                                    device="cpu", is_read=False,
+                                )
 
 
 if __name__ == "__main__":

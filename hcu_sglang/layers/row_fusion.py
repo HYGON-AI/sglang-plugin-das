@@ -7,16 +7,18 @@ import inspect
 import logging
 from functools import lru_cache, partial
 import sglang.srt.layers.linear as N
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils.common import get_bool_env_var
 from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.layers.fused_rms_quant import Int8QuantizedInput
 
 logger = logging.getLogger(__name__)
 _IS_HCU = is_hcu()
 
-_use_fused_silu_mul_quant = N.get_bool_env_var("SGLANG_USE_FUSED_SILU_MUL_QUANT")
+_use_fused_silu_mul_quant = get_bool_env_var("SGLANG_USE_FUSED_SILU_MUL_QUANT")
 _use_fused_silu_mul_fp8_quant = N.envs.SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT.get() or _use_fused_silu_mul_quant
-_use_fused_bailing_silu_mul_fp8_quant = N.get_bool_env_var("SGLANG_USE_FUSED_BAILING_SILU_MUL_FP8_QUANT")
-_use_fused_dpskv4_silu_mul_fp8_quant = N.get_bool_env_var("SGLANG_USE_FUSED_DPSKV4_SILU_MUL_FP8_QUANT")
+_use_fused_bailing_silu_mul_fp8_quant = get_bool_env_var("SGLANG_USE_FUSED_BAILING_SILU_MUL_FP8_QUANT")
+_use_fused_dpskv4_silu_mul_fp8_quant = get_bool_env_var("SGLANG_USE_FUSED_DPSKV4_SILU_MUL_FP8_QUANT")
 if _use_fused_silu_mul_quant:
     try:
         from lightop.activation import lm_fuse_silu_mul_quant
@@ -293,7 +295,7 @@ def forward(
             quantize_communications = (
                 (
                     not forward_batch.forward_mode.is_decode_or_idle()
-                    and N.get_exec().comm.enable_quant_communications
+                    and get_exec().comm.enable_quant_communications
                 )
                 if forward_batch is not None
                 else False

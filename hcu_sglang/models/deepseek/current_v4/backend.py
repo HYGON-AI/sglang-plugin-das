@@ -1,6 +1,6 @@
 """Current CP cache lifetime and read indices at official backend boundaries."""
 from __future__ import annotations
-from hcu_sglang.models.deepseek.current_v4.flat_kv_dequant import configure_bf16_decode_gather, get_bf16_gather_workspace, use_bf16_decode_gather
+from hcu_sglang.models.deepseek.current_v4.flat_kv_dequant import can_use_compact_paged_gather, configure_bf16_decode_gather, get_bf16_gather_workspace, get_bf16_gather_zero_lengths, use_bf16_decode_gather
 from hcu_sglang.models.deepseek.current_v4.flat_kv_dequant import dequantize_sparse_prefill_rows, compact_sparse_prefill_enabled, plan_topk_rows, dequantize_selected_rows
 import sglang.srt.layers.attention.deepseek_v4_backend as upstream
 globals().update({name:value for name,value in vars(upstream).items() if not name.startswith('__')})
@@ -615,55 +615,118 @@ def _prepare_dsv4_bf16_flashmla_inputs(
         swa_lengths = swa_topk_lengths.reshape(-1).contiguous()
         swa_cache_u8 = swa_k_cache.view(torch.uint8)
 
+        compact_fn = getattr(self, "_dsv4_compact_gather_fn", None)
         if extra_k_cache is None:
-            op.dsv4_gather_upconvert_k_cache_paged(
-                swa_cache_u8,
+            single_fn = getattr(op, "dsv4_gather_upconvert_k_cache_paged", None)
+            if callable(single_fn):
+                single_fn(
+                    swa_cache_u8,
+                    swa_indices_2d,
+                    swa_lengths,
+                    swa_gathered,
+                    swa_compact,
+                    swa_k_cache.shape[1],
+                )
+                return (
+                    swa_gathered,
+                    swa_compact,
+                    swa_lengths,
+                    None,
+                    None,
+                    None,
+                )
+            if callable(compact_fn) and can_use_compact_paged_gather(
+                swa_k_cache, swa_indices_2d, swa_lengths
+            ):
+                zero_lens = get_bf16_gather_zero_lengths(
+                    self, num_queries, swa_k_cache.device
+                )
+                if zero_lens is not None:
+                    compact_fn(
+                        swa_cache_u8,
+                        swa_indices_2d,
+                        swa_lengths,
+                        swa_cache_u8,
+                        swa_indices_2d[:, :0],
+                        zero_lens,
+                        swa_gathered,
+                        swa_compact,
+                        256,
+                        reuse_group=1,
+                    )
+                    return (
+                        swa_gathered,
+                        swa_compact,
+                        swa_lengths,
+                        None,
+                        None,
+                        None,
+                    )
+        else:
+            assert extra_indices is not None and extra_topk_lengths is not None
+            assert extra_indices.ndim == 3 and extra_indices.shape[1] == 1
+            assert extra_indices.shape[0] == num_queries
+            extra_indices_2d = extra_indices[:, 0, :].contiguous()
+            extra_lengths = extra_topk_lengths.reshape(-1).contiguous()
+            extra_cache_u8 = extra_k_cache.view(torch.uint8)
+            dual_fn = getattr(op, "dsv4_gather_upconvert_dual_k_cache_paged", None)
+            if callable(dual_fn):
+                extra_gathered, extra_compact = self._get_dsv4_bf16_flashmla_workspace(
+                    "extra", num_queries, extra_topk
+                )
+                dual_fn(
+                    swa_cache_u8,
+                    swa_indices_2d,
+                    swa_lengths,
+                    swa_gathered,
+                    swa_compact,
+                    swa_k_cache.shape[1],
+                    extra_cache_u8,
+                    extra_indices_2d,
+                    extra_lengths,
+                    extra_gathered,
+                    extra_compact,
+                    extra_k_cache.shape[1],
+                )
+                return (
+                    swa_gathered,
+                    swa_compact,
+                    swa_lengths,
+                    extra_gathered,
+                    extra_compact,
+                    extra_lengths,
+                )
+            if callable(compact_fn) and can_use_compact_paged_gather(
+                swa_k_cache,
                 swa_indices_2d,
                 swa_lengths,
-                swa_gathered,
-                swa_compact,
-                swa_k_cache.shape[1],
-            )
-            return (
-                swa_gathered,
-                swa_compact,
-                swa_lengths,
-                None,
-                None,
-                None,
-            )
-
-        assert extra_indices is not None and extra_topk_lengths is not None
-        assert extra_indices.ndim == 3 and extra_indices.shape[1] == 1
-        assert extra_indices.shape[0] == num_queries
-        extra_gathered, extra_compact = self._get_dsv4_bf16_flashmla_workspace(
-            "extra", num_queries, extra_topk
-        )
-        extra_indices_2d = extra_indices[:, 0, :].contiguous()
-        extra_lengths = extra_topk_lengths.reshape(-1).contiguous()
-        extra_cache_u8 = extra_k_cache.view(torch.uint8)
-        op.dsv4_gather_upconvert_dual_k_cache_paged(
-            swa_cache_u8,
-            swa_indices_2d,
-            swa_lengths,
-            swa_gathered,
-            swa_compact,
-            swa_k_cache.shape[1],
-            extra_cache_u8,
-            extra_indices_2d,
-            extra_lengths,
-            extra_gathered,
-            extra_compact,
-            extra_k_cache.shape[1],
-        )
-        return (
-            swa_gathered,
-            swa_compact,
-            swa_lengths,
-            extra_gathered,
-            extra_compact,
-            extra_lengths,
-        )
+                extra_k_cache,
+                extra_indices_2d,
+                extra_lengths,
+            ):
+                gathered, compact = self._get_dsv4_bf16_flashmla_workspace(
+                    "combined", num_queries, swa_topk + extra_topk
+                )
+                compact_fn(
+                    swa_cache_u8,
+                    swa_indices_2d,
+                    swa_lengths,
+                    extra_cache_u8,
+                    extra_indices_2d,
+                    extra_lengths,
+                    gathered,
+                    compact,
+                    extra_k_cache.shape[1],
+                    reuse_group=1,
+                )
+                return (
+                    gathered,
+                    compact,
+                    swa_lengths + extra_lengths,
+                    None,
+                    None,
+                    None,
+                )
 
     # Preserve the original Triton fallback and its combined-cache ABI.
     combined_topk = swa_topk + extra_topk

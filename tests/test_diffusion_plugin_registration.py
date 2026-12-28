@@ -3,12 +3,49 @@
 
 from collections import defaultdict
 from contextlib import ExitStack
+import importlib
+import os
 from types import ModuleType, SimpleNamespace
+import sys
 import unittest
 from unittest.mock import patch
 
 from hcu_sglang import multimodal_gen
 from hcu_sglang.multimodal_gen import minimax_h3, minimax_h3_teacache, qknorm_rope
+
+WANVIDEO_MODULE = 'sglang.multimodal_gen.runtime.models.dits.wanvideo'
+
+
+def _load_wanvideo_module():
+    """Load the Wan model while the real platform module is still importable.
+
+    multimodal_gen.register() installs the Wan FSDP storage guard, which
+    imports the Wan model, and that import chain reads the diffusion platform
+    package. setUp() replaces that package with a stub, so the model has to be
+    in sys.modules first. HCU_TEST_WANVIDEO_STANDIN=1 swaps in a stand-in for
+    hosts without the diffusion kernels.
+    """
+    if os.environ.get('HCU_TEST_WANVIDEO_STANDIN') == '1':
+        module = ModuleType(WANVIDEO_MODULE)
+
+        class WanTransformerBlock:
+            def _fused_qkv(self, device):
+                return None
+
+        module.WanTransformerBlock = WanTransformerBlock
+        sys.modules[WANVIDEO_MODULE] = module
+        return module
+    return importlib.import_module(WANVIDEO_MODULE)
+
+
+_load_wanvideo_module()
+
+# register() imports the hook modules lazily. Load them while the real platform
+# package is in place: setUp()'s sys.modules patch would otherwise drop a module
+# that only register() had imported, and the next test re-imports it and repeats
+# its torch library registration.
+for _name in multimodal_gen._REGISTER:
+    importlib.import_module(f'hcu_sglang.multimodal_gen.{_name}')
 
 # release #188 routes the diffusion FP8 linear through HCU kernels unless the
 # selector of a route answers "stock"; each route then adds one owned target.
@@ -18,6 +55,10 @@ FP8_WEIGHT_SCALE_ROUTE = (
 )
 FP8_PER_TOKEN_QUANT_ROUTE = (
     'sglang.srt.layers.quantization.fp8_utils._apply_fallback_scaled_mm'
+)
+H3_RMSNORM_TARGET = 'sglang.multimodal_gen.runtime.models.dits.minimax_h3.aten_head_rmsnorm'
+ROCM_BACKEND_TARGET = (
+    'sglang.multimodal_gen.runtime.platforms.rocm.RocmPlatform.get_attn_backend_cls_str'
 )
 UNCONDITIONAL_TARGETS = {
     'diffusers.models.resnet.ResnetBlock2D.forward',
@@ -37,7 +78,6 @@ UNCONDITIONAL_TARGETS = {
     'sglang.multimodal_gen.configs.sample.sampling_params.SamplingParams.add_cli_args',
     'sglang.multimodal_gen.configs.sample.sampling_params.SamplingParams.from_pretrained',
     'sglang.multimodal_gen.configs.sample.sampling_params.SamplingParams.from_user_sampling_params_args',
-    'sglang.multimodal_gen.runtime.layers.attention.backends.aiter.AITerImpl.forward_varlen',
     'sglang.multimodal_gen.runtime.layers.attention.backends.sparse_linear_attn.SparseLinearAttentionImpl.forward',
     'sglang.multimodal_gen.runtime.layers.attention.backends.sparse_linear_attn._initialize_linear_attention',
     'sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn.SubBlockSparseAttentionImpl._build_dense_impl',
@@ -62,6 +102,7 @@ UNCONDITIONAL_TARGETS = {
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel._h3_spectrum_record_targets',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel._h3_spectrum_requested',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel.begin_spectrum_step',
+    'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel.__init__',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel.post_load_weights',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3FinalLayer.__init__',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3FinalLayer.forward',
@@ -69,28 +110,27 @@ UNCONDITIONAL_TARGETS = {
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm_rope',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._minimax_h3_attention_core_impl',
+    'sglang.multimodal_gen.runtime.models.dits.minimax_h3._silu_mul',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_gate',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_rmsnorm_scale_shift',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_scale_shift',
-    'sglang.multimodal_gen.runtime.models.dits.minimax_h3._silu_mul',
-    'sglang.multimodal_gen.runtime.models.dits.minimax_h3.aten_head_rmsnorm',
+    H3_RMSNORM_TARGET,
     'sglang.multimodal_gen.runtime.models.dits.qwen_image21.QwenImage21Attention.__init__',
     'sglang.multimodal_gen.runtime.models.dits.wanvideo.WanTransformer3DModel.__init__',
+    'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae.AutoencoderKL.setup_forward',
     'sglang.multimodal_gen.runtime.models.vaes.minimax_h3.MiniMaxH3ImageVAE._run_tile_tasks',
     'sglang.multimodal_gen.runtime.models.vaes.minimax_h3.MiniMaxH3ImageVAE.decode_image_raw',
     'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.conv.BaseConv3d._apply_padding',
-    'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae.AutoencoderKL.setup_forward',
     'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.processor.VAEProcessor.convert_numpy_to_tensor',
     'sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor.PipelineExecutor.profile_execution',
     'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.text_connector.LTX2TextConnectorStage.forward',
     'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop.MiniMaxH3DenoiseBranch.forward_kwargs',
-    'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._profile_denoising_step',
     'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._run_full_loop',
+    'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._profile_denoising_step',
     'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage.forward',
     'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.visual_encoding.MiniMaxH3VisualEncodingStage._encode_reference_image',
     'sglang.multimodal_gen.runtime.platforms.cuda.CudaPlatformBase.get_attn_backend_cls_str',
-    'sglang.multimodal_gen.runtime.platforms.rocm.RocmPlatform.get_attn_backend_cls_str',
-    'sglang.multimodal_gen.runtime.platforms.rocm_platform_plugin',
+    ROCM_BACKEND_TARGET,
 }
 
 
@@ -107,10 +147,6 @@ def fp8_routes(weight_scale='stock', per_token='stock'):
 
 class DiffusionPluginRegistrationTests(unittest.TestCase):
     def setUp(self):
-        self.aiter_core = ModuleType('aiter.jit.core')
-        self.aiter_core.ENABLE_CK = True
-        aiter_jit = ModuleType('aiter.jit')
-        aiter_jit.core = self.aiter_core
         self.srt_calls = []
         self.diffusion_calls = []
         srt_calls, diffusion_calls = self.srt_calls, self.diffusion_calls
@@ -139,8 +175,6 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         self.platforms = ModuleType('sglang.multimodal_gen.runtime.platforms')
         self.platforms.current_platform = SimpleNamespace(is_rocm=lambda: True)
         self.modules = patch.dict('sys.modules', {
-            aiter_jit.__name__: aiter_jit,
-            self.aiter_core.__name__: self.aiter_core,
             self.srt.__name__: self.srt,
             self.diffusion.__name__: self.diffusion,
             self.platforms.__name__: self.platforms,
@@ -152,17 +186,11 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         with fp8_routes():  # the unconditional inventory; the routes have their own test below
             multimodal_gen.register()
         self.assertEqual(self.srt_calls, [])
-        self.assertEqual(len(self.diffusion_calls), len(UNCONDITIONAL_TARGETS))
-        targets = {call[0] for call in self.diffusion_calls}
-        self.assertEqual(targets, UNCONDITIONAL_TARGETS)
+        self.assertCountEqual((call[0] for call in self.diffusion_calls), UNCONDITIONAL_TARGETS)
         self.assertTrue(all(callable(call[1]) for call in self.diffusion_calls))
 
         self.assertIn(
-            (
-                "sglang.multimodal_gen.runtime.models.dits.minimax_h3.aten_head_rmsnorm",
-                minimax_h3.around_aten_head_rmsnorm,
-                self.srt.HookType.AROUND,
-            ),
+            (H3_RMSNORM_TARGET, minimax_h3.around_aten_head_rmsnorm, self.srt.HookType.AROUND),
             self.diffusion_calls,
         )
         self.assertIn(
@@ -174,6 +202,34 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             ),
             self.diffusion_calls,
         )
+
+    def test_flux2_fp8_fa_opt_in(self):
+        with fp8_routes(), patch.dict("os.environ", SGLANG_HCU_FLUX2_FP8_FA="1"):
+            multimodal_gen.register()
+            multimodal_gen.register()
+        prefix = "sglang.multimodal_gen.runtime.models.dits.flux_2."
+        extra = {prefix + name + ".forward" for name in (
+            "Flux2Attention", "Flux2ParallelSelfAttention"
+        )}
+        self.assertEqual({c[0] for c in self.diffusion_calls}, UNCONDITIONAL_TARGETS | extra)
+        self.assertEqual(len(self.diffusion_calls), len(UNCONDITIONAL_TARGETS) + 2)
+        for target, hook, _ in self.diffusion_calls:
+            if target in extra:
+                mask = object()
+                kw = {"attn_mask": mask} if "Parallel" not in target else {"attention_mask": mask}
+                self.assertIn(mask, hook(lambda *args: args, None, None, **kw))
+
+    def test_flux2_fp8_fa_keeps_unsupported_inputs_on_original_path(self):
+        import torch
+        from hcu_sglang.multimodal_gen.flux2_fp8_fa import around_double, around_single
+
+        x = torch.empty(1, 4608, 4096, dtype=torch.bfloat16, device="meta")
+        freqs = torch.empty(4608, 64, dtype=torch.complex64, device="meta")
+        original = lambda module, states, *args, **kwargs: states
+        self.assertIs(around_single(original, None, x, complex_freqs=freqs), x)
+        short = x[:, :1024]
+        self.assertIs(around_single(original, None, short, complex_freqs=freqs), short)
+        self.assertIs(around_double(original, None, short, x[:, :512], complex_freqs=freqs), short)
 
     def test_fp8_routes_join_the_owned_registry_unless_stock(self):
         for weight_scale, per_token, routes in (
@@ -254,18 +310,16 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
     def test_existing_srt_registration_stays_in_the_srt_registry(self):
         minimax_h3.register_hooks()
         qknorm_rope.register_hooks()
-        self.assertEqual(len(self.srt_calls), 28)
-        self.assertNotIn(
-            'sglang.multimodal_gen.runtime.models.dits.minimax_h3.aten_head_rmsnorm',
-            {call[0] for call in self.srt_calls},
-        )
+        self.assertEqual(len(self.srt_calls), 29)
+        targets = {call[0] for call in self.srt_calls}
+        self.assertNotIn(H3_RMSNORM_TARGET, targets)
         self.assertLessEqual(
             {
                 'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae.AutoencoderKL.setup_forward',
                 'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.processor.VAEProcessor.convert_numpy_to_tensor',
                 'sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._run_full_loop',
             },
-            {call[0] for call in self.srt_calls},
+            targets,
         )
         self.assertEqual(self.diffusion_calls, [])
 
@@ -288,20 +342,12 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         self.platforms.current_platform.is_rocm = lambda: False
         with fp8_routes():
             multimodal_gen.register()
-        targets = {call[0] for call in self.diffusion_calls}
-        self.assertNotIn(
-            'sglang.multimodal_gen.runtime.platforms.rocm.RocmPlatform.get_attn_backend_cls_str',
-            targets,
-        )
+        targets = [call[0] for call in self.diffusion_calls]
         self.assertNotIn(
             'sglang.multimodal_gen.runtime.layers.attention.backends.aiter.AITerImpl.forward_varlen',
             targets,
         )
-        self.assertIn(
-            'sglang.multimodal_gen.runtime.layers.attention.turbo_layer.MinimalA2AAttnOp.forward',
-            targets,
-        )
-        self.assertEqual(len(targets), len(UNCONDITIONAL_TARGETS) - 2)
+        self.assertCountEqual(targets, UNCONDITIONAL_TARGETS - {ROCM_BACKEND_TARGET})
         self.assertEqual(self.srt_calls, [])
 
     def test_registry_reset_allows_registration_again(self):
@@ -310,7 +356,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             self.diffusion.HookRegistry._hooks.clear()
             self.diffusion_calls.clear()
             multimodal_gen.register()
-        self.assertEqual(len(self.diffusion_calls), len(UNCONDITIONAL_TARGETS))
+        self.assertCountEqual((call[0] for call in self.diffusion_calls), UNCONDITIONAL_TARGETS)
 
     def test_foreign_hooks_on_the_same_target_are_preserved(self):
         target = 'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm'

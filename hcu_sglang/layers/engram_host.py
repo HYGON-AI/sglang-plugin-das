@@ -99,11 +99,12 @@ class HcuEngramEmbedding(EngramEmbedding):
 
     def __init__(self, num_embeddings: int, dim: int, layer_id: int):
         layout = envs.SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get()
-        requested = (envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get()
-                     or envs.SGLANG_HCU_ENABLE_DSV41_ENGRAM_HOST_TABLE.get())
+        official_field = getattr(envs, "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", None)
+        official_requested = official_field is not None and official_field.get()
+        requested = official_requested or envs.SGLANG_HCU_ENABLE_DSV41_ENGRAM_HOST_TABLE.get()
         use_host = requested and (layout != "shared" or os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0")
         self._pending_host_table = None
-        if not use_host and not envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get():
+        if not use_host and not official_requested:
             super().__init__(num_embeddings, dim, layer_id)
             return
         nn.Module.__init__(self)

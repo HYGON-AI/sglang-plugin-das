@@ -121,7 +121,10 @@ class CommonKVManagerMethods:
             )
 
     def get_mha_kv_ptrs_with_pp(
-        self, src_kv_ptrs: List[int], dst_kv_ptrs: List[int]
+        self,
+        src_kv_ptrs: List[int],
+        dst_kv_ptrs: List[int],
+        state_type: Optional[StateType] = None,
     ) -> Tuple[List[int], List[int], List[int], List[int], int]:
         total_draft_layers = getattr(self.kv_args, "total_draft_kv_layers", None) or 0
         total_main_layers = getattr(self.kv_args, "total_main_kv_layers", None) or 0
@@ -175,7 +178,13 @@ class CommonKVManagerMethods:
                 )
             return src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, src_num_layers
 
-        start_layer = self.kv_args.prefill_start_layer
+        # Sliding-window state lists the window layers only, counted on their own.
+        swa_list = state_type in (StateType.SWA, StateType.BLOCK_SCALE_SWA)
+        start_layer = (
+            self.kv_args.prefill_swa_start_layer
+            if swa_list
+            else self.kv_args.prefill_start_layer
+        )
         num_kv_layers = len(src_kv_ptrs) // 2
         configured_end_layer = getattr(self.kv_args, "prefill_end_layer", None)
         end_layer = start_layer + num_kv_layers
@@ -314,24 +323,26 @@ class CommonKVManagerMethods:
         if num_kv_layers == dst_num_total_layers:
             dst_k_ptrs = dst_kv_ptrs[:dst_num_total_layers]
             dst_v_ptrs = dst_kv_ptrs[dst_num_total_layers:]
-        elif (
-            num_kv_layers < dst_num_total_layers
-            and dst_num_total_layers % num_kv_layers != 0
-            and self.model_config.is_draft_model
-        ):
-            # Case: Decode has draft model KV while Prefill is deployed without speculative decoding
-            # dst_kv_ptrs layout: [K_main..., V_main..., draft_K..., draft_V...]
-            multiplier_ratio = dst_num_total_layers // num_kv_layers
+        else:
+            # Decode pp size should be equal to prefill pp size or 1. At 1 its layout is
+            # [K_main..., V_main..., draft_K..., draft_V...]: V_main starts after the
+            # model's layers, which a PP stage cannot count from its own entries.
+            if self.pp_size == 1:
+                num_main_layers = num_kv_layers
+            else:
+                # Each list of an SWA hybrid holds one kind of layer, fewer than
+                # the model has: V_main starts after the model's layers of it.
+                num_main_layers = (
+                    self.kv_args.hidden_swa_kv_layers
+                    if swa_list
+                    else self.kv_args.hidden_full_kv_layers
+                )
+                if num_main_layers is None:
+                    num_main_layers = self.kv_args.hidden_kv_layers
+            v_ptr_offset = min(num_main_layers, dst_num_total_layers)
             dst_k_ptrs = dst_kv_ptrs[start_layer:end_layer]
-            v_ptr_offset = num_kv_layers * multiplier_ratio
             dst_v_ptrs = dst_kv_ptrs[
                 v_ptr_offset + start_layer : v_ptr_offset + end_layer
-            ]
-        else:
-            # Decode pp size should be equal to prefill pp size or 1
-            dst_k_ptrs = dst_kv_ptrs[start_layer:end_layer]
-            dst_v_ptrs = dst_kv_ptrs[
-                dst_num_total_layers + start_layer : dst_num_total_layers + end_layer
             ]
         layers_current_pp_stage = len(src_k_ptrs)
         if not (
@@ -372,7 +383,7 @@ class CommonKVSenderMethods:
         url = f"http://{self.bootstrap_server_url}/register_dp_rank"
         payload = {
             "bootstrap_room": self.bootstrap_room,
-            "dp_rank": self.kv_mgr.attn_dp_rank,
+            "dp_rank": self.kv_mgr.prefill_dp_rank,
         }
         reason = ""
         for _ in range(3):
@@ -442,7 +453,25 @@ class CommonKVSenderMethods:
                 == KVPoll.Success,
             )
             self._owns_bootstrap_room = False
-        self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+        if self.conclude_state is None:
+            status = self.kv_mgr.request_status.get(self.bootstrap_room)
+            if status in (KVPoll.Success, KVPoll.Failed):
+                self.conclude_state = status
+        # Serialized with update_status and, under PP, the staging counter's _sync
+        # (same lock order), so neither writes the room back after the pop.
+        with self.kv_mgr._status_lock:
+            if isinstance(self.kv_mgr.request_status, N.PPConsensusStore):
+                with self.kv_mgr._staging_lock:
+                    self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+                    self.kv_mgr.request_status.pop(
+                        N._pp_abort_key(self.bootstrap_room), None
+                    )
+                    self.kv_mgr.request_status.pop(
+                        N._pp_held_key(self.bootstrap_room), None
+                    )
+            else:
+                self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+        self._retire_sends()
         self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
         if hasattr(self.kv_mgr, "req_to_pd_hidden_meta"):
             self.kv_mgr.req_to_pd_hidden_meta.pop(self.bootstrap_room, None)
@@ -450,14 +479,14 @@ class CommonKVSenderMethods:
         # A sender can be cleared while a counted transfer is still writing:
         # keep the target for the worker, or ACK now if nothing is in flight.
         self.kv_mgr._maybe_ack_drained_abort(self.bootstrap_room)
-        if notification is not None:
-            endpoint, failed = notification
-            self.kv_mgr.send_kv_status_message(
-                targets=[endpoint],
-                bootstrap_room=self.bootstrap_room,
-                status=KVPoll.Failed if failed else KVPoll.Success,
-                failure_reason="Prefill bootstrap failed" if failed else None,
-            )
+        staging_ctx = self.kv_mgr._staging_ctx
+        if staging_ctx is not None:
+            staging_ctx.prefetched_rooms.discard(self.bootstrap_room)
+            for key in list(staging_ctx.prefetch_requested):
+                if key[0] == self.bootstrap_room:
+                    staging_ctx.prefetch_requested.discard(key)
+        # Only a failure: the transfer worker already sent Success.
+        self.kv_mgr._notify_bootstrap(self.bootstrap_room, notification)
 
 class CommonKVReceiverMethods:
     def send_metadata(

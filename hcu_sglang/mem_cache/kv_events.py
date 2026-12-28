@@ -20,7 +20,9 @@ it; the recorder owns the queue and needs nothing back from its owner.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
+
+import msgspec
 
 from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
@@ -30,6 +32,7 @@ from sglang.srt.disaggregation.kv_events import (
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
+from sglang.srt.mem_cache.events import event_namespace_seed, mm_routing_spans
 from sglang.srt.mem_cache.utils import (
     compute_node_event_hash_values,
     compute_node_hash_values,
@@ -148,21 +151,31 @@ class KVCacheEventRecorder:
             tail = self._queue[-1]
 
             if isinstance(tail, BlockRemoved) and isinstance(event, BlockRemoved):
-                if tail.medium == event.medium:
+                if tail.medium == event.medium and tail.ownership == event.ownership:
                     tail.block_hashes.extend(event.block_hashes)
                     return
 
             elif isinstance(tail, BlockStored) and isinstance(event, BlockStored):
                 if (
                     tail.medium == event.medium
+                    and tail.ownership == event.ownership
                     and tail.lora_id == event.lora_id
                     and tail.block_size == event.block_size
                     and tail.cache_salt == event.cache_salt
+                    and tail.request_cache_salt == event.request_cache_salt
                     and tail.session_id == event.session_id
                     and tail.lora_name == event.lora_name
                     and tail.block_hashes
                     and event.parent_block_hash == tail.block_hashes[-1]
                 ):
+                    if tail.mm_routing_spans or event.mm_routing_spans:
+                        # Extend in place: a chain coalesces one page at a time,
+                        # so rebuilding the list would be quadratic in its length.
+                        if not tail.mm_routing_spans:
+                            tail.mm_routing_spans = [[] for _ in tail.block_hashes]
+                        tail.mm_routing_spans.extend(
+                            event.mm_routing_spans or [[] for _ in event.block_hashes]
+                        )
                     tail.block_hashes.extend(event.block_hashes)
                     tail.token_ids.extend(event.token_ids)
                     return
@@ -196,19 +209,15 @@ class KVCacheEventRecorder:
             return None
         return hash_str_to_int64(parent_hash_values[-1])
 
-    def _namespace_seed(self, node: Any) -> Optional[bytes]:
-        if not self.dynamo_format:
-            return kv_event_namespace_seed(
-                extra_key=(
-                    node.key.extra_key
-                    if self.lora_names.get(node.key.extra_key) is not None
-                    else None
-                ),
-                cache_salt=None,
-            )
-        return kv_event_namespace_seed(
-            extra_key=node.key.extra_key, cache_salt=node.key.cache_salt
+    def namespace_seed(
+        self, extra_key: Optional[str], cache_salt: Optional[str]
+    ) -> Optional[bytes]:
+        return event_namespace_seed(
+            extra_key, cache_salt, self.dynamo_format, self.lora_names
         )
+
+    def _namespace_seed(self, node: Any) -> Optional[bytes]:
+        return self.namespace_seed(node.key.extra_key, node.key.cache_salt)
 
     def record_store(
         self, node: Any, medium=None, *, session_id: Optional[str] = None
@@ -218,9 +227,23 @@ class KVCacheEventRecorder:
         # for lower-tier insertions (e.g. StorageMedium.CPU for host/L2 cache).
         if not self.enabled:
             return
-        if medium is None:
-            medium = StorageMedium.GPU
+        for event in self._page_stores(
+            node,
+            medium=StorageMedium.GPU if medium is None else medium,
+            session_id=session_id,
+            routing_spans=self.dynamo_format,
+        ):
+            self.enqueue(event)
 
+    def _page_stores(
+        self,
+        node: Any,
+        *,
+        medium: StorageMedium,
+        session_id: Optional[str],
+        routing_spans: bool,
+    ) -> Iterator[BlockStored]:
+        """One parent-linked BlockStored per ``page_size`` chunk of ``node``."""
         event_hash_values = self._node_event_hash_values(node)
         namespace_seed = self._namespace_seed(node)
         parent_block_hash = self._parent_block_hash(node)
@@ -232,6 +255,11 @@ class KVCacheEventRecorder:
             self.lora_names.resolve(node.key.extra_key)
             if self.dynamo_format
             else self.lora_names.get(node.key.extra_key)
+        )
+        request_cache_salt = (
+            node.key.request_cache_salt
+            if self.dynamo_format and node.key.request_cache_salt != node.key.cache_salt
+            else msgspec.UNSET
         )
 
         page_index = 0
@@ -253,18 +281,22 @@ class KVCacheEventRecorder:
                 namespace_seed=namespace_seed,
             )
 
-            self.enqueue(
-                BlockStored(
-                    block_hashes=[block_hash],
-                    parent_block_hash=parent_block_hash,
-                    token_ids=page_tokens,
-                    block_size=len(page_tokens),
-                    lora_id=None,
-                    medium=medium,
-                    cache_salt=node.key.cache_salt,
-                    session_id=session_id,
-                    lora_name=lora_name,
-                )
+            yield BlockStored(
+                block_hashes=[block_hash],
+                parent_block_hash=parent_block_hash,
+                token_ids=page_tokens,
+                block_size=len(page_tokens),
+                lora_id=None,
+                medium=medium,
+                cache_salt=node.key.cache_salt,
+                request_cache_salt=request_cache_salt,
+                session_id=session_id,
+                lora_name=lora_name,
+                mm_routing_spans=(
+                    mm_routing_spans(page_tokens, len(page_tokens), 1)
+                    if routing_spans and not is_bigram
+                    else None
+                ),
             )
 
             parent_block_hash = block_hash

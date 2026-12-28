@@ -24,11 +24,13 @@ import torch
 from torch import nn
 from lightop import op
 from sglang.srt.layers import layernorm as N
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils.common import get_bool_env_var
 from hcu_sglang.layers import qwen_rms_fp8, qwen_rms_int8
 from hcu_sglang.utils.detection import is_hcu
 
 _is_hcu = is_hcu()
-_use_hcu_lightop_gemma_rmsnorm = _is_hcu and N.get_bool_env_var(
+_use_hcu_lightop_gemma_rmsnorm = _is_hcu and get_bool_env_var(
     "SGLANG_USE_LIGHTOP_GEMMA_RMSNORM"
 )
 
@@ -111,7 +113,7 @@ def rms_forward_hip(
         if (
             residual is not None
             or self.cast_x_before_out_mul
-            or N.get_exec().deterministic.rl_on_policy_target == "fsdp"
+            or get_exec().deterministic.rl_on_policy_target == "fsdp"
         ):
             return self.forward_native(x, residual, post_residual_addition)
         return N.rms_norm_batch_invariant(

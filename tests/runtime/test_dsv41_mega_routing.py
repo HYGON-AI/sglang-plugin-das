@@ -18,20 +18,29 @@ def moe_and_batch():
                           layer_id=7, num_fused_shared_experts=0, is_hash=False)
     batch = Mock(input_embeds=None, mm_input_embeds=None)
     batch.forward_mode.is_extend_without_speculative.return_value = True
-    batch.contains_mm_inputs.return_value = False
+    batch.contains_image_inputs.return_value = False
     return moe, batch
 
 
-@pytest.mark.parametrize("capture,dp,vision,use_vl", [
-    (False, 1, False, False), (True, 1, False, True),
-    (False, 2, False, True), (False, 1, True, True),
+@pytest.mark.parametrize("capture,dp,extend,vision,use_vl", [
+    # Since #228 the router gate is batch_uses_vl_routing: only an extend batch
+    # that carries image inputs takes the per-token VL bias. Capture mode and
+    # attn_dp_size no longer select vision_topk on their own, so they are kept
+    # here to pin that they cannot turn VL routing on.
+    (False, 1, True, False, False),
+    (True, 1, True, False, False),
+    (False, 2, True, False, False),
+    (False, 1, True, True, True),
+    (True, 2, True, True, True),
+    (False, 1, False, True, False),
 ])
-def test_capture_and_modality_routing(capture, dp, vision, use_vl):
+def test_capture_and_modality_routing(capture, dp, extend, vision, use_vl):
     register_envs()
     from hcu_sglang.multimodal.dsv41 import vl_routing
 
     moe, batch = moe_and_batch()
-    batch.contains_mm_inputs.return_value = vision
+    batch.forward_mode.is_extend_without_speculative.return_value = extend
+    batch.contains_image_inputs.return_value = vision
     x = torch.empty(1, 4)
     ids = torch.zeros(1, dtype=torch.long)
     with patch.object(mega_moe, "_is_hcu", True), \

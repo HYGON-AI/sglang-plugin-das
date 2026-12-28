@@ -42,6 +42,7 @@ def _register() -> None:
 
     from hcu_sglang import (
         batch_overlap,
+        chat_template,
         configs,
         disaggregation,
         distributed,
@@ -110,6 +111,7 @@ def _register() -> None:
     server_args.register()
     server_args_hooks.register()
     speculative_compat.register_hooks()
+    chat_template.register_hooks()
     multimodal_processor.register_hooks()
     from hcu_sglang.multimodal.dsv41 import epd
     epd.register_hooks()
@@ -119,7 +121,8 @@ def _register() -> None:
     grammar_sync.register_hooks()
     disaggregation.register_hooks()
     kernel_compat.register_hooks()
-    from hcu_sglang import sampling
+    from hcu_sglang import reasoning_parser, sampling
+    reasoning_parser.register_hooks()
     sampling.register_hooks()
     hcu_mla_registry.register()
     base_backend.register_hooks()

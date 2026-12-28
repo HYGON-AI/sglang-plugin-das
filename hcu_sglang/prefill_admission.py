@@ -15,7 +15,10 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
-from sglang.srt.managers import schedule_policy as N
+# sglang v1.0.1 split schedule_policy; the admission pieces it still exports
+# (PrefillAdder, AddReqResult, the budget constants and the names that module
+# imports) live in scheduler_components.prefill_admission
+from sglang.srt.managers.scheduler_components import prefill_admission as N
 # sglang v1.0.0's schedule_policy no longer re-exports these two
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import CacheTransferPhase
@@ -176,7 +179,9 @@ class PrefillAdder(N.PrefillAdder):
         )
         self._account_prefill_cache_admission(req, prefix_len)
 
-    def add_chunked_req(self, req: Req):
+    def add_chunked_req(
+        self, req: Req, truncation_align_size: Optional[int] = None
+    ):
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens(req)
         else:
@@ -219,6 +224,11 @@ class PrefillAdder(N.PrefillAdder):
             return req
         truncated = cand_extend_input_len > _rem_tokens
         new_len = min(cand_extend_input_len, _rem_tokens)
+        if truncation_align_size is not None:
+            new_len = new_len // truncation_align_size * truncation_align_size
+        if new_len <= 0:
+            # No progress this pass: wait rather than run an empty chunk.
+            return req
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
@@ -666,7 +676,9 @@ class PrefillAdder(N.PrefillAdder):
                     )
                 end = (prefix_len + extend_len) // self.page_size * self.page_size
                 extend_len = end - prefix_len
-            if extend_len <= 0:
+            if extend_len <= 0 or self._cuts_bidir_prompt(
+                req=req, cut=prefix_len + extend_len
+            ):
                 return N.AddReqResult.OTHER
             is_chunked = True
             max_new_tokens = 0
@@ -728,4 +740,4 @@ def register_hooks():
     if host_carries_prefill_admission():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    HookRegistry.register("sglang.srt.managers.schedule_policy.PrefillAdder", PrefillAdder, HookType.REPLACE)
+    HookRegistry.register("sglang.srt.managers.scheduler_components.prefill_admission.PrefillAdder", PrefillAdder, HookType.REPLACE)

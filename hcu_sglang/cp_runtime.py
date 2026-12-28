@@ -23,6 +23,7 @@ from sglang.srt.layers.cp import utils as C
 from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.cp_token_counts import (
     enable_cp_v2, normalize_dp_cp_token_counts, get_cp_v2_physical_token_count,
+    is_glm_dsa_interleave,
 )
 
 
@@ -87,15 +88,18 @@ def cp_v2_dp_token_counts_for_strategy(
 
 def is_cp_active(forward_batch) -> bool:
     """Return whether the current forward batch is running through CP."""
-    # HCU defaults to platform CP unless explicitly opted in; NPU/MUSA retain
-    # their platform CP implementations. Treating those
-    # batches as strategy-CP here shards the model inputs a second time while
-    # their attention backends still use the legacy layout.
     if not enable_cp_v2():
         return False
 
     forward_mode = getattr(forward_batch, "forward_mode", None)
     if forward_mode is None or not forward_mode.is_context_parallel_extend():
+        return False
+    original_mode = getattr(forward_batch, "_original_forward_mode", None)
+    if (
+        original_mode is not None
+        and not original_mode.is_context_parallel_extend()
+        and is_glm_dsa_interleave()
+    ):
         return False
 
     strategy = C.get_cp_strategy()
@@ -403,6 +407,11 @@ def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     for name in ('_enter_cp_local_dp_state', '_restore_cp_local_dp_state', 'cp_local_dp_state', 'cp_materialize_global_token_order', 'cp_shard_model_inputs', 'cp_v2_dp_token_counts_for_strategy', 'enable_cp_v2', 'get_cp_v2_physical_token_count', 'get_glm_dsa_layer_split_effective_num_layers', 'is_cp_active', 'is_glm_dsa_cache_layer_split_enabled', 'is_mla_prefill_cp_enabled', 'mla_use_prefill_cp', 'normalize_dp_cp_token_counts', 'prepare_cp_forward'):
         implementation = globals()[name]
+        if getattr(C, name, None) is implementation:
+            # An earlier registration injected this name because the host lacked
+            # it; re-registering after a registry reset must not turn our own
+            # implementation into an AROUND hook.
+            continue
         if hasattr(C, name):
             HookRegistry.register('sglang.srt.layers.cp.utils.' + name,
                                   _dispatch(implementation), HookType.AROUND)

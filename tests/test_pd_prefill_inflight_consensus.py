@@ -9,7 +9,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFILL = ROOT / "hcu_sglang/disagg/prefill.py"
-INFLIGHT_FN = "process_disagg_prefill_inflight_queue"
+INFLIGHT_FN = "process_disagg_prefill_transfer_queue"
+RANK_CONSENSUS_CALL = "rank_consensus_assert_same"
 
 
 def load():
@@ -64,13 +65,19 @@ class PDBPrefillInflightConsensusContractTests(unittest.TestCase):
         self.assertEqual(modules, ["hcu_sglang.disagg.utils"])
 
     def test_rank_consensus_checker_comes_from_upstream_utils(self):
-        modules = [
-            node.module
+        imports = [
+            (node.module, alias.name, alias.asname)
             for node in ast.walk(self.tree)
             if isinstance(node, ast.ImportFrom)
-            and any(alias.name == "rank_consensus_checker" for alias in node.names)
+            for alias in node.names
+            if alias.name in ("assert_same", "rank_consensus_checker")
         ]
-        self.assertEqual(modules, ["sglang.srt.utils"])
+        self.assertEqual(
+            imports,
+            [("sglang.srt.utils.rank_consensus_checker", "assert_same", RANK_CONSENSUS_CALL)],
+        )
+        calls = calls_named(function_named(self.tree, INFLIGHT_FN), RANK_CONSENSUS_CALL)
+        self.assertEqual(len(calls), 1)
 
     def test_inflight_removal_is_collective_across_tp_and_cp(self):
         fn = function_named(self.tree, INFLIGHT_FN)

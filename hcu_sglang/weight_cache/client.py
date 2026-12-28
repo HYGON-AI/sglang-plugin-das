@@ -4,18 +4,25 @@ import stat
 import time
 from typing import Optional
 
+import msgspec
 import torch
 import torch.nn as nn
 from sglang.srt.weight_cache import ipc_loader as upstream
 from sglang.srt.weight_cache.ipc_loader import (
-    TORCH_IPC_BACKEND, _initialize_model, compute_env_stamp, current_platform, get_exec,
-    get_parallel, get_socket_path, hash_quant_config, logger, recv_msg, send_msg,
+    TORCH_IPC_BACKEND, VMM_FD_BACKEND, _LOADED_MODEL_TRANSPORTS, _initialize_model,
+    current_platform, get_socket_path, logger, recv_msg, send_msg,
 )
-from .protocol import CacheConfig, check_ipc_quant_support, collect_layout_env, compute_weight_layout_stamp, is_hcu_dsv41_w4a8_ipc
+from sglang.srt.weight_cache.protocol import (
+    PROTOCOL_VERSION, handshake_with_daemon, load_spec_mismatches,
+    resolve_cache_quantization,
+)
+from sglang.srt.weight_cache.config import build_load_spec, path_checkpoint_id
+from sglang.srt.weight_cache.transport import check_hip_vmm_support, check_served_transport
+from .protocol import LoadSpec, check_ipc_quant_support, collect_layout_env, compute_weight_layout_stamp, is_hcu_dsv41_w4a8_ipc
 from .transport import get_client_transport_backend
 
 
-class ChannelwiseIpcLoader(upstream.IpcModelLoader):
+class ChannelwiseIpcLoader(upstream.WeightCacheModelLoader):
     def load_model(
         self,
         *,
@@ -35,7 +42,9 @@ class ChannelwiseIpcLoader(upstream.IpcModelLoader):
         # unsupported model fails explicitly instead of silently disk-loading
         # (client mode) or serving wrong-numerics IPC weights. Checked here so
         # it applies regardless of whether the daemon is reachable.
-        quant_method, engine_quant_config = self._resolve_engine_quant(model_config)
+        # v1.0.1 moved quant resolution off the loader instance into
+        # protocol.resolve_cache_quantization (ipc_loader.py:156).
+        quant_method, engine_quant_config = resolve_cache_quantization(model_config)
         model_arch = (model_config.hf_config.architectures or [""])[0]
         check_ipc_quant_support(quant_method, engine_quant_config, where="client", model_arch=model_arch)
 
@@ -63,41 +72,49 @@ class ChannelwiseIpcLoader(upstream.IpcModelLoader):
             )
             return self._fallback_load(model_config, device_config)
 
-        entries = cache_data["entries"]
-        # Older daemons omit this field; missing metadata means no correction.
-        preloaded_weights_bytes = cache_data.get("preloaded_weights_bytes", 0)
-        if preloaded_weights_bytes is None:
-            preloaded_weights_bytes = 0
-        if (
-            isinstance(preloaded_weights_bytes, bool)
-            or not isinstance(preloaded_weights_bytes, int)
-            or preloaded_weights_bytes < 0
-        ):
-            raise RuntimeError(
-                "[IpcModelLoader] Daemon returned invalid weight-memory metadata: "
-                f"{preloaded_weights_bytes=}"
+        # v1.0.1 ipc_loader.py:178-214: a failed load must not leak an open
+        # transport; the mapped model keeps its backend in
+        # _LOADED_MODEL_TRANSPORTS instead (mappings outlive the model object).
+        try:
+            entries = cache_data["entries"]
+            # Older daemons omit this field; missing metadata means no correction.
+            preloaded_weights_bytes = cache_data.get("preloaded_weights_bytes", 0)
+            if preloaded_weights_bytes is None:
+                preloaded_weights_bytes = 0
+            if (
+                isinstance(preloaded_weights_bytes, bool)
+                or not isinstance(preloaded_weights_bytes, int)
+                or preloaded_weights_bytes < 0
+            ):
+                raise RuntimeError(
+                    "[IpcModelLoader] Daemon returned invalid weight-memory metadata: "
+                    f"{preloaded_weights_bytes=}"
+                )
+            logger.info(
+                f"[IpcModelLoader] Fetched {len(entries)} tensors from daemon "
+                f"(transport={self._transport_backend.name}) "
+                f"in {time.perf_counter() - tic:.2f}s"
             )
-        logger.info(
-            f"[IpcModelLoader] Fetched {len(entries)} tensors from daemon "
-            f"(transport={self._transport_backend.name}) "
-            f"in {time.perf_counter() - tic:.2f}s"
-        )
 
-        from sglang.srt.model_loader.loader import (
-            _get_quantization_config,
-        )
+            from sglang.srt.model_loader.loader import (
+                _get_quantization_config,
+            )
 
-        quant_config = _get_quantization_config(model_config, self.load_config)
+            quant_config = _get_quantization_config(model_config, self.load_config)
 
-        extra_state = cache_data["extra_state"]
-        model = self._load_zero_copy_mode(
-            model_config,
-            device_config,
-            entries,
-            quant_config,
-            host_state=(extra_state or {}).get("host"),
-            extra_state=extra_state,
-        )
+            extra_state = cache_data["extra_state"]
+            model = self._load_zero_copy_mode(
+                model_config,
+                device_config,
+                entries,
+                quant_config,
+                host_state=(extra_state or {}).get("host"),
+                extra_state=extra_state,
+            )
+        except BaseException:
+            if self._transport_backend not in _LOADED_MODEL_TRANSPORTS:
+                self._transport_backend.close()
+            raise
         self.preloaded_weights_bytes = preloaded_weights_bytes
         self._apply_extra_state(model, extra_state)
 
@@ -115,7 +132,12 @@ class ChannelwiseIpcLoader(upstream.IpcModelLoader):
 
         # The model now points into the daemon's GPU memory via CUDA IPC. If the
         # daemon dies, those pointers dangle, so watch it and fail loud.
-        self._start_daemon_liveness_watchdog(cache_data.get("pid"))
+        # v1.0.1 ipc_loader.py:233-236: with vmm_fd the mappings keep the
+        # weights valid, so a dead daemon is only fatal for torch_ipc.
+        self._start_daemon_liveness_watchdog(
+            cache_data.get("pid"),
+            fatal=self._transport_backend.name == TORCH_IPC_BACKEND,
+        )
 
         logger.info(
             f"[IpcModelLoader] Loaded model via IPC (mode={self.weight_cache_mode}), "
@@ -276,8 +298,13 @@ class ChannelwiseIpcLoader(upstream.IpcModelLoader):
         # loading (e.g. a layer registering its successor as a submodule) have
         # no parent yet. They alias tensors mapped under their primary name,
         # so they are checked, not mapped, once the model has rebuilt its links.
+        # v1.0.1 ipc_loader.py:416-419: importing can expose a tensor to the
+        # exception traceback or model hooks even if installation subsequently
+        # fails; keep the backend (and its mappings) reachable until exit.
+        if entries:
+            _LOADED_MODEL_TRANSPORTS.append(self._transport_backend)
         self._deferred_alias_entries = {}
-        quant_method, _ = self._resolve_engine_quant(model_config)
+        quant_method, _ = resolve_cache_quantization(model_config)
         adopt_layout = quant_method == "compressed-tensors"
         adopted_count = 0
         # id(meta buffer) -> mapped tensor, to re-point the other modules that
@@ -316,7 +343,13 @@ class ChannelwiseIpcLoader(upstream.IpcModelLoader):
                 replaced_buffers[id(existing_buffers[name])] = imported_tensor
 
             # Replace or register the tensor in the model
-            self._set_module_tensor(model, name, imported_tensor, is_param=is_param)
+            self._set_module_tensor(
+                model,
+                name,
+                imported_tensor,
+                is_param=is_param,
+                aiter_shuffled=entry.get("aiter_shuffled") is True,
+            )
             imported_refs.append(imported_tensor)
             imported_count += 1
 
@@ -490,71 +523,84 @@ class ChannelwiseIpcLoader(upstream.IpcModelLoader):
             ) from e
 
         try:
-            # Build engine's config fingerprint
-            parallel = get_parallel()
-            tp_size = parallel.tp_size
-            tp_rank = parallel.tp_rank
+            # v1.0.1 wire protocol (ipc_loader.py:578-643): check the daemon's
+            # protocol and announced transport before any config request.
+            announced_transport = handshake_with_daemon(sock)
 
-            pp_size = parallel.pp_size
-            pp_rank = parallel.pp_rank
-
-            ep_size = parallel.moe_ep_size
-            # The configured width, as the daemon states it: the MoE
-            # communicator is wider when it aliases attention CP.
-            moe_dp_size = parallel.moe_dp_size
-            moe_dp_rank = parallel.moe_dp_rank
-            moe_ep_rank = parallel.moe_ep_rank
-
-            quant_method, quant_config = self._resolve_engine_quant(model_config)
-
-            model_arch = (model_config.hf_config.architectures or [""])[0]
-            engine_config = CacheConfig(
-                model_path=model_config.model_path,
-                model_arch=model_arch,
-                tp_size=tp_size,
-                tp_rank=tp_rank,
-                pp_size=pp_size,
-                pp_rank=pp_rank,
-                dp_size=parallel.dp_size,
-                ep_size=ep_size,
-                moe_dp_size=moe_dp_size,
-                moe_dp_rank=moe_dp_rank,
-                moe_ep_rank=moe_ep_rank,
-                attn_dp_size=parallel.attn_dp_size,
-                enable_dp_lm_head=parallel.enable_dp_lm_head,
-                attn_cp_size=parallel.attn_cp_size,
-                moe_dense_tp_size=parallel.moe_dense_tp_size,
-                moe_a2a_backend=get_exec().moe.moe_a2a_backend,
-                quant_method=quant_method,
-                quant_config_hash=hash_quant_config(quant_config),
-                dtype=str(model_config.dtype),
-                revision=model_config.revision or "",
-                **compute_env_stamp(),
-                weight_layout_stamp=compute_weight_layout_stamp(hcu_dsv41_w4a8=is_hcu_dsv41_w4a8_ipc(quant_method, quant_config, model_arch)),
+            # v1.0.1 replaced CacheConfig with config.build_load_spec
+            # (ipc_loader.py:581-586); the HCU expert-layout stamp rides in a
+            # LoadSpec subclass (see hcu protocol.LoadSpec).
+            spec = build_load_spec(
+                model_config,
+                checkpoint_id=path_checkpoint_id(),
+                device=device_config.device,
+                draft_model_idx=self.load_config.draft_model_idx,
             )
+            quant_method, quant_config = resolve_cache_quantization(model_config)
+            model_arch = (model_config.hf_config.architectures or [""])[0]
+            engine_spec = LoadSpec(
+                **msgspec.to_builtins(spec),
+                weight_layout_stamp=compute_weight_layout_stamp(
+                    hcu_dsv41_w4a8=is_hcu_dsv41_w4a8_ipc(
+                        quant_method, quant_config, model_arch
+                    )
+                ),
+            )
+            engine_config = msgspec.to_builtins(engine_spec)
 
             logger.info(
                 f"[IpcModelLoader] Requesting weights from daemon at "
                 f"{self.socket_path} with config: "
-                f"model={engine_config.model_path}, "
-                f"arch={engine_config.model_arch}, "
-                f"tp={engine_config.tp_size}/{engine_config.tp_rank}, "
-                f"quant={engine_config.quant_method}, "
-                f"dtype={engine_config.dtype}"
+                f"model={engine_spec.checkpoint_id}, "
+                f"arch={engine_spec.model_arch}, "
+                f"tp={engine_spec.tp_size}/{engine_spec.tp_rank}, "
+                f"quant={engine_spec.quant_method}, "
+                f"dtype={engine_spec.dtype}"
             )
 
-            send_msg(sock, {"type": "fetch_state", "config": engine_config.to_dict()})
+            send_msg(
+                sock,
+                {
+                    "type": "fetch_state",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "config": engine_config,
+                },
+            )
             result = recv_msg(sock)
 
-            if result.get("status") != "ok":
-                daemon_config = result.get("daemon_config", {})
+            status = result.get("status")
+            if status not in ("ok", "mismatch"):
                 raise RuntimeError(
-                    f"[IpcModelLoader] Daemon config mismatch!\n"
-                    f"  Engine config: {engine_config.to_dict()}\n"
-                    f"  Daemon config: {daemon_config}"
+                    f"[IpcModelLoader] Daemon error: {result.get('message')}"
+                )
+            # An "ok" reply carries the daemon's spec too: check it before mapping.
+            config_key = "daemon_config" if status == "mismatch" else "config"
+            mismatches = load_spec_mismatches(result.get(config_key, {}), engine_config)
+            if status == "mismatch" or mismatches:
+                raise RuntimeError(
+                    f"[IpcModelLoader] Daemon config mismatch, "
+                    f"field: (daemon, engine): {mismatches}"
                 )
 
             backend_name = result.get("transport_backend", TORCH_IPC_BACKEND)
+            check_served_transport(self.weight_cache_transport, backend_name)
+            if announced_transport is not None and announced_transport != backend_name:
+                raise RuntimeError(
+                    f"[IpcModelLoader] Daemon announced {announced_transport!r} "
+                    f"but served {backend_name!r}."
+                )
+            if (
+                announced_transport is None
+                and backend_name == VMM_FD_BACKEND
+                and not engine_spec.quant_method
+                and current_platform.is_rocm()
+            ):
+                raise RuntimeError(
+                    "[IpcModelLoader] HIP vmm_fd requires a daemon that "
+                    "advertises its transport to verify the unquantized weight "
+                    "layout. Upgrade the daemon."
+                )
+            check_hip_vmm_support(backend_name, engine_spec.quant_method)
             self._transport_backend = get_client_transport_backend(backend_name)
             result = self._transport_backend.recv_fetch_state_response(sock, result)
             return result

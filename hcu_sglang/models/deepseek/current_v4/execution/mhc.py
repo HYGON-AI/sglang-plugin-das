@@ -372,7 +372,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         use_bf16x3 = (
             envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.get() <= rows <= 65536
             and (
-                not unified
+                (not x.is_cuda and not unified)
                 or rows == 0
                 or rows >= 4096
                 or get_gcn_arch(x.device.index).split(":", 1)[0] == "gfx938"
@@ -434,6 +434,32 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
                 cfg.rms_eps,
                 cfg.eps,
             )
+    if (
+        _is_hcu
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x_flat.is_contiguous()
+        and hc.fn.dtype == torch.float32
+        and hc.fn.is_contiguous()
+        and cfg.mult == 4
+        and x_flat.shape[1] % 64 == 0
+        and not is_batch_invariant_mode_enabled()
+        and get_bool_env_var("SGLANG_HCU_FUSED_MHC_MIX_STATS", default="true")
+    ):
+        from hcu_sglang.kernels.mhc import (
+            hc_mix_stats_sinkhorn as hcu_hc_mix_stats_sinkhorn,
+        )
+
+        return hcu_hc_mix_stats_sinkhorn(
+            x_flat,
+            hc.fn,
+            hc.scale,
+            hc.base,
+            cfg.mult,
+            cfg.sinkhorn_iters,
+            cfg.rms_eps,
+            cfg.eps,
+        )
     if x.is_cuda and torch.version.cuda is not None:
         # cuBLAS/torch reductions can change order with num_tokens; this kernel
         # keeps the mixing and RMS reductions batch-invariant.
@@ -834,13 +860,12 @@ def run_attn_post(
     folds ``next``'s norm); the attention may decline the handover even when asked,
     so the type is the ground truth."""
     if isinstance(out, AttnOutput):
-        from sglang.kernels.ops.communication.all_reduce_mhc import (
-            all_reduce_mhc_post_combine_norm,
-        )
+        from sglang.srt.layers.communication import ar_fusion
 
         assert next is not None
         pre, post_mix, comb = _compute_triplet(hc, residual, stats_stream, precomputed)
-        _, updated, normalized = all_reduce_mhc_post_combine_norm(
+        _, updated, normalized = ar_fusion.all_reduce_mhc_post_combine_norm(
+            world_size,
             out.partial,
             residual,
             post_mix,
@@ -848,7 +873,6 @@ def run_attn_post(
             pre,
             next.norm.weight,
             next.norm.variance_epsilon,
-            world_size=world_size,
         )
         return HcState(updated, pre, HcNormed(normalized))
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
@@ -929,11 +953,13 @@ def run_moe_post(
         and can_fuse_all_reduce(out.routed.expert_weights.shape[0], hc.cfg.hidden)
     ):
         pre, post_mix, comb = _compute_triplet(hc, residual, stats_stream, precomputed)
+        from sglang.srt.layers.communication import ar_fusion
+
         args = (
+            world_size,
             out.routed.gemm2_out,
             out.routed.expanded_idx_to_permuted_idx,
             out.routed.expert_weights,
-            out.routed.top_k,
             out.shared,
             residual,
             post_mix,
@@ -946,27 +972,18 @@ def run_moe_post(
             # The quant epilogue supports at most 128 batch size
             and out.routed.expert_weights.shape[0] <= 128
         ):
-            from sglang.kernels.ops.communication.all_reduce_mhc import (
-                moe_finalize_all_reduce_mhc_post_combine_norm_quant,
-            )
-
             _, updated, normalized, q, sf = (
-                moe_finalize_all_reduce_mhc_post_combine_norm_quant(
+                ar_fusion.moe_finalize_all_reduce_mhc_post_combine_norm_quant(
                     *args,
                     pre,
                     next.norm.weight,
                     next.norm.variance_epsilon,
-                    world_size=world_size,
                 )
             )
             return HcState(
                 updated, pre, HcQuantized(normalized, Mxfp8SwizzledInput(q, sf))
             )
-        from sglang.kernels.ops.communication.all_reduce_mhc import (
-            moe_finalize_all_reduce_mhc_post,
-        )
-
-        _, updated = moe_finalize_all_reduce_mhc_post(*args, world_size=world_size)
+        _, updated = ar_fusion.moe_finalize_all_reduce_mhc_post(*args)
         return HcState(updated, pre)
     if isinstance(out, MoEOutput):
         from sglang.srt.layers.moe import post_experts_all_reduce

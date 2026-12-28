@@ -133,7 +133,8 @@ def test_dense_caller_preserves_full_table_and_real_query_positions(runtime, mon
     core = SimpleNamespace(sparse_page_indices=lambda _: sparse, sparse_raw_indices=lambda _: None)
     gather = Mock(return_value=(None, None))
     pool = SimpleNamespace(get_low_ratio_index_k_fp4=gather)
-    owner = SimpleNamespace(is_dsv41=True, forward_metadata=SimpleNamespace(core_metadata=core), token_to_kv_pool=pool,
+    owner = SimpleNamespace(is_dsv41=True, native_int8_indexer=False,
+                            forward_metadata=SimpleNamespace(core_metadata=core), token_to_kv_pool=pool,
                             req_to_token=torch.arange(137, device=q.device).view(1, -1))
     batch = SimpleNamespace(seq_lens_cpu=[6], req_pool_indices=torch.tensor([0], device=q.device))
     for enabled in (True, False):
@@ -179,7 +180,7 @@ def test_decode_graph_keeps_live_q_positions_and_head_weights(runtime):
 
 
 def test_decode_caller_selects_packer_before_python_fallback(runtime, monkeypatch):
-    from hcu_sglang.models.deepseek.current_v4.hcu_backend import backend, fp4_indexer
+    from hcu_sglang.models.deepseek.current_v4.hcu_backend import backend, fp4_indexer_rope_hcu
     from sglang.srt.model_executor.runner_utils import capture_mode
 
     q, freqs, pos = inputs(32, torch.int64)
@@ -190,14 +191,15 @@ def test_decode_caller_selects_packer_before_python_fallback(runtime, monkeypatc
 
     packed = Mock(side_effect=BoundaryReached)
     ordinary = Mock(side_effect=BoundaryReached)
-    monkeypatch.setattr(fp4_indexer, "index_q_rope_pack_weights_hcu", packed)
+    monkeypatch.setattr(fp4_indexer_rope_hcu, "index_q_rope_pack_weights_hcu", packed)
     monkeypatch.setattr(capture_mode, "skip_low_ratio_indexer", lambda _: False)
     indexer = SimpleNamespace(
         n_heads=32, n_local_heads=32, index_head_dim=128, rope_head_dim=64,
         wq_b=lambda _: (q, None), head_weights_raw=lambda _: raw, head_weight_scale=.125,
         queries=ordinary,
     )
-    owner = SimpleNamespace(token_to_kv_pool=object(), forward_metadata=SimpleNamespace(
+    owner = SimpleNamespace(token_to_kv_pool=object(), native_int8_indexer=False,
+                            forward_metadata=SimpleNamespace(
         core_metadata=object(), c1_indexer_metadata=object()))
     layer = SimpleNamespace(compress_ratio=1, freqs_cis=freqs, indexer=indexer)
     for enabled, has_aot in [(True, False), (False, False), (True, True)]:

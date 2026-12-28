@@ -104,7 +104,12 @@ def _create_profiler_with_start(
     ):
         activities.append(torch.profiler.ProfilerActivity.CUDA)
     if current_platform.is_npu():
-        activities.append(profiler_module.torch_npu.profiler.ProfilerActivity.NPU)
+        # sglang v1.0.1: the profiler module no longer binds ``torch_npu``; it
+        # exposes get_torch_npu() instead (profiler.py:17,106). Both call sites
+        # are NPU-gated, so the loader's RuntimeError cannot fire here.
+        activities.append(
+            profiler_module.get_torch_npu().profiler.ProfilerActivity.NPU
+        )
     if hasattr(torch, "xpu") and torch.xpu.is_available():
         activities.append(torch.profiler.ProfilerActivity.XPU)
 
@@ -115,7 +120,7 @@ def _create_profiler_with_start(
         on_trace_ready=(
             None
             if not current_platform.is_npu()
-            else profiler_module.torch_npu.profiler.tensorboard_trace_handler(
+            else profiler_module.get_torch_npu().profiler.tensorboard_trace_handler(
                 profiler.log_dir
             )
         ),

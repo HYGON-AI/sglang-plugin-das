@@ -139,13 +139,39 @@ def around_dflash_top_p_renorm_prob(original, probs, top_ps):
     return top_p_renorm_probs_triton(probs, top_ps)
 
 
+def around_dflash_layer_attention_params(original, config, layer_id):
+    params = original(config, layer_id)
+    window, _ = params
+    if window <= 0 or getattr(config.get_text_config(), "is_causal", None) is not None:
+        return params
+
+    non_causal = getattr(config, "sliding_window_non_causal", None)
+    draft = getattr(config, "dflash_config", None)
+    if non_causal is None and isinstance(draft, dict):
+        non_causal = draft.get("sliding_window_non_causal")
+    if non_causal is not True:
+        return params
+
+    from sglang.srt.layers.radix_attention import AttentionType
+
+    return window, AttentionType.ENCODER_ONLY
+
+
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     from hcu_sglang import eagle_sampling
 
+    HookRegistry.register(
+        "sglang.srt.models.dflash._get_dflash_layer_attention_params",
+        around_dflash_layer_attention_params,
+        HookType.AROUND,
+    )
     eagle_sampling.register_hooks()
     patch_broken_torchaudio_availability()
+    from hcu_sglang.models.hy4_dfly import hooks as dfly_hooks
+
+    dfly_hooks.register_hooks()
     from hcu_sglang.speculative_sampling import (
         around_can_use_sparse_target_sampling,
         around_sample_tree_target_tokens,
@@ -173,7 +199,7 @@ def register_hooks() -> None:
     )
     HookRegistry.register(
         "sglang.srt.speculative.dspark_components.dspark_draft_sampler."
-        "DsparkDraftSampler.stage_sampling_params",
+        "DsparkDraftSampler.prepare_step",
         around_inference_only,
         HookType.AROUND,
     )
@@ -211,3 +237,9 @@ def register_hooks() -> None:
         commit_mamba_states_after_verify,
         HookType.AROUND,
     )
+    # Upstream v1.0.1 dropped `_make_num_token_non_padded` (DraftBlockProposer
+    # preallocates `_num_token_non_padded` in __init__ and refills it in
+    # `_fill_dp_moe_sync_metadata` only on value change) and reworked
+    # `_fill_dp_moe_sync_metadata` itself with the same pinned-ring H2D staging
+    # the plugin's fast path used to provide (`_stage_dp_meta`), so both hooks
+    # are gone.
