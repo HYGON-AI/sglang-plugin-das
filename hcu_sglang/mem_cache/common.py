@@ -37,11 +37,12 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     zero_match_result,
 )
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_serving, get_spec
+from sglang.srt.runtime_context import get_disagg, get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
 try:
@@ -199,11 +200,17 @@ def _req_radix_key(
         key_limit = (
             max_prefix_len if key_limit is None else min(key_limit, max_prefix_len)
         )
+    # Avoid a factory call and keyword dispatch on each prefix probe.
+    if is_mm_page_proof_namespace(req.cache_salt):
+        token_ids = req.cache_key_token_ids(token_ids)
     return RadixKey(
-        token_ids=token_ids,
-        extra_key=req.extra_key,
-        limit=key_limit,
-        cache_salt=req.cache_salt,
+        token_ids,
+        req.extra_key,
+        False,  # is_bigram
+        key_limit,
+        req.cache_salt,
+        req._user_cache_salt,
+        req.media_prefix_identity,
     )
 
 
@@ -215,28 +222,48 @@ def match_kv_cache(
     cow_mamba: bool = False,
     defer_cow_slot: bool = False,
     max_prefix_len: Optional[int] = None,
-    return_full_match: bool = False,
+    probe_external: bool = True,
 ) -> MatchResult:
-    """Match token_ids against tree_cache and adopt the hit as req's prefix."""
+    """Match token_ids against tree_cache and adopt the hit as req's prefix.
+
+    sglang v1.0.1 (mem_cache/common.py:215) replaced ``return_full_match`` with
+    keyword-only ``probe_external`` ("whether a match with a req also probes
+    the external KV store", base_prefix_cache.py:79) and added the bidirectional
+    (bidir_prefix_len) full-match guard below.
+    """
     if token_ids is None:
         token_ids = req.origin_input_ids + req.output_ids
 
     match_result = tree_cache.match_prefix(
         _match_prefix_params(
             key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),
-            return_full_match=return_full_match
-            or bool(_swa_reprefill_tail_tokens(tree_cache, req)),
-            # sglang v1.0.0 defers the mamba copy's working slot; the field
-            # filter above drops it where the release has no such field.
             cow_mamba=cow_mamba,
             defer_cow_slot=defer_cow_slot,
             req=req,
+            probe_external=probe_external,
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():
         match_result = zero_match_result(
             tree_cache, match_result, extra_key=req.extra_key
         )
+    if req.bidir_prefix_len >= 0:
+        # sglang v1.0.1 common.py:237-253: the state block attends to itself in
+        # full, so a partial match is a miss.
+        state_hit = max(
+            match_result.full_kv_hit_length,
+            match_result.device_prefix_len + match_result.host_hit_length,
+        )
+        if 0 < state_hit < req.bidir_prefix_len:
+            match_result = zero_match_result(
+                tree_cache=tree_cache,
+                match_result=match_result,
+                extra_key=req.extra_key,
+            )._replace(mamba_branching_seqlen=None, cache_protected_len=None)
+            # A deferred CoW can be staged before the request holds a slot.
+            req.kv.mamba_cow_src_index = None
+            if req.kv.holds_mamba:
+                req.kv.mamba_needs_clear = True
     req.prefix_len = match_result.device_prefix_len
     (
         req.last_node,
@@ -251,14 +278,9 @@ def match_kv_cache(
         match_result.host_hit_length,
         match_result.mamba_host_hit_length,
     )
-    # sglang v0.5.22/v0.5.23 report one SWA host hit per request; v1.0.0 one per
-    # window. The fields the result carries tell the two apart.
-    if hasattr(match_result, "swa_host_hit_length"):
-        req.swa_host_hit_length = match_result.swa_host_hit_length
-    if hasattr(match_result, "window_host_hit_lengths"):
-        req.matched_window_host_hit_lengths = dict(
-            match_result.window_host_hit_lengths
-        )
+    req.matched_window_host_hit_lengths = dict(
+        match_result.window_host_hit_lengths
+    )
     max_len = req._compute_max_prefix_len(len(token_ids))
     req.num_matched_prefix_tokens = min(req.prefix_len + req.host_hit_length, max_len)
     req.swa_branching_seqlen = match_result.swa_branching_seqlen
@@ -266,10 +288,7 @@ def match_kv_cache(
     if match_result.mamba_branching_seqlen is not None:
         req.mamba_branching_seqlen = match_result.mamba_branching_seqlen
     if match_result.cache_protected_len is not None:
-        if hasattr(req.kv, "protect_prefix"):  # sglang v1.0.0
-            req.kv.protect_prefix(match_result.cache_protected_len)
-        else:
-            req.kv.cache_protected_len = match_result.cache_protected_len
+        req.kv.protect_prefix(match_result.cache_protected_len)
     return match_result
 
 
@@ -279,10 +298,16 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     # The tree reads req.finished() to tell a checkpoint from the final
     # insert; a finished request belongs in release_kv_cache.
     assert not req.finished(), f"checkpointing finished request {req.rid}"
+    up_to = req.extend_end
+    if get_disagg().disaggregation_decode_radix_cache_prompt_only:
+        # As Req.owned_kv_len: the tree keeps only the prompt KV prefill sent. A
+        # retracted or rebootstrapped request resumes with its decode-computed
+        # output KV committed; inserting it would protect slots the finish frees.
+        up_to = min(up_to, len(req.origin_input_ids))
     allow_once = getattr(req, "allow_radix_cache_insert_once", False)
     if not req.skip_radix_cache_insert or allow_once:
         req.allow_radix_cache_insert_once = False
-        tree_cache.checkpoint(req, up_to=req.extend_end)
+        tree_cache.checkpoint(req, up_to=up_to)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
 
@@ -333,7 +358,14 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         if req.kv.holds_mamba:
             _release_state_slot(tree_cache, req)
         return
+    req_pool_idx = req.kv.req_pool_idx
     if tree_cache.claim_kv_row(req):
+        # A streaming session can keep its logical row between decode turns.
+        lifecycle = getattr(
+            tree_cache.req_to_token_pool, "resident_row_lifecycle", None
+        )
+        if lifecycle is not None:
+            lifecycle.release(req_pool_idx)
         # A streaming session detached the kv record to keep the row; the
         # request's network transfers end here as they would with the row.
         assert not req.kv.holds_kv
@@ -351,8 +383,20 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         # The fill-id array lags output_ids until the next prepare_for_decode.
         req.refresh_fill_ids()
         tree_cache.checkpoint(req, up_to=owned_kv_len)
+    if req.kv_rotation_base is not None and req.last_node is not None:
+        # The frees below type the row's pages by this base, so it must still
+        # be the base of the chain the row sits on (host-only check).
+        node_base = tree_cache.rotation_base_of(req.last_node)
+        assert node_base is None or node_base == req.kv_rotation_base, (
+            f"req.kv_rotation_base ({req.kv_rotation_base}) out of sync with "
+            f"req.last_node rotation base ({node_base})"
+        )
     # The protected prefix is not this req's to free.
-    tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
+    tree_cache.free_kv_row(
+        req.kv,
+        [(req.kv.cache_protected_len, owned_kv_len)],
+        rotation_base=req.kv_rotation_base,
+    )
     tree_cache.unlock(req.lock)
     req.lock = None
     _release_overallocated_kv_indices(

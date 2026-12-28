@@ -89,13 +89,13 @@ class PrefillAdmissionHostGateTests(unittest.TestCase):
     def test_a_host_without_the_admission_gets_both(self):
         self.assertFalse(self.gate(self.host_adder()))
         admission, budget = self.registered(self.host_adder(), chain_budget=False)
-        self.assertEqual(admission, ["sglang.srt.managers.schedule_policy.PrefillAdder"])
+        self.assertEqual(admission, ["sglang.srt.managers.scheduler_components.prefill_admission.PrefillAdder"])
         self.assertEqual(budget, BUDGETS)
 
     def test_a_host_with_part_of_it_still_gets_both(self):
         self.assertFalse(self.gate(self.host_adder("_replay_len")))
         admission, budget = self.registered(self.host_adder("_replay_len"), chain_budget=False)
-        self.assertEqual(admission, ["sglang.srt.managers.schedule_policy.PrefillAdder"])
+        self.assertEqual(admission, ["sglang.srt.managers.scheduler_components.prefill_admission.PrefillAdder"])
         self.assertEqual(budget, BUDGETS)
 
     def test_a_host_with_the_whole_set_gets_neither(self):
@@ -125,7 +125,7 @@ class PrefillAdmissionHostGateTests(unittest.TestCase):
         ahead = carries or hasattr(prefill_budget, "ChainPrefillBudget")
         self.assertEqual(self.admission.host_carries_prefill_admission(), carries)
         admission, budget = self.registered(native)
-        self.assertEqual(admission, [] if ahead else ["sglang.srt.managers.schedule_policy.PrefillAdder"])
+        self.assertEqual(admission, [] if ahead else ["sglang.srt.managers.scheduler_components.prefill_admission.PrefillAdder"])
         self.assertEqual(budget == [], ahead)
 
 

@@ -5,14 +5,14 @@ from importlib import import_module
 from importlib.util import find_spec
 
 _REGISTER = (
-    "wan_sla", "loader.integration", "platform", "config_compat",
+    "wan_sla", "loader.integration", "config_compat",
     "profiling", "attention", "minimax_h3", "minimax_h3_image_tiles",
     "qknorm_rope", "runtime.layers.quantization.fp8",
     "runtime.layers.attention.local_attention", "ltx_vae",
     "flux2_fusion_hooks", "flux2_vae_fusion_hooks",
 )
 _LEGACY = (
-    "wan_sla", "loader.integration", "platform", "config_compat",
+    "wan_sla", "loader.integration", "config_compat",
     "profiling", "attention", "minimax_h3", "qknorm_rope",
 )
 
@@ -27,12 +27,16 @@ def register() -> None:
     from hcu_sglang.compat.aiter import bootstrap_aiter_compat
 
     bootstrap_aiter_compat()
+    from hcu_sglang.multimodal_gen.platform import install_wan_fsdp_qkv_storage_guard
+
+    # Install before worker model construction. FSDP may replace Wan parameter
+    # storage before post_load_weights() probes the zero-copy QKV view.
+    install_wan_fsdp_qkv_storage_guard()
     from sglang.multimodal_gen.runtime.platforms import current_platform
     from sglang.multimodal_gen.runtime.platforms.plugins import HookRegistry
 
     rocm_targets = {
         "sglang.multimodal_gen.runtime.platforms.rocm.RocmPlatform.get_attn_backend_cls_str",
-        "sglang.multimodal_gen.runtime.layers.attention.backends.aiter.AITerImpl.forward_varlen",
     }
 
     class DiffusionRegistry:

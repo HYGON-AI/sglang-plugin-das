@@ -1,6 +1,6 @@
 # Modifications Copyright 2026 Hygon Information Technology Co., Ltd.
 from __future__ import annotations
-from hcu_sglang.models.deepseek.current_v4.flat_kv_dequant import configure_bf16_decode_gather, get_bf16_gather_workspace, use_bf16_decode_gather
+from hcu_sglang.models.deepseek.current_v4.flat_kv_dequant import can_use_compact_paged_gather, configure_bf16_decode_gather, get_bf16_gather_workspace, get_bf16_gather_zero_lengths, use_bf16_decode_gather
 from hcu_sglang.models.deepseek.current_v4.flat_kv_dequant import dequantize_sparse_prefill_rows, compact_sparse_prefill_enabled, plan_topk_rows, dequantize_selected_rows
 from .candidate_carrier import aligned_candidate_scores
 import enum
@@ -1009,12 +1009,20 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         self.is_draft_runner = model_runner.is_draft_worker
         self._verify_mask = None
         self.cuda_graph_swa_out_cache_loc: Optional[torch.Tensor] = None
+        self._dspark_uniform_extend_lens_cache: Dict[Tuple[int, int], torch.Tensor] = {}
+        self._forward_combined_lens_cache: Dict[Tuple[int, int], torch.Tensor] = {}
         # Keep model selection separate from optional FP8 gather extensions.
         self._dsv4_bf16_gather_family = _dsv4_bf16_gather_model_family(
             model_runner.model_config.hf_quant_config
         )
         self._dsv4_compact_gather_enabled = self._dsv4_bf16_gather_family == "w4a8"
         configure_bf16_decode_gather(self, _is_hcu)
+        self._dsv4_verify_compact_dedup = (
+            envs.SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP.get()
+            and self._dsv4_bf16_gather_dedup
+            and self._dsv4_bf16_gather_dedup_max_queries >= 18
+            and self.speculative_num_draft_tokens == 6
+        )
         self._compact_verify_gather = None
         if (
             _is_hcu
@@ -1024,11 +1032,18 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             and get_disagg().disaggregation_mode == 'decode'
             and envs.SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER.get()
         ):
-            from lightop.kvcache import dsv4_gather_upconvert_compact_k_cache_paged
+            if getattr(self, "_dsv4_compact_gather_fn", None) is not None:
+                self._compact_verify_gather = self._dsv4_compact_gather_fn
+            elif envs.SGLANG_DSV4_HCU_BF16_GATHER_BACKEND.get().strip().lower() == "aiter":
+                from aiter.ops.dsv4_gather_upconvert import dsv4_gather_upconvert_compact_k_cache_paged
 
-            self._compact_verify_gather = dsv4_gather_upconvert_compact_k_cache_paged
+                self._compact_verify_gather = dsv4_gather_upconvert_compact_k_cache_paged
+            else:
+                from lightop.kvcache import dsv4_gather_upconvert_compact_k_cache_paged
+
+                self._compact_verify_gather = dsv4_gather_upconvert_compact_k_cache_paged
         self._dsv4_query_reuse_zero_lengths = (
-            torch.zeros(64, dtype=torch.int32, device=self.device)
+            torch.zeros(4096, dtype=torch.int32, device=self.device)
             if self._dsv4_compact_gather_enabled
             and self._dsv4_bf16_flashmla_decode
             and self._dsv4_lightop_bf16_gather
@@ -1043,9 +1058,42 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             if self._dense_mqa_workspace is not None:
                 logger.info('Prepared reusable dense MQA logits output: %s bytes', self._dense_mqa_workspace.capacity_bytes)
 
+    def _clear_forward_combined_lens_cache(self) -> None:
+        cache = getattr(self, "_forward_combined_lens_cache", None)
+        if cache:
+            cache.clear()
+
+    def _get_combined_topk_lengths(
+        self,
+        swa_key: torch.Tensor,
+        extra_key: torch.Tensor,
+        swa_lens: torch.Tensor,
+        extra_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        cache = getattr(self, "_forward_combined_lens_cache", None)
+        if cache is None:
+            return swa_lens + extra_lens
+        key = (id(swa_key), id(extra_key))
+        cached = cache.get(key)
+        if cached is not None and cached.device == swa_lens.device and cached.shape == swa_lens.shape:
+            return cached
+        combined = swa_lens + extra_lens
+        cache[key] = combined
+        return combined
+
     def _move_to_device(self, x: List[int]) -> torch.Tensor:
         pin_tensor = torch.tensor(x, dtype=torch.int32, pin_memory=True)
         return pin_tensor.to(self.device, non_blocking=True)
+
+    def _get_dspark_uniform_extend_lens(self, batch_size: int, block_size: int, device: torch.device) -> torch.Tensor:
+        cache = getattr(self, "_dspark_uniform_extend_lens_cache", None)
+        key = (int(batch_size), int(block_size))
+        if cache is not None and key in cache and cache[key].device == device:
+            return cache[key]
+        t = torch.full((int(batch_size),), int(block_size), dtype=torch.int32, device=device)
+        if cache is not None and len(cache) < 256:
+            cache[key] = t
+        return t
 
     def _resolve_verify_layout(self, forward_batch: ForwardBatch, bs: int) -> Optional[RaggedVerifyLayout]:
         layout = resolve_ragged_verify_layout(forward_batch)
@@ -1492,7 +1540,7 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         else:
             seq_lens_cpu_list = [int(x) for x in seq_lens_cpu.tolist()]
         lengths = compute_uniform_extend_lengths(seq_lens=seq_lens, seq_lens_cpu=seq_lens_cpu_list, extend_len=block_size)
-        extend_seq_lens = self._move_to_device(lengths.extend_seq_lens_cpu)
+        extend_seq_lens = self._get_dspark_uniform_extend_lens(len(lengths.extend_seq_lens_cpu), block_size, seq_lens.device)
         return self.init_forward_metadata_prefill(max_seq_len=self.page_size, req_pool_indices=req_pool_indices, seq_lens=lengths.seq_lens_extended, seq_lens_cpu=lengths.seq_lens_cpu_extended, out_cache_loc=out_cache_loc, num_tokens=lengths.num_tokens, extend_seq_lens=extend_seq_lens, extend_seq_lens_cpu=lengths.extend_seq_lens_cpu, extend_start_loc=lengths.extend_start_loc, need_compress=False, use_prefill_cuda_graph=False, dspark_block_size=block_size, dspark_swa_buffers=dspark_swa_buffers)
 
     def make_forward_metadata_from_raw_verify(self, raw_metadata: DSV4RawVerifyMetadata, online_c128_state_slot_offset: int=0) -> DSV4Metadata:
@@ -1561,6 +1609,7 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         return buf[:n]
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        self._clear_forward_combined_lens_cache()
         from sglang.srt.model_executor.runner_utils.capture_mode import skip_low_ratio_indexer
         if getattr(self.hisparse_coordinator, "is_dsv41", False):
             self.hisparse_coordinator.reset_swap_cache()
@@ -1603,6 +1652,7 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         return BuildBlockSeqLensCausal.execute(seq_lens=seq_lens, block_size=block_size, device=self.cuda_int32_kwargs['device'])
 
     def init_forward_metadata_out_graph(self, forward_batch: ForwardBatch, in_capture: bool=False) -> None:
+        self._clear_forward_combined_lens_cache()
         if getattr(self.hisparse_coordinator, "is_dsv41", False):
             self.hisparse_coordinator.reset_swap_cache()
         bucket = _GraphBucket.of(forward_batch.forward_mode)
@@ -1691,6 +1741,7 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             self._current_capture_raw = metadata if isinstance(metadata, (DSV4RawDecodeMetadata, DSV4RawVerifyMetadata)) else None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+        self._clear_forward_combined_lens_cache()
         self.skip_late_layers = False
         logical_forward_mode = _get_logical_forward_mode(forward_batch)
         if self.mtp_enabled and logical_forward_mode.is_idle():
@@ -3385,11 +3436,15 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         extra_topk = 0 if extra_indices is None else extra_indices.shape[-1]
 
         if self._dsv4_lightop_bf16_gather:
-            import lightop.kvcache as lightop_kvcache
-
-            compact_gather = getattr(
-                lightop_kvcache, "dsv4_gather_upconvert_compact_k_cache_paged", None
-            )
+            compact_gather = getattr(self, "_dsv4_compact_gather_fn", None)
+            if compact_gather is None:
+                if getattr(self, "_dsv4_bf16_gather_backend", "lightop") == "aiter":
+                    from aiter.ops import dsv4_gather_upconvert as gather_mod
+                else:
+                    import lightop.kvcache as gather_mod
+                compact_gather = getattr(
+                    gather_mod, "dsv4_gather_upconvert_compact_k_cache_paged", None
+                )
             common = (
                 swa_k_cache.is_cuda
                 and swa_k_cache.shape[1] == 256
@@ -3424,15 +3479,33 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 and extra_indices.dtype == torch.int32
                 and extra_topk_lengths.dtype == torch.int32
             )
-            if compact_gather is not None and (draft or dual):
+            aiter_single = (
+                getattr(self, "_dsv4_bf16_gather_backend", "lightop") == "aiter"
+                and common
+                and extra_k_cache is None
+                and num_queries > 0
+            )
+            if compact_gather is not None and (draft or dual or aiter_single):
                 swa_ids = swa_indices[:, 0, :].contiguous()
                 swa_lens = swa_topk_lengths.reshape(-1).contiguous()
                 group = 1
+                zero_lens = None
+                if draft or aiter_single:
+                    zero_lens = get_bf16_gather_zero_lengths(
+                        self, num_queries, swa_k_cache.device
+                    )
+                if (draft or aiter_single) and zero_lens is None:
+                    return None
                 if draft:
                     extra = swa_k_cache
                     extra_ids = swa_ids[:, :0]
-                    extra_lens = self._dsv4_query_reuse_zero_lengths[:num_queries]
+                    extra_lens = zero_lens
                     page, slot, group = 256, "swa", 5
+                elif aiter_single:
+                    extra = swa_k_cache
+                    extra_ids = swa_ids[:, :0]
+                    extra_lens = zero_lens
+                    page, slot, group = 256, "swa", 1
                 else:
                     extra = extra_k_cache
                     extra_ids = extra_indices[:, 0, :].contiguous()
@@ -3451,6 +3524,41 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 gathered, compact = self._get_dsv4_bf16_flashmla_workspace(
                     slot, num_queries, swa_topk + extra_topk
                 )
+                # At BS12, group=6 alone was slower than group=1. Share by
+                # physical location instead, preserving each query's KV order.
+                if (
+                    self._dsv4_verify_compact_dedup
+                    and target_mode
+                    and not self.is_dspark_draft
+                    and dual
+                    and 18 <= num_queries <= 192
+                    and num_queries % 6 == 0
+                    and num_queries <= self._dsv4_bf16_gather_dedup_max_queries
+                    and (swa_topk, extra_topk) == (128, 512)
+                    and page in (128, 256)
+                ):
+                    swa_state = self._get_dsv4_bf16_gather_dedup_state(
+                        "swa", swa_k_cache
+                    )
+                    extra_state = self._get_dsv4_bf16_gather_dedup_state("extra", extra)
+                    if swa_state is not None and extra_state is not None:
+                        from hcu_sglang.models.deepseek.current_v4.hcu_backend.dsv4_verify_gather import (
+                            gather_verify_dedup,
+                        )
+
+                        return gather_verify_dedup(
+                            self._dsv4_lightop_kvcache_op,
+                            swa_k_cache,
+                            swa_ids,
+                            swa_lens,
+                            swa_state,
+                            extra,
+                            extra_ids,
+                            extra_lens,
+                            extra_state,
+                            gathered,
+                            compact,
+                        )
                 compact_gather(
                     swa_k_cache.view(torch.uint8),
                     swa_ids,
@@ -3466,7 +3574,7 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 return (
                     gathered,
                     compact,
-                    swa_lens if draft else swa_lens + extra_lens,
+                    swa_lens if (draft or aiter_single) else self._get_combined_topk_lengths(swa_topk_lengths, extra_topk_lengths, swa_lens, extra_lens),
                     None,
                     None,
                     None,
@@ -3575,6 +3683,7 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                     if extra_dedup is None:
                         swa_dedup = None
 
+            compact_fn = getattr(self, "_dsv4_compact_gather_fn", None)
             if extra_k_cache is None:
                 if swa_dedup is not None:
                     op.dsv4_gather_upconvert_dedup_k_cache_paged(
@@ -3587,8 +3696,10 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                         swa_dedup[0],
                         swa_dedup[1],
                     )
-                else:
-                    op.dsv4_gather_upconvert_k_cache_paged(
+                    return (swa_gathered, swa_compact, swa_lengths, None, None, None)
+                single_fn = getattr(op, "dsv4_gather_upconvert_k_cache_paged", None)
+                if callable(single_fn):
+                    single_fn(
                         swa_cache_u8,
                         swa_indices_2d,
                         swa_lengths,
@@ -3596,66 +3707,124 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                         swa_compact,
                         swa_k_cache.shape[1],
                     )
-                return (
-                    swa_gathered,
-                    swa_compact,
-                    swa_lengths,
-                    None,
-                    None,
-                    None,
-                )
-
-            assert extra_indices is not None and extra_topk_lengths is not None
-            assert extra_indices.ndim == 3 and extra_indices.shape[1] == 1
-            assert extra_indices.shape[0] == num_queries
-            extra_gathered, extra_compact = self._get_dsv4_bf16_flashmla_workspace(
-                "extra", num_queries, extra_topk
-            )
-            extra_indices_2d = extra_indices[:, 0, :].contiguous()
-            extra_lengths = extra_topk_lengths.reshape(-1).contiguous()
-            extra_cache_u8 = extra_k_cache.view(torch.uint8)
-            if extra_dedup is not None and extra_indices_2d.dtype == torch.int32:
-                op.dsv4_gather_upconvert_dual_dedup_k_cache_paged(
-                    swa_cache_u8,
-                    swa_indices_2d,
-                    swa_lengths,
-                    swa_gathered,
-                    swa_compact,
-                    swa_k_cache.shape[1],
-                    swa_dedup[0],
-                    swa_dedup[1],
-                    extra_cache_u8,
-                    extra_indices_2d,
-                    extra_lengths,
-                    extra_gathered,
-                    extra_compact,
-                    extra_k_cache.shape[1],
-                    extra_dedup[0],
-                    extra_dedup[1],
-                )
+                    return (swa_gathered, swa_compact, swa_lengths, None, None, None)
+                if callable(compact_fn) and can_use_compact_paged_gather(
+                    swa_k_cache, swa_indices_2d, swa_lengths
+                ):
+                    zero_lens = get_bf16_gather_zero_lengths(
+                        self, num_queries, swa_k_cache.device
+                    )
+                    if zero_lens is not None:
+                        compact_fn(
+                            swa_cache_u8,
+                            swa_indices_2d,
+                            swa_lengths,
+                            swa_cache_u8,
+                            swa_indices_2d[:, :0],
+                            zero_lens,
+                            swa_gathered,
+                            swa_compact,
+                            256,
+                            reuse_group=1,
+                        )
+                        return (swa_gathered, swa_compact, swa_lengths, None, None, None)
             else:
-                op.dsv4_gather_upconvert_dual_k_cache_paged(
-                    swa_cache_u8,
+                assert extra_indices is not None and extra_topk_lengths is not None
+                assert extra_indices.ndim == 3 and extra_indices.shape[1] == 1
+                assert extra_indices.shape[0] == num_queries
+                extra_indices_2d = extra_indices[:, 0, :].contiguous()
+                extra_lengths = extra_topk_lengths.reshape(-1).contiguous()
+                extra_cache_u8 = extra_k_cache.view(torch.uint8)
+                dual_fn = getattr(op, "dsv4_gather_upconvert_dual_k_cache_paged", None)
+                if extra_dedup is not None and extra_indices_2d.dtype == torch.int32:
+                    extra_gathered, extra_compact = self._get_dsv4_bf16_flashmla_workspace(
+                        "extra", num_queries, extra_topk
+                    )
+                    op.dsv4_gather_upconvert_dual_dedup_k_cache_paged(
+                        swa_cache_u8,
+                        swa_indices_2d,
+                        swa_lengths,
+                        swa_gathered,
+                        swa_compact,
+                        swa_k_cache.shape[1],
+                        swa_dedup[0],
+                        swa_dedup[1],
+                        extra_cache_u8,
+                        extra_indices_2d,
+                        extra_lengths,
+                        extra_gathered,
+                        extra_compact,
+                        extra_k_cache.shape[1],
+                        extra_dedup[0],
+                        extra_dedup[1],
+                    )
+                    return (
+                        swa_gathered,
+                        swa_compact,
+                        swa_lengths,
+                        extra_gathered,
+                        extra_compact,
+                        extra_lengths,
+                    )
+                if callable(dual_fn):
+                    extra_gathered, extra_compact = self._get_dsv4_bf16_flashmla_workspace(
+                        "extra", num_queries, extra_topk
+                    )
+                    dual_fn(
+                        swa_cache_u8,
+                        swa_indices_2d,
+                        swa_lengths,
+                        swa_gathered,
+                        swa_compact,
+                        swa_k_cache.shape[1],
+                        extra_cache_u8,
+                        extra_indices_2d,
+                        extra_lengths,
+                        extra_gathered,
+                        extra_compact,
+                        extra_k_cache.shape[1],
+                    )
+                    return (
+                        swa_gathered,
+                        swa_compact,
+                        swa_lengths,
+                        extra_gathered,
+                        extra_compact,
+                        extra_lengths,
+                    )
+                if callable(compact_fn) and can_use_compact_paged_gather(
+                    swa_k_cache,
                     swa_indices_2d,
                     swa_lengths,
-                    swa_gathered,
-                    swa_compact,
-                    swa_k_cache.shape[1],
-                    extra_cache_u8,
+                    extra_k_cache,
                     extra_indices_2d,
                     extra_lengths,
-                    extra_gathered,
-                    extra_compact,
-                    extra_k_cache.shape[1],
-                )
-            return (
-                swa_gathered,
-                swa_compact,
-                swa_lengths,
-                extra_gathered,
-                extra_compact,
-                extra_lengths,
-            )
+                ):
+                    gathered, compact = self._get_dsv4_bf16_flashmla_workspace(
+                        "combined", num_queries, swa_topk + extra_topk
+                    )
+                    compact_fn(
+                        swa_cache_u8,
+                        swa_indices_2d,
+                        swa_lengths,
+                        extra_cache_u8,
+                        extra_indices_2d,
+                        extra_lengths,
+                        gathered,
+                        compact,
+                        extra_k_cache.shape[1],
+                        reuse_group=1,
+                    )
+                    return (
+                        gathered,
+                        compact,
+                        self._get_combined_topk_lengths(
+                            swa_topk_lengths, extra_topk_lengths, swa_lengths, extra_lengths
+                        ),
+                        None,
+                        None,
+                        None,
+                    )
 
         # Preserve the original Triton fallback and its combined-cache ABI.
         combined_topk = swa_topk + extra_topk
@@ -3818,8 +3987,9 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 extra_k_cache.view(torch.uint8), extra_indices[:, 0, :].contiguous(), extra_lens,
                 cache, indices, extra_k_cache.shape[1], reuse_group=6,
             )
+            combined_lens = self._get_combined_topk_lengths(swa_topk_lengths, extra_topk_lengths, swa_lens, extra_lens)
             input_dict = self._build_flash_mla_input_dict(
-                q=q, swa_k_cache=cache, swa_page_indices=indices, swa_topk_lengths=swa_lens + extra_lens,
+                q=q, swa_k_cache=cache, swa_page_indices=indices, swa_topk_lengths=combined_lens,
                 flashmla_metadata=flashmla_metadata, attn_sink=attn_sink,
                 extra_k_cache=None, extra_indices=None, extra_topk_lengths=None,
             )

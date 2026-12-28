@@ -92,7 +92,7 @@ def pending_slots_provider(original, *, token_to_batch_idx, req_pool_indices,
         return original(
             token_to_batch_idx=token_to_batch_idx, req_pool_indices=req_pool_indices,
             sequence_lengths=sequence_lengths, logical_positions=logical_positions,
-            compress_ratio=compress_ratio, is_extend=is_extend,
+            compress_ratio=compress_ratio, ring_size=compress_ratio, is_extend=is_extend,
         )
     rows = token_to_batch_idx.long()[: logical_positions.numel()]
     requests = req_pool_indices.long()[rows]
@@ -112,6 +112,7 @@ def around_group_slots(original, *, req_pool_indices, group_end_positions,
         return original(
             req_pool_indices=req_pool_indices, group_end_positions=group_end_positions,
             sequence_ids=sequence_ids, compress_ratio=compress_ratio,
+            ring_size=compress_ratio,
         )
     requests = req_pool_indices.long()[sequence_ids]
     offsets = torch.arange(

@@ -24,6 +24,10 @@ from sglang.srt.model_executor.runner import prefill_cuda_graph_runner as N
 # (v0.5.22 exposes it in the runner module as well, under the alias
 # should_enable_cp_bcg_capture; v0.5.23 and v1.0.0 dropped that alias).
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
+from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
+from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    _resolve_deepstack_replay_width,
+)
 from sglang.srt.environ import envs
 from hcu_sglang.utils.detection import is_hcu
 
@@ -50,6 +54,9 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
         self._backend_vote_prefill_cuda_graph = getattr(
             model_runner.attn_backend, "vote_prefill_cuda_graph", None
         )
+        self._backend_prefill_graph_replay_matches_eager = getattr(
+            model_runner.attn_backend, "prefill_graph_replay_matches_eager", None
+        )
         prefill_attn_backend = getattr(
             model_runner.attn_backend, "prefill_backend", model_runner.attn_backend
         )
@@ -70,6 +77,7 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
         # --- prefill graph config -------------------------------------
         prefill_config = N.get_exec().graph.cuda_graph_config.prefill
         self.prefill_backend_name = prefill_config.backend
+        self._is_breakable_backend = self.prefill_backend_name == N.Backend.BREAKABLE
         qwen_bcg = self.prefill_backend_name == N.Backend.BREAKABLE and N.is_qwen4_exp(
             model_runner.model_config.hf_config
         )
@@ -108,7 +116,7 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
                 )
         self._validate_max_context_capacity(
             max_context_size=self.max_context_size,
-            table_width=model_runner.req_to_token_pool.req_to_token.shape[1],
+            req_to_token_row_width=model_runner.req_to_token_pool.row_width,
         )
         if (
             self.prefill_backend_name == N.Backend.TC_PIECEWISE
@@ -150,6 +158,12 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
 
         self.mamba_track_enabled = self._is_mamba_track_enabled()
 
+        deepstack_replay_width = _resolve_deepstack_replay_width(
+            model=self.model_runner.model,
+            hidden_size=self.model_runner.model_config.hidden_size,
+            uses_eager_prefill_tail=self._uses_eager_prefill_tail(),
+        )
+
         # --- buffers ---------------------------------------------------
         # `hidden_size` here sizes only the multimodal `input_embeds` buffer,
         # which `general_mm_embed_routine` copies the merged text+media
@@ -157,6 +171,7 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
         # (e.g. a residual-stream merge) writes a wider tensor than
         # `config.hidden_size`, so let it declare that width.
         input_embeds_hidden_size = self._input_embeds_hidden_size()
+        input_embeds_dtype = self._input_embeds_dtype()
         self.buffers: N.PrefillInputBuffers = N.PrefillInputBuffers.create(
             device=self.device,
             max_bs=self.max_bs,
@@ -166,6 +181,7 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
             hidden_size=input_embeds_hidden_size,
             dtype=self.model_runner.dtype,
             enable_mamba_track=self.mamba_track_enabled,
+            deepstack_replay_width=deepstack_replay_width,
             enable_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
             pp_size=self.pp_size,
             is_first_pp_rank=self.model_runner.pp_group.is_first_rank,
@@ -179,6 +195,7 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
             pp_proxy_dspark_hidden_size=(
                 self.model_runner.get_pp_proxy_dspark_hidden_size()
             ),
+            input_embeds_dtype=input_embeds_dtype,
         )
         self.buffers.share_buffers()
         # Token-axis FB-shared slot registry adopting PrefillInputBuffers
@@ -190,7 +207,8 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
             cache_loc_dtype=self._cache_loc_dtype(),
             is_multimodal=self.is_multimodal,
             hidden_size=input_embeds_hidden_size,
-            embed_dtype=self.model_runner.dtype,
+            embed_dtype=input_embeds_dtype,
+            deepstack_replay_width=deepstack_replay_width,
             enable_mamba_track=self.mamba_track_enabled,
             # FullCG always pads to a capture bucket. Models that mask padded
             # hidden rows need the live boundary even without expert parallelism.
@@ -267,7 +285,9 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
         # BCG/Full record LoRA kernels, so the metadata they read must live in
         # static buffers refreshed in place per batch; unsupported LoRA
         # configs were already routed to the eager runner.
-        self._capture_lora = self.enable_lora and N._is_full_or_bcg_backend(self.backend)
+        self._capture_lora = self.enable_lora and (
+            self._is_full_backend or self._is_breakable_backend
+        )
         if self._capture_lora:
             model_runner.lora_manager.init_prefill_cuda_graph_batch_info(
                 max_num_tokens=self.max_num_tokens,
@@ -276,6 +296,7 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
                     if self._is_full_backend
                     else min(self.max_num_tokens, self.max_bs)
                 ),
+                decode_max_num_tokens=self._widest_decode_rows(),
             )
         self._full_cg_seq_lens_cpu = (
             N.torch.zeros((self._capture_req_slots,), dtype=N.torch.int64, device="cpu")
@@ -328,7 +349,7 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
                     else "auto from chunked_prefill_size"
                 ),
             )
-        if N._is_full_or_bcg_backend(self.backend):
+        if self._is_full_backend or self._is_breakable_backend:
             with N.torch.device(self.device):
                 self._prefill_static_buffers = {
                     name: N.torch.zeros((self.max_bs,), dtype=N.torch.int64)
@@ -352,7 +373,7 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
         # (e.g. EAGLE3 stacks 3 target layers), so capture the pre-reduction
         # width when the draft model exposes it.
         if (
-            isinstance(self.backend, N.BreakableCudaGraphBackend)
+            self._is_breakable_backend
             and model_runner.is_draft_worker
             and model_runner.spec_algorithm.is_eagle()
         ):
@@ -368,7 +389,7 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
         # object the backend then refreshes in place at replay. We honor
         # the contract only when the backend is Breakable; FullCG and
         # TC_PIECEWISE use the eager init_forward_metadata path.
-        if isinstance(self.backend, N.BreakableCudaGraphBackend):
+        if self._is_breakable_backend:
             self.use_captured_attn_metadata = model_runner.attn_backend.use_captured_forward_metadata_for_breakable_cuda_graph
         else:
             self.use_captured_attn_metadata = False
@@ -384,7 +405,7 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
         # BCG and Full CG capture only the transformer body (layer_model.forward),
         # not the LM head + logits_processor — the eager tail keeps the captured
         # graph bs-invariant so req_slots is not bound by an (req_slots, vocab) buffer.
-        if N._is_full_or_bcg_backend(self.backend):
+        if self._is_full_backend or self._is_breakable_backend:
             try:
                 self.layer_model = N._resolve_transformer_layer_model(
                     self.model_runner.model
@@ -420,6 +441,11 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
             )
 
         # --- capture --------------------------------------------------
+        # Captured shapes whose graphs hold breaks that capture behind
+        # TP-group barriers (note_rank_barrier_in_prefill_graph).
+        self._rank_barrier_shapes: frozenset[int] = frozenset()
+        # Replays need the unscattered scope only when eager extends scatter.
+        self._input_scattered_configured = input_scattered_configured()
         self.device_module.synchronize()
         N.get_parallel().tp_group.barrier()
         self.capture()
@@ -437,9 +463,9 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
         supports one (dsv4); v0.5.22/v0.5.23 drop the limit before the input
         exists.
         """
-        self.enable_cp_bcg_capture = isinstance(
-            self.backend, N.BreakableCudaGraphBackend
-        ) and supports_prefill_cp_bcg(server_args)
+        self.enable_cp_bcg_capture = self._is_breakable_backend and (
+            supports_prefill_cp_bcg(server_args)
+        )
         if not self.enable_cp_bcg_capture:
             return
         keeps_context_limit = hasattr(
@@ -502,6 +528,13 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
                 and self.buffer_registry.has_slot("input_embeds")
             ):
                 self._fill_input_embeds_slot(args, layer_kwargs, static_num_tokens)
+            if self.buffer_registry.has_slot("input_deepstack_embeds"):
+                N._refresh_deepstack_replay_slot(
+                    slot=self.buffer_registry.get_slot(
+                        "input_deepstack_embeds"
+                    ).slice_for(1, static_num_tokens),
+                    deepstack_embeds=layer_kwargs.get("input_deepstack_embeds"),
+                )
             hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
             hs = self._restore_qwen_bcg_hc_output(hs)
             return N._slice_output_rows(hs, raw_num_tokens) if full_path else hs
@@ -596,6 +629,7 @@ class PrefillCudaGraphRunner(_NATIVE[0]):
             input_token_logprobs=output.input_token_logprobs,
             input_top_logprobs_val=output.input_top_logprobs_val,
             input_top_logprobs_idx=output.input_top_logprobs_idx,
+            input_top_logprobs_weights=output.input_top_logprobs_weights,
             input_token_ids_logprobs_val=output.input_token_ids_logprobs_val,
             input_token_ids_logprobs_idx=output.input_token_ids_logprobs_idx,
             input_logprobs_copy_done=output.input_logprobs_copy_done,

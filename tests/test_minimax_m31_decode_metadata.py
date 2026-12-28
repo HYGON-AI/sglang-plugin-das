@@ -44,36 +44,34 @@ class TestMiniMaxDecodeMetadata(unittest.TestCase):
 
     def test_restore_hip_verify_initializes_each_backend(self):
         spec = SimpleNamespace(speculative_algorithm="DSPARK", speculative_eagle_topk=1)
-        module = SimpleNamespace(get_spec=lambda: spec)
+        runtime_context = SimpleNamespace(get_spec=lambda: spec)
 
         def initialize(backend, config):
             self.assertIs(config, spec)
             backend._use_grouped_verify_indexer = False
 
-        helper = SimpleNamespace(init_sparse_backend=Mock(side_effect=initialize))
-        attention = SimpleNamespace(
-            minimax_sparse_backend=module, minimax_sparse_backend_hip=helper,
-        )
+        rocm_backend = SimpleNamespace(
+            init_sparse_backend=Mock(side_effect=initialize))
         modules = {
-            "sglang.srt.layers.attention": attention,
-            "sglang.srt.layers.attention.minimax_sparse_backend": module,
+            "sglang.srt.runtime_context": runtime_context,
+            "sglang.srt.layers.attention.minimax_sparse.rocm_backend": rocm_backend,
         }
         with patch.dict(sys.modules, modules), patch.object(torch.version, "hip", "6.0"):
             for _ in range(2):
                 backend = SimpleNamespace(is_hip=False)
                 sparse._restore_hip_verify(None, backend, None)
-                self.assertIs(module._hip, helper)
                 self.assertFalse(backend._use_grouped_verify_indexer)
                 self.assertTrue(backend.is_hip)
+                # An already-restored backend stays untouched.
                 sparse._restore_hip_verify(None, backend, None)
-            self.assertEqual(helper.init_sparse_backend.call_count, 2)
+            self.assertEqual(rocm_backend.init_sparse_backend.call_count, 2)
 
     def test_restore_hip_verify_skips_non_dspark_and_rejects_branching(self):
         spec = SimpleNamespace(speculative_algorithm=None, speculative_eagle_topk=2)
-        module = SimpleNamespace(get_spec=lambda: spec)
+        rocm_backend = SimpleNamespace(init_sparse_backend=Mock())
         modules = {
-            "sglang.srt.layers.attention": SimpleNamespace(minimax_sparse_backend=module),
-            "sglang.srt.layers.attention.minimax_sparse_backend": module,
+            "sglang.srt.runtime_context": SimpleNamespace(get_spec=lambda: spec),
+            "sglang.srt.layers.attention.minimax_sparse.rocm_backend": rocm_backend,
         }
         backend = SimpleNamespace(is_hip=False)
         with patch.dict(sys.modules, modules), patch.object(torch.version, "hip", "6.0"):
@@ -83,4 +81,4 @@ class TestMiniMaxDecodeMetadata(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "linear draft chain"):
                 sparse._restore_hip_verify(None, backend, None)
             self.assertFalse(backend.is_hip)
-            self.assertFalse(hasattr(module, "_hip"))
+            rocm_backend.init_sparse_backend.assert_not_called()

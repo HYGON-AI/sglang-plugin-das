@@ -55,23 +55,33 @@ class TestDsv41RequestWindowCache(unittest.TestCase):
     def test_40_layer_history_src_reused_once_per_step_and_bit_exact(self):
         if not torch.cuda.is_available():
             self.skipTest("requires HCU/CUDA device")
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.mem_cache import dsv41_request_window as R
 
-        class DummyPool:
-            def __init__(self, rows, layers):
-                self.size = rows
-                self.kv_layout = "NHD"
-                self.kv_buffer = [
-                    torch.arange(rows * 4, device="cuda", dtype=torch.float32)
-                    .view(rows, 4)
-                    .clone()
-                    for _ in range(layers)
-                ]
+        spec = R.RequestWindowSpec.create(
+            num_slots=4, layers=40, page_size=1, capacity=16,
+            workspace_rows=8, kv_layout=KVLayout.V4,
+        )
+        page_bytes = KVLayout.V4.page_bytes(1)
 
+        def packed_view(rows, buffers):
+            return R.PackedWindowView(
+                size=rows, page_size=1, kv_layout=KVLayout.V4,
+                dtype=torch.uint8, kv_buffer=tuple(buffers),
+            )
+
+        state = packed_view(
+            spec.num_slots * spec.capacity + spec.page_size,
+            [torch.zeros((spec.num_slots * spec.capacity + spec.page_size, page_bytes),
+                         device="cuda", dtype=torch.uint8) for _ in range(40)],
+        )
+        workspace = packed_view(
+            spec.workspace_rows,
+            [torch.zeros((spec.workspace_rows, page_bytes), device="cuda", dtype=torch.uint8)],
+        )
         saved_copy = R.copy_packed_tokens
         saved_capturing = R._capturing
         saved_cap_mode = R.get_is_capture_mode
-        calls = {"history_src": 0}
         copied_srcs = []
 
         def fake_copy(src_buf, dst_buf, src, loc, page_size, layout):
@@ -82,20 +92,21 @@ class TestDsv41RequestWindowCache(unittest.TestCase):
         R._capturing = lambda: cap_state["capturing"]
         R.get_is_capture_mode = lambda: cap_state["mode"]
         try:
-            win = R.RequestWindow(DummyPool, num_slots=4, layers=40, page_size=1, capacity=16, workspace_rows=8)
-            orig_history_src = win._history_src
-
-            def counted_history_src(layout):
-                calls["history_src"] += 1
-                return orig_history_src(layout)
-
-            win._history_src = counted_history_src
+            win = R.RequestWindow(
+                spec, state=state, workspace=workspace,
+                tags=torch.full((40, spec.tag_rows), -1, device="cuda", dtype=torch.int64),
+            )
+            history_src = torch.arange(8, device="cuda", dtype=torch.int64)
             layout = SimpleNamespace(
                 size=8,
                 history_valid=torch.ones(8, device="cuda", dtype=torch.bool),
                 history_req=torch.zeros(8, device="cuda", dtype=torch.int64),
-                history_pos=torch.arange(8, device="cuda", dtype=torch.int64),
-                history_loc=torch.arange(8, device="cuda", dtype=torch.int64),
+                history_pos=history_src.clone(),
+                history_loc=history_src.clone(),
+                history_src=history_src,
+            )
+            win._history_src = lambda _: (_ for _ in ()).throw(
+                AssertionError("v1.0.1 must reuse WindowLayout.history_src")
             )
             hook_mod.around_activate(
                 R.RequestWindow.activate.__wrapped__
@@ -113,13 +124,14 @@ class TestDsv41RequestWindowCache(unittest.TestCase):
             )
             for layer in range(40):
                 hook_mod.around_buffer(orig_buffer, win, layer)
-            self.assertEqual(calls["history_src"], 1)
+            self.assertEqual(len(copied_srcs), 40)
             for src in copied_srcs[1:]:
                 self.assertTrue(torch.equal(src, copied_srcs[0]))
 
             cap_state["capturing"] = True
             hook_mod.around_buffer(orig_buffer, win, 0)
-            self.assertEqual(calls["history_src"], 2)
+            self.assertEqual(len(copied_srcs), 41)
+            self.assertTrue(torch.equal(copied_srcs[-1], history_src))
         finally:
             R.copy_packed_tokens = saved_copy
             R._capturing = saved_capturing
@@ -191,7 +203,7 @@ class TestDsv41RequestWindowCache(unittest.TestCase):
         req = torch.tensor([1, 1, 1, 7, 7], device="cuda")
         pos = torch.tensor([0, 1, 2, 32, 33], device="cuda")
         floor = torch.tensor([0, 0, 0, 32, 32], device="cuda")
-        kwargs = dict(num_groups=2, padded_rows=8, floor=floor)
+        kwargs = dict(zero_row=0, num_groups=2, padded_rows=8, floor=floor)
         ref = hook_mod.around_window_layout(fn, req, pos, **kwargs)
         out = hook_mod.around_window_layout(fn, req, pos, history_free=True, **kwargs)
         offset = ref.history_loc.numel()
@@ -238,7 +250,8 @@ class TestDsv41RequestWindowCache(unittest.TestCase):
             else R.window_layout
         )
         padded = hook_mod.around_window_layout(
-            orig_fn, req, pos, window=128, capacity=256, num_groups=4, padded_rows=6
+            orig_fn, req, pos, zero_row=0, window=128, capacity=256,
+            num_groups=4, padded_rows=6,
         )
         self.assertEqual(padded.req.numel(), 6)
         self.assertEqual(padded.size, padded.history_loc.numel() + 6)
@@ -264,7 +277,7 @@ class TestDsv41RequestWindowCache(unittest.TestCase):
         floor = torch.tensor([128] * 3 + [4] * 7, device=device)
         original = getattr(R.window_layout, "__wrapped__", R.window_layout)
         layout = hook_mod.around_window_layout(
-            original, req, positions, floor=floor, num_groups=2, padded_rows=16,
+            original, req, positions, zero_row=0, floor=floor, num_groups=2, padded_rows=16,
         )
         pool = SimpleNamespace(full_to_swa_index_mapping=None, get_swa_key_page_size=lambda: 256)
         target = SimpleNamespace(forward_metadata=SimpleNamespace(late_layer_tail=None),

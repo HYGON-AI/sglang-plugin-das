@@ -1,8 +1,10 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-import importlib
+import os
+import sys
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -150,51 +152,17 @@ class MiniMaxH3OverlapTests(unittest.TestCase):
                 self.assertTrue(torch.equal(out, attend(q, k, v)))
                 self.assertTrue(out.is_contiguous())
 
-    @torch.inference_mode()
-    def test_aiter_callback_uses_triton_only_on_hcu_without_ck_api(self):
+    def test_non_h3_aiter_selection_stays_with_the_host_without_ck(self):
         selected = SimpleNamespace(name="AITER")
-        original = Mock()
-        core = SimpleNamespace(ENABLE_CK=False)
-        native = "sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend"
-        modules = {
-            "aiter.jit.core": core,
-            "sglang.multimodal_gen.runtime.platforms": SimpleNamespace(
-                AttentionBackendEnum=SimpleNamespace(AITER=selected)
-            ),
-            native: SimpleNamespace(AttentionBackend=object, AttentionImpl=object, AttentionMetadata=object),
-        }
-        kernel = Mock(side_effect=lambda **kw: (kw["q"], None))
-        modules["aiter.ops.triton.mha"] = SimpleNamespace(flash_attn_varlen_func=kernel)
-
-        def select():
-            return backends.around_rocm_backend_selection(
-                original, None, selected, 128, torch.bfloat16
-            )
-
+        original = Mock(return_value="native.AITerBackend")
+        args = (object(), selected, 128, torch.bfloat16)
         with (
-            patch.dict("sys.modules", modules),
-            patch.object(backends, "is_hcu", return_value=True) as hcu,
+            patch.dict("sys.modules", {"aiter.jit.core": SimpleNamespace()}),
+            patch.object(backends, "is_hcu", return_value=True),
         ):
-            self.assertIs(select(), original.return_value)
-            del core.ENABLE_CK
-            module, name = select().rsplit(".", 1)
-            backend = getattr(importlib.import_module(module), name)
-            self.assertIs(backend.get_enum(), selected)
-            impl = backend.get_impl_cls()(56, 128, 0.125)
-            for heads in (3, 4, 7):
-                q, k, v = torch.randn(64, heads, 384).split(128, -1)
-                result = impl.forward_varlen(
-                    q, k, v, cu_seqlens=torch.tensor([0, 56, 64]),
-                    cu_seqlens_host=(0, 56, 64), max_seqlen=56,
-                )
-                self.assertTrue(torch.equal(result, q))
-                args = kernel.call_args.kwargs
-                self.assertTrue(all(args[key].is_contiguous() for key in ("q", "k", "v")))
-                self.assertEqual(args["cu_seqlens_q"].dtype, torch.int32)
-                self.assertEqual(args["max_seqlen_k"], 56)
-                self.assertEqual(args["softmax_scale"], 0.125)
-            hcu.return_value = False
-            self.assertIs(select(), original.return_value)
+            result = backends.around_rocm_backend_selection(original, *args)
+        original.assert_called_once_with(*args)
+        self.assertEqual(result, original.return_value)
 
     @torch.inference_mode()
     def test_only_dense_independent_heads_are_selected(self):
@@ -240,83 +208,173 @@ class MiniMaxH3OverlapTests(unittest.TestCase):
         original = Mock()
         q = torch.zeros(8, 56, 128, dtype=torch.bfloat16)
         attention = SimpleNamespace(_attention_impl=object())
-        envs = SimpleNamespace()
+        from sglang.multimodal_gen import envs
+
         with (
-            patch.dict("sys.modules", {"sglang.multimodal_gen": SimpleNamespace(envs=envs)}),
             patch.object(overlap, "_supported", return_value=False) as supported,
             patch.object(overlap, "pipelined_attention") as run,
         ):
-            for groups in (0, 1, 2):
-                envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS = groups
-                out = overlap.around_collective_pipelined_attention(
-                    original, attention, q, q, q, max_seqlen=64
-                )
-                self.assertIs(out, original.return_value)
-                original.assert_called_with(attention, q, q, q, max_seqlen=64)
+            for groups, flashinfer in ((0, False), (1, False), (-1, True), (2, True), (2, False)):
+                with (
+                    patch.object(envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", groups),
+                    patch.object(envs, "SGLANG_DIFFUSION_FLASHINFER_ULYSSES", flashinfer),
+                ):
+                    out = overlap.around_collective_pipelined_attention(
+                        original, attention, q, q, q, max_seqlen=64
+                    )
+                    self.assertIs(out, original.return_value)
+                    original.assert_called_with(attention, q, q, q, max_seqlen=64)
             supported.assert_called_once()
             run.assert_not_called()
 
-    @torch.inference_mode()
-    def test_verify_once_recheck_signature_and_honor_peer_mismatch(self):
-        group = object()
-        impl = SimpleNamespace(forward_varlen=Mock())
-        attention = SimpleNamespace(_attention_impl=impl)
-        original = Mock()
-        q = torch.randn(8, 56, 128, dtype=torch.bfloat16)
-        reference = Mock(return_value=q.clone())
-        make_attend = Mock(return_value=impl.forward_varlen)
-        envs = SimpleNamespace(SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS=-1)
-        modules = {
-            "sglang.multimodal_gen": SimpleNamespace(envs=envs),
-            "sglang.multimodal_gen.runtime.distributed.parallel_state": SimpleNamespace(
-                get_sp_group=lambda: SimpleNamespace(ulysses_group=group)
-            ),
-            "sglang.multimodal_gen.runtime.models.dits.minimax_h3": SimpleNamespace(
-                _minimax_h3_group_attend=make_attend,
-                _minimax_h3_sequential_dense_attention=reference,
-            ),
-        }
 
-        def call(length):
+class MiniMaxH3HostTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        hide_extension = (
+            torch.version.hip and not torch.cuda.is_available()
+            and "flash_attn_2_cuda" not in sys.modules
+        )
+        if hide_extension:
+            sys.modules["flash_attn_2_cuda"] = None
+        try:
+            from sglang.multimodal_gen.runtime.models.dits import minimax_h3
+        finally:
+            if hide_extension:
+                sys.modules.pop("flash_attn_2_cuda", None)
+        cls.host = minimax_h3
+
+    def setUp(self):
+        from sglang.multimodal_gen.runtime.distributed import parallel_state
+
+        self.sp = SimpleNamespace(
+            ulysses_group=object(), ulysses_world_size=8, ulysses_rank=0,
+            ulysses_shm_handle=None, ring_group=object(),
+        )
+        self.impl = SimpleNamespace(forward_varlen=Mock(side_effect=lambda q, k, v, **kw: q))
+        self.layer = SimpleNamespace(
+            _attention_backend_enum=self.host.AttentionBackendEnum.FA2,
+            _attention_impl=self.impl,
+        )
+        self.q = torch.randn(8, 56, 16)
+        self.kwargs = dict(
+            cu_seqlens=torch.tensor([0, 56, 64], dtype=torch.int32),
+            cu_seqlens_host=(0, 56, 64), max_seqlen=56,
+        )
+
+        def exchange(dst, src, **kwargs):
+            dst.copy_(src)
+            return SimpleNamespace(wait=lambda: None)
+
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(parallel_state, "_SP", self.sp))
+        stack.enter_context(patch.object(overlap, "_eager_hcu", return_value=True))
+        stack.enter_context(patch.object(overlap.dist, "get_world_size", return_value=8))
+        stack.enter_context(patch.object(overlap.dist, "all_to_all_single", side_effect=exchange))
+        self.agree = stack.enter_context(patch.object(overlap.dist, "all_reduce"))
+        stack.enter_context(patch.dict(os.environ, SGLANG_DIFFUSION_FLASHINFER_ULYSSES="0"))
+        os.environ.pop("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", None)
+
+    @torch.inference_mode()
+    def test_default_groups_verify_once_then_disable_on_peer_mismatch(self):
+        self.impl.get_ulysses_packer = Mock(return_value=pipeline.pack_qkv)
+        original = self.host._minimax_h3_collective_pipelined_attention
+
+        def call():
             return overlap.around_collective_pipelined_attention(
-                original, attention, q, q, q,
-                cu_seqlens=torch.tensor([0, length, 64]),
-                cu_seqlens_host=(0, length, 64), max_seqlen=length,
+                original, self.layer, self.q, self.q, self.q, **self.kwargs
             )
 
-        with (
-            patch.dict("sys.modules", modules),
-            patch.object(overlap, "_supported", return_value=True),
-            patch.object(overlap.dist, "get_world_size", return_value=8),
-            patch.object(overlap, "pipelined_attention", return_value=q) as run,
-            patch.object(overlap.dist, "all_reduce") as agree,
-        ):
-            self.assertIs(call(60), q)
-            self.assertEqual(run.call_args.kwargs["groups"], 2)
-            envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS = 2
-            self.assertIs(call(60), q)
+        def widths():
+            return [call.args[0].shape[1] for call in self.impl.forward_varlen.call_args_list]
+
+        with patch.object(
+            self.host, "_minimax_h3_sequential_attention",
+            wraps=self.host._minimax_h3_sequential_attention,
+        ) as reference:
+            self.assertTrue(torch.equal(call(), self.q))
+            self.assertEqual(widths(), [3, 4, 7])
             reference.assert_called_once()
-            agree.assert_called_once()
-            self.assertIs(run.call_args.args[4], impl.forward_varlen)
-            self.assertIs(run.call_args.kwargs["pack"], pipeline.pack_qkv)
-            self.assertIs(agree.call_args.kwargs["group"], group)
-            self.assertEqual(agree.call_args.kwargs["op"], overlap.dist.ReduceOp.MIN)
-            for groups in (0, 1, 8):
-                envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS = groups
-                self.assertIs(call(60), original.return_value)
-            envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS = 3
-            self.assertIs(call(60), q)
-            self.assertEqual(run.call_args.kwargs["groups"], 3)
-            self.assertEqual(reference.call_count, 2)
-            impl.get_ulysses_packer = Mock(return_value=NotImplemented)
-            self.assertIs(call(60), original.return_value)
-            impl.get_ulysses_packer.return_value = None
-            agree.side_effect = lambda flag, **kw: flag.zero_()
+            self.agree.assert_called_once()
+            self.assertIs(self.agree.call_args.kwargs["group"], self.sp.ulysses_group)
+            self.assertEqual(self.agree.call_args.kwargs["op"], overlap.dist.ReduceOp.MIN)
+            self.impl.forward_varlen.reset_mock()
+            self.assertTrue(torch.equal(call(), self.q))
+            self.assertEqual(widths(), [3, 4])
+            self.agree.assert_called_once()
+            reference.assert_called_once()
+
+            os.environ["SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS"] = "3"
+            self.impl.forward_varlen.reset_mock()
+            self.agree.side_effect = lambda flag, **kw: flag.zero_()
             with self.assertLogs(overlap.logger, level="WARNING"):
-                self.assertIs(call(58), reference.return_value)
-            self.assertTrue(attention._hcu_ulysses_disabled)
-            original.reset_mock()
-            self.assertIsNone(call(58))
-            original.assert_not_called()
-            self.assertEqual(run.call_count, 4)
-            self.assertEqual(reference.call_count, 3)
+                result = call()
+            self.assertEqual(widths(), [2, 2, 3, 7])
+            self.assertTrue(torch.equal(result, self.q))
+            self.assertTrue(self.layer._hcu_ulysses_disabled)
+            self.assertIsNone(call())
+            self.assertEqual(reference.call_count, 2)
+            self.assertEqual(self.agree.call_count, 2)
+
+    @torch.inference_mode()
+    def test_first_local_mismatch_returns_serial_output_and_stays_serial(self):
+        self.impl.get_ulysses_packer = Mock(return_value=pipeline.pack_qkv)
+        self.impl.forward_varlen.side_effect = (
+            lambda q, k, v, **kw: q + 1 if q.shape[1] < 7 else q
+        )
+        original = self.host._minimax_h3_collective_pipelined_attention
+
+        def grouped(*args, **kwargs):
+            return overlap.around_collective_pipelined_attention(original, *args, **kwargs)
+
+        with patch.object(self.host, "_minimax_h3_collective_pipelined_attention", grouped):
+            for _ in range(2):
+                out = self.host._minimax_h3_attention_core_impl(
+                    self.layer, self.q, self.q, self.q, **self.kwargs, ulysses_active=True,
+                )
+                self.assertTrue(torch.equal(out, self.q))
+        self.assertTrue(self.layer._hcu_ulysses_disabled)
+        self.agree.assert_called_once()
+        self.assertEqual(
+            [call.args[0].shape[1] for call in self.impl.forward_varlen.call_args_list],
+            [3, 4, 7, 7],
+        )
+
+    @torch.inference_mode()
+    def test_auto_defers_to_host_for_other_backends_and_unavailable_fp8(self):
+        original = Mock()
+        for backend in ("TORCH_SDPA", "AITER", "FA2"):
+            self.layer._attention_backend_enum = getattr(self.host.AttentionBackendEnum, backend)
+            for pack in (None, NotImplemented):
+                self.impl.get_ulysses_packer = Mock(return_value=pack)
+                args = (self.layer, self.q, self.q, self.q)
+                out = overlap.around_collective_pipelined_attention(original, *args, **self.kwargs)
+                self.assertIs(out, original.return_value)
+                original.assert_called_with(*args, **self.kwargs)
+        self.impl.forward_varlen.assert_not_called()
+        self.agree.assert_not_called()
+
+    @torch.inference_mode()
+    def test_h3_ring_uses_native_aiter_chunk_without_grouping(self):
+        from sglang.multimodal_gen.runtime.layers import usp
+
+        self.layer._attention_backend_enum = self.host.AttentionBackendEnum.AITER
+        self.impl.forward_ring_kv_chunk = Mock(
+            side_effect=lambda q, k, v: (q, q.new_zeros(q.shape[1], q.shape[0]))
+        )
+        with (
+            patch.object(self.host, "_minimax_h3_collective_pipelined_attention") as grouped,
+            patch.object(self.host, "get_ring_ctx", return_value=(2, 0)),
+            patch.object(usp, "get_ring_ctx", return_value=(2, 0)),
+            patch.object(overlap.dist, "get_global_rank", return_value=1),
+            patch.object(overlap.dist, "P2POp"),
+            patch.object(overlap.dist, "batch_isend_irecv", return_value=[]),
+        ):
+            out = self.host._minimax_h3_attention_core_impl(
+                self.layer, self.q, self.q, self.q, **self.kwargs,
+                ring_active=True, ulysses_active=True,
+            )
+        grouped.assert_not_called()
+        self.impl.forward_ring_kv_chunk.assert_called_once()
+        self.assertTrue(torch.equal(out, self.q))

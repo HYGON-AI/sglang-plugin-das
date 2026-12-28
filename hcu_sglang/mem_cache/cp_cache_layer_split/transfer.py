@@ -49,7 +49,7 @@ def window_transfer_buf_infos(window):
 
 
 def configure_v4_transfer(kv_args, pool, draft_pool):
-    from sglang.srt.disaggregation.base.conn import StateType
+    from hcu_sglang.disagg.protocol import StateType
     from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
 
     if not isinstance(pool, DeepSeekV4TokenToKVPool) or pool._unified_kv:

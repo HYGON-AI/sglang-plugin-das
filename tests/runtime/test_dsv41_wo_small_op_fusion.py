@@ -12,7 +12,7 @@ class TestDsv41WoSmallOpFusion(unittest.TestCase):
             self.skipTest("requires HCU/CUDA device")
         if not channelwise_fp8.transform_quant_available():
             self.skipTest("requires LightOp transform_quant_available")
-        from sglang.kernels.ops.attention.deepseek_v4_rope import apply_rotary_emb_triton
+        from sglang.kernels.ops.attention.dsv4.rope import apply_rotary_emb_triton
 
         device = torch.device("cuda")
         gen = torch.Generator(device=device).manual_seed(11)

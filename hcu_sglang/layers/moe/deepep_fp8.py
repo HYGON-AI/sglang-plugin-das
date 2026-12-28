@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 import functools
+import os
 from typing import Callable, Optional
 
 import torch
@@ -44,8 +45,6 @@ from deepgemm import m_grouped_fp8_gemm_nt_contiguous
 from compressed_tensors.quantization import QuantizationStrategy
 
 _is_hcu = is_hcu()
-_use_deepgemm_moe = get_bool_env_var("SGLANG_USE_DEEPGEMM_MOE")
-_use_fp8_w8a8_moe = get_bool_env_var("SGLANG_USE_FP8_W8A8_MOE")
 _use_lightop_ep_moe_align = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_MOE_ALIGN", "true")
 _use_lightop_ep_scatter = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_SCATTER", "true")
 _use_lightop_ep_gather = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_GATHER", "true")
@@ -103,6 +102,40 @@ def get_deepgemm_marlin_weight_pack_fn(
     )
 
 
+def _hcu_legacy_channel_fp8_deepep_enabled() -> bool:
+    if not _is_hcu:
+        return False
+    use_deepgemm = get_bool_env_var("SGLANG_USE_DEEPGEMM_MOE")
+    if "SGLANG_USE_DEEPGEMM_MOE" in os.environ and not use_deepgemm:
+        return False
+    use_fp8 = get_bool_env_var("SGLANG_USE_FP8_W8A8_MOE")
+    if "SGLANG_USE_FP8_W8A8_MOE" in os.environ and not use_fp8:
+        return False
+    from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_runner_backend
+
+    if not get_moe_a2a_backend().is_deepep():
+        return False
+    runner = get_moe_runner_backend()
+    if runner.is_deep_gemm():
+        return True
+    is_auto = getattr(runner, "is_auto", None)
+    if not (callable(is_auto) and is_auto()):
+        return False
+    from hcu_sglang.layers.moe.backend_selection import will_use_aiter_moe
+
+    if not will_use_aiter_moe():
+        return True
+    from sglang.srt.environ import envs
+
+    return (
+        use_deepgemm
+        and use_fp8
+        and get_bool_env_var("SGLANG_ROCM_USE_AITER_MOE")
+        and not envs.SGLANG_USE_AITER.get()
+        and not envs.SGLANG_INT4_WEIGHT.get()
+    )
+
+
 def _use_hcu_legacy_channel_fp8_deepep(layer) -> bool:
     """Keep DSV4-style channel-FP8 experts on the DeepEPMoE HCU kernels.
 
@@ -114,6 +147,13 @@ def _use_hcu_legacy_channel_fp8_deepep(layer) -> bool:
     and require both SiTU betas on the runner config.
     """
     scheme = getattr(layer, "scheme", None)
+    if type(scheme).__name__ != "CompressedTensorsW8A8Fp8MoE":
+        return False
+    if not _hcu_legacy_channel_fp8_deepep_enabled():
+        return False
+
+    from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE
+
     config = getattr(layer, "moe_runner_config", None)
     plain_silu = (
         config is not None
@@ -128,10 +168,7 @@ def _use_hcu_legacy_channel_fp8_deepep(layer) -> bool:
         and config.gemm1_clamp_limit is not None
     )
     return (
-        _is_hcu
-        and _use_deepgemm_moe
-        and _use_fp8_w8a8_moe
-        and type(scheme).__name__ == "CompressedTensorsW8A8Fp8MoE"
+        isinstance(layer, DeepEPMoE)
         and getattr(getattr(scheme, "weight_quant", None), "strategy", None)
         == QuantizationStrategy.CHANNEL
         and (plain_silu or k3_situ)
@@ -722,6 +759,7 @@ def around_ep_init(original, layer, *args, **kwargs):
         bound = inspect.signature(original).bind(layer, *args, **kwargs)
         configure_layer(layer, bound.arguments.get("quant_config"))
         if getattr(layer, "use_int8_w8a8_deepgemm", False):
+            layer.deprecate_flag = False
             layer.dispatcher.set_quant_config({
                 **(getattr(layer.dispatcher, "quant_config", None) or {}),
                 "hcu_w8a8_int8_dispatch": True,
@@ -742,7 +780,11 @@ def around_ep_init(original, layer, *args, **kwargs):
         layer.use_w4a8_marlin = False
         layer.use_w8a8_marlin = False
         layer.use_bf16_marlin = False
-        layer.dispatcher.set_quant_config({**(getattr(layer.dispatcher, "quant_config", None) or {}), "hcu_legacy_groupgemm": True})
+        layer.dispatcher.set_quant_config({
+            **(getattr(layer.dispatcher, "quant_config", None) or {}),
+            "hcu_legacy_groupgemm": True,
+            "hcu_w8a8_fp8_dispatch": True,
+        })
     return result
 
 

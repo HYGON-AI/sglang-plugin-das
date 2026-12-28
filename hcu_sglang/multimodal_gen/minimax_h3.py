@@ -8,22 +8,6 @@ import torch
 
 from hcu_sglang.utils.detection import get_gcn_arch, is_hcu
 
-_HCU_ROPE_FP32 = getattr(torch.version, "__hcu_version__", None) is not None
-
-
-def around_aten_head_rmsnorm(
-    original, x, weight, eps, cos_sin_cache=None, positions=None
-):
-    if cos_sin_cache is None or not _HCU_ROPE_FP32 or not is_hcu():
-        return original(x, weight, eps, cos_sin_cache, positions)
-
-    from hcu_sglang.kernels.ops.diffusion.norm.aten_head_rmsnorm_triton import (
-        aten_head_rmsnorm,
-    )
-
-    return aten_head_rmsnorm(x, weight, eps, cos_sin_cache, positions)
-
-
 def around_apply_qk_norm(
     original: Callable[..., Any], q, k, q_norm, k_norm, head_dim: int
 ):
@@ -40,6 +24,36 @@ def around_apply_qk_norm(
         if can_use_fused_inplace_qknorm(head_dim, q.dtype):
             return original(q, k, q_norm, k_norm, head_dim)
     return q_norm(q), k_norm(k)
+
+
+def after_dit_init(result, model, config, hf_config, quant_config=None, *args, **kwargs):
+    if (
+        not is_hcu()
+        or quant_config is not None
+        or not model.arch.checkpoint_uses_diffusers_layout
+    ):
+        return result
+
+    preprocess = model.preprocess_loaded_state_dict
+    length = model.arch.rope_inv_freq_len
+    theta = hf_config.get("rope_theta", 10000.0)
+
+    def with_rope(weights):
+        seen = False
+        for name, tensor in preprocess(weights):
+            if name == "rope.inv_freq":
+                seen = True
+            yield name, tensor
+        if not seen:
+            powers = torch.tensor(
+                [theta ** (i / length) for i in range(length)],
+                dtype=torch.float32,
+                device="cpu",
+            )
+            yield "rope.inv_freq", powers.reciprocal()
+
+    model.preprocess_loaded_state_dict = with_rope
+    return result
 
 
 def after_post_load_weights(result: Any, model: Any) -> Any:
@@ -100,18 +114,13 @@ def register_hooks(registry=None) -> None:
         from hcu_sglang.multimodal_gen import minimax_h3_teacache, minimax_h3_ulysses
 
         HookRegistry = registry
-        minimax_h3_teacache.register_hooks(registry, HookType)
-        HookRegistry.register(
-            "sglang.multimodal_gen.runtime.models.dits.minimax_h3.aten_head_rmsnorm",
-            around_aten_head_rmsnorm,
-            HookType.AROUND,
-        )
         HookRegistry.register(
             "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
             "_minimax_h3_collective_pipelined_attention",
             minimax_h3_ulysses.around_collective_pipelined_attention,
             HookType.AROUND,
         )
+        minimax_h3_teacache.register_hooks(registry, HookType)
 
     from hcu_sglang.multimodal_gen import minimax_h3_vae
     from hcu_sglang.multimodal_gen import minimax_h3_image_padding
@@ -148,6 +157,12 @@ def register_hooks(registry=None) -> None:
         "sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm",
         around_apply_qk_norm,
         HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
+        "MiniMaxH3DiTModel.__init__",
+        after_dit_init,
+        HookType.AFTER,
     )
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.models.dits.minimax_h3."

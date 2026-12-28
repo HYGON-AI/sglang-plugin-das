@@ -95,6 +95,10 @@ schedule.RETAINED_CUDA_IPC_FEATURE_PROXY_KEY = "retained_proxy"
 schedule.flatten_nested_list = lambda values: [x for part in values for x in (part if isinstance(part, list) else [part])]
 selected(schedule, OFFICIAL / "managers/schedule_batch.py", ["Modality", "MultimodalInputFormat", "_compute_pad_value", "MultimodalDataItem", "MultimodalProcessorOutput", "MultimodalInputs"])
 Modality, Item, Inputs = schedule.Modality, schedule.MultimodalDataItem, schedule.MultimodalInputs
+req_types = module("sglang.srt.managers.req_types")
+req_types.MultimodalDataItem = Item
+req_types.MultimodalProcessorOutput = schedule.MultimodalProcessorOutput
+module("sglang.srt.multimodal.modality").Modality = Modality
 mm = native("managers/mm_utils.py", ["_scatter_mm_embedding", "embed_mm_inputs", "_embed_mm_inputs_with_split"])
 mm.Modality = Modality
 mm.flatten_nested_list = schedule.flatten_nested_list
@@ -475,6 +479,7 @@ class EpdCpuTests(unittest.TestCase):
                          LogitsProcessor=lambda cfg: object(), get_attn_tp_context=lambda: S(init_context=lambda *args, **kwargs: None),
                          is_dsa_enable_prefill_cp=lambda: False)
         module("sglang.kernels.ops.attention.deepseek_v4_rope").set_batched_rope = lambda enabled: None
+        module("sglang.kernels.ops.attention.dsv4.rope").set_batched_rope = lambda enabled: None
         exec(compile(code, "actual-causal-constructor", "exec"), namespace)
         Host.__init__ = namespace["__init__"]
         Host.determine_num_fused_shared_experts = lambda self: None
@@ -571,6 +576,13 @@ class EpdCpuTests(unittest.TestCase):
         implementation = type("Implementation", (), {name: getattr(proxy, name) for name in (*hook_names, "preprocess_mm_for_encoder", "logits_from_body_output", "post_ipc_weight_load")})
         host_module = module("sglang.srt.models.deepseek_v4")
         host_module.DeepseekV4ForCausalLM = Host
+
+        class Draft(Host):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.channelwise_fp8 = True
+
+        module("sglang.srt.models.deepseek_v4_nextn").DeepseekV4ForCausalLMNextN = Draft
         for name in hook_names:
             if not hasattr(Host, name):
                 setattr(Host, name, lambda *args, **kwargs: None)
@@ -580,9 +592,12 @@ class EpdCpuTests(unittest.TestCase):
         registry.reset()
         with patch.dict(sys.modules, {core_name: S(DeepseekV4ForCausalLM=implementation), methods_name: proxy}), patch.object(detection, "is_hcu", return_value=True):
             from hcu_sglang.models.deepseek.deepseek_v4.hooks import causal_lm
-            self.assertEqual(causal_lm.register_hooks(), len(hook_names) + 1)
+            self.assertEqual(causal_lm.register_hooks(), len(hook_names) + 2)
             registry.apply_hooks()
-            self.assertEqual(len(registry._patched), len(hook_names))
+            self.assertEqual(len(registry._patched), len(hook_names) + 1)
+            draft = Draft()
+            self.assertIs(draft.encoder_only, False)
+            self.assertIs(draft.channelwise_fp8, True)
             hooked_encoder = Host(S(model_type="deepseek_v41", encoder_only=True, vision_n_layers=1, hidden_size=4))
             self.assertIsNone(hooked_encoder.model)
             self.assertTrue(hasattr(hooked_encoder, "preprocess_mm_for_encoder"))

@@ -60,6 +60,7 @@ from sglang.srt.utils import (
     is_flashinfer_available,
     is_hip,
     is_npu,
+    is_sail,
     load_json_config,
 )
 
@@ -1121,7 +1122,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         elif use_groupgemm and not (
             _is_hcu and self.deepep_output_dtype == DispatcherOutputDtype.BF16
         ):
-            if _use_fp8_w8a8_moe:
+            if _use_fp8_w8a8_moe or self.quant_config.get("hcu_w8a8_fp8_dispatch", False):
                 hidden_states = per_token_quant_fp8(hidden_states)
             elif _use_marlin_w16a16_moe:
                 pass
@@ -1243,6 +1244,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
                 self.quant_config.get("hcu_slimquant_w4a8_contiguous_hipc", False)
                 or get_model().quantization in ("slimquant_marlin", "slimquant_w4a8_marlin")
                 or _use_fp8_w8a8_moe
+                or self.quant_config.get("hcu_w8a8_fp8_dispatch", False)
                 or _use_marlin_w16a16_moe
                 or self.quant_config.get("preserve_input_dtype", False)
             )
@@ -1524,7 +1526,10 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                         return_recv_hook=self.return_recv_hook,
                     )
                 )
-            elif _use_fp8_w8a8_moe and not preserve_input_dtype:
+            elif (
+                _use_fp8_w8a8_moe
+                or self.quant_config.get("hcu_w8a8_fp8_dispatch", False)
+            ) and not preserve_input_dtype:
                 packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
                     _quant_type_dispatch(
                         buffer,
@@ -1786,13 +1791,27 @@ class DeepEPDispatcher(BaseDispatcher):
             deepep_mode=deepep_mode,
         )
 
+        if is_sail():
+            # SAIL's dispatch dtypes and buffer knobs live in subclasses so that
+            # the shared dispatcher stays free of them.
+            from sglang.srt.hardware_backend.sail.moe.deepep import (
+                SailDeepEPDispatcherImplLowLatency,
+                SailDeepEPDispatcherImplNormal,
+            )
+
+            low_latency_impl_cls = SailDeepEPDispatcherImplLowLatency
+            normal_impl_cls = SailDeepEPDispatcherImplNormal
+        else:
+            low_latency_impl_cls = _DeepEPDispatcherImplLowLatency
+            normal_impl_cls = _DeepEPDispatcherImplNormal
+
         if self.deepep_mode.enable_low_latency():
-            self._low_latency_dispatcher = _DeepEPDispatcherImplLowLatency(
+            self._low_latency_dispatcher = low_latency_impl_cls(
                 return_recv_hook=return_recv_hook,
                 **common_kwargs,
             )
         if self.deepep_mode.enable_normal():
-            self._normal_dispatcher = _DeepEPDispatcherImplNormal(
+            self._normal_dispatcher = normal_impl_cls(
                 async_finish=async_finish,
                 **common_kwargs,
             )

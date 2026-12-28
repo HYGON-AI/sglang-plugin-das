@@ -174,7 +174,12 @@ def forward_decode(
                     conv_state_indices=ref_indices,
                 )
 
-            mixed_qkv, z, b, a = fused_qkvzba_causal_conv1d_update_contiguous(
+            fused_update = (
+                fused_qkvzba_causal_conv1d_update_contiguous_op
+                if torch.compiler.is_compiling()
+                else fused_qkvzba_causal_conv1d_update_contiguous
+            )
+            mixed_qkv, z, b, a = fused_update(
                 projected_qkvz,
                 projected_ba,
                 conv_states,

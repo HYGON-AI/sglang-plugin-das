@@ -94,7 +94,7 @@ def _check_sglang(rank):
         num_heads=56, head_size=128, causal=False, softmax_scale=128**-0.5,
     )
     layer = SimpleNamespace(_attention_impl=impl, _attention_backend_enum=SDPABackend.get_enum())
-    inputs = torch.randn(8, 3, 56, 128, dtype=torch.bfloat16).unbind(1)
+    inputs = torch.randn(8, 3, 56, 128, dtype=torch.float32).unbind(1)
     bounds = (0, 56, 64)
 
     def run():
@@ -111,7 +111,7 @@ def _check_sglang(rank):
     ):
         reference = run()
         for count, expected in (
-            (None, [3, 4, 7]), (1, [7]), (2, [3, 4]), (3, [2, 2, 3, 7]),
+            (None, [7]), (1, [7]), (2, [3, 4, 7]), (2, [3, 4]), (3, [2, 2, 3, 7]),
             (7, [1] * 7 + [7]), (8, [7]),
         ):
             if count is None:
@@ -174,7 +174,7 @@ def _worker(rank, path, sglang):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--sglang", action="store_true", help="Also exercise the SGLang 1.0.0 H3 hook")
+    parser.add_argument("--sglang", action="store_true", help="Also exercise the SGLang 1.0.1 H3 hook")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as root:
         torch.multiprocessing.spawn(_worker, args=(root + "/store", args.sglang), nprocs=8)

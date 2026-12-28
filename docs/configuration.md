@@ -53,16 +53,36 @@ set +a
 
 ### MiniMax-H3 的 Ulysses 通信与计算重叠
 
-加载本版 `hcu_diffusion` 后，所有 rank 用同一个 SGLang 整数配置 `SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS`。启动前在各节点设置相同的值。
+加载 `hcu_diffusion` 后，启动前在所有 rank 设置相同的 `SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS`。
 
 | 取值 | HCU 上 MiniMax-H3 的行为 |
 |---|---|
-| 未设置或 `-1` | 自动尝试两组，若每卡 7 个头则拆成 3 + 4 |
-| `0` 或 `1` | 关闭分组，保留串行输入交换、Attention 和输出交换 |
-| `2` 到每卡头数 | 按指定组数划分，允许不等宽。例如 7 个头分 3 组时为 2 + 2 + 3 |
-| 大于每卡头数 | 分组无效，交还 SGLang |
+| 未设置或 `-1` | 仅在 FA2 能以 FP8 打包时自动分两组，每卡 7 个头拆为 3 + 4。其余后端沿用 SGLang 的默认策略 |
+| `0` 或 `1` | 关闭按头分组 |
+| `2` 到每卡头数 | 对支持的稠密后端显式分组，允许不等宽。例如 7 个头分 3 组时为 2 + 2 + 3 |
+| 大于每卡头数 | 交还 SGLang |
 
-只在 Ulysses 稠密推理、各头可独立计算且支持 `forward_varlen` 时使用。Ring、图捕获和不兼容的输入沿用原路径。每层首次使用新配置时，所有 rank 核对分组与串行输出。任意 rank 检查失败时，该层返回参考值，后续保持串行。FA2 的 FP8 开关独立控制精度。
+自动分组要求开启 `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FA2_FP8=1`，并满足 gfx938、BF16 输入、每卡 7 头、头维 128 和全局行数按 64 对齐等 FA2 打包条件。分组配置本身不改变计算精度。BF16 FA2、SDPA 和可用的原生 AITER 可显式指定组数。
+
+`SGLANG_DIFFUSION_FLASHINFER_ULYSSES=1` 优先于分组设置。Ring、稀疏注意力、图捕获和不支持的输入保留原路径。每层首次使用新配置时，所有 rank 核对分组与串行输出。任一 rank 校验失败时，该层返回串行结果并停用重叠。
+
+### FLUX.2 Klein 9B 的 FP8 FlashAttention
+
+在加载插件的服务进程启动前设置开关，重启后生效。
+
+```bash
+export SGLANG_HCU_FLUX2_FP8_FA=1
+```
+
+加载 E4M3FN 权重，保留 `--attention-backend torch_sdpa` 和 `--enable-torch-compile false`。
+开关默认关闭，取消变量或设为 `0` 即恢复原路径。仅对单卡 gfx938、单图、无掩码、
+512 个文本 token 和 4096 个图像 token 的 Klein 9B eager 前向启用。
+其他形状、BF16 权重和其他后端继续使用原路径。
+
+双流和单流首次命中时分别打印 `FLUX.2 double stream fused QKV + FP8 FA active`
+和 `FLUX.2 single stream fused QKV + FP8 FA active`。融合算子对 Q、K 做 RMSNorm 和 RoPE，
+将三路激活以单位缩放转换到 FP8 E4M3FN。现有 FlashAttention 库读取 FP8 并返回 BF16。
+需要支持该输入输出组合的海光 flash-attn 构建。FP8 会改变 BF16 注意力的数值结果。
 
 ### Diffusion 在线 FP8 权重粒度
 

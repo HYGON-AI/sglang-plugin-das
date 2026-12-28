@@ -43,10 +43,9 @@ def test_dspark_window_replaces_only_target_paged_swa(monkeypatch):
     from sglang.srt.disaggregation.base import conn
     import pytest
 
-    monkeypatch.setattr(conn, "StateType", StateType)
     monkeypatch.setattr(handshake, "get_spec", lambda: S(speculative_algorithm="DSPARK", speculative_num_draft_tokens=5))
     kv = S(mla_compression_ratios=[1, 2], kv_layer_ids=[], kv_item_lens=[], state_item_lens=[])
-    for states in ([StateType.SWA, StateType.SWA], [StateType.DSV41_SWA_WINDOW, StateType.SWA]):
+    for states in ([conn.StateType.SWA, conn.StateType.SWA], [StateType.DSV41_SWA_WINDOW, conn.StateType.SWA]):
         kv.state_types = states
         assert handshake.get_dsv41_spec_layout(kv)["state_types"] == [x.value for x in states]
     for states in ([StateType.DSV41_SWA_WINDOW], [StateType.DSV41_SWA_WINDOW, StateType.SWA, StateType.SWA]):

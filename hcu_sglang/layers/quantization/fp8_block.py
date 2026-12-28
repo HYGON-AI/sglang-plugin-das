@@ -41,7 +41,14 @@ def _dispatch_auto_backend() -> Callable:
         return N.flashinfer_gemm_w8a8_block_fp8_linear_with_fallback
     elif N.get_platform().is_sm120:
         return N.cutlass_w8a8_block_fp8_linear_with_fallback
-    elif N._use_aiter:
+    elif N._use_aiter_ck and N._deterministic_inference_enabled():
+        # v1.0.1 fp8_utils.py:1532-1538: the AITER block-FP8 GEMM switches
+        # kernels and split-K with the token count, so deterministic inference
+        # keeps the Triton GEMM.
+        return N.triton_w8a8_block_fp8_linear
+    elif N._use_aiter_ck:
+        # v1.0.1 renamed the aiter block-linear gate _use_aiter -> _use_aiter_ck
+        # (fp8_utils.py:92, also excludes gfx1250 where the CK kernels break).
         return N.aiter_w8a8_block_fp8_linear
     elif _is_hcu:
         return hipblaslt_w8a8_block_fp8_linear
@@ -351,7 +358,8 @@ def _dispatch_explicit_backend(backend: N.Fp8GemmRunnerBackend) -> Callable:
         return N.cutlass_w8a8_block_fp8_linear_with_fallback
 
     elif backend.is_aiter():
-        if not N._use_aiter:
+        # v1.0.1 fp8_utils.py:1427 renames the gate to _use_aiter_ck.
+        if not N._use_aiter_ck:
             aiter_platform = "HCU devices" if _is_hcu else "AMD GPUs"
             raise RuntimeError(
                 "AITER backend requested via --fp8-gemm-backend=aiter, "

@@ -51,7 +51,11 @@ def around_collective_pipelined_attention(original, attention, q, k, v, **kwargs
     from sglang.multimodal_gen import envs
 
     groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
-    if groups in (0, 1) or torch.compiler.is_compiling():
+    if (
+        envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+        or groups in (0, 1)
+        or torch.compiler.is_compiling()
+    ):
         return original(attention, q, k, v, **kwargs)
     if getattr(attention, "_hcu_ulysses_disabled", False):
         return None
@@ -61,19 +65,23 @@ def around_collective_pipelined_attention(original, attention, q, k, v, **kwargs
     from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_group
     from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
         _minimax_h3_group_attend,
-        _minimax_h3_sequential_dense_attention,
+        _minimax_h3_sequential_attention,
     )
-
-    group = get_sp_group().ulysses_group
-    world_size = dist.get_world_size(group)
-    groups = resolve_groups(q.shape[1], world_size, groups)
-    if not groups:
-        return original(attention, q, k, v, **kwargs)
+    from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
     impl = attention._attention_impl
+    if groups < 0 and attention._attention_backend_enum is not AttentionBackendEnum.FA2:
+        return original(attention, q, k, v, **kwargs)
+    group = get_sp_group().ulysses_group
+    world_size = dist.get_world_size(group)
     select_pack = getattr(impl, "get_ulysses_packer", None)
     pack = select_pack(q, world_size) if select_pack else None
-    if pack is NotImplemented or (pack and any(x.stride(-1) != 1 for x in (q, k, v))):
+    if groups < 0 and pack is None:
+        return original(attention, q, k, v, **kwargs)
+    groups = resolve_groups(q.shape[1], world_size, groups)
+    if not groups or pack is NotImplemented:
+        return original(attention, q, k, v, **kwargs)
+    if pack and any(x.stride(-1) != 1 for x in (q, k, v)):
         return original(attention, q, k, v, **kwargs)
 
     attend = _minimax_h3_group_attend(impl, **kwargs)
@@ -87,7 +95,7 @@ def around_collective_pipelined_attention(original, attention, q, k, v, **kwargs
     if getattr(attention, "_hcu_ulysses_verified", None) == signature:
         return out
 
-    reference = _minimax_h3_sequential_dense_attention(attention, q, k, v, **kwargs)
+    reference = _minimax_h3_sequential_attention(attention, q, k, v, **kwargs)
     if out.shape == reference.shape and out.dtype == reference.dtype:
         same = (out == reference).all().to(torch.int32)
     else:

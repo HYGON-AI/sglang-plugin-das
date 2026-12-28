@@ -183,6 +183,8 @@ def main():
         parser.error("launch 8 ranks with --tokens a positive multiple of 64")
     if not pipeline.head_groups(56, 8, args.groups):
         parser.error("use --groups -1 or 2 through 7 to compare against the serial path")
+    if args.groups < 0 and any(mode != "fp8" for mode in args.mode):
+        parser.error("automatic grouping only applies to FA2 FP8; use --groups 2 for other modes")
     os.environ["SGLANG_PLUGINS"] = "hcu_diffusion"
     os.environ.setdefault("SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FA2_STRIDED_QKV", "1")
     os.environ[GROUPS_ENV] = str(args.groups)

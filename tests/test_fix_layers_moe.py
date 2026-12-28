@@ -28,6 +28,13 @@ class LayerMoeFixTests(unittest.TestCase):
         moe = SimpleNamespace(experts=experts)
         with patch.object(M, "get_moe_a2a_backend", return_value=SimpleNamespace(is_megamoe=lambda: True)), patch.object(M, "get_hcu_mega_moe_runtime", return_value="deep_gemm"), patch.object(M, "_get_is_capture_mode" if hasattr(M, "_get_is_capture_mode") else "get_is_capture_mode", return_value=True):
             self.assertTrue(M.should_use_mega_moe(moe, torch.empty(1, 8)))
+        w4a8_dg = SimpleNamespace(experts=SimpleNamespace(_mega_moe_weights_built=True, _mega_moe_hcu_runtime="deep_gemm", _mega_moe_hcu_w4a8_weights=True))
+        with patch.object(M, "get_moe_a2a_backend", return_value=SimpleNamespace(is_megamoe=lambda: True)), patch.object(M, "get_hcu_mega_moe_runtime", return_value="deep_gemm"), patch.object(M, "_get_is_capture_mode" if hasattr(M, "_get_is_capture_mode") else "get_is_capture_mode", return_value=True):
+            self.assertTrue(M.should_use_mega_moe(w4a8_dg, torch.empty(1, 8)))
+        w4a8_standalone = SimpleNamespace(experts=SimpleNamespace(_mega_moe_weights_built=True, _mega_moe_hcu_runtime="megamoe", _mega_moe_hcu_w4a8_weights=True))
+        with patch.object(M, "get_moe_a2a_backend", return_value=SimpleNamespace(is_megamoe=lambda: True)), patch.object(M, "get_hcu_mega_moe_runtime", return_value="megamoe"), patch.object(M, "_get_is_capture_mode" if hasattr(M, "_get_is_capture_mode") else "get_is_capture_mode", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "disabled CUDA graphs"):
+                M.should_use_mega_moe(w4a8_standalone, torch.empty(1, 8))
         with patch.object(M, "get_moe_a2a_backend", return_value=SimpleNamespace(is_megamoe=lambda: True)), patch.object(M, "get_hcu_mega_moe_runtime", return_value="deep_gemm"), patch.object(M, "_get_is_capture_mode" if hasattr(M, "_get_is_capture_mode") else "get_is_capture_mode", return_value=False), patch.object(M, "get_dp_global_num_tokens", return_value=[10**8]), patch.object(M, "is_dsa_enable_prefill_cp", return_value=False):
             with self.assertRaisesRegex(ValueError, "exceeds cap"):
                 M.should_use_mega_moe(moe, torch.empty(1, 8))

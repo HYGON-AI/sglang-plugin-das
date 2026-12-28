@@ -9,7 +9,9 @@ was upstream v0.5.22's method; upstream v1.0.0 replaced ``return_kv_loc_plan``
 with ``pp_loras`` / ``return_iteration_ids`` / ``input_ids_from_graph``, so the
 scheduler's first forward died on ``TypeError: forward_batch_generation() got
 an unexpected keyword argument 'pp_loras'``. The copy is resynced from the
-v1.0.0 method; these tests read the installed upstream without importing it.
+v1.0.0 method; v1.0.1 replaces overlap-delay sampling with beam placeholders and
+sampling-barrier token propagation. These tests read the installed upstream
+without importing it.
 """
 
 import ast
@@ -67,6 +69,35 @@ def init_new_keywords(node):
     return found
 
 
+def call_names(node):
+    names = set()
+    for call in ast.walk(node):
+        if not isinstance(call, ast.Call):
+            continue
+        if isinstance(call.func, ast.Name):
+            names.add(call.func.id)
+        elif isinstance(call.func, ast.Attribute):
+            names.add(call.func.attr)
+    return names
+
+
+def sample_keywords(node):
+    keywords = set()
+    for call in ast.walk(node):
+        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "sample"):
+            keywords.update(keyword.arg for keyword in call.keywords)
+    return keywords
+
+
+def self_attributes(node):
+    return {
+        subnode.attr for subnode in ast.walk(node)
+        if isinstance(subnode, ast.Attribute)
+        and isinstance(subnode.value, ast.Name) and subnode.value.id == "self"
+    }
+
+
 class ParameterReadingTests(unittest.TestCase):
     """``parameters`` against signatures it will meet, without an upstream tree."""
 
@@ -115,6 +146,16 @@ class WorkerGenerationCopyTests(unittest.TestCase):
         self.assertLessEqual(expected, ours,
                              "ForwardBatch.init_new takes a keyword the copy no longer passes")
         self.assertIn("return_hidden_states_before_norm", ours)
+
+    def test_copy_preserves_the_current_sampling_contract(self):
+        upstream = method(self.upstream, "TpModelWorker", "forward_batch_generation")
+        ours = body_function(COPY, "forward_batch_generation")
+        self.assertLessEqual(sample_keywords(upstream), sample_keywords(ours))
+        self.assertLessEqual(
+            {"is_beam_only_batch", "_samples_behind_barrier"},
+            call_names(ours),
+        )
+        self.assertNotIn("enable_overlap", self_attributes(ours))
 
     def test_hook_forwards_every_argument(self):
         node = body_function(COPY, "around_generation")

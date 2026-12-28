@@ -401,6 +401,19 @@ def _resolve_w4a8_tpmoe_backend(
 ) -> str:
     backend = normalize_w4a8_tpmoe_backend(requested_backend, env_name=env_name)
     if backend == W4A8_TPMOE_BACKEND_AUTO:
+        # Select the native plugin W4A8 path before packing TP weights. With
+        # LightOp Marlin disabled, the legacy method would pass use_int4_w4a8
+        # to upstream TritonMoeQuantInfo, which has no such field in SGLang 1.0.
+        if (
+            _use_int4_w4a8
+            and not _use_lightop_w4a8_marlin_moe
+            and get_moe_a2a_backend().is_none()
+        ):
+            if _use_aiter_moe:
+                _ensure_aiter_w4a8_marlin_available()
+                return W4A8_TPMOE_BACKEND_AITER
+            _ensure_lightop_w4a8_triton_available()
+            return W4A8_TPMOE_BACKEND_TRITON
         if _try_ensure_backend_available(_ensure_lightop_w4a8_marlin_available):
             return W4A8_TPMOE_BACKEND_LIGHTOP
         if _try_ensure_backend_available(_ensure_aiter_w4a8_marlin_available):
@@ -1168,8 +1181,12 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
 
     def __init__(self, quant_config, *, use_mega_moe=False):
         if use_mega_moe:
+            from hcu_sglang.layers.moe.mega_moe import get_hcu_mega_moe_runtime
             from sglang.srt.runtime_context import get_disagg
-            if get_disagg().disaggregation_mode != "prefill":
+            if (
+                get_hcu_mega_moe_runtime() != "deep_gemm"
+                and get_disagg().disaggregation_mode != "prefill"
+            ):
                 raise ValueError("HCU compressed-tensors W4A8 MegaMoE is prefill-only")
         self.quant_config = quant_config
         self.use_mega_moe = use_mega_moe
@@ -1177,14 +1194,34 @@ class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
     @staticmethod
     def _load_compressed_weight(loader, param, loaded_weight, *args, layer=None, **kwargs):
         skip = layer is not None and getattr(layer, "_skip_expert_location", False)
+        if skip and getattr(layer, "uses_expert_location", True):
+            # Legacy physical-id trees: draft experts keep logical ids and are
+            # remapped through the static draft EPLB map. This path transposes
+            # eagerly and is unchanged by the deferred transpose below, which
+            # only serves the native loader.
+            draft_map = getattr(layer, "_draft_logical_to_all_physical_map", None)
+            if draft_map is not None and "expert_id" in kwargs:
+                transposed = loaded_weight.t().contiguous()
+                eid = int(kwargs["expert_id"])
+                for pid in draft_map[eid]:
+                    if pid < 0:
+                        break
+                    kw = dict(kwargs)
+                    kw["expert_id"] = int(pid)
+                    layer._weight_loader_physical(param, transposed, *args, **kw)
+                return
+            return layer._weight_loader_physical(
+                param, loaded_weight.t().contiguous(), *args, **kwargs
+            )
+        # main #418: a remote expert never reaches a local write, so defer the
+        # transpose until _load_local_w4a8 materializes it on the first local
+        # replica.
         if getattr(layer, "_hcu_defer_w4a8", False) and (
             skip or loader == layer.weight_loader
         ):
             payload = _DeferredW4A8Transpose(loaded_weight)
         else:
             payload = loaded_weight.t().contiguous()
-        if skip:
-            loader = getattr(layer, "_weight_loader_physical", layer.weight_loader)
         return loader(param, payload, *args, **kwargs)
 
     def create_weights(
@@ -2224,6 +2261,10 @@ class SlimQuantW4A8Int8AiterMoEMethod:
             layer.w2_weight_scale = Parameter(
                 layer.w2_weight_scale.data * scale_mul, requires_grad=False
             )
+            if _is_hcu:
+                from hcu_sglang.layers.quantization.slimquant_deepep import configure_layer
+
+                configure_layer(layer)
             self._ep_use_marlin = False
             return
 
@@ -2330,6 +2371,14 @@ class SlimQuantW4A8Int8AiterMoEMethod:
             assert x.size(0) == e, f"{x.size(0)} == {e}"
             m = x.size(1)
 
+        # K3 SiTU needs the same activation at kernel selection and execution.
+        activation = self.moe_runner_config.activation
+        epilogue = {}
+        if activation == "situ":
+            epilogue = dict(
+                gemm1_alpha=self.moe_runner_config.gemm1_alpha,
+                gemm1_limit=self.moe_runner_config.gemm1_clamp_limit,
+            )
         status, moe_config = _lookup_aiter_w4a8_config(
             **_aiter_w4a8_config_kwargs(
                 M=m,
@@ -2341,6 +2390,7 @@ class SlimQuantW4A8Int8AiterMoEMethod:
                 block_size=None,
                 dtype=x.dtype,
                 quant_type=MoeQuantType.W4A8,
+                activation=activation,
             )
         )
         if not status:
@@ -2373,7 +2423,8 @@ class SlimQuantW4A8Int8AiterMoEMethod:
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             moe_config=moe_config,
-            activation="silu",
+            activation=activation,
+            **epilogue,
             w1_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
             global_num_experts=global_num_experts,

@@ -50,7 +50,7 @@ class TestMiniMaxStage1GraphVariants(unittest.TestCase):
         )
         modules = {
             "sglang.srt.layers.attention.hybrid_attn_backend": SimpleNamespace(HybridAttnBackend=FakeHybrid),
-            "sglang.srt.layers.attention.minimax_sparse_backend": SimpleNamespace(MiniMaxSparseAttnBackend=SimpleNamespace),
+            "sglang.srt.layers.attention.minimax_sparse": SimpleNamespace(MiniMaxSparseAttnBackend=SimpleNamespace),
             "sglang.srt.configs.model_config": SimpleNamespace(is_minimax_sparse=lambda _: True),
             "sglang.srt.model_executor.forward_batch_info": SimpleNamespace(ForwardMode=modes),
             "sglang.srt.runtime_context": SimpleNamespace(get_memory=lambda: memory, get_disagg=lambda: disagg),

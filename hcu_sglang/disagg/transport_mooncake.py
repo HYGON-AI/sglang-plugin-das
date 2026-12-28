@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import struct
 
 import zmq
 
@@ -26,6 +27,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeRequestStage,
     NetworkAddress,
     Optional,
+    PeerBuffers,
     PrefillStagingContext,
     ServerArgs,
     Set,
@@ -46,11 +48,14 @@ from sglang.srt.disaggregation.mooncake.conn import (
     np,
     npt,
     os,
-    pack_int_lists,
-    struct,
     threading,
     time,
 )
+from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeBufferKey
+from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+from sglang.srt.disaggregation.transport.base import Copy
+from sglang.srt.disaggregation.common.messages import AbortAck
+from sglang.srt.disaggregation.common.utils import pack_int_lists
 from hcu_sglang.disagg.utils import build_transfer_entry_pairs
 _is_hcu = is_hcu()
 # default mirrors hcu_sglang.environ (single source): official layout unless
@@ -73,10 +78,27 @@ class MooncakeKVManagerMethods:
         )
         super(N.MooncakeKVManager, self).__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
+        self.transport = MooncakeTransport(engine=self.engine)
+        # Staging rings and DCP pack buffers by base address: they reach
+        # register_fn as bare (ptr, size), and their senders hold that base.
+        self._staging_keys: Dict[int, MooncakeBufferKey] = {}
+        self._local_keys = BufferKeys.for_buffers(
+            self.kv_args.kv_data_ptrs or [],
+            self.kv_args.aux_data_ptrs or [],
+            self.kv_args.state_data_ptrs or [],
+        )
+        # Prefill only: decode peers by mooncake session id.
+        self._peers: Dict[str, PeerBuffers] = {}
+        # Prefill only: the session id each decode rank (host, port) registered
+        # in hv1, whose messages name the rank by that address.
+        self._peer_sessions: Dict[Tuple[str, int], str] = {}
         self.register_buffer_to_engine()
         self.pd_hidden_pool = None
         self.pd_hidden_events = PDHiddenEventManager(self)
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        self.draft_kv_tensors = None
+        self._draft_head_packer = None
+        self._draft_head_packer_lock = threading.Lock()
         self.max_transfer_batch_indices = (
             envs.SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES.get()
         )
@@ -476,23 +498,22 @@ class MooncakeKVManagerMethods:
                     f"length for every KV entry, got {set(self.kv_args.kv_item_lens)}"
                 )
                 return -1
-            layer_ptr_pairs = [
-                (src_data_ptrs[i], dst_kv_ptrs[j])
-                for i, j in build_transfer_entry_pairs(
-                    src_layer_ids,
-                    dst_layer_ids or [],
-                    len(src_data_ptrs),
-                    len(dst_kv_ptrs),
-                    allow_positional_fallback=self.pp_size == 1,
-                )
-            ]
-        else:
-            src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage = (
-                self.get_mha_kv_ptrs_with_pp(src_data_ptrs, dst_kv_ptrs)
+            entry_pairs = build_transfer_entry_pairs(
+                src_layer_ids,
+                dst_layer_ids or [],
+                len(src_data_ptrs),
+                len(dst_kv_ptrs),
+                allow_positional_fallback=self.pp_size == 1,
             )
-            layer_ptr_pairs = [
-                (src_k_ptrs[i], dst_k_ptrs[i]) for i in range(layers_current_pp_stage)
-            ] + [(src_v_ptrs[i], dst_v_ptrs[i]) for i in range(layers_current_pp_stage)]
+        else:
+            src_k, src_v, dst_k, dst_v, layers_current_pp_stage = (
+                self.get_mha_kv_ptrs_with_pp(
+                    list(range(len(src_data_ptrs))), list(range(len(dst_kv_ptrs)))
+                )
+            )
+            entry_pairs = [
+                (src_k[i], dst_k[i]) for i in range(layers_current_pp_stage)
+            ] + [(src_v[i], dst_v[i]) for i in range(layers_current_pp_stage)]
 
         # Calculate precise byte offset and length for the sub-slice within the token
         src_head_slice_offset = src_head_start_offset * bytes_per_head_slice_to_send
@@ -576,26 +597,34 @@ class MooncakeKVManagerMethods:
             )
             transfer_slice_len = heads_bytes_per_token_to_send
 
-        def process_layer_tp_aware(src_layer_ptr, dst_layer_ptr):
-            src_page_base_addrs = src_layer_ptr + prefill_page_indices * src_kv_item_len
-            dst_page_base_addrs = dst_layer_ptr + decode_page_indices * dst_kv_item_len
-            src_slice_addrs = src_page_base_addrs + src_token_slot_offsets
-            dst_slice_addrs = dst_page_base_addrs + dst_token_slot_offsets
+        src_slice_offsets = (
+            prefill_page_indices * src_kv_item_len + src_token_slot_offsets
+        ).reshape(-1)
+        dst_slice_offsets = (
+            decode_page_indices * dst_kv_item_len + dst_token_slot_offsets
+        ).reshape(-1)
+        slice_ranges = np.empty((src_slice_offsets.size, 3), dtype=np.uint64)
+        slice_ranges[:, 0] = src_slice_offsets
+        slice_ranges[:, 1] = dst_slice_offsets
+        slice_ranges[:, 2] = transfer_slice_len
 
-            src_addr_list = src_slice_addrs.reshape(-1).tolist()
-            if not src_addr_list:
-                # Nothing to transfer for this layer.
-                return 0
-            dst_addr_list = dst_slice_addrs.reshape(-1).tolist()
-            total_slices = len(src_addr_list)
-            length_list = [transfer_slice_len] * total_slices
-            return self.engine.batch_transfer_sync(
-                mooncake_session_id, src_addr_list, dst_addr_list, length_list
+        peer_kv_keys = self._peers[mooncake_session_id].keys.kv
+
+        def process_layer_tp_aware(src_entry: int, dst_entry: int) -> int:
+            return self._transfer_copies(
+                mooncake_session_id,
+                [
+                    Copy(
+                        src=self._local_keys.kv[src_entry],
+                        dst=peer_kv_keys[dst_entry],
+                        ranges=slice_ranges,
+                    )
+                ],
             )
 
         futures = [
-            executor.submit(process_layer_tp_aware, src_layer_ptr, dst_layer_ptr)
-            for src_layer_ptr, dst_layer_ptr in layer_ptr_pairs
+            executor.submit(process_layer_tp_aware, src_entry, dst_entry)
+            for src_entry, dst_entry in entry_pairs
         ]
 
         return self._await_transfer_futures(futures)
@@ -691,7 +720,7 @@ class MooncakeKVManagerMethods:
     ) -> None:
         room = notification.room
         if room_active or self._staging_outstanding.get(room, 0) > 0:
-            self.update_status(room, KVPoll.Failed)
+            self._mark_aborted_by_decode(room)
             self._wake_pd_hidden_ack_waiters(room)
 
         ack_target = notification.deferred_ack_target()
@@ -711,7 +740,7 @@ class MooncakeKVManagerMethods:
     ) -> None:
         room = notification.room
         if room_active:
-            self.update_status(room, KVPoll.Failed)
+            self._mark_aborted_by_decode(room)
             self._wake_pd_hidden_ack_waiters(room)
             logger.debug(
                 "Received abort notification for room %s, marked as Failed", room
@@ -728,12 +757,18 @@ class MooncakeKVManagerMethods:
             return
         try:
             na = NetworkAddress(notification.decode_ip, notification.decode_port)
-            # Deferred ACKs carry a rank; the feature-off wire format does not.
-            self._send_multipart_locked(
-                na.to_tcp(),
-                [ABORT_ACK_TAG, str(room).encode("ascii")],
-                is_ipv6=na.is_ipv6,
+            version = self.peer_wire_version(
+                notification.decode_ip, notification.decode_port
             )
+            if version.header_ver == 0:
+                # Deferred ACKs carry a rank; the feature-off legacy format does not.
+                frames = [ABORT_ACK_TAG, str(room).encode("ascii")]
+            else:
+                frames = self.wire_codec.encode(
+                    AbortAck(room=room, prefill_rank=self._prefill_unique_rank()),
+                    version=version,
+                )
+            self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
             logger.debug(
                 "Sent ABORT_ACK for room %s to %s:%s",
                 room,
@@ -1081,6 +1116,8 @@ class MooncakeKVSenderMethods:
         kv_indices: npt.NDArray[np.int32],
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
+        indices_event: Optional[object] = None,
+        send_aux: bool = True,
     ):
         kv_indices, index_slice, is_last_chunk, should_skip = (
             self._prepare_send_indices(kv_indices, state_indices)

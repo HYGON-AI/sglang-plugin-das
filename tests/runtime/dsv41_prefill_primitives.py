@@ -68,7 +68,7 @@ class TestPrefillPrimitives(CustomTestCase):
             torch.testing.assert_close(yb, reference(b, f, compressed), rtol=0, atol=0)
 
     def test_rope_flat_strided(self):
-        from sglang.kernels.ops.attention import deepseek_v4_rope as rope
+        from sglang.kernels.ops.attention.dsv4 import rope as rope
 
         old = rope._USE_BATCHED_ROPE
         try:

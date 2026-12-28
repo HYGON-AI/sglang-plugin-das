@@ -34,7 +34,7 @@ class TraceTuningTests(unittest.TestCase):
             with self.subTest(pending=pending, peer_ready=peer_ready, delayed=delayed):
                 inflight = [object()]
                 scheduler = SimpleNamespace(disagg_prefill_inflight_queue=inflight,
-                    tp_cpu_group=object(), process_disagg_prefill_inflight_queue=inflight.clear)
+                    tp_cpu_group=object(), process_disagg_prefill_transfer_queue=inflight.clear)
                 event = Mock()
                 event.query.return_value = not pending
                 result = SimpleNamespace(copy_done=event, delay_sample_func=object() if delayed else None)
@@ -129,7 +129,7 @@ class TraceTuningTests(unittest.TestCase):
                         events.append(('process',result))
                     def assert_result(self,batch,result):
                         if batch.index!=result:raise AssertionError('wrong result ownership')
-                    def process_disagg_prefill_inflight_queue(self):pass
+                    def process_disagg_prefill_transfer_queue(self):pass
                     def maybe_supplemental_poll_final_chunks(self):pass
                     def on_idle(self):pass
                     def is_disagg_prefill_batch_result_ready(self,result,status):return ready

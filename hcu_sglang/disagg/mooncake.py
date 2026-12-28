@@ -6,18 +6,31 @@ import concurrent.futures
 import json
 import struct
 import threading
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Set, Tuple
 import numpy as np
 import numpy.typing as npt
 import zmq
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.mooncake.conn import _uses_flat_entry_layout, logger, MooncakeKVManager
+from sglang.srt.disaggregation.mooncake.conn import (
+    _uses_flat_entry_layout,
+    logger,
+    MooncakeKVManager,
+)
+from sglang.srt.disaggregation.mooncake.buffers import (
+    MooncakeBufferKey,
+    copy_ranges,
+)
+from sglang.srt.disaggregation.transport.base import Copy
 from sglang.srt.disaggregation.utils import compute_mamba_state_slice_byte_blocks
 from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs, is_elided_entry, should_send_replicated_state,
     build_dsa_tail_transfer_blocks, slice_dsa_tail_dst_ptrs_for_pp,
 )
-from sglang.srt.disaggregation.common.utils import group_concurrent_contiguous, pack_int_lists
+from sglang.srt.disaggregation.common.utils import (
+    contiguous_runs,
+    group_concurrent_contiguous,
+    pack_int_lists,
+)
 from sglang.srt.runtime_context import get_memory
 from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import match_transfer_entries
 from .protocol import (StateType, TransferInfo, KVArgsRegisterInfo, pack_string_list,
@@ -26,8 +39,6 @@ from .protocol import (StateType, TransferInfo, KVArgsRegisterInfo, pack_string_
 def send_kvcache_generic(
     self,
     mooncake_session_id: str,
-    src_data_ptrs: list[int],
-    dst_data_ptrs: list[int],
     item_lens: list[int],
     prefill_data_indices: npt.NDArray[np.int32],
     dst_data_indices: npt.NDArray[np.int32],
@@ -37,11 +48,14 @@ def send_kvcache_generic(
     src_layer_ids: Optional[List[int]] = None,
     dst_layer_ids: Optional[List[int]] = None,
     dst_device_data_indices: Optional[npt.NDArray[np.int32]] = None,
-    dst_device_data_ptrs: Optional[set[int]] = None,
+    dst_device_entries: Optional[Set[int]] = None,
     src_layout: Optional[list] = None,
     dst_layout: Optional[list] = None,
     dst_item_lens: list[int] | None = None,
     bootstrap_room: Optional[int] = None,
+    *,
+    src_keys: Sequence[MooncakeBufferKey],
+    dst_keys: Sequence[MooncakeBufferKey],
 ) -> int:
     """
     Generic KV cache transfer supporting both MHA and MLA architectures.
@@ -50,27 +64,37 @@ def send_kvcache_generic(
     ``force_flat`` uses the MLA-style flat (single-buffer-per-layer) layout
     even on a non-MLA backend, for K-only state buffers (e.g. MiniMax sparse
     index) whose per-layer list must not be half-split into K/V.
+    ``src_keys`` / ``dst_keys`` name the source and destination entries;
+    ``dst_device_entries`` lists the destination entries that use
+    ``dst_device_data_indices``.
+    ``src_layout`` / ``dst_layout`` are HCU LayerSplit descriptors; when both
+    sides publish them they alone decide the entry pairing.
     """
-    # Host and device buffers may use different destination page spaces.
-    # Build both transfer plans once, then select per destination buffer.
-    prefill_kv_blocks, dst_kv_blocks = group_concurrent_contiguous(
-        prefill_data_indices, dst_data_indices
-    )
-    device_prefill_kv_blocks = device_dst_kv_blocks = None
-    if dst_device_data_indices is not None:
-        device_prefill_kv_blocks, device_dst_kv_blocks = (
-            group_concurrent_contiguous(
-                prefill_data_indices, dst_device_data_indices
-            )
-        )
 
-    layers_params = None
+    # Scattered pages yield one run per page, so list grouping causes GC churn.
+    def units_for(index_slice: slice) -> tuple:
+        def to_units(src_indices, dst_indices) -> npt.NDArray[np.uint64]:
+            runs = contiguous_runs(src_indices, dst_indices)
+            return np.stack(runs, axis=1).astype(np.uint64)
+
+        # Host and device buffers may use different destination page spaces.
+        kv_units = to_units(
+            prefill_data_indices[index_slice], dst_data_indices[index_slice]
+        )
+        device_kv_units = None
+        if dst_device_data_indices is not None:
+            device_kv_units = to_units(
+                prefill_data_indices[index_slice],
+                dst_device_data_indices[index_slice],
+            )
+        return kv_units, device_kv_units
+
+    # Build both transfer plans once, then select per destination buffer.
+    units = units_for(slice(None))
 
     if src_layout is not None:
-        if len(src_layout) != len(src_data_ptrs):
-            raise RuntimeError("LayerSplit source descriptors/pointers are incomplete")
-        if dst_layout is None or len(dst_layout) != len(dst_data_ptrs):
-            raise RuntimeError("LayerSplit destination descriptors/pointers are incomplete")
+        if dst_layout is None or dst_item_lens is None:
+            raise RuntimeError("LayerSplit PD requires V4 descriptors on both P and D")
     # Descriptor matching below validates the byte ABI by identity. The legacy
     # positional pre-check cannot describe owner shards and reordered peers.
     if (
@@ -79,8 +103,8 @@ def send_kvcache_generic(
         and mooncake_session_id not in self.state_strides_validated
     ):
         mismatch = self._state_stride_mismatch(
-            src_data_ptrs=src_data_ptrs,
-            dst_data_ptrs=dst_data_ptrs,
+            num_src_entries=len(src_keys),
+            num_dst_entries=len(dst_keys),
             item_lens=item_lens,
             dst_item_lens=dst_item_lens,
             state_type=state_type,
@@ -97,165 +121,72 @@ def send_kvcache_generic(
             )
             return -1
 
-    # Decode pp size should be equal to prefill pp size or 1
-    # Published layer IDs give exact pairing; plain-MHA peers publish none
-    # and keep positional slicing.
-    has_layer_ids = bool(src_layer_ids or dst_layer_ids)
     if src_layout is not None:
-        if dst_layout is None or dst_item_lens is None:
-            raise RuntimeError("LayerSplit PD requires V4 descriptors on both P and D")
         pairs = match_transfer_entries(
             src_layout, dst_layout, item_lens, dst_item_lens
         )
-        layers_params = [
-            (src_data_ptrs[i], dst_data_ptrs[j], item_lens[i]) for i, j in pairs
-        ]
-    elif _uses_flat_entry_layout(
-        mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
-        force_flat=force_flat,
-        has_layer_ids=has_layer_ids,
-        state_type=state_type,
-        num_src_entries=len(src_data_ptrs),
-        num_dst_entries=len(dst_data_ptrs),
-    ):
-        # Layer IDs map PP-local buffers to global decode entries.
-        # Registrations without them retain the existing PP mapping.
-        if has_layer_ids:
-            pairs = build_transfer_entry_pairs(
-                src_layer_ids,
-                dst_layer_ids,
-                len(src_data_ptrs),
-                len(dst_data_ptrs),
-                allow_positional_fallback=self.pp_size == 1,
-            )
-            # An entry elided on either side moves no bytes and has no
-            # registered buffer to write into.
-            layers_params = [
-                (src_data_ptrs[i], dst_data_ptrs[j], item_lens[i])
-                for i, j in pairs
-                if not is_elided_entry(
-                    item_lens[i],
-                    dst_item_lens,
-                    j,
-                    allow_dst_elision=state_type == StateType.DSA,
-                )
-            ]
-        else:
-            src_kv_ptrs, dst_kv_ptrs, layers_current_pp_stage = (
-                self.get_mla_kv_ptrs_with_pp(
-                    src_data_ptrs, dst_data_ptrs, state_type
-                )
-            )
-            mapped_dst_lens = None
-            if dst_item_lens is not None:
-                _, mapped_dst_lens, _ = self.get_mla_kv_ptrs_with_pp(
-                    item_lens, dst_item_lens, state_type
-                )
-            layers_params = [
-                (
-                    src_kv_ptrs[layer_id],
-                    dst_kv_ptrs[layer_id],
-                    item_lens[layer_id],
-                )
-                for layer_id in range(layers_current_pp_stage)
-                if not is_elided_entry(
-                    item_lens[layer_id],
-                    mapped_dst_lens,
-                    layer_id,
-                    allow_dst_elision=state_type == StateType.DSA,
-                )
-            ]
+        layers_params = [(i, j, item_lens[i]) for i, j in pairs]
     else:
-        src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage = (
-            self.get_mha_kv_ptrs_with_pp(src_data_ptrs, dst_data_ptrs)
+        layers_params = self._generic_entry_pairs(
+            num_src_entries=len(src_keys),
+            num_dst_entries=len(dst_keys),
+            item_lens=item_lens,
+            dst_item_lens=dst_item_lens,
+            state_type=state_type,
+            force_flat=force_flat,
+            src_layer_ids=src_layer_ids,
+            dst_layer_ids=dst_layer_ids,
         )
-        # item_lens structure: [k_layer0, k_layer1, ..., k_layerN, v_layer0, v_layer1, ..., v_layerN]
-        # Use correct item lengths for K and V separately
-        if layers_current_pp_stage > len(dst_k_ptrs):
-            logger.error(
-                "Prefill transfer kvcache error, layers_current_pp_stage is out of range: "
-                f"layers_current_pp_stage={layers_current_pp_stage}, len(dst_k_ptrs)={len(dst_k_ptrs)}"
-            )
-            return -1
-        layers_params = [
-            (
-                src_k_ptrs[layer_id],
-                dst_k_ptrs[layer_id],
-                item_lens[layer_id],  # K item length
-            )
-            for layer_id in range(layers_current_pp_stage)
-        ] + [
-            (
-                src_v_ptrs[layer_id],
-                dst_v_ptrs[layer_id],
-                item_lens[layers_current_pp_stage + layer_id],  # V item length
-            )
-            for layer_id in range(layers_current_pp_stage)
-        ]
-    assert layers_params is not None
+    if layers_params is None:
+        return -1
+    # A negative page id would wrap to a huge uint64 offset.
+    for dst_indices in (dst_data_indices, dst_device_data_indices):
+        if (
+            dst_indices is not None
+            and prefill_data_indices.size
+            and dst_indices.size
+            and min(prefill_data_indices.min(), dst_indices.min()) < 0
+        ):
+            raise OverflowError("negative page index in a KV transfer")
 
-    def set_transfer_blocks(
-        src_ptr: int, dst_ptr: int, item_len: int
-    ) -> List[Tuple[int, int, int]]:
-        transfer_blocks = []
-        if dst_device_data_ptrs and int(dst_ptr) in dst_device_data_ptrs:
-            assert (
-                device_prefill_kv_blocks is not None
-                and device_dst_kv_blocks is not None
-            )
-            src_blocks, dst_blocks = (
-                device_prefill_kv_blocks,
-                device_dst_kv_blocks,
-            )
-        else:
-            src_blocks, dst_blocks = prefill_kv_blocks, dst_kv_blocks
-        for prefill_index, decode_index in zip(src_blocks, dst_blocks):
-            src_addr = src_ptr + int(prefill_index[0]) * item_len
-            dst_addr = dst_ptr + int(decode_index[0]) * item_len
-            length = item_len * len(prefill_index)
-            transfer_blocks.append((src_addr, dst_addr, length))
-        return transfer_blocks
-
-    def transfer(transfer_blocks):
-        ret = self._transfer_data(mooncake_session_id, transfer_blocks)
-        if ret != 0:
-            logger.error(
-                "Mooncake transfer rejected: session=%s state=%s blocks=%s "
-                "bytes=%s entries(src_base,dst_base,item_bytes)=%s "
-                "first_blocks(src,dst,bytes)=%s",
-                mooncake_session_id,
-                state_type,
-                len(transfer_blocks),
-                sum(block[2] for block in transfer_blocks),
-                layers_params,
-                transfer_blocks[:8],
-            )
-        return ret
+    def make_layer_copy(
+        src_entry: int, dst_entry: int, item_len: int, units: tuple
+    ) -> Copy:
+        kv_units, device_kv_units = units
+        if dst_device_entries and dst_entry in dst_device_entries:
+            assert device_kv_units is not None
+            kv_units = device_kv_units
+        return Copy(
+            src=src_keys[src_entry],
+            dst=dst_keys[dst_entry],
+            ranges=kv_units * item_len,
+        )
 
     # Worker function for processing a single layer
-    def process_layer(src_ptr: int, dst_ptr: int, item_len: int) -> int:
-        transfer_blocks = set_transfer_blocks(src_ptr, dst_ptr, item_len)
-        return transfer(transfer_blocks)
+    def process_layer(
+        src_entry: int, dst_entry: int, item_len: int, units: tuple
+    ) -> int:
+        return self._transfer_copies(
+            mooncake_session_id,
+            [make_layer_copy(src_entry, dst_entry, item_len, units)],
+        )
 
     # Worker function for processing all layers in a batch
-    def process_layers(layers_params: List[Tuple[int, int, int]]) -> int:
-        transfer_blocks = []
-        for src_ptr, dst_ptr, item_len in layers_params:
-            transfer_blocks.extend(set_transfer_blocks(src_ptr, dst_ptr, item_len))
-        return transfer(transfer_blocks)
+    def process_layers(
+        layers_params: List[Tuple[int, int, int]], units: tuple
+    ) -> int:
+        return self._transfer_copies(
+            mooncake_session_id,
+            [make_layer_copy(*params, units) for params in layers_params],
+        )
 
     if (
         self.enable_custom_mem_pool
         and self.custom_mem_pool_type != "INTRA_NODE_NVLINK"
     ):
         futures = [
-            executor.submit(
-                process_layer,
-                src_ptr,
-                dst_ptr,
-                item_len,
-            )
-            for (src_ptr, dst_ptr, item_len) in layers_params
+            executor.submit(process_layer, *params, units)
+            for params in layers_params
         ]
         return self._await_transfer_futures(futures)
     else:
@@ -264,56 +195,16 @@ def send_kvcache_generic(
         # users explicitly opt in to bounded index batches.
         max_batch_indices = self.max_transfer_batch_indices
         if max_batch_indices <= 0 or prefill_data_indices.size <= max_batch_indices:
-            return process_layers(layers_params)
-
-        def process_index_batch(
-            prefill_blocks,
-            dst_blocks,
-            device_prefill_blocks=None,
-            device_dst_blocks=None,
-        ) -> int:
-            transfer_blocks = []
-            for src_ptr, dst_ptr, item_len in layers_params:
-                if dst_device_data_ptrs and int(dst_ptr) in dst_device_data_ptrs:
-                    assert (
-                        device_prefill_blocks is not None
-                        and device_dst_blocks is not None
-                    )
-                    src_blocks, target_blocks = (
-                        device_prefill_blocks,
-                        device_dst_blocks,
-                    )
-                else:
-                    src_blocks, target_blocks = prefill_blocks, dst_blocks
-                for prefill_index, decode_index in zip(src_blocks, target_blocks):
-                    src_addr = src_ptr + int(prefill_index[0]) * item_len
-                    dst_addr = dst_ptr + int(decode_index[0]) * item_len
-                    length = item_len * len(prefill_index)
-                    transfer_blocks.append((src_addr, dst_addr, length))
-            return transfer(transfer_blocks)
+            return process_layers(layers_params, units)
 
         for start in range(
             0,
             prefill_data_indices.size,
             max_batch_indices,
         ):
-            batch_prefill_blocks, batch_dst_blocks = group_concurrent_contiguous(
-                prefill_data_indices[start : start + max_batch_indices],
-                dst_data_indices[start : start + max_batch_indices],
-            )
-            batch_device_prefill_blocks = batch_device_dst_blocks = None
-            if dst_device_data_indices is not None:
-                batch_device_prefill_blocks, batch_device_dst_blocks = (
-                    group_concurrent_contiguous(
-                        prefill_data_indices[start : start + max_batch_indices],
-                        dst_device_data_indices[start : start + max_batch_indices],
-                    )
-                )
-            ret = process_index_batch(
-                batch_prefill_blocks,
-                batch_dst_blocks,
-                batch_device_prefill_blocks,
-                batch_device_dst_blocks,
+            ret = process_layers(
+                layers_params,
+                units_for(slice(start, start + max_batch_indices)),
             )
             if ret != 0:
                 return ret
@@ -331,42 +222,42 @@ def send_kvcache(
     dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
     dst_kv_item_len: Optional[int] = None,
     dst_attn_tp_size: Optional[int] = None,
+    dst_num_draft_entries: Optional[int] = None,
     v4_transfer_metadata: Optional[dict] = None,
 ):
     self._validate_envelope_kv_layout(
         dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
     )
-    dst_device_kv_ptrs = None
+    dst_device_entries = None
     if dst_device_kv_indices is not None:
         compression_ratios = self.kv_args.mla_compression_ratios
-        if compression_ratios is None:
-            # GLM DSA: main KV goes to host, the appended dense NextN KV
-            # uses target logical device IDs. Match destination layer IDs,
-            # including when P splits its layer buffers across CP ranks.
-            if not dst_layer_ids or len(dst_layer_ids) != len(dst_kv_ptrs):
-                raise ValueError("DSA HiSparse MTP transfer requires KV layer IDs")
-            main_layers = self.model_config.num_hidden_layers
-            dst_device_kv_ptrs = {
-                ptr
-                for ptr, layer in zip(dst_kv_ptrs, dst_layer_ids)
-                if layer >= main_layers
-            }
-            if not dst_device_kv_ptrs:
-                raise ValueError(
-                    "DSA HiSparse transfer is missing draft KV buffers"
-                )
-        else:
+        if compression_ratios is not None:
             if len(dst_kv_ptrs) == len(self.kv_args.kv_data_ptrs):
                 start = self.kv_args.prefill_start_layer
                 end = self.kv_args.prefill_end_layer
                 assert end is not None
                 compression_ratios = compression_ratios[start:end]
-            c4_layer_num = sum(ratio == 4 for ratio in compression_ratios)
-            dst_device_kv_ptrs = set(dst_kv_ptrs[c4_layer_num:])
+            host_backed_kv_count = sum(ratio == 4 for ratio in compression_ratios)
+        else:
+            # The remote target prefix is host-backed, even across PP stages;
+            # only the draft suffix uses logical device page IDs. Only the
+            # last prefill PP stage owns a draft runner, so a non-last stage
+            # registers no local draft entries and must take the boundary
+            # from the destination's registration.
+            num_draft_entries = (
+                dst_num_draft_entries
+                if dst_num_draft_entries is not None
+                else self.kv_args.num_draft_entries
+            )
+            if not 0 < num_draft_entries < len(dst_kv_ptrs):
+                raise ValueError(
+                    "HiSparse spec PD transfer requires an appended device-only "
+                    "draft KV buffer"
+                )
+            host_backed_kv_count = len(dst_kv_ptrs) - num_draft_entries
+        dst_device_entries = set(range(host_backed_kv_count, len(dst_kv_ptrs)))
     return self._send_kvcache_generic(
         mooncake_session_id=mooncake_session_id,
-        src_data_ptrs=self.kv_args.kv_data_ptrs,
-        dst_data_ptrs=dst_kv_ptrs,
         item_lens=self.kv_args.kv_item_lens,
         prefill_data_indices=prefill_kv_indices,
         dst_data_indices=dst_kv_indices,
@@ -375,7 +266,9 @@ def send_kvcache(
         src_layer_ids=self.kv_args.kv_layer_ids,
         dst_layer_ids=dst_layer_ids,
         dst_device_data_indices=dst_device_kv_indices,
-        dst_device_data_ptrs=dst_device_kv_ptrs,
+        dst_device_entries=dst_device_entries,
+        src_keys=self._local_keys.kv,
+        dst_keys=self._peers[mooncake_session_id].keys.kv,
         src_layout=(
             self.kv_args.v4_transfer_metadata["kv"]
             if self.cp_cache_layer_split
@@ -430,7 +323,14 @@ def maybe_send_extra(
         )
         if indices is None:
             continue
-        src_data_ptrs = self.kv_args.state_data_ptrs[i]
+        if (
+            st == StateType.DSA
+            and target_rank_registration_info is not None
+            and target_rank_registration_info.requires_dcp_relayout
+            and self._dsa_index_k_relayout
+        ):
+            continue
+        src_keys = self._local_keys.state[i]
         src_item_lens = self.kv_args.state_item_lens[i]
         src_dim_per_tensor = (
             self.kv_args.state_dim_per_tensor[i]
@@ -458,14 +358,8 @@ def maybe_send_extra(
                 target_rank_registration_info.dst_state_types,
                 i,
             )
-            dst_data_ptrs = (
-                target_rank_registration_info.dst_state_data_ptrs[
-                    dst_component_index
-                ]
-                if dst_component_index
-                < len(target_rank_registration_info.dst_state_data_ptrs)
-                else []
-            )
+            peer_state_keys = self._peers[req.mooncake_session_id].keys.state
+            dst_keys = peer_state_keys[i] if i < len(peer_state_keys) else ()
             dst_item_lens = (
                 target_rank_registration_info.dst_state_item_lens[
                     dst_component_index
@@ -491,8 +385,9 @@ def maybe_send_extra(
                 else []
             )
         else:
-            dst_data_ptrs, dst_item_lens, dst_dim_per_tensor = [], [], []
+            dst_item_lens, dst_dim_per_tensor = [], []
             dst_state_layer_ids = []
+            dst_keys = ()
         dst_indices = (
             req.dst_state_indices[dst_component_index]
             if dst_component_index < len(req.dst_state_indices)
@@ -519,10 +414,8 @@ def maybe_send_extra(
                     self._send_hcu_kda_state(
                         req,
                         indices,
-                        src_data_ptrs,
                         src_item_lens,
                         src_dim_per_tensor,
-                        dst_data_ptrs,
                         dst_indices,
                         dst_item_lens,
                         dst_dim_per_tensor,
@@ -531,6 +424,8 @@ def maybe_send_extra(
                         src_slice_outer_counts,
                         src_state_layer_ids,
                         dst_state_layer_ids,
+                        src_keys=src_keys,
+                        dst_keys=dst_keys,
                     )
                     or rc
                 )
@@ -543,10 +438,8 @@ def maybe_send_extra(
                     self._send_mamba_state_slice(
                         req,
                         indices,
-                        src_data_ptrs,
                         src_item_lens,
                         src_dim_per_tensor,
-                        dst_data_ptrs,
                         dst_indices,
                         dst_item_lens,
                         dst_dim_per_tensor,
@@ -556,6 +449,8 @@ def maybe_send_extra(
                         src_slice_outer_counts,
                         src_state_layer_ids,
                         dst_state_layer_ids,
+                        src_keys=src_keys,
+                        dst_keys=dst_keys,
                     )
                     or rc
                 )
@@ -564,13 +459,13 @@ def maybe_send_extra(
                     self._send_mamba_state(
                         req,
                         indices,
-                        src_data_ptrs,
                         src_item_lens,
-                        dst_data_ptrs,
                         dst_indices,
                         src_state_layer_ids,
                         dst_state_layer_ids,
                         dst_item_lens,
+                        src_keys=src_keys,
+                        dst_keys=dst_keys,
                     )
                     or rc
                 )
@@ -578,15 +473,15 @@ def maybe_send_extra(
             rc = (
                 self._send_slot_state(
                     req,
-                    src_data_ptrs,
                     src_item_lens,
-                    dst_data_ptrs,
                     dst_item_lens,
                     list(indices),
                     list(dst_indices),
                     st.value,
                     src_state_layer_ids,
                     dst_state_layer_ids,
+                    src_keys=src_keys,
+                    dst_keys=dst_keys,
                 )
                 or rc
             )
@@ -612,17 +507,17 @@ def maybe_send_extra(
                 )
             if is_qwen4_qsa_state and target_rank_registration_info is not None:
                 # Reject QSA state layout mismatches up front.
-                if len(dst_item_lens) != len(dst_data_ptrs):
+                if len(dst_item_lens) != len(dst_keys):
                     raise RuntimeError(
                         f"Replicated {st.upper()} destination pointer/item-length "
                         "metadata is inconsistent: "
-                        f"dst ptrs={len(dst_data_ptrs)} lens={len(dst_item_lens)}"
+                        f"dst ptrs={len(dst_keys)} lens={len(dst_item_lens)}"
                     )
                 qsa_entry_pairs = build_transfer_entry_pairs(
                     src_state_layer_ids,
                     dst_state_layer_ids,
-                    len(src_data_ptrs),
-                    len(dst_data_ptrs),
+                    len(src_keys),
+                    len(dst_keys),
                     allow_positional_fallback=self.pp_size == 1,
                 )
                 layout_mismatches = [
@@ -678,9 +573,7 @@ def maybe_send_extra(
                     self._send_swa_state_slice(
                         req=req,
                         prefill_swa_page_indices=src_indices,
-                        src_state_data_ptrs=src_data_ptrs,
                         src_state_item_lens=src_item_lens,
-                        dst_state_data_ptrs=dst_data_ptrs,
                         dst_swa_page_indices=dst_indices_local,
                         dst_state_item_lens=dst_item_lens,
                         dst_tp_rank=target_rank_registration_info.dst_tp_rank,
@@ -688,6 +581,8 @@ def maybe_send_extra(
                             target_rank_registration_info.dst_attn_tp_size
                         ),
                         executor=executor,
+                        src_keys=src_keys,
+                        dst_keys=dst_keys,
                     )
                     or rc
                 )
@@ -695,8 +590,6 @@ def maybe_send_extra(
             rc = (
                 self._send_kvcache_generic(
                     mooncake_session_id=req.mooncake_session_id,
-                    src_data_ptrs=src_data_ptrs,
-                    dst_data_ptrs=dst_data_ptrs,
                     item_lens=src_item_lens,
                     prefill_data_indices=np.array(src_indices, dtype=np.int32),
                     dst_data_indices=np.array(dst_indices_local, dtype=np.int32),
@@ -735,26 +628,35 @@ def maybe_send_extra(
                     ),
                     dst_item_lens=dst_item_lens,
                     bootstrap_room=req.room,
+                    src_keys=src_keys,
+                    dst_keys=dst_keys,
                 )
                 or rc
             )
             if self.request_status.get(req.room, KVPoll.Failed) == KVPoll.Failed:
                 return rc
         elif st in (StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV):
-            # Compacted layer lists require equal TP and PP=1 on both peers.
-            if self.pp_size is not None and self.pp_size > 1:
-                raise RuntimeError(
-                    "PD disagg: PP>1 not supported for MiniMax state yet."
-                )
-            if (
-                target_rank_registration_info is not None
-                and self.attn_tp_size
-                != target_rank_registration_info.dst_attn_tp_size
-            ):
-                raise RuntimeError(
-                    "PD disagg: heterogeneous TP not supported for MiniMax "
-                    "state yet."
-                )
+            # Compacted per-stage layer lists pair by global layer id; under
+            # PP, build_transfer_entry_pairs rejects a peer without ids.
+            dst_attn_tp_size = (
+                self.attn_tp_size
+                if target_rank_registration_info is None
+                else target_rank_registration_info.dst_attn_tp_size
+            )
+            if dst_attn_tp_size != self.attn_tp_size:
+                if st == StateType.MINIMAX_DENSE_KV:
+                    raise RuntimeError(
+                        "PD disagg: heterogeneous TP not supported for MiniMax "
+                        "dense KV state."
+                    )
+                # The index state is replicated per rank: with fewer decode
+                # ranks, one of the prefill ranks feeding a decode rank sends it.
+                if (
+                    self.attn_tp_size > dst_attn_tp_size
+                    and self.kv_args.engine_rank
+                    % (self.attn_tp_size // dst_attn_tp_size)
+                ):
+                    continue
             src_indices = list(indices)
             dst_indices_local = list(dst_indices)
             if st == StateType.MINIMAX_DENSE_KV:
@@ -770,13 +672,16 @@ def maybe_send_extra(
             rc = (
                 self._send_kvcache_generic(
                     mooncake_session_id=req.mooncake_session_id,
-                    src_data_ptrs=src_data_ptrs,
-                    dst_data_ptrs=dst_data_ptrs,
                     item_lens=src_item_lens,
                     prefill_data_indices=np.array(src_indices, dtype=np.int32),
                     dst_data_indices=np.array(dst_indices_local, dtype=np.int32),
                     executor=executor,
+                    state_type=st,
                     force_flat=True,
+                    src_layer_ids=src_state_layer_ids,
+                    dst_layer_ids=dst_state_layer_ids,
+                    src_keys=src_keys,
+                    dst_keys=dst_keys,
                 )
                 or rc
             )
@@ -786,54 +691,68 @@ def maybe_send_extra(
 def send_slot_state(
     self,
     req: TransferInfo,
-    src_ptrs: list[int],
     src_item_lens: list[int],
-    dst_ptrs: list[int],
     dst_item_lens: list[int],
     src_indices: list[int],
     dst_indices: list[int],
     label: str,
     src_layer_ids: Optional[List[int]] = None,
     dst_layer_ids: Optional[List[int]] = None,
+    *,
+    src_keys: Sequence[MooncakeBufferKey],
+    dst_keys: Sequence[MooncakeBufferKey],
 ) -> int:
     try:
         if src_layer_ids or dst_layer_ids:
             pairs = build_transfer_entry_pairs(
                 src_layer_ids or [],
                 dst_layer_ids or [],
-                len(src_ptrs),
-                len(dst_ptrs),
+                len(src_keys),
+                len(dst_keys),
                 allow_positional_fallback=False,
             )
-            src_ptrs = [src_ptrs[i] for i, _ in pairs]
-            src_item_lens = [src_item_lens[i] for i, _ in pairs]
-            dst_ptrs = [dst_ptrs[j] for _, j in pairs]
-            dst_item_lens = [dst_item_lens[j] for _, j in pairs]
+            src_entries = [i for i, _ in pairs]
+            dst_entries = [j for _, j in pairs]
+            src_item_lens = [src_item_lens[i] for i in src_entries]
+            dst_item_lens = [dst_item_lens[j] for j in dst_entries]
+            src_entry_keys = [src_keys[i] for i in src_entries]
+            dst_entry_keys = [dst_keys[j] for j in dst_entries]
         else:
-            dst_ptrs = slice_dsa_tail_dst_ptrs_for_pp(
-                src_ptrs,
-                dst_ptrs,
+            dst_entries = slice_dsa_tail_dst_ptrs_for_pp(
+                list(range(len(src_keys))),
+                list(range(len(dst_keys))),
                 self.kv_args.prefill_start_layer,
                 self.kv_args.prefill_end_layer,
             )
             dst_item_lens = slice_dsa_tail_dst_ptrs_for_pp(
-                src_ptrs,
+                list(range(len(src_keys))),
                 dst_item_lens,
                 self.kv_args.prefill_start_layer,
                 self.kv_args.prefill_end_layer,
             )
-        transfer_blocks = build_dsa_tail_transfer_blocks(
-            src_ptrs,
-            src_item_lens,
-            dst_ptrs,
-            src_indices,
-            dst_indices,
-            dst_item_lens,
-        )
+            src_entry_keys = list(src_keys)
+            dst_entry_keys = [dst_keys[j] for j in dst_entries]
+        copies = []
+        for src_entry, (src_len, dst_len) in enumerate(
+            zip(src_item_lens, dst_item_lens)
+        ):
+            # Zero pointers make the helper's addresses offsets into each entry.
+            blocks = build_dsa_tail_transfer_blocks(
+                [0], [src_len], [0], src_indices, dst_indices, [dst_len]
+            )
+            # A zero-row index entry yields no blocks and is not registered.
+            if blocks:
+                copies.append(
+                    Copy(
+                        src=src_entry_keys[src_entry],
+                        dst=dst_entry_keys[src_entry],
+                        ranges=copy_ranges(blocks),
+                    )
+                )
     except ValueError as exc:
         logger.error("%s: %s", label, exc)
         return -1
-    return self._transfer_data(req.mooncake_session_id, transfer_blocks)
+    return self._transfer_copies(req.mooncake_session_id, copies)
 
 
 def await_transfer_futures(self, futures) -> int:
@@ -969,10 +888,8 @@ def send_hcu_kda_state(
     self,
     req,
     indices,
-    src_ptrs,
     src_items,
     src_dims,
-    dst_ptrs,
     dst_indices,
     dst_items,
     dst_dims,
@@ -981,6 +898,8 @@ def send_hcu_kda_state(
     outer_counts,
     src_ids,
     dst_ids,
+    src_keys=None,
+    dst_keys=None,
 ):
     src_size, src_rank = (
         (self.attn_cp_size, self.attn_cp_rank)
@@ -1000,20 +919,19 @@ def send_hcu_kda_state(
         return self._send_mamba_state(
             req,
             indices,
-            src_ptrs,
             src_items,
-            dst_ptrs,
             dst_indices,
             src_ids,
             dst_ids,
+            dst_items,
+            src_keys=src_keys,
+            dst_keys=dst_keys,
         )
     return self._send_mamba_state_slice(
         req,
         indices,
-        src_ptrs,
         src_items,
         src_dims,
-        dst_ptrs,
         dst_indices,
         dst_items,
         dst_dims,
@@ -1023,6 +941,8 @@ def send_hcu_kda_state(
         outer_counts,
         src_ids,
         dst_ids,
+        src_keys=src_keys,
+        dst_keys=dst_keys,
         src_shard_size=src_size,
         src_shard_rank=src_rank,
     )
@@ -1033,10 +953,8 @@ def send_mamba_state_slice(
     self,
     req: TransferInfo,
     prefill_mamba_index: list,
-    src_state_data_ptrs: list[int],
     src_state_item_lens: list[int],
     src_state_dim_per_tensor: list[int],
-    dst_state_data_ptrs: list[int],
     dst_mamba_index: list,
     dst_state_item_lens: list[int],
     dst_state_dim_per_tensor: list[int],
@@ -1049,6 +967,8 @@ def send_mamba_state_slice(
     *,
     src_shard_size: Optional[int] = None,
     src_shard_rank: Optional[int] = None,
+    src_keys: Sequence[MooncakeBufferKey],
+    dst_keys: Sequence[MooncakeBufferKey],
 ):
     """Transfer Mamba states with TP slice support.
 
@@ -1075,13 +995,13 @@ def send_mamba_state_slice(
         return self._send_mamba_state(
             req,
             prefill_mamba_index,
-            src_state_data_ptrs,
             src_state_item_lens,
-            dst_state_data_ptrs,
             dst_mamba_index,
             src_layer_ids,
             dst_layer_ids,
             dst_state_item_lens,
+            src_keys=src_keys,
+            dst_keys=dst_keys,
         )
 
     source_size = self.state_tp_size if src_shard_size is None else src_shard_size
@@ -1092,16 +1012,15 @@ def send_mamba_state_slice(
     )
     dst_tp_rank_in_group = dst_tp_rank % dst_attn_tp_size
 
-    transfer_blocks = []
+    copies = []
     pairs = build_transfer_entry_pairs(
         src_layer_ids or [],
         dst_layer_ids or [],
-        len(src_state_data_ptrs),
-        len(dst_state_data_ptrs),
+        len(src_keys),
+        len(dst_keys),
         allow_positional_fallback=self.pp_size == 1,
     )
     for i, j in pairs:
-        dst_state_ptr = dst_state_data_ptrs[j]
         src_item_len = src_state_item_lens[i]
         dst_item_len = dst_state_item_lens[j]
         src_dim = src_state_dim_per_tensor[i]
@@ -1118,11 +1037,9 @@ def send_mamba_state_slice(
             and i < len(src_state_slice_outer_counts)
             else 1
         )
-        for (
-            src_offset,
-            dst_offset,
-            bytes_to_send,
-        ) in compute_mamba_state_slice_byte_blocks(
+        src_slot = src_item_len * int(prefill_mamba_index[0])
+        dst_slot = dst_item_len * int(dst_mamba_index[0])
+        blocks = compute_mamba_state_slice_byte_blocks(
             src_item_len=src_item_len,
             dst_item_len=dst_item_len,
             src_dim=src_dim,
@@ -1133,18 +1050,19 @@ def send_mamba_state_slice(
             dst_tp_rank_in_group=dst_tp_rank_in_group,
             local_tp_rank_in_group=local_tp_rank_in_group,
             conv_shard_groups=conv_shard_groups,
-        ):
-            src_addr = (
-                src_state_data_ptrs[i]
-                + src_item_len * int(prefill_mamba_index[0])
-                + src_offset
+        )
+        copies.append(
+            Copy(
+                src=src_keys[i],
+                dst=dst_keys[j],
+                ranges=copy_ranges(
+                    (src_slot + src_offset, dst_slot + dst_offset, length)
+                    for src_offset, dst_offset, length in blocks
+                ),
             )
-            dst_addr = (
-                dst_state_ptr + dst_item_len * int(dst_mamba_index[0]) + dst_offset
-            )
-            transfer_blocks.append((src_addr, dst_addr, bytes_to_send))
+        )
 
-    return self._transfer_data(req.mooncake_session_id, transfer_blocks)
+    return self._transfer_copies(req.mooncake_session_id, copies)
 
 
 
