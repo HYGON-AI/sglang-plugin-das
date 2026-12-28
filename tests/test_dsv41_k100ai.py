@@ -244,18 +244,20 @@ class TestPagedPrefill(unittest.TestCase):
                 self.assertFalse(backend._use_gfx928_paged_prefill())
 
     def test_adjacent_requests_and_chunk_boundary(self):
-        scores = torch.arange(192, dtype=torch.float32).repeat(257, 1)
-        offsets = torch.full((257,), 63, dtype=torch.int32)
+        scores = torch.arange(257 * 192, dtype=torch.float32).reshape(257, 192)
+        offsets = torch.arange(257, dtype=torch.int32) % 64
+        offsets[-1] = 1
         lengths = torch.full((257,), 66, dtype=torch.int32)
         lengths[0] = 0
         lengths[-1] = 1
         result = backend._unpad_gfx928_logits(scores, offsets, lengths, 68)
         self.assertEqual(result.shape, (257, 68))
-        self.assertTrue(torch.isneginf(result[0]).all())
-        torch.testing.assert_close(result[1, :66], scores[1, 63:129])
-        self.assertTrue(torch.isneginf(result[1, 66:]).all())
-        self.assertEqual(result[-1, 0], 63)
-        self.assertTrue(torch.isneginf(result[-1, 1:]).all())
+        for row, (offset, length) in enumerate(zip(offsets.tolist(), lengths.tolist())):
+            with self.subTest(row=row):
+                torch.testing.assert_close(
+                    result[row, :length], scores[row, offset : offset + length]
+                )
+                self.assertTrue(torch.isneginf(result[row, length:]).all())
 
     @patch.dict(os.environ, SGLANG_HCU_K100_PAGED_PREFILL="1")
     def test_candidate_blocks_are_not_requested_on_k100(self):
