@@ -111,9 +111,15 @@ def register_hooks(registry=None) -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     if registry is not None:
-        from hcu_sglang.multimodal_gen import minimax_h3_teacache
+        from hcu_sglang.multimodal_gen import minimax_h3_teacache, minimax_h3_ulysses
 
         HookRegistry = registry
+        HookRegistry.register(
+            "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
+            "_minimax_h3_collective_pipelined_attention",
+            minimax_h3_ulysses.around_collective_pipelined_attention,
+            HookType.AROUND,
+        )
         minimax_h3_teacache.register_hooks(registry, HookType)
 
     from hcu_sglang.multimodal_gen import minimax_h3_vae
