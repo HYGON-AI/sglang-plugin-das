@@ -7814,7 +7814,7 @@ gfx938 实机验证使用整理前的临时补丁，配置为 TP8/EP8、交错 C
 
 ## 2026-12-22 Kimi-K2.7-Code INT4 启动配置
 
-`hcu_sglang/recipes.py` 从本地权重配置识别 KimiK25 架构、文本 MoE 形状、BF16 与 compressed-tensors 对称分组 INT4（组长 32，无激活量化）。`launch_configs/kimi-k27-code-w4a16.yaml` 只在 gfx938、TP8、PP1、EP1 和自动 MoE runner 下启用。不依赖目录名；具有相同配置的权重也会匹配。沿用显式环境变量、配置文件、配方默认值的优先级，不修改 Adapter 或算子实现。
+`hcu_sglang/recipes.py` 从本地权重配置识别 KimiK25 架构、文本 MoE 形状、BF16 与 compressed-tensors 对称分组 INT4（组长 32，无激活量化）。内置配方 `kimi-k27-code-w4a16.yaml` 对应 gfx938 + PP1，`kimi-k27-code-w4a16-pp2.yaml` 对应 gfx936 + PP2；两者均要求 TP8、EP1 和自动 MoE runner。启动时需使用包含 `config.json` 的本地权重目录，单独传入远端模型 ID 不会触发上述自动匹配。不依赖目录名；具有相同配置的权重也会匹配。沿用显式环境变量、配置文件、配方默认值的优先级，不修改 Adapter 或算子实现。
 
 从启动脚本移除 `SGLANG_USE_LIGHTOP`、`SGLANG_USE_OPT_CAT`、`SGLANG_USE_MARLIN_W4A16_MOE` 和 `SGLANG_ROCM_USE_AITER_MOE` 后，启动日志确认四项由配方设为 1。`tests/test_recipe_apply_dryrun.py` 覆盖默认值、显式覆盖及不匹配路径。四个相关测试文件共 64 项及 21 个子测试通过。SGLang 1.0.0 与 Adapter 联合启动时，8 个 rank 均记录 Marlin GEMM1+2 图捕获（M=8192、1）；中文问候、多轮记忆与计算、代码生成、8728 token 分块检索均通过，与显式配置的最终文本一致。未逐一跟踪其他算子调用，未验证全量精度、性能或其他设备。
 
