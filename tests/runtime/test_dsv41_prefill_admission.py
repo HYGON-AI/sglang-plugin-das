@@ -1,5 +1,6 @@
 """HCU overlap admission must preserve the result snapshot and middle chunks."""
-from types import SimpleNamespace
+from array import array
+from types import MethodType, SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import Mock, patch
 
@@ -45,6 +46,34 @@ class AdmissionTest(TestCase):
         self.assertEqual(self.batch.reqs, [self.middle, self.long])
         self.assertFalse(self.batch.batch_is_full)
         self.assertEqual(self.snapshot, [self.last, self.middle, self.done, self.long])
+
+    def test_v1_requests_use_the_queued_extend_snapshot(self):
+        from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        last, middle, long = [
+            Req(rid, "", array("q", [1, 2, 3]), SamplingParams(max_new_tokens=limit))
+            for rid, limit in (("last", 1), ("middle", 1), ("long", 2))
+        ]
+        launched = ScheduleBatch(
+            reqs=[last, middle, long], chunked_req=middle, forward_mode=ForwardMode.EXTEND
+        )
+        launched.add_inflight_step()
+        snapshot = launched.copy()
+        self.scheduler.result_queue = [(snapshot, None)]
+        self.scheduler._reqs_finishing_inflight = MethodType(
+            Scheduler._reqs_finishing_inflight, self.scheduler
+        )
+        self.batch.reqs = launched.reqs
+        self.call_hook(True)
+        self.assertEqual(self.batch.reqs, [middle, long])
+        self.assertFalse(self.batch.batch_is_full)
+        self.assertEqual(snapshot.reqs, [last, middle, long])
+        self.assertIs(snapshot.chunked_req, middle)
+        snapshot.drop_inflight_step()
+        self.assertEqual([req.inflight_steps for req in snapshot.reqs], [0, 0, 0])
 
     def test_decode_result_only_prunes_already_finished(self):
         self.scheduler.result_queue[0][0].forward_mode.is_extend.return_value = False
