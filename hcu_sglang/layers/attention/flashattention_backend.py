@@ -324,6 +324,23 @@ def prepare_paged_mha_query(
     ``layer.k_scale``. The fa3 varlen entry requires q/k/v descales for an
     fp8 prefix decode, so fill the missing ones (1.0 when no scale is set).
     """
+    if (
+        is_prefill
+        and ver == 3
+        and self.use_mla
+        and self.kv_cache_dtype == torch.float8_e5m2
+        and q.dtype == torch.bfloat16
+        and q_rope is None
+        and k_rope is None
+        and layer.head_dim == 192
+        and layer.v_head_dim == 128
+        and is_hcu()
+    ):
+        from hcu_sglang.layers.attention.flashattention_interface import is_native_fp8
+
+        if not is_native_fp8(self.kv_cache_dtype):
+            return q, q_rope, k_rope, None, None
+
     out = wrapped(
         self,
         q,

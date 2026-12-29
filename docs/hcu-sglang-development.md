@@ -9575,3 +9575,9 @@ EvalScope 1.16.0 通过 OpenAI 兼容接口流式评测。每套跑一轮，使�
 逐条核对 4,254 条预测、判分与汇总报告，无缺题、重复或请求错误。DP8 在 HumanEval、GPQA Diamond、RealWorldQA 各有一题达到输出上限，CP8 在 GPQA Diamond 有一题达到上限。四题均未输出最终答案，按错误保留，单题复查不替换原分。
 
 两种配置均通过图文并发检查。CP8 的 32,768、32,769 和 65,543 token 检索请求均正确返回指定内容。`tests/runtime/test_dsv41_megamoe_vision.py` 覆盖开关、拓扑、权重检查和原有分支。`test_dsv41_mm_padding.py` 使用两组特征生成不同的图像占位值。本地 L0 和导览检查通过，镜像内视觉开关、图像占位和 CP 尾部布局共 13 项测试全部通过。 既有编码器和分离部署 CPU 测试依赖的宿主源码指纹不匹配，未执行。合入后新镜像、多机分离部署及其他量化配置尚待验证。
+
+## DeepSeek MLA 预填充与 E5M2 缓存
+
+在 gfx936 上用 DeepSeek-V3-0324 INT8、BF16 激活、E5M2 KV、TP16 和 EAGLE 启动服务。检查预热和首个生成请求。FA3 的 192/128 MLA 预填充在设备缺少原生 FP8 支持时保留 BF16 查询，跳过 FP8 反量化参数，缓存存储格式不变。运行 `python -m pytest tests/runtime/deepseek_mla_prefill.py` 检查分支选择。
+
+SGLang 1.0.0 测试镜像上，同输入对照中原 FA 输出含 NaN，修复后最大绝对误差约 0.00746，双机预热通过。尚未在当前分支重建镜像复测，未覆盖 gfx938 实机及性能回归。
