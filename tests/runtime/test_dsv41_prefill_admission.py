@@ -52,6 +52,26 @@ class AdmissionTest(TestCase):
         self.assertEqual(self.batch.reqs, [self.last, self.middle, self.long])
         self.scheduler._reqs_finishing_inflight.assert_not_called()
 
+    def test_inflight_steps_preserve_middle_chunk_and_snapshot(self):
+        snapshot = self.scheduler.result_queue[0][0]
+        snapshot.chunked_req = self.middle
+        del self.scheduler.result_queue
+        for req in (self.last, self.middle):
+            del req.inflight_middle_chunks
+        step = SimpleNamespace(batch=snapshot)
+        self.scheduler.inflight_steps = [step]
+        self.call_hook(True)
+        self.assertEqual(self.batch.reqs, [self.middle, self.long])
+        self.assertEqual(self.scheduler.inflight_steps, [step])
+        self.assertEqual(self.snapshot, [self.last, self.middle, self.done, self.long])
+
+    def test_empty_inflight_steps(self):
+        del self.scheduler.result_queue
+        self.scheduler.inflight_steps = []
+        self.call_hook(True)
+        self.assertEqual(self.batch.reqs, [self.last, self.middle, self.long])
+        self.scheduler._reqs_finishing_inflight.assert_not_called()
+
     def test_quick_disable_preserves_batch(self):
         self.call_hook(False)
         self.batch.filter_batch.assert_not_called()

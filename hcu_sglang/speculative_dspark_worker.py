@@ -1225,6 +1225,24 @@ class _WorkerMethods:
         if not self._hosts_draft:
             return
 
+        # The inherited 1.0.1 verify-tier helper reads this even in static
+        # mode. init_attention_backends enables it for capable compact backends.
+        self._compact_attention_dp = False
+        if self.enable_dp_spec_prefill_coordination and hasattr(
+            DSparkWorkerV2, "_forward_dp_spec_prefill_coordination"
+        ):
+            from sglang.srt.speculative.draft_parallel import (
+                model_draft_parallel_spec,
+                resolve_draft_parallel_layout,
+            )
+
+            draft_spec = model_draft_parallel_spec(
+                self.model_runner.spec_aux_config.draft_model_config,
+                spec_algorithm=self.model_runner.spec_algorithm,
+                dspark_is_moe=self._draft_is_moe,
+            )
+            self.draft_parallel_layout = resolve_draft_parallel_layout(draft_spec)
+
         self._draft_dp_context_enabled = (
             get_parallel().attn_dp_enabled and not self._draft_is_moe
         )
@@ -1635,6 +1653,7 @@ class _WorkerMethods:
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         if not self._hosts_draft or self._is_lifecycle_only_pp_prefill_rank:
             return
@@ -1656,10 +1675,14 @@ class _WorkerMethods:
                     memory_pool_config.swa_max_total_num_tokens
                 ),
             )
+        # 1.0.1 shares the target sampling table with the folded draft sampler.
+        # Older TpModelWorker builds have no sampling_params_pool keyword.
+        sampling = {} if sampling_params_pool is None else {"sampling_params_pool": sampling_params_pool}
         self._draft_worker.alloc_memory_pool(
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            **sampling,
         )
 
     def init_attention_backends(self):
@@ -2339,14 +2362,11 @@ class _WorkerMethods:
             [draft_block_ids[:, :1], draft_tokens], dim=1
         ).contiguous()
 
-        # Must stay ahead of the target verify launch below. v1.0.1 replaced the
-        # GrammarTree + build_grammar_vocab_mask pair with HostVerifyTree and
-        # `build_verify_grammar_mask` (sglang.srt.sampling.grammar_mask), and the
-        # host tree is needed for grammar masks and custom logit processors.
+        verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
+            batch, VerifyRows.block(verify_ids_2d, positions=verify_window.positions_2d)
+        )
         host_tree = (
-            HostVerifyTree.from_block(verify_ids_2d)
-            if (facts.grammar or facts.custom_logit_processor)
-            else None
+            HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
         )
 
         # A live grammar (or any logits-editing stage) forces the eager path: the
@@ -2406,42 +2426,30 @@ class _WorkerMethods:
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
-        if host_tree is not None:
-            # run_compact scatters its rows back to (bs * chain_len), so the mask
-            # lines up with the logits on both verify paths. Under overlap the
-            # barrier first advances the grammar FSM over the queued results
-            # (v1.0.1 moved that out of the mask builder into the caller).
-            barrier = (
-                grammar_barrier
-                if grammar_barrier is not None
-                else getattr(self.target_worker, "sampling_barrier", None)
-            )
-            if barrier is not None:
-                # Advances the grammar FSMs over the queued results; the custom
-                # logit processor stage that consumes its pending-output ids is
-                # upstream-only and is not part of this copy yet.
-                barrier()
-            if facts.grammar:
-                grammar_mask = build_verify_grammar_mask(
-                    grammars=batch.sampling_info.grammars,
-                    tree=host_tree,
-                    vocab_size=batch.sampling_info.vocab_size,
-                    device=logits_output.next_token_logits.device,
-                )
-                if grammar_mask is not None:
-                    grammar_mask.apply(logits_output.next_token_logits)
-
         epilogue = self._verify_executor.verify_epilogue
         folded_accept = (
             fold_eligible
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        # Adjust the scattered block rows before accept. With no edits, preserve
+        # the simulated greedy path's sampling_info sentinel.
+        target_logits, adjusted_info = verify.adjust(
+            logits_output,
+            host_tree=host_tree,
+            barrier=(
+                grammar_barrier
+                if grammar_barrier is not None
+                else getattr(self.target_worker, "sampling_barrier", None)
+            ),
+        )
+        if facts.edits_logits:
+            sampling_info = adjusted_info
         accept = self._verify_executor.accept_and_finalize(
             folded_accept=folded_accept,
             bs=bs,
             verify_ids_2d=verify_ids_2d,
-            target_logits=logits_output.next_token_logits,
+            target_logits=target_logits,
             draft_block=draft_block,
             sampling_info=sampling_info,
             draft_input=draft_input,
@@ -2450,12 +2458,7 @@ class _WorkerMethods:
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
         )
-        if batch.sampling_info.penalties is not None:
-            # This copy bypasses upstream's VerifyStep.commit (v1.0.1 commits the
-            # accept into the per-request penalty state there), so commit here.
-            batch.sampling_info.penalties.commit(
-                accept.accept_tokens(), accept_mask=accept.accept_mask()
-            )
+        accept = verify.commit(accept, logits_output=logits_output)
         if getattr(hisparse, "is_dsv41", False):
             hisparse.commit_spec_verify(
                 batch.req_pool_indices, prefix_lens, verify_window.verify_cache_loc, accept.accept_lens,
@@ -2470,7 +2473,7 @@ class _WorkerMethods:
             if sampling_info is None
             else SpeculativeSamplingMaskCapture.from_logits(
                 sampling_info,
-                next_token_logits=logits_output.next_token_logits,
+                next_token_logits=target_logits,
                 draft_input=draft_input,
                 draft_token_num=self.verify_num_draft_tokens,
                 bs=bs,
@@ -2481,16 +2484,6 @@ class _WorkerMethods:
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(
                 accept_tokens=accept.tokens,
                 accept_lens=accept.accept_lens,
-            )
-        if batch.return_logprob:
-            # v1.0.1 signature: gathered_logits [bs * width, vocab] hold each
-            # accept token's row; width is the verify width.
-            compute_spec_logprobs(
-                batch,
-                logits_output,
-                logits_output.next_token_logits,
-                accept.tokens.reshape(-1),
-                self.verify_num_draft_tokens,
             )
 
         if on_publish is not None:
@@ -2768,23 +2761,6 @@ def register_hooks():
             globals()["draft_is_deepseek_v4"] = _dc.draft_is_deepseek_v4
         else:
             globals()["draft_is_deepseek_v4"] = _dc.draft_uses_compressed_kv_attention
-    # And two more names the v1.0.1-shaped _forward_decode copy resolves as
-    # globals: upstream's grammar-mask builder moved into the sampling package
-    # (HostVerifyTree itself is still imported by v1.0.1's dspark_worker_v2, so
-    # the globals().update above carries it), and compute_spec_logprobs changed
-    # signature but kept its home in layers.logprob_processor.
-    if "build_verify_grammar_mask" not in globals():
-        from sglang.srt.sampling.grammar_mask import (
-            build_verify_grammar_mask as _build_verify_grammar_mask,
-        )
-
-        globals()["build_verify_grammar_mask"] = _build_verify_grammar_mask
-    if "compute_spec_logprobs" not in globals():
-        from sglang.srt.layers.logprob_processor import (
-            compute_spec_logprobs as _compute_spec_logprobs,
-        )
-
-        globals()["compute_spec_logprobs"] = _compute_spec_logprobs
     for name in ("inverse_transform_scale_ue8m0", "transform_scale_ue8m0", "_BlockFp8LinearSlice", "DSparkV4StageMixin", "DSparkV4PlatformStage", "DSparkV4Stage", "NonCudaDSparkMixin", "DeepseekV4PlatformDecoderLayer", "DSparkAttention", "use_empty_draft_model_for_pp_prefill"):
         setattr(M, name, globals()[name])
     W._is_hcu = is_hcu()

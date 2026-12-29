@@ -210,11 +210,11 @@
       "source": "python/sglang/srt/layers/attention/dsv4/candidate_indexer_lightop.py",
       "owned": "hcu_sglang/models/deepseek/current_v4/hcu_backend/candidate_indexer_lightop.py",
       "source_ast_sha256": "3b673eb32aba9fa96dfa1b421251e07f7b4dd6d65883da13fa927d7fede8e900",
-      "owned_ast_sha256": "a84906e6aa45ee170b323ac331d0aeda6704c6a5a2ce029b2f69e771f3ca5e6f",
+      "owned_ast_sha256": "c85c548346f0e550ca3715241d27e9617a6238e44d1c58d81b985b490879f9cc",
       "callers": [
         "hcu_sglang/models/deepseek/current_v4/hcu_backend/candidate_indexer.py"
       ],
-      "adaptation": "Integrated proj/deepseek4.1 candidate indexer updates (4a41f7b). DeepSeek V4.1 W4A8 and CP changes from main through 3bdbf7a, ported to SGLang 1.0.0."
+      "adaptation": "Integrated proj/deepseek4.1 candidate indexer updates (4a41f7b). DeepSeek V4.1 W4A8 and CP changes from main through 3bdbf7a, ported to SGLang 1.0.0. Port optional fast candidate block selection from #347 and BF16 score handling from #441 to the main TopK v2 API."
     },
     {
       "source": "python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py",

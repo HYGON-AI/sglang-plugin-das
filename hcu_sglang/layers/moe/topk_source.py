@@ -4135,8 +4135,6 @@ def select_experts(
                 _packed_kwargs = dict(packed_out=packed_topk)
             if topk_config.sqrtsoftplus_log1p:
                 _packed_kwargs["sqrtsoftplus_log1p"] = True
-            if _biased_topk is biased_topk_jit_kernel_impl:
-                _packed_kwargs.update(_dp_pad_rows_gate_kwargs(dp_pad_rows))
             if router_logits_partials is not None:
                 _packed_kwargs["router_logits_partials"] = router_logits_partials
                 if (
@@ -4176,6 +4174,8 @@ def select_experts(
                     if use_jit_fused_gate or _packed_kwargs
                     else biased_topk_impl
                 )
+            if _biased_topk is biased_topk_jit_kernel_impl:
+                _packed_kwargs.update(_dp_pad_rows_gate_kwargs(dp_pad_rows))
             if use_lightop_pad_int64_fusion:
                 topk_weights, topk_ids = (
                     torch.ops.sglang.moe_fused_gate_sqrtsoftplus_v41_hcu_fused(
