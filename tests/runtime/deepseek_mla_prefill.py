@@ -40,3 +40,23 @@ def test_mla_query_dtype(monkeypatch, prefill, mla, native, head_dim, keep_bf16)
         original.assert_called_once()
         assert result is original.return_value
     assert backend.kv_cache_dtype == torch.float8_e5m2
+
+
+def test_mla_exposes_runner_ids_for_prefix_reads(monkeypatch):
+    from hcu_sglang.layers.attention import hcu_mla_backend as mla
+
+    monkeypatch.setattr(mla, "get_parallel", lambda: SimpleNamespace(attn_tp_size=16))
+    monkeypatch.setattr(mla, "get_spec", lambda: SimpleNamespace(speculative_num_draft_tokens=2))
+    monkeypatch.setattr(mla, "get_mla_metadata", lambda *args: None, raising=False)
+    config = SimpleNamespace(
+        num_attention_heads=128, kv_lora_rank=512, qk_nope_head_dim=128,
+        qk_rope_head_dim=64, v_head_dim=128, context_len=163840,
+    )
+    runner = SimpleNamespace(
+        page_size=64, model_config=config, device="cpu", dtype=torch.bfloat16,
+        kv_cache_dtype=torch.float8_e5m2, token_to_kv_pool=object(),
+        req_to_token_pool=SimpleNamespace(req_to_token=object()),
+        runner_ids=SimpleNamespace(reads_are_translated=False),
+    )
+    backend = mla.HCUMLABackend(runner, skip_prefill=True)
+    assert backend.runner_ids is runner.runner_ids

@@ -9581,3 +9581,5 @@ EvalScope 1.16.0 通过 OpenAI 兼容接口流式评测。每套跑一轮，使�
 在 gfx936 上用 DeepSeek-V3-0324 INT8、BF16 激活、E5M2 KV、TP16 和 EAGLE 启动服务。检查预热和首个生成请求。FA3 的 192/128 MLA 预填充在设备缺少原生 FP8 支持时保留 BF16 查询，跳过 FP8 反量化参数，缓存存储格式不变。运行 `python -m pytest tests/runtime/deepseek_mla_prefill.py` 检查分支选择。
 
 SGLang 1.0.0 测试镜像上，同输入对照中原 FA 输出含 NaN，修复后最大绝对误差约 0.00746，双机预热通过。尚未在当前分支重建镜像复测，未覆盖 gfx938 实机及性能回归。
+
+保持 Radix Cache 开启，发送有相同前缀的请求并确认日志中缓存命中量大于零。HCUMLABackend 需保留模型运行器的 runner_ids，供分块预填充读取缓存索引。在上述镜像上，仅修复精度时命中缓存后读取 reads_are_translated 失败。补齐初始化后，GPQA-Diamond 和 HumanEval 共 362 个请求完成，3 个 GPQA 回答重复至长度上限。该结果仅用于验证请求覆盖，未确认精度与基线持平。

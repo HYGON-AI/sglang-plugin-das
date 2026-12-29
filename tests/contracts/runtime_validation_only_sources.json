@@ -283,11 +283,11 @@
       "source": "python/sglang/srt/layers/attention/hcu_mla_backend.py",
       "owned": "hcu_sglang/layers/attention/hcu_mla_backend.py",
       "source_ast_sha256": "3443ae01c2e8e10c5cf54da695467192e80d38255b259312ab8f94d12e1dabcd",
-      "owned_ast_sha256": "f6775cc9e58a3cdba36beaa05ec596048897448410cbe8242fcdcad99f07bb7e",
+      "owned_ast_sha256": "178e1add379c7aa95eb8a8d4af8f17a131a950dc4f57260e9bd1856d2fa964e9",
       "callers": [
         "hcu_sglang/layers/attention/hcu_mla_registry.py"
       ],
-      "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: read the page size from the runner, where the host resolves it. Launch the host FlashMLA index kernel across all page blocks when available."
+      "adaptation": "Expose model_runner.runner_ids for translated prefix cache reads. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. sglang v1.0.0 compatibility: read the page size from the runner, where the host resolves it. Launch the host FlashMLA index kernel across all page blocks when available."
     },
     {
       "source": "python/sglang/srt/layers/attention/linear/kernels/kda_hcu.py",
