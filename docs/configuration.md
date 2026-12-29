@@ -51,6 +51,21 @@ set +a
 
 本仓 `hcu_sglang` 已包含来源插件的配置开关和 `hcu` 入口；具体以当前代码为准，不假定存在统一的 `HCU_DISABLE_OPS` 或额外配置服务。
 
+### MiniMax-H3 的 Ulysses 通信与计算重叠
+
+加载 `hcu_diffusion` 后，启动前在所有 rank 设置相同的 `SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS`。
+
+| 取值 | HCU 上 MiniMax-H3 的行为 |
+|---|---|
+| 未设置或 `-1` | 仅在 FA2 能以 FP8 打包时自动分两组，每卡 7 个头拆为 3 + 4。其余后端沿用 SGLang 的默认策略 |
+| `0` 或 `1` | 关闭按头分组 |
+| `2` 到每卡头数 | 对支持的稠密后端显式分组，允许不等宽。例如 7 个头分 3 组时为 2 + 2 + 3 |
+| 大于每卡头数 | 交还 SGLang |
+
+自动分组要求开启 `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FA2_FP8=1`，并满足 gfx938、BF16 输入、每卡 7 头、头维 128 和全局行数按 64 对齐等 FA2 打包条件。分组配置本身不改变计算精度。BF16 FA2、SDPA 和可用的原生 AITER 可显式指定组数。
+
+`SGLANG_DIFFUSION_FLASHINFER_ULYSSES=1` 优先于分组设置。Ring、稀疏注意力、图捕获和不支持的输入保留原路径。每层首次使用新配置时，所有 rank 核对分组与串行输出。任一 rank 校验失败时，该层返回串行结果并停用重叠。
+
 ### FLUX.2 Klein 9B 的 FP8 FlashAttention
 
 在加载插件的服务进程启动前设置开关，重启后生效。

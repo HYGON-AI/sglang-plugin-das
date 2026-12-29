@@ -161,6 +161,44 @@ class IntegrationTests(unittest.TestCase):
                 )
                 shard.get_tensor.reset_mock()
 
+    def test_buffered_hook_forwards_upstream_bounds_instead_of_dropping_them(self):
+        calls = []
+
+        def original(*args, **kwargs):
+            calls.append((args, kwargs))
+            return "upstream"
+
+        # No expert filter: pure passthrough, and the v1.0.1 keyword must reach
+        # upstream instead of raising TypeError.
+        self.assertEqual(
+            weights.around_buffered(original, ["a"], 4, max_inflight_bytes=123),
+            "upstream",
+        )
+        self.assertEqual(calls[-1][0], (["a"], 4))
+        self.assertEqual(calls[-1][1]["max_inflight_bytes"], 123)
+
+        # Unset stays unset so older trees keep working.
+        weights.around_buffered(original, ["a"], 4)
+        self.assertNotIn("max_inflight_bytes", calls[-1][1])
+
+        # With an active expert filter the custom window cannot honour a byte
+        # bound, and an unknown later keyword is equally unsupported: both fall
+        # back to upstream rather than silently ignoring the argument.
+        token = weights._allowed_experts.set(range(2, 4))
+        try:
+            self.assertEqual(
+                weights.around_buffered(original, ["a"], 4, max_inflight_bytes=123),
+                "upstream",
+            )
+            self.assertEqual(calls[-1][1]["max_inflight_bytes"], 123)
+            self.assertEqual(
+                weights.around_buffered(original, ["a"], 4, future_option=True),
+                "upstream",
+            )
+            self.assertTrue(calls[-1][1]["future_option"])
+        finally:
+            weights._allowed_experts.reset(token)
+
 
 class TestFlashQuantization(unittest.TestCase):
     def test_fused_projection_exclusions_follow_the_model_layout(self):
