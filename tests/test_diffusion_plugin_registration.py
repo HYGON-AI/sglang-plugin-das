@@ -11,8 +11,16 @@ import unittest
 from unittest.mock import patch
 
 from hcu_sglang import multimodal_gen
-from hcu_sglang.multimodal_gen import minimax_h3, minimax_h3_teacache, qknorm_rope
+from hcu_sglang.multimodal_gen import (
+    minimax_h3,
+    minimax_h3_teacache,
+    minimax_h3_ulysses,
+    qknorm_rope,
+)
 
+H3_ULYSSES_TARGET = (
+    'sglang.multimodal_gen.runtime.models.dits.minimax_h3._minimax_h3_collective_pipelined_attention'
+)
 WANVIDEO_MODULE = 'sglang.multimodal_gen.runtime.models.dits.wanvideo'
 
 
@@ -110,6 +118,7 @@ UNCONDITIONAL_TARGETS = {
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm_rope',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._minimax_h3_attention_core_impl',
+    H3_ULYSSES_TARGET,
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._silu_mul',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_gate',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_rmsnorm_scale_shift',
@@ -198,6 +207,14 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
                 "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
                 "MiniMaxH3DiTModel.begin_spectrum_step",
                 minimax_h3_teacache.around_begin_step,
+                self.srt.HookType.AROUND,
+            ),
+            self.diffusion_calls,
+        )
+        self.assertIn(
+            (
+                H3_ULYSSES_TARGET,
+                minimax_h3_ulysses.around_collective_pipelined_attention,
                 self.srt.HookType.AROUND,
             ),
             self.diffusion_calls,
@@ -322,6 +339,7 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
             targets,
         )
         self.assertEqual(self.diffusion_calls, [])
+        self.assertNotIn(H3_ULYSSES_TARGET, targets)
 
     def test_registration_failure_is_not_hidden(self):
         def reject(*args):
