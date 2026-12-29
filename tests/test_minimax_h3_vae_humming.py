@@ -32,6 +32,7 @@ def test_unsupported_weights_leave_all_modules_unchanged():
     reason="requires gfx936 and Humming",
 )
 def test_decode_projections():
+    pytest.importorskip("humming")
     from humming.ops import hip_w16a16 as lib
 
     torch.manual_seed(72)
