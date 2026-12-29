@@ -23,10 +23,10 @@ from hcu_sglang.layers.moe.deepep_fp8 import (
 from sglang.srt.utils import get_int_env_var
 from lightop.activation import fuse_silu_mul_quant, fuse_silu_mul_quant_ep
 from deepgemm import m_grouped_i8_gemm_nt_contiguous
-try:
-    from lightop.activation import fuse_silu_mul_clamp_quant
-except ImportError:
-    from lightop import fuse_silu_mul_clamp_quant
+def fuse_silu_mul_clamp_quant(*args, **kwargs):
+    from hcu_sglang.layers.moe.swiglu_quant_backend import get_fuse_silu_mul_clamp_quant
+
+    return get_fuse_silu_mul_clamp_quant()(*args, **kwargs)
 
 def fuse_silu_mul_quant_ep_wrapper(
     input: torch.Tensor,
@@ -117,6 +117,14 @@ def _is_w8a8_int8_deepgemm_quant(
     if isinstance(quant_config, W8A8Int8Config):
         return True
     if isinstance(quant_config, SlimQuantCompressedTensorsMarlinConfig):
+        return True
+
+    from hcu_sglang.layers.quantization.slimquant_config import SlimQuantW4A8Int8Config
+    from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8MoEMethod
+
+    if isinstance(quant_config, SlimQuantW4A8Int8Config) and isinstance(
+        getattr(self, "quant_method", None), W8A8Int8MoEMethod
+    ):
         return True
 
     scheme = getattr(self, "scheme", None)

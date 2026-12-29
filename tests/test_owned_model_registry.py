@@ -151,11 +151,11 @@ class OwnedGlmNextNTests(unittest.TestCase):
             return self.loaded
 
         model.Glm5NextForCausalLM = SimpleNamespace(load_weights=load_weights)
-        utils = ModuleType("sglang.srt.models.utils")
-        utils.WeightsMapper = lambda **kwargs: SimpleNamespace(**kwargs)
+        auto_loader = ModuleType("sglang.srt.model_loader.auto_loader")
+        auto_loader.WeightsMapper = lambda **kwargs: SimpleNamespace(**kwargs)
         self.module = ModuleType("owned_nextn_cpu_fixture")
         path = ROOT / "hcu_sglang/models/glm5_next/nextn.py"
-        with patch.dict(sys.modules, {parent.__name__: parent, model.__name__: model, utils.__name__: utils}):
+        with patch.dict(sys.modules, {parent.__name__: parent, model.__name__: model, auto_loader.__name__: auto_loader}):
             exec(compile(path.read_text(), str(path), "exec"), self.module.__dict__)
         self.cls = self.module.Glm5NextForConditionalGenerationNextN
 
@@ -212,7 +212,7 @@ class OwnedGlmAttentionRegistryTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("isolated_glm_attention_registry", module_path)
         registry = importlib.util.module_from_spec(spec)
         modules = {
-            "hcu_sglang.glm5_next_policy": SimpleNamespace(is_glm5_next_hcu=lambda cfg: cfg == "glm"),
+            "hcu_sglang.glm5_next_policy": SimpleNamespace(use_glm5_native_dsa=lambda cfg: cfg == "glm"),
             "hcu_sglang.utils.detection": SimpleNamespace(is_hcu=lambda: True),
             "sglang.srt.layers.attention.attention_registry": attention_registry,
             "sglang.srt.plugins.hook_registry": SimpleNamespace(

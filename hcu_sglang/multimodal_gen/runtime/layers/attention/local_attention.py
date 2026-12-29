@@ -81,13 +81,23 @@ def _supports_masked_fa(q, k, v):
     )
 
 
-def around_local_attention(original, attention, q, k, v, attn_mask=None):
+def around_local_attention(original, attention, q, k, v, attn_mask=None,
+                           *, native_masked_gqa=False):
+    # sglang v1.0.1 (multimodal_gen/runtime/layers/attention/layer.py:795-799)
+    # adds keyword-only ``native_masked_gqa``: with it the masked SDPA path skips
+    # the K/V repeat_interleave and passes enable_gqa=True. The HCU masked
+    # FlashAttention path below is GQA-native already (it passes q/k/v head
+    # counts straight to flash_attn_with_mask_func), so the flag only has to be
+    # forwarded on the upstream fallbacks.
     if q.device.type != "cuda" or not is_hcu():
-        return original(attention, q, k, v, attn_mask=attn_mask)
+        return original(attention, q, k, v, attn_mask=attn_mask,
+                        native_masked_gqa=native_masked_gqa)
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
-        return original(attention, q, k, v, attn_mask=attn_mask)
+        return original(attention, q, k, v, attn_mask=attn_mask,
+                        native_masked_gqa=native_masked_gqa)
     if attn_mask is None:
-        return original(attention, q, k, v, attn_mask=None).contiguous()
+        return original(attention, q, k, v, attn_mask=None,
+                        native_masked_gqa=native_masked_gqa).contiguous()
 
     from sglang.multimodal_gen.runtime.layers.attention.layer import (
         get_request_skip_softmax_params,
@@ -97,9 +107,11 @@ def around_local_attention(original, attention, q, k, v, attn_mask=None):
         not attention.is_cross_attention
         and get_request_skip_softmax_params() is not None
     ):
-        return original(attention, q, k, v, attn_mask=attn_mask)
+        return original(attention, q, k, v, attn_mask=attn_mask,
+                        native_masked_gqa=native_masked_gqa)
     if torch.cuda.is_current_stream_capturing():
-        return original(attention, q, k, v, attn_mask=attn_mask).contiguous()
+        return original(attention, q, k, v, attn_mask=attn_mask,
+                        native_masked_gqa=native_masked_gqa).contiguous()
 
     target = (q.shape[0], q.shape[2], q.shape[1], k.shape[1])
     mask_shape = attn_mask.shape
@@ -110,7 +122,8 @@ def around_local_attention(original, attention, q, k, v, attn_mask=None):
     if len(mask_shape) != 4 or any(
         actual not in (1, expected) for actual, expected in zip(mask_shape, target)
     ):
-        return original(attention, q, k, v, attn_mask=attn_mask)
+        return original(attention, q, k, v, attn_mask=attn_mask,
+                        native_masked_gqa=native_masked_gqa)
 
     kind = _mask_kind(attn_mask)
     if (
@@ -120,9 +133,11 @@ def around_local_attention(original, attention, q, k, v, attn_mask=None):
         and not getattr(attention.attn_impl, "causal", False)
         and not getattr(attention.attn_impl, "dropout", 0.0)
     ):
-        return original(attention, q, k, v, attn_mask=None).contiguous()
+        return original(attention, q, k, v, attn_mask=None,
+                        native_masked_gqa=native_masked_gqa).contiguous()
     if kind not in ("full", "binary") or not _supports_masked_fa(q, k, v):
-        return original(attention, q, k, v, attn_mask=attn_mask).contiguous()
+        return original(attention, q, k, v, attn_mask=attn_mask,
+                        native_masked_gqa=native_masked_gqa).contiguous()
 
     mask = (
         attn_mask == 0 if torch.is_floating_point(attn_mask) else attn_mask.bool()
@@ -139,7 +154,8 @@ def around_local_attention(original, attention, q, k, v, attn_mask=None):
         mask = F.pad(mask, (0, 0, 0, q_pad), value=False)
     mask = mask.expand(q.shape[0], q.shape[2], q_len + q_pad, k_len + k_pad)
     if mask.stride(-1) != 1:
-        return original(attention, q, k, v, attn_mask=attn_mask).contiguous()
+        return original(attention, q, k, v, attn_mask=attn_mask,
+                        native_masked_gqa=native_masked_gqa).contiguous()
     if q_pad:
         q = F.pad(q, (0, 0, 0, 0, 0, q_pad))
     if k_pad:

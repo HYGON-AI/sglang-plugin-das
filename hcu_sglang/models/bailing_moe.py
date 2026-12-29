@@ -102,10 +102,13 @@ def replacement_sparse_moe_init(original_fn, self, *args, **kwargs):
 
     from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
     from sglang.srt.layers.moe.topk import TopK
-    from sglang.srt.model_parallel.parallel_state import (
+    from sglang.srt.distributed.parallel_state import (
         get_moe_expert_parallel_world_size,
     )
-    from sglang.srt.utils import add_prefix
+    try:
+        from sglang.srt.layers.utils import add_prefix
+    except ImportError:
+        from sglang.srt.utils import add_prefix
 
     self.moe_ep_size = get_moe_expert_parallel_world_size()
     fused_shared_experts_scaling_factor = (
@@ -143,6 +146,11 @@ def replacement_sparse_moe_init(original_fn, self, *args, **kwargs):
         quant_config=quant_config,
         routed_scaling_factor=self.routed_scaling_factor,
         prefix=add_prefix("experts", prefix),
+    )
+    # The rebuilt TopK and experts are bound again, as the host's own init does.
+    self.topk.bind_runner_backend(
+        self.experts.runner_backend,
+        routing_method_type=self.experts.routing_method_type,
     )
     if hasattr(self, "shared_experts"):
         delattr(self, "shared_experts")
@@ -186,7 +194,7 @@ def replacement_forward(self, positions, hidden_states, forward_batch):
         )
         return original(self, positions, hidden_states, forward_batch)
 
-    from sglang.srt.models.utils import (
+    from sglang.srt.layers.attention.fused_set_kv_buffer import (
         create_fused_set_kv_buffer_arg,
         enable_fused_set_kv_buffer,
     )

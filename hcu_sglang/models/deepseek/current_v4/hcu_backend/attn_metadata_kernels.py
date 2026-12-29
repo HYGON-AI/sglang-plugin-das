@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 from typing import Optional
 import msgspec
 import torch
@@ -19,10 +20,27 @@ class ExpandPrefillCausallyResult(msgspec.Struct):
     seq_lens_casual: torch.Tensor
     req_pool_indices_repeated: torch.Tensor
 
+def _use_fast_small_metadata_torch(*args, **kwargs) -> bool:
+    from hcu_sglang.utils.detection import is_hcu
+
+    if not is_hcu() or os.environ.get(
+        "SGLANG_HCU_DSV4_FAST_DRAFT_METADATA", "1"
+    ).strip().lower() in ("0", "false", "no", "off"):
+        return False
+    return _inputs_on_cuda(*args, **kwargs) and not torch.cuda.is_current_stream_capturing()
+
+
 class ExpandPrefillCausally:
 
     @classmethod
     def execute(cls, *args, **kwargs) -> ExpandPrefillCausallyResult:
+        if _use_fast_small_metadata_torch(*args, **kwargs):
+            extend_start_loc = kwargs.get("extend_start_loc")
+            num_tokens = kwargs.get("num_tokens", 0)
+            padded_num_tokens = kwargs.get("padded_num_tokens")
+            total_tokens = num_tokens if padded_num_tokens is None else max(num_tokens, padded_num_tokens)
+            if extend_start_loc is not None and 0 < num_tokens <= 256 and total_tokens <= 256:
+                return cls.torch(*args, **kwargs)
         if _inputs_on_cuda(*args, **kwargs):
             return cls.triton(*args, **kwargs)
         return cls.torch(*args, **kwargs)
@@ -110,6 +128,13 @@ class BuildPageTablePositions:
 
     @classmethod
     def execute(cls, *args, **kwargs) -> PageTablePositionsResult:
+        if _use_fast_small_metadata_torch(*args, **kwargs):
+            seq_lens_casual = kwargs.get("seq_lens_casual")
+            max_seq_len = kwargs.get("max_seq_len", 0)
+            page_size = kwargs.get("page_size", 1)
+            num_pages = (max_seq_len + page_size - 1) // page_size
+            if seq_lens_casual is not None and 0 < seq_lens_casual.shape[0] <= 256 and num_pages <= 2:
+                return cls.torch(*args, **kwargs)
         if _inputs_on_cuda(*args, **kwargs):
             return cls.triton(*args, **kwargs)
         return cls.torch(*args, **kwargs)
@@ -195,7 +220,10 @@ def late_layer_tail_layout(*, extend_lens_cpu: list[int], seq_lens_cpu: list[int
         (n, t, s) = (extend_lens_cpu[0], tail_lens_cpu[0], seq_lens_cpu[0])
         floor = torch.full((t,), max(0, s - tail_len), dtype=torch.int32, device=device)
         return (torch.arange(n - t, n, device=device), tail_lens_cpu, floor)
-    lens = torch.tensor([extend_lens_cpu, tail_lens_cpu, seq_lens_cpu], device=device)
+    lens = torch.tensor(
+        [extend_lens_cpu, tail_lens_cpu, seq_lens_cpu],
+        dtype=torch.int64, device="cpu", pin_memory=device.type == "cuda",
+    ).to(device, non_blocking=True)
     (extend_lens, tail_lens, seq_lens) = (lens[0], lens[1], lens[2])
     total = sum(tail_lens_cpu)
     req = torch.repeat_interleave(torch.arange(len(tail_lens_cpu), device=device), tail_lens, output_size=total)

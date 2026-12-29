@@ -1,8 +1,10 @@
 from __future__ import annotations
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock,patch
+os.environ.setdefault('SGLANG_HCU_JIT_OVERLAY','1')  # the opt-in path under test: the overlay hooks are off by default
 from hcu_sglang import jit_overlay_loader as C
 from sglang.kernels.jit.utils import load_jit as early_load
 from sglang.kernels.jit.utils.compile import loader as N, spec as S

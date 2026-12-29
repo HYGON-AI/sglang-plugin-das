@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 import functools
+import os
 from typing import Callable, Optional
 
 import torch
@@ -28,16 +29,22 @@ from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.layers.moe import deepep_current as D
 from sglang.srt.runtime_context import get_disagg
 from hcu_sglang.layers.moe.deepep_ep_kernels import ep_scatter, ep_gather, build_m_indices_triton
-from sglang.srt.utils.offloader import get_offloader
+try:
+    from sglang.srt.layers.offloader import get_offloader
+except ImportError:
+    from sglang.srt.utils.offloader import get_offloader
 from sglang.srt.layers.moe.moe_runner.deep_gemm import copy_list_to_gpu_no_ce
 from lightop import moe as lightop_op
 from lightop.activation import fuse_silu_mul_fp8_quant, fuse_silu_mul_fp8_quant_ep
+try:
+    from lightop.activation import fuse_situ_mul_fp8_quant, fuse_situ_mul_fp8_quant_ep
+except ImportError:
+    fuse_situ_mul_fp8_quant = None
+    fuse_situ_mul_fp8_quant_ep = None
 from deepgemm import m_grouped_fp8_gemm_nt_contiguous
 from compressed_tensors.quantization import QuantizationStrategy
 
 _is_hcu = is_hcu()
-_use_deepgemm_moe = get_bool_env_var("SGLANG_USE_DEEPGEMM_MOE")
-_use_fp8_w8a8_moe = get_bool_env_var("SGLANG_USE_FP8_W8A8_MOE")
 _use_lightop_ep_moe_align = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_MOE_ALIGN", "true")
 _use_lightop_ep_scatter = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_SCATTER", "true")
 _use_lightop_ep_gather = get_bool_env_var("SGLANG_USE_LIGHTOP_EP_GATHER", "true")
@@ -95,6 +102,40 @@ def get_deepgemm_marlin_weight_pack_fn(
     )
 
 
+def _hcu_legacy_channel_fp8_deepep_enabled() -> bool:
+    if not _is_hcu:
+        return False
+    use_deepgemm = get_bool_env_var("SGLANG_USE_DEEPGEMM_MOE")
+    if "SGLANG_USE_DEEPGEMM_MOE" in os.environ and not use_deepgemm:
+        return False
+    use_fp8 = get_bool_env_var("SGLANG_USE_FP8_W8A8_MOE")
+    if "SGLANG_USE_FP8_W8A8_MOE" in os.environ and not use_fp8:
+        return False
+    from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_runner_backend
+
+    if not get_moe_a2a_backend().is_deepep():
+        return False
+    runner = get_moe_runner_backend()
+    if runner.is_deep_gemm():
+        return True
+    is_auto = getattr(runner, "is_auto", None)
+    if not (callable(is_auto) and is_auto()):
+        return False
+    from hcu_sglang.layers.moe.backend_selection import will_use_aiter_moe
+
+    if not will_use_aiter_moe():
+        return True
+    from sglang.srt.environ import envs
+
+    return (
+        use_deepgemm
+        and use_fp8
+        and get_bool_env_var("SGLANG_ROCM_USE_AITER_MOE")
+        and not envs.SGLANG_USE_AITER.get()
+        and not envs.SGLANG_INT4_WEIGHT.get()
+    )
+
+
 def _use_hcu_legacy_channel_fp8_deepep(layer) -> bool:
     """Keep DSV4-style channel-FP8 experts on the DeepEPMoE HCU kernels.
 
@@ -102,22 +143,65 @@ def _use_hcu_legacy_channel_fp8_deepep(layer) -> bool:
     fused SiLU(+swiglu_limit)/FP8 quant) is the validated DSV4.1 MoE path.
     MoeRunner(DEEP_GEMM) stays for what only it implements: the swiglu_oai
     activation (gemm1_alpha / gemm1_clamp_limit) and the local shared group.
+    Kimi-K3 SiTU experts use the same kernels with the lightop SiTU+FP8 ops
+    and require both SiTU betas on the runner config.
     """
     scheme = getattr(layer, "scheme", None)
+    if type(scheme).__name__ != "CompressedTensorsW8A8Fp8MoE":
+        return False
+    if not _hcu_legacy_channel_fp8_deepep_enabled():
+        return False
+
+    from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE
+
     config = getattr(layer, "moe_runner_config", None)
-    return (
-        _is_hcu
-        and _use_deepgemm_moe
-        and _use_fp8_w8a8_moe
-        and type(scheme).__name__ == "CompressedTensorsW8A8Fp8MoE"
-        and getattr(getattr(scheme, "weight_quant", None), "strategy", None)
-        == QuantizationStrategy.CHANNEL
-        and config is not None
+    plain_silu = (
+        config is not None
         and config.activation == "silu"
         and config.gemm1_alpha is None
         and config.gemm1_clamp_limit is None
+    )
+    k3_situ = (
+        config is not None
+        and config.activation == "situ"
+        and config.gemm1_alpha is not None
+        and config.gemm1_clamp_limit is not None
+    )
+    return (
+        isinstance(layer, DeepEPMoE)
+        and getattr(getattr(scheme, "weight_quant", None), "strategy", None)
+        == QuantizationStrategy.CHANNEL
+        and (plain_silu or k3_situ)
         and not getattr(config, "local_shared_experts_without_dispatch", False)
     )
+
+
+def _situ_beta_pair(layer):
+    config = layer.moe_runner_config
+    beta = getattr(config, "gemm1_alpha", None)
+    linear_beta = getattr(config, "gemm1_clamp_limit", None)
+    if beta is None or linear_beta is None:
+        raise RuntimeError(
+            "SiTU FP8 DeepGEMM requires gemm1_alpha and gemm1_clamp_limit "
+            "on the MoE runner config"
+        )
+    return float(beta), float(linear_beta)
+
+
+def _require_situ_fp8_ops():
+    if fuse_situ_mul_fp8_quant is None or fuse_situ_mul_fp8_quant_ep is None:
+        raise RuntimeError(
+            "SiTU FP8 DeepGEMM requires lightop providing "
+            "fuse_situ_mul_fp8_quant and fuse_situ_mul_fp8_quant_ep"
+        )
+
+
+def _has_lightop_ep_scatter():
+    return _use_lightop_ep_scatter and callable(getattr(lightop_op, "ep_scatter", None))
+
+
+def _has_lightop_ep_moe_align():
+    return _use_lightop_ep_moe_align and callable(getattr(lightop_op, "ep_build_m_indices", None))
 
 
 def _can_use_lightop_ep_scatter(
@@ -133,7 +217,7 @@ def _can_use_lightop_ep_scatter(
     # lightop's ep_scatter is a byte scatter: int8 and FP8 activations share
     # the same copy path as long as scales are per-token fp32.
     return (
-        _use_lightop_ep_scatter
+        _has_lightop_ep_scatter()
         and recv_x.element_size() == 1
         and output_tensor.element_size() == 1
         and recv_x_scale is not None
@@ -156,8 +240,7 @@ def _can_use_lightop_ep_moe_align(
     counts_are_aligned: bool,
 ) -> bool:
     return (
-        _use_lightop_ep_moe_align
-        and hasattr(lightop_op, "ep_build_m_indices")
+        _has_lightop_ep_moe_align()
         and counts_are_aligned
         and total_elements is not None
         and total_elements > 0
@@ -388,7 +471,8 @@ def forward_groupgemm_w8a8_fp8_contiguous(
         num_recv_tokens_per_expert,
     ) = dispatch_output
     assert self.quant_method is not None
-    assert self.moe_runner_config.activation == "silu"
+    activation = self.moe_runner_config.activation
+    assert activation in ("silu", "situ"), activation
     if num_recv_tokens_per_expert is None:
         return hidden_states.bfloat16()
 
@@ -498,7 +582,17 @@ def forward_groupgemm_w8a8_fp8_contiguous(
         del input_tensor
 
     swiglu_limit = self.moe_runner_config.swiglu_limit
-    if swiglu_limit is None:
+    if activation == "situ":
+        _require_situ_fp8_ops()
+        situ_beta, situ_linear_beta = _situ_beta_pair(self)
+        q_a2_all, q_a2_scale = fuse_situ_mul_fp8_quant(
+            gateup_output,
+            fp8type=0,
+            limit=swiglu_limit,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+        )
+    elif swiglu_limit is None:
         inverse_result = None
         if envs.SGLANG_HCU_GLM53_FP8_EXPERT_INVERSE.get():
             from hcu_sglang.layers.moe.glm53_fp8_prefill_ops import try_expert_activation_inverse
@@ -555,6 +649,14 @@ def forward_groupgemm_w8a8_fp8_masked(
     hidden_states, hidden_states_scale, topk_ids, _, masked_m, expected_m = (
         dispatch_output
     )
+    comm_groups, m, k = hidden_states.size()
+    num_groups = getattr(self, "_dspark_local_experts", comm_groups)
+    if num_groups != comm_groups:
+        hidden_states = hidden_states[:num_groups]
+        hidden_states_scale = hidden_states_scale[:num_groups]
+        masked_m = masked_m[:num_groups]
+    if hidden_states_scale is not None and not hidden_states_scale.is_contiguous():
+        hidden_states_scale = hidden_states_scale.contiguous()
     # This HCU low-latency DeepGEMM path predates the MoeRunner refactor.
     # Its overlap state is therefore stored directly on DeepEPMoE by
     # FusedMoE.set_overlap_args(), and no ``self.runner`` is constructed.
@@ -562,9 +664,8 @@ def forward_groupgemm_w8a8_fp8_masked(
         self, "down_gemm_overlap_args", None
     )
     meta_overlap_args: Optional[dict] = getattr(self, "meta_overlap_args", None)
-    assert self.moe_runner_config.activation == "silu"
-    # base shapes
-    num_groups, m, k = hidden_states.size()
+    activation = self.moe_runner_config.activation
+    assert activation in ("silu", "situ"), activation
     expected_m = min(m, expected_m)
 
     # ---- weights & scales ----
@@ -590,10 +691,23 @@ def forward_groupgemm_w8a8_fp8_masked(
         expected_m,
     )
 
-    q_a2_all, q_a2_scale = fuse_silu_mul_fp8_quant_ep(
-        input=gateup_output, fp8type=0, tokens_per_expert=masked_m,
-        limit=self.moe_runner_config.swiglu_limit,
-    )
+    if activation == "situ":
+        _require_situ_fp8_ops()
+        situ_beta, situ_linear_beta = _situ_beta_pair(self)
+        q_a2_all, q_a2_scale = fuse_situ_mul_fp8_quant_ep(
+            input=gateup_output,
+            fp8type=0,
+            tokens_per_expert=masked_m,
+            limit=self.moe_runner_config.swiglu_limit,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            expect_m=expected_m,
+        )
+    else:
+        q_a2_all, q_a2_scale = fuse_silu_mul_fp8_quant_ep(
+            input=gateup_output, fp8type=0, tokens_per_expert=masked_m,
+            limit=self.moe_runner_config.swiglu_limit,
+        )
     # The first-stage BF16 activation is no longer needed after quantization.
     # Releasing it here lowers peak memory during low-latency graph capture.
     del gateup_output
@@ -601,7 +715,7 @@ def forward_groupgemm_w8a8_fp8_masked(
     # ---- second GEMM ----
     n2 = w2_scales.size(1)
     down_output = torch.empty(
-        (num_groups, m, n2), device=q_a2_all.device, dtype=torch.bfloat16
+        (comm_groups, m, n2), device=q_a2_all.device, dtype=torch.bfloat16
     )
 
     enable_overlap = down_gemm_overlap_args is not None
@@ -614,7 +728,7 @@ def forward_groupgemm_w8a8_fp8_masked(
     m_grouped_fp8_gemm_nt_masked(
         (q_a2_all, q_a2_scale.contiguous()),
         (w2_weight, w2_scales),
-        down_output,
+        down_output[:num_groups] if num_groups != comm_groups else down_output,
         masked_m,
         expected_m,
         enable_overlap=enable_overlap,
@@ -635,17 +749,23 @@ def around_ep_init(original, layer, *args, **kwargs):
 
         return minimax_m31_moe.init_on_hip(original, layer, args, kwargs)
     result = original(layer, *args, **kwargs)
+    if _is_hcu and getattr(getattr(layer, "quant_method", None), "hcu_slimquant_deepep_hipc", False):
+        from hcu_sglang.layers.quantization.slimquant_deepep import configure_layer
+
+        configure_layer(layer)
     if _is_hcu:
         import inspect
         from hcu_sglang.layers.moe.deepep_int8 import configure_layer
         bound = inspect.signature(original).bind(layer, *args, **kwargs)
         configure_layer(layer, bound.arguments.get("quant_config"))
         if getattr(layer, "use_int8_w8a8_deepgemm", False):
+            layer.deprecate_flag = False
             layer.dispatcher.set_quant_config({
                 **(getattr(layer.dispatcher, "quant_config", None) or {}),
                 "hcu_w8a8_int8_dispatch": True,
                 "dispatcher_output_dtype": "int8",
                 "normal_dispatcher_output_dtype": "int8",
+                "normal_expert_alignment": 256,
                 "low_latency_dispatcher_output_dtype": "int8",
             })
     if _is_hcu and getattr(getattr(layer, "quant_method", None), "hcu_w4a8_hipc", False):
@@ -660,7 +780,11 @@ def around_ep_init(original, layer, *args, **kwargs):
         layer.use_w4a8_marlin = False
         layer.use_w8a8_marlin = False
         layer.use_bf16_marlin = False
-        layer.dispatcher.set_quant_config({**(getattr(layer.dispatcher, "quant_config", None) or {}), "hcu_legacy_groupgemm": True})
+        layer.dispatcher.set_quant_config({
+            **(getattr(layer.dispatcher, "quant_config", None) or {}),
+            "hcu_legacy_groupgemm": True,
+            "hcu_w8a8_fp8_dispatch": True,
+        })
     return result
 
 
@@ -683,7 +807,7 @@ def around_process_int8_weights(original, method, layer):
 
 
 def around_run_moe_core(original, layer, dispatch_output, *args, **kwargs):
-    if _is_hcu and getattr(getattr(layer, "quant_method", None), "hcu_w4a8_hipc", False):
+    if _is_hcu and getattr(getattr(layer, "quant_method", None), "hcu_ct_w4a8_hipc", False):
         from hcu_sglang.layers.moe.ct_w4a8 import run_moe_core
         return run_moe_core(layer, dispatch_output)
     if _is_hcu and getattr(layer, "_hcu_slimquant_w4a8_hipc", False):

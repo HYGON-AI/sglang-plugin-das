@@ -41,7 +41,14 @@ def _dispatch_auto_backend() -> Callable:
         return N.flashinfer_gemm_w8a8_block_fp8_linear_with_fallback
     elif N.get_platform().is_sm120:
         return N.cutlass_w8a8_block_fp8_linear_with_fallback
-    elif N._use_aiter:
+    elif N._use_aiter_ck and N._deterministic_inference_enabled():
+        # v1.0.1 fp8_utils.py:1532-1538: the AITER block-FP8 GEMM switches
+        # kernels and split-K with the token count, so deterministic inference
+        # keeps the Triton GEMM.
+        return N.triton_w8a8_block_fp8_linear
+    elif N._use_aiter_ck:
+        # v1.0.1 renamed the aiter block-linear gate _use_aiter -> _use_aiter_ck
+        # (fp8_utils.py:92, also excludes gfx1250 where the CK kernels break).
         return N.aiter_w8a8_block_fp8_linear
     elif _is_hcu:
         return hipblaslt_w8a8_block_fp8_linear
@@ -156,9 +163,14 @@ def process_weights_after_loading_block_quant(self, layer: Module) -> None:
         self._process_mxfp8_linear_weight_scale(layer)
         return
     elif P._is_npu and P.is_npu_arch35():
-        from sglang.srt.hardware_backend.npu.quantization.w8a8_mxfp8 import (
-            process_npu_arch35_mxfp8_linear_weights,
-        )
+        try:
+            from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
+                process_npu_arch35_mxfp8_linear_weights,
+            )
+        except ImportError:
+            from sglang.srt.hardware_backend.npu.quantization.w8a8_mxfp8 import (
+                process_npu_arch35_mxfp8_linear_weights,
+            )
 
         # UE8M0 checkpoints only need re-layout; plain block-FP8 ones
         # (fp32 block scales) get requantized inside. Either way the
@@ -287,7 +299,7 @@ def process_weights_after_loading_block_quant(self, layer: Module) -> None:
 
     if (
         P.is_xpu()
-        and self.w8a8_block_fp8_linear is P.torch_w8a8_block_fp8_linear
+        and self.w8a8_block_fp8_linear is N.torch_w8a8_block_fp8_linear
         and self.weight_block_size in ([1, 128], [128, 128])
         and layer.weight_scale_inv.ndim == 2
     ):
@@ -346,7 +358,8 @@ def _dispatch_explicit_backend(backend: N.Fp8GemmRunnerBackend) -> Callable:
         return N.cutlass_w8a8_block_fp8_linear_with_fallback
 
     elif backend.is_aiter():
-        if not N._use_aiter:
+        # v1.0.1 fp8_utils.py:1427 renames the gate to _use_aiter_ck.
+        if not N._use_aiter_ck:
             aiter_platform = "HCU devices" if _is_hcu else "AMD GPUs"
             raise RuntimeError(
                 "AITER backend requested via --fp8-gemm-backend=aiter, "
@@ -405,9 +418,10 @@ def around_explicit_backend(original, backend):
     return _dispatch_explicit_backend(backend)
 
 
-def around_auto_backend(original):
+def around_auto_backend(original, **kwargs):
+    # sglang v1.0.0 passes act_scale_ue8m0; it only steers the NPU branch.
     if not is_hcu():
-        return original()
+        return original(**kwargs)
     return _dispatch_auto_backend()
 
 

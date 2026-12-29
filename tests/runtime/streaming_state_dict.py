@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import os
 import unittest
 from unittest.mock import patch
 
 import torch
 from torch import nn
 
+# CPU loader tests: name the built-in CPU platform, so the import does not depend on platform plugin discovery.
+os.environ.setdefault('SGLANG_DIFFUSION_PLATFORM_OVERRIDE', 'cpu')
 from hcu_sglang.multimodal_gen.loader import fsdp_load, utils
 from sglang.multimodal_gen.runtime.loader import fsdp_load as upstream
 from sglang.multimodal_gen.runtime.loader import rank_local_checkpoint

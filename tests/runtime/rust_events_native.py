@@ -6,8 +6,26 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace as S
+
+
+def cargo_prerequisite():
+    """(met, reason): is there a cargo that supports the edition of the owned crate?"""
+    cargo = shutil.which('cargo')
+    if cargo is None or shutil.which('rustc') is None:
+        return False, 'Rust toolchain (cargo/rustc) unavailable; the owned crate cannot build'
+    crate = Path(__file__).resolve().parents[2] / 'hcu_sglang/mem_cache/rust_tree_core/crate/Cargo.toml'
+    edition = int(re.search(r'^edition\s*=\s*"(\d{4})"', crate.read_text(), re.M).group(1))
+    need = {2015: (1, 0), 2018: (1, 31), 2021: (1, 56), 2024: (1, 85)}[edition]  # the cargo that stabilized each edition
+    have = tuple(map(int, re.search(
+        r'cargo (\d+)\.(\d+)', subprocess.run([cargo, '--version'], capture_output=True, text=True).stdout).groups()))
+    return have >= need, ('the owned crate is Rust edition %d and needs cargo >= %d.%d; cargo here is %d.%d'
+                          % (edition, *need, *have))
 
 
 def oracle(tokens, page, bigram=False, prior=None):
@@ -24,13 +42,15 @@ def oracle(tokens, page, bigram=False, prior=None):
     return result
 
 
-def main():
+def main(argv=None):  # None: the command line, as before
     parser = argparse.ArgumentParser()
-    parser.add_argument('--config', type=Path, required=True)
-    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--config', type=Path, default=None)
+    parser.add_argument('--output', type=Path, default=None)
     parser.add_argument('--mode', choices=['auto', 'never'], default='auto')
-    args = parser.parse_args()
-    os.environ.update(json.loads(args.config.read_text())['env'])
+    args = parser.parse_args(argv)
+    if args.output is None:  # made only when no output is named: it is the evidence of the run
+        args.output = Path(tempfile.mkdtemp(prefix='rust_events_native_')) / 'result.json'
+    os.environ.update(json.loads(args.config.read_text())['env'] if args.config is not None else {})
     os.environ['SGLANG_RUST_BUILD_MODE'] = args.mode
     from hcu_sglang.compat.aiter import bootstrap_aiter_compat
     bootstrap_aiter_compat()
@@ -147,4 +167,15 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) > 1:
+        main()  # explicit config/output evidence run, unchanged
+    else:
+        import unittest
+        class RustEventsNativeTests(unittest.TestCase):
+            def test_native_rust_event_abi(self):
+                met, why = cargo_prerequisite()
+                if not met:
+                    self.skipTest(why)
+                with tempfile.TemporaryDirectory() as tmp:
+                    main(['--output', str(Path(tmp) / 'result.json')])  # removed with the test
+        unittest.main()

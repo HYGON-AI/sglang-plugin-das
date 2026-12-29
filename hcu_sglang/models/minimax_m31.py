@@ -1,5 +1,6 @@
 import os
 
+from hcu_sglang.config import minimax_batch_invariant_router_enabled
 from hcu_sglang.layers.quantization.registry import register_hooks
 
 ENTRY_POINT = "hcu_minimax_m31"
@@ -9,6 +10,12 @@ def register() -> None:
     selected = {name.strip() for name in os.getenv("SGLANG_PLUGINS", "").split(",")}
     if ENTRY_POINT not in selected or "hcu" in selected:
         return
+    from hcu_sglang import hook_guard
+
+    hook_guard.register_once(_register)
+
+
+def _register() -> None:
     if os.getenv("HCU_PLUGIN_MINIMAX_M31_QUANT", "1") == "1":
         from sglang.srt.arg_groups.choices import (
             QUANTIZATION_CHOICES,
@@ -62,11 +69,17 @@ def register() -> None:
     if os.getenv("HCU_PLUGIN_MINIMAX_M31_DEEPEP", "0") == "1":
         from hcu_sglang import deepep_graph
         from hcu_sglang.eplb import recording
-        from hcu_sglang.layers.moe import deepep_current, deepep_fp8, minimax_m31_shared_overlap
+        from hcu_sglang.layers.moe import (
+            deepep_current,
+            deepep_fp8,
+            minimax_m31_mori,
+            minimax_m31_shared_overlap,
+        )
 
         recording.register_hooks()
         deepep_current.register_hooks()
         deepep_fp8.register_ep_runtime_hooks()
+        minimax_m31_mori.register_hooks()
         deepep_graph.register_minimax_hooks()
         minimax_m31_shared_overlap.register_hooks()
 
@@ -80,7 +93,10 @@ def register() -> None:
 
         minimax_m31_profile.register_hooks()
 
-    if os.getenv("SGLANG_OPT_USE_MINIMAX_ROUTER_GEMV") == "1":
+    if (
+        os.getenv("SGLANG_OPT_USE_MINIMAX_ROUTER_GEMV") == "1"
+        or minimax_batch_invariant_router_enabled()
+    ):
         from hcu_sglang.models import minimax_m31_router
 
         minimax_m31_router.register_hooks()

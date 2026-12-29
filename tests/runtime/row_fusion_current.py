@@ -37,7 +37,7 @@ class RowFusionTests(unittest.TestCase):
     def test_default_and_non_hcu_delegate_existing_forward(self):
         marker=object();layer=object();x=object()
         def original(owner,value,**kwargs):self.assertIs(owner,layer);self.assertIs(value,x);return marker
-        with patch.object(R,'is_hcu',return_value=True):self.assertIs(R.around_row_forward(original,layer,x),marker)
-        with patch.object(R,'is_hcu',return_value=False):self.assertIs(R.around_row_forward(original,layer,x,use_fused_silu_mul_fp8_quant=True),marker)
+        with patch.object(R,'_IS_HCU',True):self.assertIs(R.around_row_forward(original,layer,x),marker)
+        with patch.object(R,'_IS_HCU',False):self.assertIs(R.around_row_forward(original,layer,x,use_fused_silu_mul_fp8_quant=True),marker)
 
 if __name__=='__main__':unittest.main()

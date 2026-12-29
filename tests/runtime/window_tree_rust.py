@@ -1,11 +1,24 @@
 from __future__ import annotations
-import argparse,json,os
+import argparse,json,os,re,shutil,subprocess,sys,tempfile
 from pathlib import Path
 from array import array
 
 
-def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--config',type=Path,required=True);parser.add_argument('--output',type=Path,required=True);args=parser.parse_args();env=json.loads(args.config.read_text())['env'];os.environ.update(env)
+def cargo_prerequisite():
+    """(met, reason): is there a cargo that supports the edition of the owned crate?"""
+    cargo=shutil.which('cargo')
+    if cargo is None or shutil.which('rustc') is None:return False,'Rust toolchain (cargo/rustc) unavailable; the owned crate cannot build'
+    crate=Path(__file__).resolve().parents[2]/'hcu_sglang/mem_cache/rust_tree_core/crate/Cargo.toml'
+    edition=int(re.search(r'^edition\s*=\s*"(\d{4})"',crate.read_text(),re.M).group(1))
+    need={2015:(1,0),2018:(1,31),2021:(1,56),2024:(1,85)}[edition]  # the cargo release that stabilized each edition
+    have=tuple(map(int,re.search(r'cargo (\d+)\.(\d+)',subprocess.run([cargo,'--version'],capture_output=True,text=True).stdout).groups()))
+    return have>=need,'the owned crate is Rust edition %d and needs cargo >= %d.%d; cargo here is %d.%d'%(edition,*need,*have)
+
+
+def main(argv=None):  # argv None: the command line, as before
+    parser=argparse.ArgumentParser();parser.add_argument('--config',type=Path,default=None);parser.add_argument('--output',type=Path,default=None);args=parser.parse_args(argv)
+    if args.output is None:args.output=Path(tempfile.mkdtemp(prefix='window_tree_rust_'))/'result.json'  # made only when no output is named: it is the evidence of the run
+    env=json.loads(args.config.read_text())['env'] if args.config is not None else {};os.environ.update(env)
     from hcu_sglang.compat.aiter import bootstrap_aiter_compat
     bootstrap_aiter_compat()
     from hcu_sglang import register
@@ -36,4 +49,13 @@ def main():
     args.output.parent.mkdir(parents=True,exist_ok=True);assert not args.output.exists();args.output.write_text(json.dumps({'status':'passed','backend':resolved,'adapter_type':type(tree).__module__+'.'+type(tree).__qualname__,'method_owner':tree.swa_tombstone_ranges.__module__,'restored_swa_tokens':tree.component_evictable_size(CT.SWA),'aux_guard':'NotImplementedError','scope':'Actual native Rust CPU binding via selected factory; no GPU Rust/AUX/storage/model claim.'},indent=2)+'\n');print('actual Rust window pass',node_id)
 
 
-if __name__=='__main__':main()
+if __name__=='__main__':
+    if len(sys.argv)>1:main()  # explicit config/output evidence run, unchanged
+    else:
+        import unittest
+        class WindowTreeRustNativeTests(unittest.TestCase):
+            def test_native_rust_tree_core(self):
+                met,why=cargo_prerequisite()
+                if not met:self.skipTest(why)
+                with tempfile.TemporaryDirectory() as tmp:main(['--output',tmp+'/result.json'])  # removed with the test
+        unittest.main()

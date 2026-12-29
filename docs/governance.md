@@ -37,6 +37,13 @@ adapter 和 plugin 独立维护、独立验证；同一 SGLang 部署可以使�
 
 同一目标由一个模块负责装配，provider 只实现自身分支。互斥后端由该装配者选择；非互斥处理显式组合并记录顺序；BEFORE/AFTER 等阶段不能因目标同名而删除。已有多注册点需逐目标迁移，不能将目标计数当作实际冲突数。
 
+### 2.1 Multimodal diffusion 平台解析优先级
+
+多模态 diffusion 平台解析的权威顺序记录在 adapter-das 的
+`docs/governance.md` §0.6。本仓按该顺序接入模型 hook 与能力注册，平台选择使用
+统一入口的结果。平台相关变更需要在 PR 中记录有效 override、adapter entry point
+结果、官方 probe 结果和最终 `current_platform`。
+
 抽取或删除实现前，沿 adapter 仓 governance 的算子对齐要求完成实际调用链、数学语义、安装包版本/哈希/ABI和同输入证据。prefill、decode、MTP、Graph 分别登记“已对齐 / 存在差异 / 未验证”；Graph 要验证变输入重放。AST 相同或无静态引用不证明可删除；旧入口的全部消费者迁移且验证关闭后才能退役。
 
 `original_fn` 的语义是传给该 Hook 的当前函数，可能已被 adapter 或前序合法 Hook 包装。不要为了回退去重新寻找未经适配的“官方原版”。刻意组合多个 AROUND 时记录顺序及每层原函数传递；不允许无说明的最后一次赋值获胜。
@@ -102,3 +109,57 @@ quantization 注册面……），fork 树与官方树并存是常态。上游�
 - **release 联动**：①②类修复向下兼容、直接进 main，按需 backport（判据 =
   该锚点在旧 release 树存在）；③类 PR 合并前必须核对 release 线当期组合
   验证记录（§3 版本记录）不被破坏，必要时 release 分支同笔补兼容臂。
+
+## 7. 分支与发版线（2026-12-08 定）
+
+目标：上游每出一个正式 tag，就有一条对本仓做出名义支持的 release 线；优化点只进
+main；发版分两档——线拉出即具备的名义支持，和质量组全量验证后出的正式镜像。
+adapter-das `docs/governance.md` 的同名一节是姊妹仓视角，两处同笔维护。
+
+| 分支 | 收什么 | 合入门 | 出包 |
+|---|---|---|---|
+| `main` | 唯一开发入口：优化点、新模型、对新上游 tag 的适配 | 每笔 MR：L0、组织门禁、1 个批准；合入后由夜间回归兜底 | nightly wheel，`<sglang>.dev0` 开发版本 |
+| `release/sglang_v<tag>` | 对上游 `<tag>` 的名义支持；拉出后只收 bug 修复和不改产品行为的改动 | 现阶段同 main；CoverageModel 引擎接入后加 coverage 门，L1 改为线上的夜间回归 | nightly wheel，包 `version` 与 sglang 版本对齐 |
+| `proj/<项目>` | 项目分支，一部分在同事的私有仓 | 项目自定 | 按需 |
+
+**拉线**（上游出新 tag 时，两仓同一时点各拉同名线）：
+
+1. 在「质量组最新基线镜像 + 该 tag 的上游代码」的环境里对 main 跑 L0、L1、L1.5；
+   适配修复以普通 MR 进 main，修到全绿。
+2. 拉线前对账：列出上一条线上还没进 main 的修复提交，由 owner 决定挑哪些——新线
+   只继承拉线前已进 main 的修复。
+3. 从 main 拉出 `release/sglang_v<tag>`，同笔写入线卡 `ci/line_card.json`。
+
+步骤细节见 [发版线](../skills/upgrading-sglang-hcu-upstream-first/references/release-lines.md)。
+
+**main 只追最新的 sglang 正式 tag**。对更老版本的向前兼容不作强制要求：已有的
+兼容缝可以保留，不为它安排回归。
+
+**线拉出之后**：修复直接落在线上，按需挑回 main。规则尽量放宽，由 reviewer 把控，
+判断标准是合入后这条线承诺的行为会不会变：恢复既定行为的修复，以及文档、测试、
+CI、杂项放行；新能力、性能优化、重构、默认值或依赖的变化改投 main；线上客户被
+阻断、修复绕不开时由 reviewer 裁定例外，范围压到最小并在 MR 里留痕。
+
+**过渡例外**：`release/sglang_v0.5.22` 是 adapter + plugin 架构的首版，继续与 main
+一起维护——功能和优化照收，每日汇回 main，不补线卡，直到 owner 决定冻结。
+
+**线卡**（`ci/line_card.json`，main 与每条新线各一份）：
+
+| 字段 | 含义 |
+|---|---|
+| `line`、`kind` | 分支名；`development`（main）或 `release` |
+| `sglang`、`upstream_ref`、`upstream_sha` | 本线针对的 sglang 版本、上游 tag 与提交 |
+| `base_image`、`environment` | 验证所用镜像（含 digest）；镜像与代码版本不一致时写明换法 |
+| `cut_from_main`、`cut_at` | 从 main 的哪个提交拉出、何时 |
+| `adapter_line` | 配套的 adapter-das 线与提交 |
+| `validation`、`validated_at` | 各层结果（`pass` / `fail` / `not-run`）与日期 |
+
+验证环境与正式镜像不同（例如用 0.5.22 的镜像换 1.0.0 的代码）时，正式镜像出来后
+重跑一轮并更新线卡。名义支持能承诺到哪一层，以线卡为准。
+
+**依赖与出包**：`pyproject.toml` 的 sglang 依赖钉和包 `version` 随线走。发版线的包
+`version` 等于目标 sglang 版本（如 `release/sglang_v1.0.0` 为 `1.0.0`）；main 使用
+目标 sglang 版本的开发号（如 `1.0.0.dev0`），依赖钉跟随当前官方最新 sglang 版本。
+`packaging/build.sh` 的构建戳形如 `<时间>.g<提交6>.sglang<版本>`，版本取自依赖钉。
+仓库里有线卡时，release 线的包 `version` 必须等于依赖钉，main 的包 `version` 必须
+等于依赖钉或以 `<依赖钉>.dev` 开头；线卡、依赖钉和包版本不一致时构建失败。

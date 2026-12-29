@@ -55,15 +55,17 @@ def transfer_worker(
             # the predicate the abort ack relies on. The flag survives
             # re-enqueue on defer.
             if not kv_chunk.staging_counted:
-                self._staging_outstanding[kv_chunk.room] += 1
+                self._add_staging_outstanding(kv_chunk.room, 1)
                 kv_chunk.staging_counted = True
 
             if kv_chunk.source_event is not None:
                 kv_chunk.source_event.synchronize()
                 kv_chunk.source_event = None
-            # Under overlap scheduling an early cached-prefix send can
-            # precede completion of the previous prefill forward. Wait on
-            # the worker, not the scheduler, before reading source KV.
+            # Under overlap scheduling or PP a send can precede completion
+            # of the prefill forward that writes its source KV (an early
+            # cached-prefix send under overlap, or an intermediate chunk
+            # under PP). Wait on the worker, not the scheduler, before
+            # reading source KV.
             # A room that already failed skips the wait; the status check
             # below then drops the chunk, including on an abort during it.
             if kv_chunk.wait_event is not None:
@@ -73,6 +75,10 @@ def transfer_worker(
                 ):
                     kv_chunk.wait_event.synchronize()
                 kv_chunk.wait_event = None
+
+            from hcu_sglang.disagg.async_indices import resolve_transfer_indices
+            kv_chunk.prefill_kv_indices = resolve_transfer_indices(kv_chunk.prefill_kv_indices)
+            kv_chunk.state_indices = resolve_transfer_indices(kv_chunk.state_indices)
 
             if (
                 kv_chunk.room not in self.request_status
@@ -100,7 +106,7 @@ def transfer_worker(
                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
                         thread_finish_flag=True,
                     )
-                self._staging_outstanding.pop(kv_chunk.room, None)
+                self._pop_staging_outstanding(kv_chunk.room)
                 self._notify_transfer_waiters()
                 if self.enable_deferred_decode_kv_release:
                     # Skipped => nothing written for this aborted room; ack.
@@ -142,17 +148,10 @@ def transfer_worker(
                     kv_chunk.room,
                     registration_error,
                 )
-                self.record_failure(kv_chunk.room, registration_error)
-                self.update_status(kv_chunk.room, KVPoll.Failed)
-                for req in reqs_to_be_processed:
-                    if not req.is_dummy:
-                        self.sync_status_to_decode_endpoint(
-                            req.endpoint,
-                            req.dst_port,
-                            req.room,
-                            KVPoll.Failed,
-                            prefill_unique_rank,
-                        )
+                self.conclude_failure(
+                    bootstrap_room=kv_chunk.room,
+                    failure_reason=registration_error,
+                )
                 if self.enable_trace:
                     kv_chunk.trace_ctx.trace_slice_end(
                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.stage_name,
@@ -439,14 +438,9 @@ def transfer_worker(
                                 f"dst_pages={dst_page_count}, slice={kv_chunk.index_slice}"
                             )
                             logger.error(failure_reason)
-                            self.record_failure(kv_chunk.room, failure_reason)
-                            self.update_status(kv_chunk.room, KVPoll.Failed)
-                            self.sync_status_to_decode_endpoint(
-                                req.endpoint,
-                                req.dst_port,
-                                req.room,
-                                KVPoll.Failed,
-                                prefill_unique_rank,
+                            self.conclude_failure(
+                                bootstrap_room=kv_chunk.room,
+                                failure_reason=failure_reason,
                             )
                             break
 
@@ -548,6 +542,7 @@ def transfer_worker(
                         )
                     if ret != 0:
                         self._poison_unsettled_send(kv_chunk.room)
+                        self._source_drain.poison(kv_chunk.room)
                         self._mark_session_failed_and_sync(
                             kv_chunk=kv_chunk,
                             req=req,
@@ -573,6 +568,7 @@ def transfer_worker(
                             # send also marks the room Failed.
                             if state_rc != 0:
                                 self._poison_unsettled_send(kv_chunk.room)
+                                self._source_drain.poison(kv_chunk.room)
                             if (
                                 self.request_status.get(
                                     kv_chunk.room, KVPoll.Failed
@@ -608,6 +604,7 @@ def transfer_worker(
                             # The aux write targets decode's metadata
                             # slot, which the deferred release also frees.
                             self._poison_unsettled_send(req.room)
+                            self._source_drain.poison(req.room)
                         polls.append(True if ret == 0 else False)
                         dst_ranks_infos.append((req.endpoint, req.dst_port))
 
@@ -674,21 +671,27 @@ def transfer_worker(
                 queue.put(kv_chunk)
                 continue
 
-            self._staging_outstanding[kv_chunk.room] -= 1
+            # A room started anew since this chunk was counted no longer
+            # counts it: the decrement and the report find nothing.
+            self._add_staging_outstanding(kv_chunk.room, -1, if_counted=True)
             if self.enable_deferred_decode_kv_release:
                 # In-flight write finished; if aborted and nothing outstanding,
                 # the pages are idle -> release the held ack.
                 self._maybe_ack_drained_abort(kv_chunk.room)
+            # Tear down only when no chunk is still outstanding and the room
+            # has concluded: already cleared, Success, or a Failed *last*
+            # chunk. A non-last Failed chunk keeps the room (more chunks may
+            # follow), not on the last chunk alone since an earlier deferred
+            # chunk may still need to transfer.
+            # Read the status once: the scheduler can clear a Failed room
+            # between two reads.
+            status = self.request_status.get(kv_chunk.room)
             if self._staging_outstanding.get(kv_chunk.room, 0) <= 0 and (
-                kv_chunk.room not in self.request_status
-                or self.check_status(kv_chunk.room) == KVPoll.Success
-                or (
-                    kv_chunk.is_last_chunk
-                    and self.check_status(kv_chunk.room) == KVPoll.Failed
-                )
+                status is None
+                or status == KVPoll.Success
+                or (kv_chunk.is_last_chunk and status == KVPoll.Failed)
             ):
-                if kv_chunk.room in self.transfer_infos:
-                    self.transfer_infos.pop(kv_chunk.room)
+                self.transfer_infos.pop(kv_chunk.room, None)
                 self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
                 if self.enable_staging:
                     # Purge prefetch bookkeeping for the finished room.
@@ -700,7 +703,7 @@ def transfer_worker(
                 # Publish worker cleanup last: deferred allocation must not
                 # acknowledge Success while this worker can still erase
                 # bookkeeping for a subsequent transfer using the same room.
-                self._staging_outstanding.pop(kv_chunk.room, None)
+                self._pop_staging_outstanding(kv_chunk.room)
 
             self._source_drain.complete(kv_chunk)
             self._notify_transfer_waiters()
@@ -715,8 +718,10 @@ def transfer_worker(
                     "Source drain is unknown for room %s; retaining resources",
                     kv_chunk.room,
                 )
-                self.record_failure(kv_chunk.room, str(e))
-                self.update_status(kv_chunk.room, KVPoll.Failed)
+                self.conclude_failure(
+                    bootstrap_room=kv_chunk.room,
+                    failure_reason=str(e),
+                )
             # The failed chunk's request will be surfaced as failed by
             # the normal transfer-failure path (update_status +
             # sync_status_to_decode_endpoint above); do not let a

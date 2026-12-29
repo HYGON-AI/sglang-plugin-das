@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+name: sgl-router CI
+
+on:
+  pull_request:
+    paths:
+      - 'sgl-router/**'
+      - '.github/workflows/sgl-router-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sgl-router-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  router:
+    name: sgl-router checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: sgl-router
+    env:
+      CARGO_TERM_COLOR: always
+      # pcre2-sys 默认静态编译内置 pcre2，避免依赖 runner 系统库。
+      PCRE2_SYS_STATIC: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          components: rustfmt
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Build router binary
+        run: cargo build --locked --bin sgl-router
+
+      - name: Library unit tests
+        run: cargo test --locked --lib
+
+      - name: Component tests
+        run: |
+          cargo test --locked --test component kv_events
+          cargo test --locked --test component cache_aware
+          # chat_render_parity_matrix 需要预缓存 HF 模型快照；未缓存时该测试会主动失败。
+          cargo test --locked --test component tokenizer:: -- --skip chat_render_parity_matrix
+
+      - name: Tracing tests
+        run: |
+          cargo test --locked --test tracing --test tracing_pd --test tracing_http \
+            --test tracing_sampling --test tracing_decode_admit
+
+      - name: Proxy compatibility tests
+        run: |
+          cargo test --locked --test proxy auth
+          cargo test --locked --test proxy request_id
+          cargo test --locked --test proxy header_forwarding
+
+      - name: HTTP PD joint compatibility test
+        run: cargo test --locked --test production_compat_pd

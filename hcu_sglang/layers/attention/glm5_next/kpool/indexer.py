@@ -14,6 +14,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.configs.model_config import get_dsa_index_kpool
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.kpool_fp8_index import build_pooled_page_table_64
 from sglang.srt.layers import deep_gemm_wrapper
 from hcu_sglang.layers.attention.glm5_next.topk_transform import TopkTransformMethod
 from hcu_sglang.layers.attention.glm5_next.indexer import (
@@ -55,6 +56,10 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 from hcu_sglang.mem_cache.glm5_index_cache import (
     commit_kpool_write_buffer,
     get_kpool_write_buffer,
@@ -134,6 +139,58 @@ def _ensure_min_heads(x: torch.Tensor) -> torch.Tensor:
         assert 8 % num_heads == 0
         x = x.repeat_interleave(8 // num_heads, dim=1)
     return x
+
+
+@eager_on_graph(True)
+def _bcg_indexer_prefill(
+    indexer: "IndexerKPool",
+    x: torch.Tensor,
+    q_lora: torch.Tensor,
+    positions: torch.Tensor,
+    output: torch.Tensor,
+    layer_id: int,
+) -> None:
+    """The prefill indexer between two captured segments of the breakable prefill graph.
+
+    The plan of a prefill batch, its page tables and its cache destinations change with every batch,
+    and a captured segment keeps the tensors of the batch it was captured with. So only the activations
+    come from the capture arguments: the batch is read from the forward context when this runs,
+    eagerly, and the result is written into ``output``, which the next captured segment reads.
+    """
+    from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
+
+    forward_batch = get_forward_batch()
+    n = forward_batch.extend_num_tokens
+    num_logical = sum(forward_batch.extend_seq_lens_cpu)
+    if n is None or not 0 <= n <= x.shape[0]:
+        raise ValueError(f"Invalid kpool indexer prefill token count: {n}")
+    if n > q_lora.shape[0] or n > positions.shape[0]:
+        raise ValueError("Kpool indexer prefill inputs have inconsistent rows")
+    return_indices = output.shape[0] != 0
+    result = indexer._forward_cuda_impl(
+        x=x[:n],
+        q_lora=q_lora[:n],
+        positions=positions[:n],
+        forward_batch=forward_batch,
+        layer_id=layer_id,
+        return_indices=return_indices,
+    )
+    if not return_indices:
+        return
+    if (
+        result is None
+        or result.ndim != 2
+        or not num_logical <= result.shape[0] <= n
+        or result.shape[1] != output.shape[1]
+    ):
+        raise ValueError(
+            "The prefill indexer of the breakable prefill graph returned an unexpected shape: got "
+            f"{None if result is None else tuple(result.shape)}, expected between {num_logical} "
+            f"and {n} rows of width {output.shape[1]}"
+        )
+    # The following captured attention segment reads this stable padded buffer.
+    output[:num_logical].copy_(result[:num_logical])
+    output[num_logical:].fill_(-1)
 
 
 class IndexerKPool(Indexer):
@@ -889,9 +946,12 @@ class IndexerKPool(Indexer):
         else:
             pool_seqlens = pool_seqlens[: seqlens_32.shape[0]]
 
-        # Dense kpool (pool_size | PAGE_SIZE): the pooled page table is
-        # bitwise identical to the real page table -- consume it directly.
-        pool_block_tables = block_tables
+        plan = attn_metadata.kpool_write_plan
+        pool_block_tables = (
+            plan.paged_page_table
+            if plan is not None and plan.paged_page_table is not None
+            else build_pooled_page_table_64(block_tables, self.index_kpool)
+        )
 
         if pool_schedule_metadata is None:
             if is_hcu():
@@ -921,7 +981,7 @@ class IndexerKPool(Indexer):
         forward_mode = effective_forward_mode(forward_batch)
         assert forward_mode.is_decode_or_idle()
 
-        page_size = get_token_to_kv_pool().page_size
+        block_kv = get_token_to_kv_pool().index_page_size
 
         block_tables = metadata.get_page_table_64()
         kv_cache_buf = get_token_to_kv_pool().get_index_k_with_scale_buffer(
@@ -937,9 +997,6 @@ class IndexerKPool(Indexer):
             weights = weights[:n_real]
         q_fp8 = q_fp8.unsqueeze(1)
         assert len(kv_cache_buf.shape) == 2
-        # Anchor: index_kpool=1  -> block_kv=64, row=8448 B/page
-        # Dense : index_kpool=16 -> block_kv=4,  row=528  B/page
-        block_kv = page_size // self.index_kpool
         num_heads_kv = 1
         head_dim_with_sf = self.head_dim + 4  # +4 bytes for fp32 scale factor
         assert len(weights.shape) == 3
@@ -1306,7 +1363,9 @@ class IndexerKPool(Indexer):
             # index into page_indices), not per pool entry. Take the
             # leading `n_pages` entries of this batch's page-table row.
             n_pages = (pool_kv_len + slots_per_page - 1) // slots_per_page
-            packed_page_indices = bt_row[:n_pages].to(torch.int32).contiguous()
+            packed_page_indices = build_pooled_page_table_64(
+                block_tables, pool_size
+            )[0, :n_pages].to(torch.int32).contiguous()
             k_i8 = torch.empty(
                 (pool_kv_len, INDEX_HEAD_DIM), dtype=torch.int8, device=device
             )
@@ -1532,14 +1591,17 @@ class IndexerKPool(Indexer):
 
         # (2) Run tail/compress on the alt stream while the current stream
         # prepares the platform-specific query representation and head-gate
-        # weights for paged top-k (BF16 on HCU, FP8 elsewhere).
+        # weights for paged top-k (INT8 on HCU, FP8 elsewhere). The compressed
+        # index-K cache is INT8 with an FP32 scale on HCU (the kpool kernels
+        # quantize to int8), and lightop's paged logits takes an int8 query for
+        # it whichever of the two schedulings runs; a bf16 query is refused.
         if enable_dual_stream:
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
             if return_indices:
                 if is_hcu():
-                    q_index = query
-                    weights = self._get_bf16_logits_head_gate(x)
+                    q_index, q_scale = per_token_quant_int8(query)
+                    weights = self._get_logits_head_gate(x, q_scale)
                 else:
                     q_index, q_scale = act_quant(query, self.block_size, self.scale_fmt)
                     weights = self._get_logits_head_gate(x, q_scale)
@@ -1584,11 +1646,10 @@ class IndexerKPool(Indexer):
         very pages above, so the paged logits kernel reads correct
         draft-assuming data.
         """
-        page_size = get_token_to_kv_pool().page_size
+        block_kv = get_token_to_kv_pool().index_page_size
         kv_cache_buf = get_token_to_kv_pool().get_index_k_with_scale_buffer(
             layer_id=layer_id
         )
-        block_kv = page_size // self.index_kpool
         head_dim_with_sf = self.head_dim + 4
 
         assert q_index.dim() == 3
@@ -1668,8 +1729,45 @@ class IndexerKPool(Indexer):
         layer_id: int,
         return_indices: bool = True,
     ) -> Optional[torch.Tensor]:
+        # Prefill under the breakable prefill graph runs as an eager break. The
+        # plan and the page tables of a prefill batch change with every request,
+        # and a captured segment keeps the ones of its capture-time batch: on
+        # SGLang 1.0.0 the first replay of GLM-5.3-Flash died in the
+        # short-sequence gather, still on the capture batch's one-row page
+        # table. Like the host's own kpool indexer, run it eagerly between the
+        # segments and bridge the result into a stable buffer for the captured
+        # attention.
+        if is_in_breakable_cuda_graph() and effective_forward_mode(
+            forward_batch
+        ).is_extend_without_speculative():
+            output = torch.empty(
+                (
+                    x.shape[0] if return_indices else 0,
+                    self.index_topk + self.index_kpool - 1,
+                ),
+                dtype=torch.int32,
+                device=x.device,
+            )
+            _bcg_indexer_prefill(self, x, q_lora, positions, output, layer_id)
+            return output if return_indices else None
+        return self._forward_cuda_impl(
+            x, q_lora, positions, forward_batch, layer_id, return_indices
+        )
+
+    def _forward_cuda_impl(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        return_indices: bool = True,
+    ) -> Optional[torch.Tensor]:
         if is_hip():
-            from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant
+            try:
+                from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
+            except ImportError:
+                from sglang.kernels.ops.attention.dsa.tilelang_kernel import act_quant
         elif not is_npu():
             from hcu_sglang.layers.attention.glm5_next.triton_kernel import act_quant
 
@@ -1772,12 +1870,14 @@ class IndexerKPool(Indexer):
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
             if is_hcu():
-                q_index = query
-                weights = self._get_bf16_logits_head_gate(x)
                 if overlap_prefill:
                     q_index, weights = self._prepare_hcu_prefill_q_and_logits_head_gate(
                         query, x
                     )
+                else:
+                    # INT8 for the paged logits, as in the sequential branch below.
+                    q_index, q_scale = per_token_quant_int8(query)
+                    weights = self._get_logits_head_gate(x, q_scale)
             else:
                 q_index, q_scale = act_quant(query, self.block_size, self.scale_fmt)
                 weights = self._get_logits_head_gate(x, q_scale)

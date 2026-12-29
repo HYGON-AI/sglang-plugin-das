@@ -2,24 +2,37 @@
 # Modifications Copyright 2026 Hygon Information Technology Co., Ltd.
 """Owned HCU MQA classes with their original class closures and current ABI."""
 from __future__ import annotations
+
+from hcu_sglang.layers.quantization import channelwise_fp8, channelwise_int8
+from hcu_sglang.layers.fused_rms_quant import dsv41_qnorm_fp8_operand
 import functools
 import sglang.srt.models.deepseek_v4 as upstream
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, is_hcu_native_fp8_supported
 from hcu_sglang.mem_cache.cp_cache_layer_split.deepseek_v4_helpers import (
     is_cp_cache_layer_split_deepseek_v4_pool, maybe_prefetch_cp_kv_extra,
     maybe_prefetch_cp_kv_swa, maybe_wait_cp_kv_swa_prefetch,
 )
 from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from hcu_sglang.models.deepseek.current_v4.replay_scope import bcg_tail_kv_store, in_replay_tail_graph
 
 # Reuse the pinned official operators/value types rather than importing a fork.
 # Framework class replacements propagate imported aliases after apply_hooks.
 globals().update({name:value for name,value in vars(upstream).items()
                   if not name.startswith('__')})
+# sglang v1.0.1: deepseek_v4.py no longer binds ``torch_npu`` at module level
+# (v1.0.0 deepseek_v4.py:234-237 did; v1.0.1 routes NPU calls through
+# sglang.srt.hardware_backend.npu helpers). The copied NPU branches below still
+# read the bare name, so mirror the old guarded import.
+if _is_npu:
+    import torch_npu
 _is_hcu = is_hcu()
+if _is_hcu:
+    from hcu_sglang.models.deepseek.current_v4.execution import hip as _hip
 _use_aiter = _use_aiter and not _is_hcu
 if _is_hcu:
     _is_cuda = False
+    from hcu_sglang.models.deepseek.current_v4.execution import hip as _hip
 _wo_a_fp8_mxscale_prequant = None
 if _wo_a_fp8_mxscale is not None:
     from sglang.srt.models.deepseek_common.amd import deepseek_v4_wo_a_fp8 as wo_a_ops
@@ -135,8 +148,11 @@ def deepseek_v4_low_ratio_sources(layer, x, q_lora, positions) -> None:
 bcg_deepseek_v4_low_ratio_sources = eager_on_graph(True)(deepseek_v4_low_ratio_sources)
 
 class MqaAttentionBase(nn.Module):
-    # Class-level default for subclasses that read it without running __init__.
     wo_a_fp8: bool = False
+    fuse_int8_small_ops: bool = False
+    fuse_wo_b_int8: bool = False
+    fuse_fp8_small_ops: bool = False
+    fuse_wo_b_fp8: bool = False
 
     def __init__(
         self,
@@ -204,7 +220,18 @@ class MqaAttentionBase(nn.Module):
         fuse: bool = (
             envs.SGLANG_OPT_FUSE_WQA_WKV.get() if fuse_wqa_wkv is None else fuse_wqa_wkv
         )
-        fp8: bool = (
+        # Separate ModelSlim projections carry their own INT8 quantization
+        # parameters, which the native weight/FP8-scale fusion cannot merge.
+        if (
+            fuse
+            and quant_config is not None
+            and quant_config.get_name() == "modelslim"
+            and add_prefix("wqkv_a.weight", prefix)
+            not in quant_config.quant_description
+        ):
+            fuse = False
+        self.wo_a_channelwise_fp8 = self.is_dsv41 and channelwise_fp8.enabled(quant_config)
+        fp8: bool = not self.wo_a_channelwise_fp8 and (
             wo_a_fp8_gemm_enabled(quant_config) if wo_a_fp8 is None else wo_a_fp8
         )
         reduce_results: bool = (
@@ -275,6 +302,13 @@ class MqaAttentionBase(nn.Module):
             parallel_group="attn_tp",
             **({} if quantize_wo_a else {"params_dtype": torch.bfloat16}),
         )
+        self.wo_a_int8 = self.is_dsv41 and not self.wo_a_channelwise_fp8 and channelwise_int8.enabled(
+            self.wo_a, quant_config, add_prefix("wo_a", prefix)
+        )
+        if self.wo_a_channelwise_fp8:
+            channelwise_fp8.install(self.wo_a)
+        elif self.wo_a_int8:
+            channelwise_int8.install(self.wo_a)
         if quantize_wo_a:
             assert hasattr(self.wo_a, "weight_scale_inv"), (
                 "FP8 quant_config must create weight_scale_inv"
@@ -306,8 +340,15 @@ class MqaAttentionBase(nn.Module):
             prefix=add_prefix("wo_b", prefix),
             parallel_group="attn_tp",
         )
+        self.fuse_int8_small_ops = False
+        self.fuse_wo_b_int8 = False
+        if _is_hip or _is_hcu:
+            _hip.init_wo_small_op_fusion(self)
 
-        from sglang.kernels.ops.attention.deepseek_v4_rope import precompute_freqs_cis
+        try:
+            from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
+        except ImportError:
+            from sglang.kernels.ops.attention.deepseek_v4_rope import precompute_freqs_cis
 
         rope_theta, rope_scaling = get_rope_config(config)
         self.rope_scaling = dict(rope_scaling) if rope_scaling else None
@@ -328,16 +369,31 @@ class MqaAttentionBase(nn.Module):
                 else 0
             )
         )
+        rope_cache_len = config.max_position_embeddings
+        if _is_hcu:
+            from sglang.srt.runtime_context import get_spec, max_speculative_num_draft_tokens
+
+            if get_spec().speculative_algorithm == "DSPARK":
+                speculative_width = max_speculative_num_draft_tokens()
+                if speculative_width is None or speculative_width <= 0:
+                    raise ValueError("DSPARK RoPE requires a resolved positive draft width")
+                rope_cache_len += 2 * int(speculative_width)
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=rope_cache_len,
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),
             beta_fast=scaling.get("beta_fast", 32),
             beta_slow=scaling.get("beta_slow", 1),
         )
-        freqs_cis = precompute_freqs_cis(**self.rope_kwargs)
+        if torch.empty(0).is_meta:
+            freqs_cis = torch.empty(
+                (rope_cache_len, self.qk_rope_head_dim // 2),
+                dtype=torch.complex64, device="meta",
+            )
+        else:
+            freqs_cis = precompute_freqs_cis(**self.rope_kwargs)
         self.register_buffer("freqs_cis", freqs_cis, persistent=False)
         self.freqs_cis: torch.Tensor
 
@@ -345,17 +401,36 @@ class MqaAttentionBase(nn.Module):
     def use_flashinfer_mxfp8_wo_b(self) -> bool:
         """Whether wo_b consumes FlashInfer-swizzled MXFP8, so wo_a can fuse the
         quantization into its epilogue. Not known until wo_b's weights load."""
+        # Test harnesses stand non-module objects in for wo_b, so the fetch must
+        # tolerate a missing quant_method (isinstance(None, ...) is False).
         quant_method = getattr(self.wo_b, "quant_method", None)
-        return getattr(
-            quant_method, "mxfp8_dense_backend", None
-        ) == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL and (
-            getattr(quant_method, "use_mxfp8", False)
-            or getattr(self.wo_b, "block_fp8_mxfp8_ready", False)
+        # Fp8LinearMethod sets `block_fp8_mxfp8_ready` on the layer while its
+        # weights load, only under the method's `block_fp8_as_mxfp8` gate.
+        ok = (
+            isinstance(quant_method, Fp8LinearMethod)
+            and quant_method.mxfp8_dense_backend
+            == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
+            and (
+                quant_method.use_mxfp8
+                or (quant_method.block_fp8_as_mxfp8 and self.wo_b.block_fp8_mxfp8_ready)
+            )
         )
+        # The deterministic mode quantizes in wo_b (FlashInfer's batch-invariant
+        # kernel), not in wo_a's epilogue. Only a FlashInfer MXFP8 wo_b has
+        # `weight`; other quant methods (GGUF) are decided above.
+        return ok and not use_flashinfer_bi_quantizers(self.wo_b.weight.device)
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
         if self.attn_tp_size == 1:
             return self.n_local_heads
+
+        if _is_npu and self.is_dsv41:
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            # A3 BF16 SMLA accepts the per-rank width (e.g. TP16/DP8: 32).
+            # The A5 mixed-quant kernel retains its existing 64-head padding.
+            if not is_npu_arch35():
+                return self.n_local_heads
 
         if get_platform().is_sm120:
             # Prefill already accepts the native per-rank query width.
@@ -617,9 +692,14 @@ class MQALayer(MqaAttentionBase):
         )
         self.mega_cos_sin_cache = None
         if self.use_mega_attention:
-            from sglang.kernels.ops.attention.deepseek_v4_rope import (
-                precompute_cos_sin_table,
-            )
+            try:
+                from sglang.kernels.ops.attention.dsv4.rope import (
+                    precompute_cos_sin_table,
+                )
+            except ImportError:
+                from sglang.kernels.ops.attention.deepseek_v4_rope import (
+                    precompute_cos_sin_table,
+                )
 
             self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
         self.mega_wo_a = None
@@ -640,7 +720,22 @@ class MQALayer(MqaAttentionBase):
             and self.wo_a.weight.shape == (self.n_local_groups * self.o_lora_rank, 4096)
             and (self.n_local_groups, self.o_lora_rank) == (2, 1024)
         )
-        if _is_hip:
+        self._hcu_qnorm_fp8 = (
+            _is_hcu
+            and self.is_dsv41
+            and is_hcu_native_fp8_supported()
+            and getattr(
+                getattr(self.wq_b, "scheme", None), "supports_fp8_prequantized_input", False
+            )
+            and (
+                not envs.SGLANG_USE_FUSED_RMS_QUANT.is_set()
+                or envs.SGLANG_USE_FUSED_RMS_QUANT.get()
+            )
+        )
+        self._hcu_qnorm_strided = (
+            self._hcu_qnorm_fp8 and envs.SGLANG_HCU_OPT_QNORM_STRIDED.get()
+        )
+        if _is_hip or _is_hcu:
             _hip.init_mqa_layer(self, quant_config)
 
         # KV cache write is always fused into the K kernel
@@ -649,7 +744,9 @@ class MQALayer(MqaAttentionBase):
 
     def _apply(self, fn, recurse=True):
         result = super()._apply(fn, recurse=recurse)
-        if self.indexer is not None and hasattr(self.indexer.compressor, "fp4_cos"):
+        if isinstance(self.indexer, C4Indexer) and hasattr(
+            self.indexer.compressor, "fp4_cos"
+        ):
             self.indexer.compressor.fp4_cos = self.cos_cache[:, 0, 0, :]
             self.indexer.compressor.fp4_sin = self.sin_cache[:, 0, 0, :]
         return result
@@ -796,6 +893,10 @@ class MQALayer(MqaAttentionBase):
             )
 
         ok = all(_takes_swizzled(linear) for linear in linears)
+        if ok and use_flashinfer_bi_quantizers(linears[0].weight.device):
+            # The deterministic mode quantizes in the projections (FlashInfer's
+            # batch-invariant kernel), not in the fused norm / combine kernels.
+            ok = False
         self._accepts_mxfp8_swizzled_input = ok
         return ok
 
@@ -803,7 +904,11 @@ class MQALayer(MqaAttentionBase):
         self, q: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
-        if _is_hip:
+        if self._hcu_qnorm_fp8 and not get_forward().sp_active:
+            result = dsv41_qnorm_fp8_operand(q, self.q_norm, self._hcu_qnorm_strided)
+            if result is not None:
+                return result
+        if _is_hip or _is_hcu:
             return _hip.q_norm_for_wq_b(self, q)
         method = self.wq_b.quant_method
         if (
@@ -829,7 +934,10 @@ class MQALayer(MqaAttentionBase):
                 is_batch_invariant_mode_enabled()
                 or get_exec().deterministic.enable_deterministic_inference
             ):
-                from sglang.kernels.ops.layernorm.mxfp8_epilogue import rmsnorm_mxfp8
+                try:
+                    from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
+                except ImportError:
+                    from sglang.kernels.ops.layernorm.mxfp8_epilogue import rmsnorm_mxfp8
 
                 y, quant, scale = rmsnorm_mxfp8(
                     q, self.q_norm.weight, self.q_norm.variance_epsilon
@@ -1038,6 +1146,20 @@ class MQALayer(MqaAttentionBase):
         # NOTE: wait for x ready
         if self.compressor is not None:
             stream_sources.wait_stream(current_stream)
+        # A decode indexer projects its queries beside the compressor and the Q
+        # chain, so only its scoring waits on both; no collective runs there.
+        index_positions = (
+            attn_backend.low_ratio_decode_index_positions(
+                layer=self, positions=positions, forward_batch=forward_batch
+            )
+            if self.indexer is not None
+            else None
+        )
+        stream_index_q = self.alt_streams[1]
+        if index_positions is not None:
+            stream_index_q.wait_stream(current_stream)
+            with torch.cuda.stream(stream_index_q):
+                index_weights_raw = self.indexer.head_weights_raw(x)
         qkv_a: Optional[torch.Tensor] = None
         if self.fuse_wqa_wkv:
             qkv_a, _ = self.wqkv_a(x_linear)
@@ -1058,10 +1180,27 @@ class MQALayer(MqaAttentionBase):
         # NOTE: wait for the q_lora ready
         if self.indexer is not None:
             stream_sources.wait_stream(current_stream)
+        index_q = None
+        if index_positions is not None:
+            stream_index_q.wait_stream(current_stream)
+            with torch.cuda.stream(stream_index_q):
+                index_q = index_q_and_weights(
+                    indexer=self.indexer,
+                    x=x,
+                    q_lora=q_lora,
+                    freqs_cis=self.freqs_cis,
+                    positions=index_positions,
+                    head_weights_raw=index_weights_raw,
+                )
+            stream_sources.wait_stream(stream_index_q)
 
         q = self._compute_q_b(q_for_wqb, positions, q_out)
         if self.indexer is not None:
             # Forked above, right after q_lora; recorded here, after the Q chain.
+            # TP-row-sharded index scoring all-gathers on stream_sources. Until
+            # its join below, neither the main nor KV stream may issue an
+            # attention-TP collective: all ranks must keep the same communicator
+            # ordering, even though the indexer overlaps local Q/KV work.
             with torch.cuda.stream(stream_sources):
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
@@ -1070,6 +1209,7 @@ class MQALayer(MqaAttentionBase):
                     positions=positions,
                     forward_batch=forward_batch,
                     run_compressor=False,
+                    index_q=index_q,
                 )
 
         with torch.cuda.stream(stream_kv):
@@ -1145,7 +1285,7 @@ class MQALayer(MqaAttentionBase):
             stream_q.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
-            q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
+            q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
@@ -1327,10 +1467,16 @@ class MQALayer(MqaAttentionBase):
         )
         kv: Optional[torch.Tensor]
 
-        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
-            is_unified_kv_fp8,
-            is_unified_kv_triton,
-        )
+        try:
+            from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+                is_unified_kv_fp8,
+                is_unified_kv_triton,
+            )
+        except ImportError:
+            from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+                is_unified_kv_fp8,
+                is_unified_kv_triton,
+            )
 
         unified = is_unified_kv_triton()
         fp8_2buff = is_unified_kv_fp8()
@@ -1546,12 +1692,63 @@ class MQALayer(MqaAttentionBase):
             if q_out is not None:
                 q_out.copy_(q)
         else:
+            enable_prefill_comm_overlap = (
+                _is_hcu
+                and self.is_dsv41
+                and use_cp
+                and not unified
+                and qkv_a is not None
+                and not torch.cuda.is_current_stream_capturing()
+                and envs.SGLANG_HCU_DSV41_PREFILL_COMM_OVERLAP.get()
+            )
+            pre_indexer_prefetch = (
+                enable_prefill_comm_overlap
+                and overlap_layer_split_prefetch
+                and self.compress_ratio in (1, 2)
+                and self.indexer is not None
+                and not (
+                    forward_batch.forward_mode.is_extend()
+                    and is_in_breakable_cuda_graph()
+                    and (
+                        not getattr(attn_backend, "low_ratio_prefill_graph", False)
+                        or in_replay_tail_graph()
+                    )
+                )
+                and getattr(attn_backend.forward_metadata, "sparse_prefill_cache", None) is not None
+            )
+            defer_q_b_for_prefetch = overlap_layer_split_prefetch and not pre_indexer_prefetch
+            kv_ag_handle = None
+            if (
+                enable_prefill_comm_overlap
+                and not defer_q_b_for_prefetch
+                and not (_is_hip and not _is_hcu)
+            ):
+                from hcu_sglang.cp_token_counts import enable_cp_v2
+                from hcu_sglang.models.deepseek.current_v4.hcu_backend.compat import (
+                    is_dsa_prefill_cp_round_robin_split,
+                )
+                from hcu_sglang.models.deepseek.current_v4.hcu_backend.hcu_cp_utils import (
+                    cp_all_gather_kv_launch,
+                )
+                if not enable_cp_v2() and is_dsa_prefill_cp_round_robin_split():
+                    kv_ag_handle = cp_all_gather_kv_launch(
+                        qkv_a[..., self.q_lora_rank :],
+                        get_parallel().attn_cp_size,
+                        forward_batch,
+                    )
             q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
             if _is_hip and not _is_hcu:
-                q, q_lora, fuse_q_rope = _hip.compute_q_b(
-                    self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
+                q, q_lora, fuse_q_rope, self._hip_q_rope_freqs = _hip.compute_q_b(
+                    self,
+                    q_lora,
+                    q_for_wqb,
+                    positions,
+                    q_out,
+                    unified,
+                    use_cp,
+                    forward_batch,
                 )
-            elif not overlap_layer_split_prefetch:
+            elif not defer_q_b_for_prefetch:
                 q = self._compute_q_b(q_for_wqb, positions, q_out)
                 fuse_q_rope = False
             if unified:
@@ -1579,22 +1776,38 @@ class MQALayer(MqaAttentionBase):
                 )
             elif use_cp:
                 # every rank writes the whole chunk's window KV with the fused fp32 store
-                if qkv_a is not None:
-                    kv = qkv_a[..., self.q_lora_rank :]
+                if kv_ag_handle is not None:
+                    from hcu_sglang.models.deepseek.current_v4.hcu_backend.hcu_cp_utils import (
+                        cp_all_gather_kv_finish,
+                    )
+                    kv = cp_all_gather_kv_finish(kv_ag_handle)
                 else:
-                    kv, _ = self.wkv(x_linear)
-                kv = cp_materialize_global_token_order(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
-                )
+                    if qkv_a is not None:
+                        kv = qkv_a[..., self.q_lora_rank :]
+                    else:
+                        kv, _ = self.wkv(x_linear)
+                    kv = cp_materialize_global_token_order(
+                        kv.contiguous(),
+                        forward_batch,
+                        torch.cuda.current_stream(),
+                    )
                 tail = attn_backend.forward_metadata.late_layer_tail
                 global_positions = (
                     tail.pos_global
                     if tail is not None
                     else forward_batch.positions[: kv.shape[0]]
                 )
-                get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
+                pool = get_token_to_kv_pool()
+                window_store = {}
+                if (is_cp_cache_layer_split_deepseek_v4_pool(pool)
+                        and pool.request_window is not None
+                        and not pool.is_bf16_attention_kv_cache and not pool.uniform_fp8
+                        and not get_is_capture_mode() and not torch.cuda.is_current_stream_capturing()
+                        and min(tail.extend_seq_lens_cpu if tail is not None else
+                                forward_batch.extend_seq_lens_cpu, default=0) >= pool.cp_size):
+                    prefix = forward_batch.extend_prefix_lens_cpu
+                    window_store["replicated_cold"] = tail is None and prefix is not None and not any(prefix)
+                pool.set_swa_key_buffer_radix_fused_norm_rope(
                     layer_id=self.layer_id,
                     swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
                     kv=kv,
@@ -1602,6 +1815,7 @@ class MQALayer(MqaAttentionBase):
                     eps=self.eps,
                     freqs_cis=self.freqs_cis,
                     positions=global_positions,
+                    **window_store,
                 )
                 kv = None
             elif in_replay_tail_graph():
@@ -1634,12 +1848,24 @@ class MQALayer(MqaAttentionBase):
             ):
                 bcg_deepseek_v4_low_ratio_sources(self, x, q_lora, positions)
             else:
+                prefetched_in_low_ratio = False
+                if locals().get("pre_indexer_prefetch", False):
+                    def _do_pre_indexer_prefetch():
+                        nonlocal prefetched_in_low_ratio
+                        pool = get_token_to_kv_pool()
+                        maybe_prefetch_cp_kv_swa(pool, self.layer_id, forward_batch)
+                        maybe_prefetch_cp_kv_extra(pool, self.layer_id, forward_batch, defer_remap=True)
+                        prefetched_in_low_ratio = True
+                    pre_fn = _do_pre_indexer_prefetch
+                else:
+                    pre_fn = None
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
                     x=x,
                     q_lora=q_lora,
                     positions=positions,
                     forward_batch=forward_batch,
+                    pre_indexer_prefetch_fn=pre_fn,
                 )
         else:
             use_npu_cp_full_metadata = use_cp and _is_npu
@@ -1688,9 +1914,16 @@ class MQALayer(MqaAttentionBase):
             # Keep collective order unchanged. KV and indexer sources are ready;
             # Q projection only reads q_lora and can overlap the side-stream fetch.
             pool = get_token_to_kv_pool()
-            maybe_prefetch_cp_kv_swa(pool, self.layer_id, forward_batch)
-            maybe_prefetch_cp_kv_extra(pool, self.layer_id, forward_batch)
-            q = self._compute_q_b(q_for_wqb, positions, q_out)
+            if not locals().get("prefetched_in_low_ratio", False):
+                maybe_prefetch_cp_kv_swa(pool, self.layer_id, forward_batch)
+                maybe_prefetch_cp_kv_extra(pool, self.layer_id, forward_batch)
+            else:
+                from hcu_sglang.mem_cache.cp_cache_layer_split.deepseek_v4_helpers import (
+                    maybe_finish_cp_kv_extra_remap,
+                )
+                maybe_finish_cp_kv_extra_remap(pool, self.layer_id, forward_batch)
+            if locals().get("defer_q_b_for_prefetch", True):
+                q = self._compute_q_b(q_for_wqb, positions, q_out)
 
         return q, kv
 
@@ -1729,7 +1962,7 @@ class MQALayer(MqaAttentionBase):
                 or x.shape[0] <= self._multi_stream_bs_limit
             )
             and not is_cp_active(forward_batch)
-            and not (_is_hip and self.compressor is None)
+            and not ((_is_hip or _is_hcu) and self.compressor is None)
             and self.compress_ratio not in (1, 2)
         ) or (
             _is_npu
@@ -1756,10 +1989,16 @@ class MQALayer(MqaAttentionBase):
                 )
             )
         )
-        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
-            is_unified_kv_fp8,
-            is_unified_kv_triton,
-        )
+        try:
+            from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+                is_unified_kv_fp8,
+                is_unified_kv_triton,
+            )
+        except ImportError:
+            from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+                is_unified_kv_fp8,
+                is_unified_kv_triton,
+            )
 
         unified = is_unified_kv_triton()
         unified_fp8_verify = (
@@ -1834,7 +2073,7 @@ class MQALayer(MqaAttentionBase):
         else:
             kernel_num_heads = (
                 self.n_local_heads
-                if _is_hip and not unified and _hip.skip_head_pad(self)
+                if (_is_hip or _is_hcu) and not unified and _hip.skip_head_pad(self)
                 else self._kernel_num_heads(x.shape[0])
             )
             if kernel_num_heads != self.n_local_heads:
@@ -1877,11 +2116,12 @@ class MQALayer(MqaAttentionBase):
             and not unified
             and not is_in_breakable_cuda_graph()
         )
+        q_rope_freqs = None
 
         if enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
-            if _is_hip:
+            if _is_hip or _is_hcu:
                 q = self._forward_prepare_multi_stream_hip(
                     x,
                     positions,
@@ -1920,6 +2160,7 @@ class MQALayer(MqaAttentionBase):
             )
             kv = None
         else:
+            self._hip_q_rope_freqs = None
             q, kv = self._forward_prepare(
                 x,
                 positions,
@@ -1932,6 +2173,8 @@ class MQALayer(MqaAttentionBase):
                 k_rope_out=k_rope,
                 overlap_layer_split_prefetch=overlap_layer_split_prefetch,
             )
+            # set by _forward_prepare when q comes back unroped for the attention to rope
+            q_rope_freqs, self._hip_q_rope_freqs = self._hip_q_rope_freqs, None
 
         if unified_fp8_prefill and is_cp_active(forward_batch):
             # kv is the packed noPE half the fused prefill store left on the kv slot.
@@ -2006,6 +2249,7 @@ class MQALayer(MqaAttentionBase):
             attn_q = q_padded if q_padded is not None else q
             save_kv_cache = False
             if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
+                assert q_rope_freqs is None, "the breakable-graph op takes a roped q"
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim),
                     # TRT-LLM returns BF16 even with FP8 queries.
@@ -2032,6 +2276,7 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache=save_kv_cache,
                     # HIP only, for the same reason as rope_kwargs above
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
+                    **({} if q_rope_freqs is None else {"q_rope_freqs": q_rope_freqs}),
                 )
             o = o[:, tp_slice, :]
         if wo_a_quant_freqs is not None:
@@ -2067,9 +2312,25 @@ class MQALayer(MqaAttentionBase):
                 self.use_flashinfer_mxfp8_wo_b and not get_forward().sp_active
             )
             fuse_rope_wo_a = (
-                self.use_fused_wo_a and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
+                self.use_fused_wo_a and not self.wo_a_int8
+                and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
             )
 
+            fp8_input_quant_args = None
+            if self.fuse_fp8_small_ops and inv_rope is None and not fuse_rope_wo_a:
+                fp8_input_quant_args = channelwise_fp8.rope_grouped_input(
+                    o,
+                    self.freqs_cis,
+                    positions,
+                    self.n_local_groups,
+                    self.qk_rope_head_dim,
+                )
+            input_quant_args = None
+            if self.fuse_int8_small_ops and inv_rope is None and not fuse_rope_wo_a:
+                input_quant_args = channelwise_int8.rope_grouped_input(
+                    o, self.freqs_cis, positions, self.n_local_groups,
+                    self.o_lora_rank, self.qk_rope_head_dim,
+                )
             if _is_npu:
                 cos4, sin4 = self._get_npu_rope_position_cache(
                     forward_batch, positions, o.dtype, inverse=True
@@ -2081,7 +2342,7 @@ class MQALayer(MqaAttentionBase):
                     sin4,
                     qk_nope_dim=self.qk_nope_head_dim,
                 )
-            elif inv_rope is None and not fuse_rope_wo_a:
+            elif inv_rope is None and not fuse_rope_wo_a and fp8_input_quant_args is None and input_quant_args is None:
                 # The fused path folds this in; it must not run twice.
                 fused_rope_inplace(
                     o[..., -self.qk_rope_head_dim :],
@@ -2093,7 +2354,23 @@ class MQALayer(MqaAttentionBase):
 
             o = o.view(o.shape[0], self.n_local_groups, -1)
 
-            if fuse_rope_wo_a:
+            if self.wo_a_channelwise_fp8:
+                o = channelwise_fp8.grouped(
+                    o,
+                    self.wo_a,
+                    self.n_local_groups,
+                    self.o_lora_rank,
+                    quantized=fp8_input_quant_args,
+                    quantize_output=(self.fuse_wo_b_fp8 and not get_forward().sp_active),
+                )
+            elif self.wo_a_int8:
+                o = channelwise_int8.grouped(
+                    o, self.wo_a, self.n_local_groups, self.o_lora_rank,
+                    input_quant_args=input_quant_args,
+                    quantize_output=(self.fuse_wo_b_int8 and o.dtype == torch.bfloat16
+                                     and not get_forward().sp_active),
+                )
+            elif fuse_rope_wo_a:
                 wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
                 out = fused_rope_wo_a_bf16(
                     o,
@@ -2171,7 +2448,8 @@ class MQALayer(MqaAttentionBase):
                         wo_a = wo_a_weight.view(
                             self.n_local_groups, self.o_lora_rank, -1
                         )
-                        o = _apply_wo_a_bf16_matmul(
+                        from .execution.wo_a import apply_wo_a_bf16_matmul
+                        o = apply_wo_a_bf16_matmul(
                             o,
                             wo_a,
                             is_decode=forward_batch.forward_mode.is_decode(),
@@ -2208,6 +2486,10 @@ class MQALayer(MqaAttentionBase):
             )
             and not should_skip_mlp_all_reduce()
         )
+        if _is_gfx95_supported and not defer_all_reduce:
+            fused_o = _hip.fused_wo_b(self, o)
+            if fused_o is not None:
+                return fused_o
         o, _ = self.wo_b(
             o.flatten(1) if isinstance(o, torch.Tensor) else o,
             skip_all_reduce=defer_all_reduce,

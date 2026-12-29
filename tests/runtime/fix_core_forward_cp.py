@@ -48,6 +48,7 @@ class PublicCpAndForwardMetadataTests(unittest.TestCase):
             self.assertFalse(C.C.is_cp_active(batch))
         strategy.can_apply.assert_not_called()
         with patch.dict(os.environ, {'SGLANG_ENABLE_CP_V2': 'true'}), \
+             patch.object(C.C, 'get_parallel', return_value=S(attn_cp_size=2)), \
              patch.object(C.C, 'get_cp_strategy', return_value=strategy):
             self.assertTrue(C.C.is_cp_active(batch))
 
@@ -57,6 +58,7 @@ class PublicCpAndForwardMetadataTests(unittest.TestCase):
         strategy = Mock(spec=C.C.ZigzagCPStrategy)
         strategy.can_apply.return_value = True
         with patch.dict(os.environ, {'SGLANG_ENABLE_CP_V2': 'true'}), \
+             patch.object(C.C, 'get_parallel', return_value=S(attn_cp_size=2)), \
              patch.object(C.C, 'get_cp_strategy', return_value=strategy):
             self.assertFalse(C.C.is_cp_active(batch))
         strategy.can_apply.assert_not_called()
@@ -116,7 +118,9 @@ class PublicCpAndForwardMetadataTests(unittest.TestCase):
             output[:] = [[2, 4], [2, 5]]
         with patch.object(F.N, 'get_parallel', return_value=S(
                 attn_cp_size=2, attn_cp_group=S(cpu_group=group))), \
-             patch.object(torch.distributed, 'all_gather_object', side_effect=gather) as call:
+             patch.object(torch.distributed, 'all_gather_object', side_effect=gather) as call, \
+             patch.object(torch.distributed, 'get_backend', return_value='gloo'), \
+             patch.object(torch.distributed, 'all_reduce', lambda t, **k: None):
             with self.assertRaisesRegex(RuntimeError, 'capture layers disagree'):
                 ForwardBatch.init_new(batch, S(server_args=S(disaggregation_mode='prefill')),
                     return_hidden_states_before_norm=False)

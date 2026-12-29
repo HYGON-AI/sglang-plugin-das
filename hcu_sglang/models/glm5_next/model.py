@@ -93,7 +93,7 @@ from sglang.srt.managers.mm_utils import (
     MultiModalityDataPaddingPatternMultimodalTokens,
     general_mm_embed_routine,
 )
-from sglang.srt.managers.schedule_batch import MultimodalInputs
+from sglang.srt.managers.req_types import MultimodalInputs
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -132,14 +132,12 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as ModelNextMoe
 from hcu_sglang.models.glm5_next.vision import Glm5NextVisionModel
 from hcu_sglang.models.glm5_next.visual import GlmVisualEncoderMixin
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils.common import (
-    BumpAllocator,
-    LazyValue,
-    add_prefix,
-    log_info_on_rank0,
-    make_layers,
-    set_weight_attrs,
-)
+from sglang.srt.utils import BumpAllocator, LazyValue, log_info_on_rank0
+try:
+    from sglang.srt.layers.utils import add_prefix, set_weight_attrs
+    from sglang.srt.layers.utils.layer_list import make_layers
+except ImportError:
+    from sglang.srt.utils import add_prefix, make_layers, set_weight_attrs
 
 if _use_aiter_gfx95:
     from sglang.srt.layers.rocm_linear_utils import (
@@ -1457,6 +1455,14 @@ class ModelNextForCausalLM(nn.Module):
         config = getattr(hf_config, "text_config", hf_config)
         if not getattr(config, "n_shared_experts", None):
             return "No shared experts are defined in the config."
+        if (
+            _is_hcu
+            and quant_config is not None
+            and quant_config.get_name() in ("slimquant_w4a8", "slimquant_w4a8_marlin")
+        ):
+            return "SlimQuant W4A8 requires separate W8A8 shared experts."
+        if _is_hcu:
+            return "GLM on HCU requires separate shared experts."
         if not _is_cuda:
             return "GLM shared experts fusion requires CUDA devices."
         if _device_sm is not None and _device_sm < 80:
@@ -1467,12 +1473,15 @@ class ModelNextForCausalLM(nn.Module):
             return "GLM shared experts fusion does not support DeepEP."
         return None
 
-    def determine_num_fused_shared_experts(self):
-        from sglang.srt.layers.moe.utils import is_shared_experts_fusion_disabled
+    @classmethod
+    def num_fusable_shared_experts(cls, hf_config) -> int:
+        config = getattr(hf_config, "text_config", hf_config)
+        return config.n_shared_experts or 0
 
-        self.num_fused_shared_experts = (
-            0 if is_shared_experts_fusion_disabled() else self.config.n_shared_experts
-        )
+    def determine_num_fused_shared_experts(self):
+        from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
+
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
         if self.num_fused_shared_experts:
             assert self.num_fused_shared_experts == 1
 

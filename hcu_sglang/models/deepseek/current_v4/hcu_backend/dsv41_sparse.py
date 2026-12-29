@@ -5,6 +5,7 @@ share that storage.
 """
 from __future__ import annotations
 import logging
+from functools import lru_cache
 from typing import Optional, Tuple
 import torch
 from torch import nn
@@ -13,11 +14,31 @@ from hcu_sglang.models.deepseek.current_v4.hcu_backend.torch_quant import fake_q
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.gemm.router_gemv_hip import rocm_gemv_split_k_max_tokens
 from sglang.kernels.ops.layernorm.rmsnorm_fp32 import rmsnorm_fp32
+from sglang.srt.environ import envs
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.utils import add_prefix, is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported
+try:
+    from sglang.srt.layers.utils import add_prefix
+except ImportError:
+    from sglang.srt.utils import add_prefix
 from hcu_sglang.utils.detection import is_hcu as is_hcu
 _is_hcu = is_hcu()
+
+
+@lru_cache(maxsize=1)
+def _load_indexer_prep_op():
+    try:
+        from lightop.attention import dsv41_indexer_rope_fake_quant
+    except (ImportError, OSError):
+        return None
+    return dsv41_indexer_rope_fake_quant
+
+
+def _indexer_prep_op():
+    if torch.cuda.is_current_stream_capturing() and not _load_indexer_prep_op.cache_info().currsize:
+        return None
+    return _load_indexer_prep_op()
 
 def _fused_dsv41_kernels(x: torch.Tensor) -> bool:
     return x.is_cuda and (torch.version.cuda is not None or is_gfx95_supported())
@@ -28,9 +49,27 @@ def _rope_fq4(x, freqs, rope_dim, *, compressed_kv=False, positions=None):
     if not _is_hcu and _fused_dsv41_kernels(x) and (x.dtype == torch.bfloat16):
         from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import rope_tail_fake_quant_fp4
         return rope_tail_fake_quant_fp4(x, freqs, rope_dim, compressed_kv=compressed_kv, positions=positions)
+    if (
+        _is_hcu and envs.SGLANG_HCU_OPT_INDEXER_PREP.get() and not compressed_kv
+        and positions is not None and x.is_cuda and x.dtype == torch.bfloat16
+        and x.ndim == 3 and x.shape[1] > 0 and x.shape[-1] == 128 and rope_dim == 64
+        and x.is_contiguous() and freqs.dtype == torch.complex64 and freqs.ndim == 2
+        and freqs.shape[1] == 32 and freqs.is_contiguous()
+        and positions.dtype in (torch.int32, torch.int64)
+        and positions.shape == (x.shape[0],) and positions.is_contiguous()
+        and freqs.device == x.device and positions.device == x.device
+    ):
+        op = _indexer_prep_op()
+        if op is not None:
+            return op(x, freqs, positions)
     if positions is not None:
         freqs = freqs[positions]
     if _is_hcu and x.is_cuda and (x.dtype == torch.bfloat16):
+        from hcu_sglang.models.deepseek.current_v4.hcu_backend.fp4_rope_native import (
+            rope_fp4_fake_quant, supported,
+        )
+        if supported(x, freqs, rope_dim):
+            return rope_fp4_fake_quant(x, freqs, rope_dim, compressed_kv)
         try:
             from sgl_kernel import rope_fp4_fake_quant as _rope_fp4_hip
             if not getattr(_rope_fq4, '_hip_logged', False):
@@ -117,9 +156,15 @@ class DeepseekV41Compressor(nn.Module):
             if compress_ratio > 1:
                 self.wgate = nn.Linear(hidden_size, head_dim, bias=False, dtype=torch.bfloat16)
 
+    def _project_ratio_one(self, x):
+        from hcu_sglang.layers.quantization.dsv41_decode_gemm import try_linear
+
+        result = try_linear(x, self.wkv.weight)
+        return self.wkv(x) if result is None else result
+
     def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if self.compress_ratio == 1:
-            return (self.wkv(x), None)
+            return (self._project_ratio_one(x), None)
         if self.use_fused_gate:
             fused = self.project_fused(x)
             head_dim = fused.shape[-1] // 2
@@ -127,6 +172,19 @@ class DeepseekV41Compressor(nn.Module):
         kv = linear_bf16_fp32(x, self.wkv.weight)
         score = linear_bf16_fp32(x, self.wgate.weight)
         return (kv, score)
+
+    def project_packed(self, x: torch.Tensor) -> torch.Tensor:
+        """Project local CP rows into one contiguous collective payload.
+
+        Reuse the loaded fused gate layout without splitting and concatenating
+        it again. The separate-weight layout keeps its existing two GEMMs.
+        """
+        if self.compress_ratio == 1:
+            return self._project_ratio_one(x)
+        if self.use_fused_gate:
+            return self.project_fused(x)
+        kv, score = self.project(x)
+        return torch.cat((kv, score), dim=-1)
 
     def project_fused(self, x: torch.Tensor) -> torch.Tensor:
         """`[n, 2D]` fp32, `| kv | score |`."""
@@ -143,7 +201,12 @@ class DeepseekV41Compressor(nn.Module):
 def _small_weights_proj_max_m(n_heads: int, hidden_size: int) -> int:
     if not torch.cuda.is_available() or torch.version.hip is not None:
         return -1
-    from sglang.kernels.ops.gemm.small_gemm_bf16 import MAX_M, can_use_n32k5120_gemm
+    try:
+        from sglang.kernels.ops.gemm.small_gemm_bf16 import MAX_M, can_use_n32k5120_gemm
+    except ImportError:
+        # sglang v1.0.0 replaced small_gemm_bf16 with tiny_gemm (see forward_wk);
+        # its gate is not ported, so the weights_proj runs the plain linear.
+        return -1
     return MAX_M if can_use_n32k5120_gemm(n_heads, hidden_size, 1) else -1
 
 class DeepseekV41Indexer(nn.Module):
@@ -173,7 +236,13 @@ class DeepseekV41Indexer(nn.Module):
             self.k_norm = RMSNorm(self.index_head_dim, config.rms_norm_eps)
 
     def forward_wk(self, latent: torch.Tensor) -> torch.Tensor:
-        from sglang.kernels.ops.gemm.small_gemm_bf16 import can_use_n128k512_gemm, n128k512_gemm_bf16
+        try:
+            from sglang.kernels.ops.gemm.small_gemm_bf16 import can_use_n128k512_gemm, n128k512_gemm_bf16
+        except ImportError:
+            # sglang v1.0.0 replaced small_gemm_bf16 with tiny_gemm, whose own
+            # gate (_tiny_gemm_max_m) returns -1 on HIP, so upstream also runs
+            # the plain linear here; match that instead of the removed kernel.
+            return self.wk(latent)
         if can_use_n128k512_gemm(self.index_head_dim, latent.shape[-1], latent.shape[0]):
             return n128k512_gemm_bf16(latent, self.wk.weight)
         return self.wk(latent)

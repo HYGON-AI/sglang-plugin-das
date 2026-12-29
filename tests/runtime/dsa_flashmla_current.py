@@ -14,6 +14,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 class FlashMlaCurrentTests(unittest.TestCase):
     def test_scheduler_object_from_live_metadata_reaches_attention(self):
         backend=object.__new__(B.DeepseekSparseAttnBackend)
+        # What __init__ leaves on a backend without the HCU kpool FP8 decode gather.
+        backend._hcu_kpool_decode_gather=None
         backend.flashmla_kv_num_q_heads=64;backend.dsa_index_topk=2;backend.physical_page_size=64;backend.kv_cache_dim=4;backend.dsa_kv_cache_store_fp8=True;backend._hcu_flashmla_decode_h16_enabled=False
         made=[];calls=[]
         def metadata(**kwargs):
@@ -44,6 +46,27 @@ class FlashMlaCurrentTests(unittest.TestCase):
         self.assertIs(F.refresh_flashmla_metadata(dest,src,slice(0,1),is_hcu=True),src)
         self.assertTrue(F.can_fuse_flashmla_metadata(dest,src))
         self.assertFalse(F.can_fuse_flashmla_metadata(F.DSAFlashMLAMetadata(object(),None)))
+
+    def test_get_schedule_compat_symbol_resolves(self):
+        self.assertTrue(callable(B.get_schedule))
+
+    def test_flashmla_q8_validation_drops_removed_mixed_chunk_arg(self):
+        tree = ast.parse(Path(B.__file__).read_text(encoding="utf-8"))
+        found = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_validate_flashmla_sparse_q8_backend":
+                found = True
+                self.assertNotIn("mixed_chunk_enabled", {kw.arg for kw in node.keywords})
+        self.assertTrue(found, "_validate_flashmla_sparse_q8_backend call not found")
+
+    def test_q8kv8_env_fields_are_registered(self):
+        from hcu_sglang.environ import register_envs
+        register_envs()
+        from sglang.srt.environ import envs
+        self.assertTrue(hasattr(envs, "SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH"))
+        self.assertTrue(hasattr(envs, "SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION"))
+        self.assertFalse(envs.SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH.get())
+        self.assertFalse(envs.SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION.get())
 
 
 class DsaTopkCurrentTests(unittest.TestCase):

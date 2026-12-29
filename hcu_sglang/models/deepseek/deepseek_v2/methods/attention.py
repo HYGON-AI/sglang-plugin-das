@@ -20,6 +20,8 @@
 # https://github.com/vllm-project/vllm/blob/fb6af8bc086328ca6659e72d11ffd4309ce4de22/vllm/model_executor/models/deepseek_v2.py
 from __future__ import annotations
 
+import os
+
 from hcu_sglang.models.deepseek.deepseek_v2 import constants as C
 from sglang.srt import utils as U
 import sglang.srt.models.deepseek_v2 as N0
@@ -27,6 +29,29 @@ import sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla a
 import sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha as N2
 import sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_fused_rope_rocm as N3
 import sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla_fused_rope_cpu as N4
+# sglang v1.0.0 no longer imports these into the mirrored modules above;
+# their homes exist on every supported release.
+from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
+
+# sglang v0.5.23 stopped re-exporting the kv-b LoRA corrections from forward_mla
+# (upstream now calls the home module) and gave the DSA paged dequant kernel its
+# own name; v0.5.22 binds the same objects under the names used here.
+from sglang.srt.lora.deepseek_mla_correction import (
+    apply_q_correction as apply_kv_b_lora_q_correction,
+    apply_v_correction as apply_kv_b_lora_v_correction,
+)
+
+try:
+    from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
+        dequantize_k_cache_paged_dsa as dequantize_k_cache_paged,
+    )
+except ImportError:
+    from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
+        dequantize_k_cache_paged,
+    )
 
 
 def __init__(
@@ -49,6 +74,8 @@ def __init__(
     alt_stream: N0.Optional[N0.torch.cuda.Stream] = None,
     skip_rope: bool = False,
     is_nextn: bool = False,
+    attn_type: AttentionType = AttentionType.DECODER,
+    sliding_window_size: int = -1,
 ) -> None:
     super(N0.DeepseekV2AttentionMLA, self).__init__()
     from sglang.srt.configs.model_config import is_glm_moe_dsa
@@ -91,6 +118,10 @@ def __init__(
     self._hcu_glm_gemm = C._is_hcu and model_matches(config) and N0.envs.SGLANG_GLM_HCU_GEMM.get()
     attn_tp_size = N0.get_parallel().attn_tp_size
     self.use_dsa = N0.is_deepseek_dsa(config)
+    self.defer_cp_decode_attn_tp = (
+        self.use_dsa and q_lora_rank is not None and not reduce_results
+        and N0.can_defer_cp_decode_attn_tp()
+    )
     self.dcp_size = (
         1
         if (is_nextn and self.use_dsa and not C._is_hcu)
@@ -160,11 +191,11 @@ def __init__(
         if not self.skip_topk or is_nextn:
             is_neox_style = not getattr(config, "indexer_rope_interleave", False)
             indexer_cls = (
-                N0.IndexerKPool if N0.get_dsa_index_kpool(config) > 1 else N0.Indexer
+                N0.IndexerKPool if N0.get_dsa_index_kpool(config) > 1 else Indexer
             )
-            from hcu_sglang.models.deepseek.deepseek_common.model_types import is_glm5_next_hcu
+            from hcu_sglang.glm5_next_policy import use_glm5_native_dsa
 
-            if is_glm5_next_hcu(config):
+            if use_glm5_native_dsa(config):
                 from hcu_sglang.layers.attention.glm5_next.indexer import (
                     Indexer as GlmIndexer,
                 )
@@ -218,6 +249,8 @@ def __init__(
         prefix=N0.add_prefix("o_proj", prefix),
         parallel_group="attn_tp",
     )
+    if self.q_lora_rank is not None:
+        N0.configure_cp_decode_attn_tp(self.o_proj, defer_all_reduce=self.defer_cp_decode_attn_tp)
     self.kv_a_layernorm = N0.RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
     from hcu_sglang.layers.fused_rms_quant import (
         is_lightop_sglang_mla_qkv_a_rms_quant_available,
@@ -264,6 +297,8 @@ def __init__(
         layer_id=layer_id,
         v_head_dim=self.kv_lora_rank,
         quant_config=quant_config,
+        attn_type=attn_type,
+        sliding_window_size=sliding_window_size,
         prefix=N0.add_prefix("attn_mqa", prefix),
     )
     # Reused DSA TopK indices were already sorted by the producing layer.
@@ -278,6 +313,8 @@ def __init__(
             layer_id=layer_id,
             v_head_dim=self.kv_lora_rank,
             quant_config=quant_config,
+            attn_type=attn_type,
+            sliding_window_size=sliding_window_size,
             prefix=N0.add_prefix("attn_mqa", prefix),
         )
 
@@ -289,6 +326,8 @@ def __init__(
         layer_id=layer_id,
         v_head_dim=self.v_head_dim,
         quant_config=quant_config,
+        attn_type=attn_type,
+        sliding_window_size=sliding_window_size,
         prefix=N0.add_prefix("attn_mha", prefix),
     )
 
@@ -405,6 +444,7 @@ def forward_absorb_prepare(
 
     fuse_bmm_attention = (
         self.q_lora_rank is not None
+        and hasattr(self, "_eager_bmm_attention")
         and self._can_fuse_bmm_into_attention(forward_batch)
     )
     # --dcp-replicate-q-proj: project full-head Q locally from pre-gathered
@@ -689,7 +729,7 @@ def forward_absorb_prepare(
 
             q_nope_out = kv_b_lora_q_apply(self, q_nope, q_nope_out, _kvb_q)
         elif N1.is_kv_b_lora_active(self):
-            q_nope_out = N1.apply_kv_b_lora_q_correction(self, q_nope, q_nope_out)
+            q_nope_out = apply_kv_b_lora_q_correction(self, q_nope, q_nope_out)
 
     if kv_fusion:
         from hcu_sglang.layers.attention.current_dsa.glm53_fp8_kv_producer import fuse_kv_rope_store
@@ -743,13 +783,24 @@ def forward_absorb_prepare(
         )
 
     if not kv_fusion:
-        k_nope, k_pe = N1.prepare_kv_for_attention(
-            self,
-            forward_batch,
-            k_nope,
-            k_pe,
-            defer_materialization=fuse_rope_for_trtllm_mla,
-        )
+        from hcu_sglang.layers.attention.current_dsa import cp_helpers
+
+        if (
+            self.use_dsa
+            and not fuse_rope_for_trtllm_mla
+            and cp_helpers.uses_legacy_dsa_interleave(forward_batch)
+        ):
+            k_nope, k_pe = cp_helpers.gather_legacy_dsa_pair(
+                k_nope, k_pe, forward_batch
+            )
+        else:
+            k_nope, k_pe = N1.prepare_kv_for_attention(
+                self,
+                forward_batch,
+                k_nope,
+                k_pe,
+                defer_materialization=fuse_rope_for_trtllm_mla,
+            )
 
     # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.
     if self.dcp_size > 1:
@@ -1033,7 +1084,7 @@ def forward_absorb_core(
             self, attn_output, attn_bmm_output, _kvb_v
         )
     elif N1.is_kv_b_lora_active(self):
-        attn_bmm_output = N1.apply_kv_b_lora_v_correction(
+        attn_bmm_output = apply_kv_b_lora_v_correction(
             self, attn_output, attn_bmm_output
         )
     if attention_output_gate is not None:
@@ -1123,7 +1174,13 @@ def _get_mla_kv_buffer_from_fp8_for_dsa(
 
     Returns: (kv_a, k_pe) both in BF16
     """
-    backend = N2.resolve_attn_backend(forward_batch)
+    # sglang v1.0.1: forward_mha dropped resolve_attn_backend (v1.0.0
+    # forward_mha.py:48); the unwrapping moved into
+    # AttentionBackend.resolve(forward_mode) (base_attn_backend.py:125,
+    # tbo_backend.py:23, hybrid_linear_attn_backend.py:1603), reached via
+    # get_attn_backend from model_executor.forward_context (still bound in the
+    # forward_mha namespace this file reads through).
+    backend = N2.get_attn_backend().resolve(forward_batch.forward_mode)
     kv_indices = backend.forward_metadata.page_table_1_flattened
     assert kv_indices is not None, (
         "page_table_1_flattened should have been generated for FP8 MHA path"
@@ -1155,7 +1212,7 @@ def _get_mla_kv_buffer_from_fp8_for_dsa(
 
     kv_cache_fp8 = N2.get_token_to_kv_pool().get_key_buffer(self.attn_mha.layer_id)
 
-    kv_latent_bf16 = N2.dequantize_k_cache_paged(kv_cache_fp8, kv_indices)
+    kv_latent_bf16 = dequantize_k_cache_paged(kv_cache_fp8, kv_indices)
 
     kv_a = kv_latent_bf16[:, :, : self.kv_lora_rank].squeeze(1).contiguous()
     k_pe = kv_latent_bf16[:, :, self.kv_lora_rank :]
@@ -1225,7 +1282,13 @@ def _chunked_prefix_attn_mha(
     # kv_b_proj needs BF16 input, but legacy q.dtype was BF16 by accident.
     from sglang.srt.layers.attention.merge_state import merge_state
 
-    backend = N2.resolve_attn_backend(forward_batch)
+    # sglang v1.0.1: forward_mha dropped resolve_attn_backend (v1.0.0
+    # forward_mha.py:48); the unwrapping moved into
+    # AttentionBackend.resolve(forward_mode) (base_attn_backend.py:125,
+    # tbo_backend.py:23, hybrid_linear_attn_backend.py:1603), reached via
+    # get_attn_backend from model_executor.forward_context (still bound in the
+    # forward_mha namespace this file reads through).
+    backend = N2.get_attn_backend().resolve(forward_batch.forward_mode)
     pack_fn = getattr(backend, "pack_prefix_chunk_kv", None)
     kv_a_dtype = N2.torch.bfloat16 if pack_fn is not None else q.dtype
     get_mla_kv_buffer = (
@@ -1357,7 +1420,28 @@ def forward_normal_chunked_kv_prepare(
     )
 
 
-def forward_normal_chunked_kv_core(
+@eager_on_graph(True)
+def _bcg_chunked_mha(self, q, k, v, gate, output):
+    from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
+
+    batch = get_forward_batch()
+    n = batch.global_num_token_non_padded_cpu
+    if n:
+        output[:n].copy_(_chunked_mha_core(
+            self, q[:n], k[:n], v[:n], batch, None if gate is None else gate[:n]
+        ))
+    output[n:].zero_()
+
+
+def forward_normal_chunked_kv_core(self, q, k, v, forward_batch, gate=None):
+    if is_in_breakable_cuda_graph() and self.current_attention_backend == "hcu_mla":
+        output = q.new_empty((q.shape[0], self.hidden_size))
+        _bcg_chunked_mha(self, q, k, v, gate, output)
+        return output
+    return _chunked_mha_core(self, q, k, v, forward_batch, gate)
+
+
+def _chunked_mha_core(
     self: N0.DeepseekV2AttentionMLA,
     q: N2.torch.Tensor,
     k: N2.torch.Tensor,
@@ -1368,7 +1452,13 @@ def forward_normal_chunked_kv_core(
     has_extend_prefix = forward_batch.extend_prefix_lens_cpu is not None and any(
         forward_batch.extend_prefix_lens_cpu
     )
-    backend = N2.resolve_attn_backend(forward_batch)
+    # sglang v1.0.1: forward_mha dropped resolve_attn_backend (v1.0.0
+    # forward_mha.py:48); the unwrapping moved into
+    # AttentionBackend.resolve(forward_mode) (base_attn_backend.py:125,
+    # tbo_backend.py:23, hybrid_linear_attn_backend.py:1603), reached via
+    # get_attn_backend from model_executor.forward_context (still bound in the
+    # forward_mha namespace this file reads through).
+    backend = N2.get_attn_backend().resolve(forward_batch.forward_mode)
     prepare_qkv_fn = getattr(backend, "prepare_chunked_prefill_qkv", None)
     if has_extend_prefix and prepare_qkv_fn is not None:
         q, k, v = prepare_qkv_fn(q, k, v, forward_batch)
@@ -1463,7 +1553,7 @@ def forward_absorb_fused_mla_rope_prepare(
     zero_allocator: N3.BumpAllocator,
 ):
     enable_rope_fusion = (
-        N3.os.getenv("SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION", "1") == "1"
+        os.getenv("SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION", "1") == "1"
     )
     # NOTE: hidden_states can be a tuple for some quantization paths.
     # For shape/device/dtype, use the first tensor; still pass the original
@@ -1549,10 +1639,10 @@ def forward_absorb_fused_mla_rope_prepare(
         )
 
     # save current latent cache.
-    N3.get_token_to_kv_pool().set_kv_buffer(
+    get_token_to_kv_pool().set_kv_buffer(
         self.attn_mqa, N3.KVWriteLoc.for_batch(forward_batch), k_input, None
     )
-    key_cache_buf = N3.get_token_to_kv_pool().get_key_buffer(self.attn_mqa.layer_id)
+    key_cache_buf = get_token_to_kv_pool().get_key_buffer(self.attn_mqa.layer_id)
     val_cache_buf = key_cache_buf[..., : self.kv_lora_rank]
 
     return (
@@ -1617,7 +1707,7 @@ def forward_absorb_fused_mla_rope_core(
 
     if enable_rope_fusion:
         k_input[..., self.kv_lora_rank :] = k_pe_output
-        N3.get_token_to_kv_pool().set_kv_buffer(
+        get_token_to_kv_pool().set_kv_buffer(
             self.attn_mqa, N3.KVWriteLoc.for_batch(forward_batch), k_input, None
         )
 

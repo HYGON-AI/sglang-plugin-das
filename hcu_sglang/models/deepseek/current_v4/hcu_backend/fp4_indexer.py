@@ -292,7 +292,24 @@ def gather_fp4_index_k(cache: torch.Tensor, slots: torch.Tensor, *, page_size: i
     return (payload.view(torch.int8), scales)
 
 @triton.jit
-def _index_k_rope_pack_kernel(X, F, Pos, Payload, Scale, Cache, Loc, F_STRIDE: tl.constexpr, HEADS: tl.constexpr, RD: tl.constexpr, INDEXED: tl.constexpr, STORE_CACHE: tl.constexpr, PAGE_SIZE: tl.constexpr, CACHE_STRIDE: tl.constexpr, AMAX_FLOOR: tl.constexpr):
+def _index_k_rope_pack_kernel(
+    X,
+    F,
+    Pos,
+    Payload,
+    Scale,
+    Cache,
+    Loc,
+    F_STRIDE: tl.constexpr,
+    HEADS: tl.constexpr,
+    RD: tl.constexpr,
+    INDEXED: tl.constexpr,
+    STORE_CACHE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    CACHE_STRIDE: tl.constexpr,
+    AMAX_FLOOR: tl.constexpr,
+    NATIVE_ROPE: tl.constexpr = False,
+):
     row = tl.program_id(0)
     token = row // HEADS
     frow = tl.load(Pos + token) if INDEXED else token
@@ -300,41 +317,60 @@ def _index_k_rope_pack_kernel(X, F, Pos, Payload, Scale, Cache, Loc, F_STRIDE: t
     value = tl.load(X + row * 128 + offsets).to(tl.float32)
     tail = offsets >= 128 - RD
     pair = (offsets - (128 - RD)) // 2
-    imaginary = offsets % 2 == 1
+    imaginary = (offsets % 2) == 1
     real = tl.load(X + row * 128 + 128 - RD + 2 * pair, tail, 0).to(tl.float32)
     imag = tl.load(X + row * 128 + 128 - RD + 2 * pair + 1, tail, 0).to(tl.float32)
     fr = tl.load(F + frow * F_STRIDE + 2 * pair, tail, 1.0)
     fi = tl.load(F + frow * F_STRIDE + 2 * pair + 1, tail, 0.0)
-    rotated = tl.where(imaginary, real * fi + imag * fr, real * fr - imag * fi)
+    if NATIVE_ROPE:
+        # Match the deployed AOT: separate real products, FMA for the imaginary sum.
+        rotated = tl.where(
+            imaginary, tl.fma(imag, fr, real * fi), real * fr - imag * fi
+        )
+    else:
+        rotated = tl.where(imaginary, real * fi + imag * fr, real * fr - imag * fi)
     value = tl.where(tail, rotated.to(tl.bfloat16).to(tl.float32), value)
+
     blocks = tl.reshape(value, (4, 32))
     amax = tl.maximum(tl.max(tl.abs(blocks), 1), AMAX_FLOOR) * (1.0 / 6.0)
     bits = amax.to(tl.int32, bitcast=True)
-    exponent = (bits >> 23 & 255) + (bits & 8388607 != 0).to(tl.int32)
+    exponent = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
     fake_scale = (exponent << 23).to(tl.float32, bitcast=True)
     scaled = tl.minimum(tl.maximum(blocks / fake_scale[:, None], -6.0), 6.0)
     magnitude = tl.abs(scaled)
     step = tl.where(magnitude < 2.0, 0.5, tl.where(magnitude < 4.0, 1.0, 2.0))
     sign = tl.where(scaled > 0, 1.0, tl.where(scaled < 0, -1.0, 0.0))
     rounded = libdevice.rint(magnitude / step) * step * sign
+    # Preserve the BF16 intermediate before recomputing the indexer scale.
     dequantized = (rounded * fake_scale[:, None]).to(tl.bfloat16).to(tl.float32)
     pack_amax = tl.max(tl.abs(dequantized), 1)
-    pack_exponent = _ceil_ue8m0_exp(tl.maximum(pack_amax / 6.0, 0.0001))
+    pack_exponent = _ceil_ue8m0_exp(tl.maximum(pack_amax / 6.0, 1.0e-4))
     pack_scale = (pack_exponent << 23).to(tl.float32, bitcast=True)
     codes = _fp4_e2m1_code_rne(dequantized / pack_scale[:, None])
-    (low, high) = tl.split(tl.reshape(codes, (64, 2)))
-    payload = low | high << 4
-    sf = tl.sum(pack_exponent.to(tl.uint32) << tl.arange(0, 4) * 8, 0)
+    low, high = tl.split(tl.reshape(codes, (64, 2)))
+    payload = low | (high << 4)
+    sf = tl.sum(pack_exponent.to(tl.uint32) << (tl.arange(0, 4) * 8), 0)
     byte_offsets = tl.arange(0, 64)
     if STORE_CACHE:
         location = tl.load(Loc + token)
+        # Slot 0 is the reserved dummy row. Prefill ratio-2 batches also use
+        # it for an incomplete final group, so the fused writer must preserve
+        # the same no-publish behavior as the reference cache writer.
         valid = location > 0
         location = tl.maximum(location, 0)
         page = location // PAGE_SIZE
         slot = location % PAGE_SIZE
-        tl.store(Cache + page * CACHE_STRIDE + slot * 64 + byte_offsets, payload, mask=valid)
-        scale_bytes = sf >> tl.arange(0, 4) * 8 & 255
-        tl.store(Cache + page * CACHE_STRIDE + PAGE_SIZE * 64 + slot * 4 + tl.arange(0, 4), scale_bytes, mask=valid)
+        tl.store(
+            Cache + page * CACHE_STRIDE + slot * 64 + byte_offsets,
+            payload,
+            mask=valid,
+        )
+        scale_bytes = (sf >> (tl.arange(0, 4) * 8)) & 0xFF
+        tl.store(
+            Cache + page * CACHE_STRIDE + PAGE_SIZE * 64 + slot * 4 + tl.arange(0, 4),
+            scale_bytes,
+            mask=valid,
+        )
     else:
         tl.store(Payload + row * 64 + byte_offsets, payload)
         tl.store(Scale + row, sf)
@@ -367,6 +403,47 @@ def index_k_rope_pack(x: torch.Tensor, freqs: torch.Tensor, rope_dim: int, *, po
     if rows:
         _index_k_rope_pack_kernel[rows,](x, f, positions, payload, scale, cache, loc, F_STRIDE=f.stride(0), HEADS=heads, RD=rope_dim, INDEXED=positions is not None, STORE_CACHE=cache is not None, PAGE_SIZE=page_size, CACHE_STRIDE=cache_stride, AMAX_FLOOR=FP4_AMAX_FLOOR, num_warps=4)
     return (payload, scale) if cache is None else None
+
+@triton.jit
+def _index_q_pack_weights_hcu_kernel(Q, F, Pos, Raw, Payload, Scale, Weights, weight_scale,
+                                     STRIDE: tl.constexpr, HEADS: tl.constexpr, FLOOR: tl.constexpr):
+    _index_k_rope_pack_kernel(
+        Q, F, Pos, Payload, Scale, Payload, Pos,
+        F_STRIDE=STRIDE, HEADS=HEADS, RD=0, INDEXED=False, STORE_CACHE=False,
+        PAGE_SIZE=0, CACHE_STRIDE=0, AMAX_FLOOR=FLOOR,
+    )
+    row = tl.program_id(0)
+    raw = tl.load(Raw + row).to(tl.float32)
+    tl.store(Weights + row, (raw * weight_scale).to(tl.bfloat16).to(tl.float32))
+
+
+def index_q_rope_pack_weights_hcu(q, freqs, positions, raw_weights, weight_scale):
+    """Pack RoPE Q and scaled head weights for the FP4 low-ratio decode indexer.
+
+    On HCU images without the AOT fake-quant operator, keep the torch complex
+    rotation order. The shared packer performs both distinct FP4 roundings.
+    """
+    from hcu_sglang.models.deepseek.current_v4.hcu_backend.dsv41_sparse import rope_tail
+
+    assert q.ndim == 3 and q.dtype == torch.bfloat16 and q.shape[-1] == 128
+    tokens, heads = q.shape[:2]
+    assert raw_weights.shape == (tokens, heads) and raw_weights.dtype == torch.bfloat16
+    assert positions.shape == (tokens,) and positions.dtype in (torch.int32, torch.int64)
+    assert freqs.ndim == 2 and freqs.shape[1] == 32 and freqs.dtype == torch.complex64
+    assert q.device == freqs.device == positions.device == raw_weights.device
+    rows = tokens * heads
+    payload = torch.empty((rows, 64), dtype=torch.int8, device=q.device)
+    scales = torch.empty(rows, dtype=torch.int32, device=q.device)
+    weights = torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
+    if rows:
+        rotated = rope_tail(q, freqs[positions], 64)
+        f = torch.view_as_real(freqs)
+        _index_q_pack_weights_hcu_kernel[(rows,)](
+            rotated, f, positions, raw_weights.contiguous(), payload, scales, weights, float(weight_scale),
+            STRIDE=f.stride(0), HEADS=heads, FLOOR=FP4_AMAX_FLOOR, num_warps=4,
+        )
+    return payload, scales, weights
+
 
 @triton.jit
 def _e2m1_decode(code):

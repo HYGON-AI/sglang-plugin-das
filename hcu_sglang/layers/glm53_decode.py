@@ -29,7 +29,17 @@ def model_matches(config):
 def hcu_gemm():
     if not is_hcu() or not envs.SGLANG_GLM_HCU_GEMM.get():
         return None
-    import hcu_ops
+    try:
+        import hcu_ops
+    except ImportError as exc:
+        # An optional extra: without it the callers take the paths they take with the
+        # switch off, and the plugin keeps registering.
+        logger.warning(
+            "SGLANG_GLM_HCU_GEMM is on but hcu_ops is not importable (%s); "
+            "the HCU GEMM paths stay off in this process.",
+            exc,
+        )
+        return None
 
     return hcu_ops
 
@@ -559,7 +569,9 @@ def around_radix_forward(
     return original(layer, q, k, v, batch, save_kv_cache, *args, **kwargs)
 
 
-def around_lm_head(original, processor, hidden_states, lm_head, embedding_bias=None):
+def around_lm_head(
+    original, processor, hidden_states, lm_head, embedding_bias=None, **kwargs
+):
     from sglang.srt.layers.logits_processor import (
         should_apply_lm_head_quant_method,
         use_intel_amx_backend,
@@ -569,6 +581,7 @@ def around_lm_head(original, processor, hidden_states, lm_head, embedding_bias=N
     quant_method = getattr(lm_head, "quant_method", None)
     if (
         gemm is None
+        or kwargs.get("out") is not None
         or not model_matches(processor.config)
         or (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
         or should_apply_lm_head_quant_method(lm_head, quant_method)
@@ -577,7 +590,7 @@ def around_lm_head(original, processor, hidden_states, lm_head, embedding_bias=N
         or use_intel_amx_backend(lm_head)
         or processor.rl_on_policy_target is not None
     ):
-        return original(processor, hidden_states, lm_head, embedding_bias)
+        return original(processor, hidden_states, lm_head, embedding_bias, **kwargs)
     if not getattr(lm_head, "_hcu_nn_checked", False):
         lm_head._hcu_nn_checked = True
         weight = lm_head.weight
@@ -594,7 +607,7 @@ def around_lm_head(original, processor, hidden_states, lm_head, embedding_bias=N
         logits = gemm.try_skinny_nn_bf16(hidden_states, lm_head.weight.T)
         if logits is not None:
             return logits
-    return original(processor, hidden_states, lm_head, embedding_bias)
+    return original(processor, hidden_states, lm_head, embedding_bias, **kwargs)
 
 
 def around_decoder_forward(original, layer, *args, **kwargs):

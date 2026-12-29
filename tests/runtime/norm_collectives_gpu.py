@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from datetime import timedelta
 import json
 import os
+import unittest
 from unittest.mock import patch
 
 import torch
@@ -62,5 +63,13 @@ def main():
         dist.destroy_process_group()
 
 
+class NormCollectivesGpuTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('RANK') is not None and os.environ.get('LOCAL_RANK') is not None
+                         and os.environ.get('WORLD_SIZE') == '8' and os.environ.get('MASTER_ADDR'),
+                         'needs an 8-rank NCCL launch providing RANK, LOCAL_RANK, WORLD_SIZE and MASTER_ADDR; bare python3 cannot form the process group')
+    def test_eight_rank_fused_allreduce_rmsnorm(self):
+        main()
+
+
 if __name__ == '__main__':
-    main()
+    unittest.main()

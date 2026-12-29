@@ -13,7 +13,9 @@
         {
           "source": "_unpack_nope_fp8_rope_bf16_parts",
           "owned": "_unpack_nope_fp8_rope_bf16_parts",
-          "ast_sha256": "72f1fe7a192226707950498c769fc2d233691e0618ccbeb8adc16e63e71d7dfc"
+          "ast_sha256": "72f1fe7a192226707950498c769fc2d233691e0618ccbeb8adc16e63e71d7dfc",
+          "owned_ast_sha256": "6a48183ef93d24152d96846cd21f8782eb1cfbc77c825fb77f4469303416775a",
+          "adaptation": "Accept paged BF16 KV alongside packed FP8 for DeepSeek V4.1 decode (3bdbf7a)."
         },
         {
           "source": "_accumulate_cache_tiles",
@@ -28,7 +30,9 @@
         {
           "source": "flash_mla_with_kvcache_entrypoint",
           "owned": "flash_mla_with_kvcache_entrypoint",
-          "ast_sha256": "87534e04b3fdfe135f7ba25de6e01eea490bb7eaf0a7652b31baaf4dc57ca102"
+          "ast_sha256": "87534e04b3fdfe135f7ba25de6e01eea490bb7eaf0a7652b31baaf4dc57ca102",
+          "owned_ast_sha256": "d1ded829ba70b4bd4221ba2808f881e6b6b6cc551d20a590e0469851f55d4918",
+          "adaptation": "Use the tiled reference path for gfx936 BF16 decode with extra KV, which the installed FlashMLA kernel rejects."
         }
       ]
     },
@@ -48,22 +52,22 @@
           "source": "_hcu_mqa_logits",
           "owned": "_hcu_mqa_logits",
           "ast_sha256": "9a7ea82db4cfebc04859374a247d3c2ce59dc1211df2eff342cf8e8c1f366dec",
-          "owned_ast_sha256": "38fe3c762e38721ab5e4a18bd11fc175406008b37832aa1bc53c7516217f95c8",
-          "adaptation": "Owned definition moved on from source_head through GLM MQA prefill request grouping (PR #41, 610d9f4)."
+          "owned_ast_sha256": "373021b6a629dcfa7470447124a8c8f8a055a577a3952170d02652a1c881238b",
+          "adaptation": "Owned definition moved on from source_head through GLM MQA prefill request grouping (PR #41, 610d9f4). GLM-5.3 ragged LightOp MQA uses a two-dimensional key for the beta ABI."
         },
         {
           "source": "Indexer",
           "owned": "Indexer",
           "ast_sha256": "4a9a9d46e6f434961b531676a4fa72abcd4e435181aba238aee2db9272a2d0ce",
-          "owned_ast_sha256": "56281e340c8754d509d0f601c612fc66ff2796c4c78bfca1196978e664b74708",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule()"
+          "owned_ast_sha256": "30ab88bf7f448bfa9173cfb8347f0d547c04f3253e448daadeba6d5545cb5f12",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Indexer.prepare_merged_k_gate compatibility (PR #307, 55c9f567). Disable CUDA-only use_dsa_indexer_fusion when _is_hcu is true so HCU forward paths retain separate wk and weights_proj."
         },
         {
           "source": "Indexer.__init__",
           "owned": "Indexer.__init__",
           "ast_sha256": "644a9a4ee7a41b4ceb2ec2f719d390e65c0860f92571761c5408eb2e8569be3e",
-          "owned_ast_sha256": "c82938823ae1fe3e02b4142821d27d6b47bcd1a840c11141703bb135a9810edf",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f)."
+          "owned_ast_sha256": "33553c48e1ec5caa1239686c2b525e8524f724905a6bb7becc8b6d01da19245e",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f). sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Disable CUDA-only use_dsa_indexer_fusion when _is_hcu is true so HCU forward paths retain separate wk and weights_proj."
         },
         {
           "source": "Indexer._use_hcu_bf16_index_cache",
@@ -112,17 +116,19 @@
         {
           "source": "Indexer._gfx950_fused_decode",
           "owned": "Indexer._gfx950_fused_decode",
-          "ast_sha256": "a1c17354dd17911f0ef77caeedd0e22e951a6fcded5ef5c058bc31957a61fba7"
+          "ast_sha256": "a1c17354dd17911f0ef77caeedd0e22e951a6fcded5ef5c058bc31957a61fba7",
+          "owned_ast_sha256": "60b9822f56f93aa26e2aaa48ed992c4dfc117f94fe955ff8db9edb6cea2e4ec3",
+          "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
         },
         {
           "source": "Indexer._should_skip_logits_computation",
           "owned": "Indexer._should_skip_logits_computation",
-          "ast_sha256": "12cafb45dba6c5bad63d21d313a7d4632a7900e8725750675f75e36ab514f5f1"
+          "ast_sha256": "de37e0473aaea3a5f88633deaf4c5a7c2339986da5117904e8ddb66ccdfe08d2"
         },
         {
           "source": "Indexer._get_q_k_bf16",
           "owned": "Indexer._get_q_k_bf16",
-          "ast_sha256": "a087d3e4dff6da4cc6283feb36c13cb8d779947212a6c81a51fb39ba4cdd3a42"
+          "ast_sha256": "fed2de626d276701181baf4893abd5b015b55364dd22bad0d0a554beb7d80f2b"
         },
         {
           "source": "Indexer._get_hcu_paged_index_k_cache",
@@ -162,7 +168,7 @@
           "source": "Indexer._get_topk_ragged",
           "owned": "Indexer._get_topk_ragged",
           "ast_sha256": "aea1771201ff36b73b48af7aeedf4f51d76420b99f9edb5093fa8f73c055c0be",
-          "owned_ast_sha256": "fceffcb0e29e4278b52309613d58cf7ec5a7b8a5c90066758e4af589b7663962",
+          "owned_ast_sha256": "ea331df3f17eb318b3f9dc31a097f485d6c39f91e53b7eaa168f85217a59970d",
           "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156)."
         },
         {
@@ -174,7 +180,7 @@
           "source": "Indexer._get_topk_ragged_with_cp",
           "owned": "Indexer._get_topk_ragged_with_cp",
           "ast_sha256": "a22d63bc4ec6e6a447e0e2557d0caba4dd70c020231d5af40dc8a49fbf553d14",
-          "owned_ast_sha256": "8c20b64c7498a4f468af380c020687001beb6b6e3d0475a2d7b91cee4782d5c1",
+          "owned_ast_sha256": "e86e40fb2fad18febb43235d56945683c1706b8f15d29b728910aa31bd8d9574",
           "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156)."
         },
         {
@@ -188,8 +194,8 @@
           "source": "Indexer.forward_cuda",
           "owned": "Indexer.forward_cuda",
           "ast_sha256": "30a1353e732d9eae62a8259dbb899adb207fa714edd4cb8333a335c2190ba38a",
-          "owned_ast_sha256": "64e2e2af4994a7e7c93643b035dddb84d12da1f2b60c69219d64070b3b869c06",
-          "adaptation": "Owned definition moved on from source_head through GLM-5.3 Channel FP8 runtime (d8fe17f)."
+          "owned_ast_sha256": "cfb2dea927e8066eaa0aafa0bd87fc89bb188b9ac17a278fa1a4fd379ffaa291",
+          "adaptation": "Owned definition moved on from source_head through GLM-5.3 Channel FP8 runtime (d8fe17f). sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
         }
       ]
     },
@@ -219,12 +225,16 @@
         {
           "source": "CompressorBackendMixin",
           "owned": "CompressorBackendMixin",
-          "ast_sha256": "62c27c495ea4d7345ce5a7474759b504f00f4c1f722452d4821879e9ffcf2a76"
+          "ast_sha256": "62c27c495ea4d7345ce5a7474759b504f00f4c1f722452d4821879e9ffcf2a76",
+          "owned_ast_sha256": "ce79c7e2fc42a5d13a89e52c2a223d11a49d4950f2303d4830df80a3c7124692",
+          "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
         },
         {
           "source": "CompressorBackendMixin.forward_compress",
           "owned": "CompressorBackendMixin.forward_compress",
-          "ast_sha256": "c7e3375b9e3908820d729c9405becc5e4d6284c8c8f0e9b48d0c2e072c44d409"
+          "ast_sha256": "c7e3375b9e3908820d729c9405becc5e4d6284c8c8f0e9b48d0c2e072c44d409",
+          "owned_ast_sha256": "e4263ffc8a2b89250ec9158d02929a4cce9e1901c265a2f3dcf7802934b760b3",
+          "adaptation": "sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path."
         },
         {
           "source": "CompressorBackendMixin.forward_core_compressor",

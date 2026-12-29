@@ -18,12 +18,27 @@ from sglang.srt.disaggregation.common.conn import (
     get_zmq_socket_on_host, NetworkAddress, logger,
 )
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll
-from sglang.srt.disaggregation.utils import DisaggregationMode, get_dsv41_spec_layout
+try:
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+except ImportError:
+    from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.utils import get_dsv41_spec_layout
+from sglang.srt.disaggregation.common.negotiation import (
+    cap_versions,
+    encode_route_versions,
+)
+from sglang.srt.disaggregation.common.header import TransportId, WireCodec
 from sglang.srt.configs.model_config import ModelConfig, is_deepseek_dsa, dsa_layer_skips_topk
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, linear_attn_tp_size
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.environ import envs
 from .protocol import PrefillServerInfo, StateType
+
+def prefill_bootstrap_timeout() -> int:
+    timeout = envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+    limit = envs.SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT.get()
+    return min(timeout, limit) if limit > 0 else timeout
+
 
 def manager_init(
     self,
@@ -49,6 +64,20 @@ def manager_init(
     self.is_hybrid_mla_backend = getattr(args, "is_hybrid_mla_backend", False)
     self.disaggregation_mode = disaggregation_mode
     self.server_args = server_args
+    # v1.0.1 wire identity: the base-class transfer paths read these; the HCU
+    # wire itself stays on the legacy frames, whose fallback is LEGACY_WIRE.
+    self.transfer_backend = get_disagg().disaggregation_transfer_backend
+    self.supported_versions = cap_versions(
+        self.supported_versions,
+        envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.get(),
+    )
+    self.wire_codec = WireCodec(
+        transport=TransportId[self.transfer_backend.upper()],
+        versions=self.supported_versions,
+        bodies=self.wire_bodies,
+    )
+    self._status_lock = threading.Lock()
+    self._staging_lock = threading.Lock()
     self.enable_deferred_decode_kv_release = (
         envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
         and self.supports_deferred_decode_kv_release
@@ -168,7 +197,7 @@ def manager_init(
         # If a timeout happens on the prefill side, it means prefill instances
         # fail to receive the KV indices from the decode instance of this request.
         # These timeout requests should be aborted to release the tree cache.
-        self.bootstrap_timeout = envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+        self.bootstrap_timeout = prefill_bootstrap_timeout()
     elif self.disaggregation_mode == DisaggregationMode.DECODE:
         self.enable_staging: bool = False
         self._staging_handler = None
@@ -251,11 +280,7 @@ def manager_register_to_bootstrap(self):
 
     bootstrap_na = NetworkAddress(host, self.bootstrap_port)
     url = f"{bootstrap_na.to_url()}/route"
-    attn_tp = (self.attn_tp_size, self.attn_tp_rank)
-    attn_cp = (self.attn_cp_size, self.attn_cp_rank)
-    if get_parallel().enable_cp_tp_group_sharing:
-        # Decode pairs its TP rank r with this CP rank r (see __init__).
-        attn_tp, attn_cp = attn_cp, (1, 0)
+    attn_tp, attn_cp = self._registered_attn_tp_cp()
     payload = {
         "attn_tp_size": attn_tp[0],
         "attn_tp_rank": attn_tp[1],
@@ -272,6 +297,7 @@ def manager_register_to_bootstrap(self):
         "page_size": self.kv_args.page_size,
         "kv_cache_layout": self.kv_cache_layout,
         "kv_cache_dtype": self.kv_cache_dtype_str,
+        "transfer_backend": self.transfer_backend,
         "kv_layout": self.kv_layout,
         "dsv41_spec_layout": self.dsv41_spec_layout,
         "load_balance_method": get_parallel().load_balance_method,
@@ -283,6 +309,9 @@ def manager_register_to_bootstrap(self):
         "prefill_http_port": get_serving().port,
     }
 
+    payload["header_vers"], payload["transport_vers"] = encode_route_versions(
+        self.supported_versions
+    )
     payload["decode_allocation_policy"] = (
         get_disagg().disaggregation_decode_allocation_policy
     )
@@ -686,6 +715,9 @@ def bootstrap_init(self, host: str, port: int):
     self.dp_size = None
     self.page_size = None
     self.kv_cache_dtype: Optional[str] = None
+    self.transfer_backend: Optional[str] = None
+    self.header_vers: Optional[list] = None
+    self.transport_vers: Optional[list] = None
     self.kv_layout: Optional[str] = None
     self.dsv41_spec_layout: Optional[dict] = None
     self.kv_cache_layout: Optional[str] = None

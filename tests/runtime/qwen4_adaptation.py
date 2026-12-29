@@ -186,7 +186,7 @@ def test_idle_public_init_and_padding_materialize_three_axis_positions():
     runner = SimpleNamespace(server_args=SimpleNamespace(disaggregation_mode=None),
         is_draft_worker=False,device="cpu",lora_manager=None,attn_backend=backend,
         model_config=SimpleNamespace(model_is_mrope=True),
-        kv_index_translator=SimpleNamespace(own_plan=lambda _:SimpleNamespace(bind=lambda *a,**k:None)))
+        runner_ids=SimpleNamespace(own_plan=lambda _:SimpleNamespace(bind=lambda *a,**k:None)))
     with patch.object(F.N,"_maybe_build_forward_token_modalities",return_value=None), \
          patch.object(F.N,"enable_num_token_non_padded",return_value=False), \
          patch.object(ForwardBatch,"init_mlp_sync_metadata",F.ForwardBatchMethods.init_mlp_sync_metadata):
@@ -248,6 +248,10 @@ def test_mtp_group_norm_and_projection_keep_all_logical_rows():
     module.hc_count, module.hidden_size = 2, 4
     config = SimpleNamespace(hidden_size=4, rms_norm_eps=1e-6)
     M._init_pre_fc_norms(module, config)
+    # GemmaRMSNorm dispatches by platform, not tensor device: on an HCU host
+    # CPU tensors would reach forward_hip / vllm _C::rms_norm. Pin the pure
+    # torch path; the norm math stays checked against the manual formula below.
+    module.pre_fc_norm_embedding._forward_method = module.pre_fc_norm_embedding.forward_native
     module.pre_fc_norm_embedding.weight.data.zero_()
     module.pre_fc_norm_hidden.weight.data.zero_()
     rows = []
@@ -285,7 +289,8 @@ def test_prefill_address_plan_reads_current_layer_data():
     original = S.M.QSAIndexerMetadata.get_prefill_mqa_inputs
     while hasattr(original,"__wrapped__"):
         original = original.__wrapped__
-    reference = original(meta,0,fb.positions)
+    with patch.object(S.M, "gather_qsa_compressed_keys", return_value=buffer[[0, 1, 2]]):
+        reference = original(meta,0,fb.positions)
     actual = S.around_prefill_inputs(original,cached,0,fb.positions)
     for a,b in zip(actual,reference):
         torch.testing.assert_close(a,b)

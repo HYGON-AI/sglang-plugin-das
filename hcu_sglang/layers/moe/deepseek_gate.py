@@ -18,6 +18,7 @@ import re
 import torch
 from torch import nn
 from sglang.srt.models import deepseek_v2 as N
+from hcu_sglang.glm5_next_policy import is_glm5_flash_channel_fp8
 from hcu_sglang.utils.detection import is_hcu as is_hcu
 from hcu_sglang.utils.detection import is_hcu_native_fp8_supported
 from hcu_sglang.models.deepseek.deepseek_nextn.methods.model import enable_cp_v2
@@ -92,7 +93,7 @@ def __init__(
     )
     self._hcu_bf16_router = (
         N.envs.SGLANG_HCU_GLM_CT_BF16_ROUTER.get()
-        and N.is_glm_moe_dsa(config)
+        and (N.is_glm_moe_dsa(config) or is_glm5_flash_channel_fp8(config, quant_config))
         and quant_config is not None
         and quant_config.get_name() in ("compressed_tensors", "slimquant_w4a8", "slimquant_w4a8_marlin")
         and not is_hash_moe
@@ -139,10 +140,14 @@ def __init__(
         )
     if N._is_cpu and N._is_cpu_amx_available:
         self.quant_method = N.PackWeightMethod(weight_names=["weight"])
-    self.tiny_router_gemm_max_tokens = N.tiny_router_gemm_max_tokens(
-        num_experts=config.n_routed_experts,
-        hidden_size=config.hidden_size,
-        weight_dtype=self.weight.dtype,
+    self.tiny_router_gemm_max_tokens = (
+        -1
+        if _is_hcu
+        else N.tiny_router_gemm_max_tokens(
+            num_experts=config.n_routed_experts,
+            hidden_size=config.hidden_size,
+            weight_dtype=self.weight.dtype,
+        )
     )
     # Rows up to which the ROCm split-K router serves the gate (-1: never)
     self.rocm_router_max_tokens = (
@@ -189,7 +194,7 @@ def forward(
     ):
         return N.F.linear(hidden_states, self.weight, None)
 
-    if hidden_states.shape[0] <= self.tiny_router_gemm_max_tokens:
+    if not _is_hcu and hidden_states.shape[0] <= self.tiny_router_gemm_max_tokens:
         logits = N.tiny_gemm_bf16(
             hidden_states,
             self.weight,

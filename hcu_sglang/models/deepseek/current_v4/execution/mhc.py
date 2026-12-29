@@ -31,6 +31,11 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+try:
+    from sglang.kernels.ops.layernorm.mhc import mhc_combine as hc_combine
+except ImportError:
+    from hcu_sglang.kernels.mhc import hc_combine
+
 from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
 from sglang.kernels.ops.layernorm.mhc_post_split_h import mhc_post_split_h
 from sglang.srt.environ import envs
@@ -42,12 +47,15 @@ from sglang.srt.model_executor.runner import compile_in_capture_mode
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_gfx95_supported, get_bool_env_var, is_hip, is_npu, is_xpu
-from hcu_sglang.utils.detection import is_hcu as is_hcu
+from hcu_sglang.utils.detection import get_gcn_arch, is_hcu, is_hcu_native_fp8_supported
 
 _is_hcu = is_hcu()
 _use_lightop = get_bool_env_var("SGLANG_USE_LIGHTOP")
 _hc_mix_stats_opt = envs.SGLANG_HCU_HC_MIX_STATS_OPT.get()
 _use_hcu_hc_mix_stats = _is_hcu and _use_lightop and _hc_mix_stats_opt
+_use_hc_parts_project = _use_hcu_hc_mix_stats and get_bool_env_var(
+    "SGLANG_HCU_MHC_PREFILL_PROJECT", default="true"
+)
 _use_aiter_tilelang_mhc = get_bool_env_var(
     "SGLANG_ROCM_USE_AITER_TILELANG_MHC", default="false"
 )
@@ -359,7 +367,48 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         and not is_batch_invariant_mode_enabled()
     ):
         parts, bf16_parts = hc.tf32_parts, hc.bf16_parts
-        use_bf16x3 = 4096 <= x_flat.shape[0] <= 65536
+        rows = x_flat.shape[0]
+        unified = cfg.cp_prefill and get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL")
+        use_bf16x3 = (
+            envs.SGLANG_DSV4_HC_BF16X3_MIN_ROWS.get() <= rows <= 65536
+            and (
+                (not x.is_cuda and not unified)
+                or rows == 0
+                or rows >= 4096
+                or get_gcn_arch(x.device.index).split(":", 1)[0] == "gfx938"
+            )
+        )
+        if (
+            use_bf16x3
+            and bf16_parts is not None
+            and unified
+            and x.is_cuda
+            and rows == 4096
+        ):
+            from sglang.srt.runtime_context import get_forward
+
+            if get_forward().is_extend_in_batch:
+                from .hcu_mhc_full_prefill import mix_stats as full_prefill_stats
+
+                stats = full_prefill_stats(hc, x_flat)
+                if stats is not None:
+                    return stats
+        if use_bf16x3 and bf16_parts is not None and _use_hc_parts_project:
+            from hcu_sglang.kernels.hc_parts_project import (
+                hc_parts_project,
+                supports_hc_parts_project,
+            )
+
+            if supports_hc_parts_project(x_flat, bf16_parts, cfg.mult):
+                return hc_parts_project(
+                    x_flat,
+                    bf16_parts,
+                    hc.scale,
+                    hc.base,
+                    cfg.sinkhorn_iters,
+                    cfg.rms_eps,
+                    cfg.eps,
+                )
         if parts is not None and (not use_bf16x3 or bf16_parts is not None):
             from lightop import (
                 hc_mix_stats_sinkhorn_bf16x3,
@@ -385,6 +434,32 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
                 cfg.rms_eps,
                 cfg.eps,
             )
+    if (
+        _is_hcu
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x_flat.is_contiguous()
+        and hc.fn.dtype == torch.float32
+        and hc.fn.is_contiguous()
+        and cfg.mult == 4
+        and x_flat.shape[1] % 64 == 0
+        and not is_batch_invariant_mode_enabled()
+        and get_bool_env_var("SGLANG_HCU_FUSED_MHC_MIX_STATS", default="true")
+    ):
+        from hcu_sglang.kernels.mhc import (
+            hc_mix_stats_sinkhorn as hcu_hc_mix_stats_sinkhorn,
+        )
+
+        return hcu_hc_mix_stats_sinkhorn(
+            x_flat,
+            hc.fn,
+            hc.scale,
+            hc.base,
+            cfg.mult,
+            cfg.sinkhorn_iters,
+            cfg.rms_eps,
+            cfg.eps,
+        )
     if x.is_cuda and torch.version.cuda is not None:
         # cuBLAS/torch reductions can change order with num_tokens; this kernel
         # keeps the mixing and RMS reductions batch-invariant.
@@ -445,8 +520,6 @@ def _combine(
     quantized: Optional[list],
 ) -> torch.Tensor:
     """The combine computed from the residual's rows."""
-    from sglang.kernels.ops.layernorm.mhc import hc_combine
-
     cfg, norm = hc.cfg, hc.norm
     x, apply_pre = state.residual, state.pre
     quantize = quantized is not None
@@ -489,7 +562,19 @@ def _combine(
         from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm
 
         return hc_combine_norm(x_flat, apply_pre, norm.weight, norm.variance_epsilon)
-    return norm(hc_combine(x_flat, apply_pre, cfg.mult, x.dtype))
+    combined = hc_combine(x_flat, apply_pre, cfg.mult, x.dtype)
+    if (
+        _is_hcu and cfg.cp_prefill and cfg.pre_from_prev
+        and cfg.mult == 4 and cfg.hidden == 5120 and is_hcu_native_fp8_supported()
+        and combined.is_cuda and combined.dtype == norm.weight.dtype == torch.bfloat16
+        and not norm.cast_x_before_out_mul and norm.variance_size_override is None
+        and not quantize and not is_batch_invariant_mode_enabled()
+    ):
+        use_lightop = envs.SGLANG_USE_DPSKV4_LIGHTOP_RMSNORM
+        if not use_lightop.is_set() or use_lightop.get():
+            # The HCU RMSNorm provider uses the fork's FP32 reduction order.
+            return norm.forward_hip(combined)
+    return norm(combined)
 
 
 # ---------------------------------------------------------------------------
@@ -545,7 +630,7 @@ def post(
 
         return mhc_post_fwd(x, residual, post_mix, comb)
 
-    if _is_hip:
+    if _is_hip or _is_hcu:
         from sglang.srt.models.deepseek_common.amd import deepseek_v4_hip as _hip
 
         y = _hip.hc_post(cfg, x, residual, post_mix, comb)
@@ -556,6 +641,26 @@ def post(
         from flashinfer.mhc import mhc_post
 
         return mhc_post(x, residual, post_mix, comb)
+
+    # The V4.1 CP reference writes the four accumulated streams through
+    # AITER's gfx938 BF16 conversion. The generic TileLang store rounds differently.
+    reference_cp_post = (
+        _is_hcu
+        and cfg.cp_prefill and cfg.pre_from_prev and cfg.mult == 4 and cfg.hidden == 5120
+        and x.is_cuda and is_hcu_native_fp8_supported()
+        and x.dtype == residual.dtype == torch.bfloat16
+        and post_mix.dtype == comb.dtype == torch.float32
+        and all(t.is_contiguous() for t in (x, residual, post_mix, comb))
+        and envs.SGLANG_OPT_USE_AITER_MHC_POST.get()
+        and not (envs.SGLANG_OPT_USE_TILELANG_MHC_POST.is_set()
+                 and envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get())
+    )
+    if reference_cp_post:
+        from aiter.ops.mhc import mhc_post as aiter_post
+
+        result = torch.empty_like(residual)
+        aiter_post(result, x, residual, post_mix, comb)
+        return result
 
     if envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get():
         if (
@@ -571,7 +676,7 @@ def post(
 
         return mhc_post(x, residual, post_mix, comb)
 
-    if _is_hip:
+    if _is_hip or _is_hcu:
         from aiter.ops.mhc import mhc_post
 
         result = torch.empty_like(residual)
@@ -641,6 +746,38 @@ def _can_use_mega_mhc(cfg: HcConfig) -> bool:
         and get_platform().is_sm100
         and not cfg.cp_prefill
     )
+
+
+def prepare_hcu_mega_weight(hc: HcSubLayer, previous: Optional[torch.Tensor]):
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.runtime_context import get_exec
+
+    # Resolve framework policy and BF16 RMSNorm compatibility before capture.
+    # Tensor contracts are checked by the native backend. CP shards token rows,
+    # not the hidden dimension: the packed FFN weight is shared across shards.
+    if not (
+        _is_hcu
+        and envs.SGLANG_HCU_MEGA_MHC_OPT.get()
+        and hc.cfg.pre_from_prev
+        and hc.fn.shape == (24, 20480)
+        and not hc.norm.cast_x_before_out_mul
+        and hc.norm.variance_size_override is None
+        and hc.norm.weight.dtype == torch.bfloat16
+        and not is_batch_invariant_mode_enabled()
+        and not get_exec().deterministic.enable_deterministic_inference
+    ):
+        return None
+    from hcu_sglang.kernels.mhc import hcu_mega_mhc_backend
+
+    backend = hcu_mega_mhc_backend()
+    if backend is None:
+        return None
+    packed = backend.mega_mhc_prepare_fn(hc.fn.detach())
+    if previous is not None and previous.device == packed.device:
+        # Captured graphs retain the original address across weight updates.
+        previous.copy_(packed)
+        return previous
+    return packed
 
 
 def _post_fusion(
@@ -716,18 +853,19 @@ def run_attn_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    mode=None,
+    fn_packed=None,
 ) -> HcState:
     """The attention post. An `AttnOutput` rides the collective kernel (which also
     folds ``next``'s norm); the attention may decline the handover even when asked,
     so the type is the ground truth."""
     if isinstance(out, AttnOutput):
-        from sglang.kernels.ops.communication.all_reduce_mhc import (
-            all_reduce_mhc_post_combine_norm,
-        )
+        from sglang.srt.layers.communication import ar_fusion
 
         assert next is not None
         pre, post_mix, comb = _compute_triplet(hc, residual, stats_stream, precomputed)
-        _, updated, normalized = all_reduce_mhc_post_combine_norm(
+        _, updated, normalized = ar_fusion.all_reduce_mhc_post_combine_norm(
+            world_size,
             out.partial,
             residual,
             post_mix,
@@ -735,10 +873,57 @@ def run_attn_post(
             pre,
             next.norm.weight,
             next.norm.variance_epsilon,
-            world_size=world_size,
         )
         return HcState(updated, pre, HcNormed(normalized))
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
+    next_hc = next.hc if next is not None else None
+    if (
+        _is_hcu
+        and next_hc is not None
+        and fn_packed is not None
+        and mode is not None
+        and (mode.is_extend() or mode.is_decode())
+        and (not hc.cfg.cp_prefill or mode.is_extend_without_speculative())
+        and out.shape[0] > 0
+        and out.dtype == residual.dtype == torch.bfloat16
+    ):
+        from hcu_sglang.kernels.mhc import hcu_mhc_mega_boundary
+
+        pre, post_mix, comb = coefficients
+        if (
+            _use_hcu_hc_mix_stats
+            and hc.cfg.cp_prefill
+            and out.shape[0] == 4096
+            and next.norm_fusable
+            and not next.accepts_mxfp8
+            and get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL")
+        ):
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            if not is_batch_invariant_mode_enabled():
+                from .hcu_mhc_full_prefill import boundary
+
+                result = boundary(next_hc, out, residual, pre, post_mix, comb)
+                if result is not None:
+                    updated, normalized, stats = result
+                    return HcState(updated, pre, HcNormed(normalized), stats)
+        updated, normalized, stats = hcu_mhc_mega_boundary(
+            out,
+            residual,
+            pre,
+            post_mix,
+            comb,
+            next_hc.fn,
+            next_hc.scale,
+            next_hc.base,
+            next_hc.norm.weight,
+            next_hc.cfg.rms_eps,
+            next_hc.cfg.eps,
+            next_hc.norm.variance_epsilon,
+            next_hc.cfg.sinkhorn_iters,
+            fn_packed=fn_packed,
+        )
+        return HcState(updated, pre, HcNormed(normalized), stats)
     return _post_fusion(hc, out, residual, coefficients, next)
 
 
@@ -768,11 +953,13 @@ def run_moe_post(
         and can_fuse_all_reduce(out.routed.expert_weights.shape[0], hc.cfg.hidden)
     ):
         pre, post_mix, comb = _compute_triplet(hc, residual, stats_stream, precomputed)
+        from sglang.srt.layers.communication import ar_fusion
+
         args = (
+            world_size,
             out.routed.gemm2_out,
             out.routed.expanded_idx_to_permuted_idx,
             out.routed.expert_weights,
-            out.routed.top_k,
             out.shared,
             residual,
             post_mix,
@@ -785,27 +972,18 @@ def run_moe_post(
             # The quant epilogue supports at most 128 batch size
             and out.routed.expert_weights.shape[0] <= 128
         ):
-            from sglang.kernels.ops.communication.all_reduce_mhc import (
-                moe_finalize_all_reduce_mhc_post_combine_norm_quant,
-            )
-
             _, updated, normalized, q, sf = (
-                moe_finalize_all_reduce_mhc_post_combine_norm_quant(
+                ar_fusion.moe_finalize_all_reduce_mhc_post_combine_norm_quant(
                     *args,
                     pre,
                     next.norm.weight,
                     next.norm.variance_epsilon,
-                    world_size=world_size,
                 )
             )
             return HcState(
                 updated, pre, HcQuantized(normalized, Mxfp8SwizzledInput(q, sf))
             )
-        from sglang.kernels.ops.communication.all_reduce_mhc import (
-            moe_finalize_all_reduce_mhc_post,
-        )
-
-        _, updated = moe_finalize_all_reduce_mhc_post(*args, world_size=world_size)
+        _, updated = ar_fusion.moe_finalize_all_reduce_mhc_post(*args)
         return HcState(updated, pre)
     if isinstance(out, MoEOutput):
         from sglang.srt.layers.moe import post_experts_all_reduce

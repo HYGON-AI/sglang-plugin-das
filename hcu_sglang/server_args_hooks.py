@@ -56,6 +56,7 @@ def around_qwen4_fa3_fp8_fallback(original, view):
             and get_gcn_arch().split(":", 1)[0] == "gfx936"
             and envs.SGLANG_KV_LAYOUT_HCU_FA.get()
             and _model_arch(view) in (
+                "HYV3ForCausalLM",
                 "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP",
                 "Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM",
                 "Qwen3_5MoeForConditionalGeneration")):
@@ -88,6 +89,18 @@ def handle_model_specific_adjustments(
     snapshot = _snapshot_env_fields(envs, _DEEPSEEK_V4_HIP_OVERRIDES)
     result = original(server_args)
     _restore_env_fields(envs, snapshot)
+    for name, value in (
+        ("SGLANG_OPT_DEEPGEMM_HC_PRENORM", False),
+        ("SGLANG_OPT_USE_JIT_INDEXER_METADATA", False),
+        ("SGLANG_OPT_USE_TOPK_V2", True),
+        ("SGLANG_OPT_USE_TILELANG_MHC_PRE", False),
+        ("SGLANG_OPT_USE_TILELANG_MHC_POST", False),
+        ("SGLANG_OPT_USE_MULTI_STREAM_OVERLAP", False),
+        ("SGLANG_EAGER_INPUT_NO_COPY", True),
+    ):
+        field = getattr(envs, name)
+        if not field.is_set():
+            field.set(value)
     envs.SGLANG_OPT_USE_FUSED_COMPRESS.set(True)
     return result
 
@@ -97,10 +110,11 @@ def after_deepseek_family_overrides(
 ) -> dict[str, Any]:
     if not is_hcu():
         return result
-    from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
 
     if is_deepseek_dsa(hf_config):
-        result["page_size"] = 64
+        text = getattr(hf_config, "text_config", None) or hf_config
+        result["page_size"] = 64 * get_dsa_index_kpool(text)
     return result
 
 
@@ -124,21 +138,6 @@ def after_a2a_backend_overrides(result: dict[str, Any], view: Any):
     if envs.SGLANG_OPT_USE_DEEPGEMM_MEGA_MOE.get():
         return {"moe_a2a_backend": "megamoe"}
     return result
-
-
-def around_validate_deepseek_v4_mega_moe_token_budget(
-    original: Callable[..., Any], server_args: Any
-):
-    from sglang.srt.environ import envs
-
-    if not envs.SGLANG_OPT_USE_DEEPGEMM_MEGA_MOE.get():
-        return original(server_args)
-    previous = server_args.moe_a2a_backend
-    server_args.moe_a2a_backend = "megamoe"
-    try:
-        return original(server_args)
-    finally:
-        server_args.moe_a2a_backend = previous
 
 
 def _declare_values(server_args, source, **values):
@@ -175,10 +174,38 @@ def handle_a2a_moe(result: Any, server_args: Any) -> Any:
     if not is_hcu():
         return result
 
+    from sglang.srt.arg_groups.model_override_base import model_config_of
     from sglang.srt.environ import envs
     from sglang.srt.model_executor.cuda_graph_config import Backend
 
+    from hcu_sglang.serve_defaults import glm53_deepep_runner_family
+
     view = _resolving_view(server_args)
+    a2a = view.moe_a2a_backend
+    runner = view.moe_runner_backend
+    runner = getattr(runner, "value", runner)
+    draft = getattr(view, "speculative_moe_runner_backend", None)
+    draft_auto = getattr(draft, "value", draft) == "auto"
+    if getattr(a2a, "value", a2a) == "deepep" and (
+        runner == "auto" or (runner == "deep_gemm" and draft_auto)
+    ):
+        family = glm53_deepep_runner_family(
+            model_config_of(view).hf_config, view.model_path, getattr(view, "quantization", None)
+        )
+        if family == "glm53-w4a8" and runner == "auto":
+            _declare_values(
+                server_args, "hcu_sglang:glm53_w4a8_deepep", moe_runner_backend="deep_gemm"
+            )
+        elif family in ("glm53-flash-w4a8", "glm53-flash-int8") and os.getenv(
+            "SGLANG_USE_DEEPGEMM_MOE", "1"
+        ).lower() in ("1", "true"):
+            values = {"moe_runner_backend": "deep_gemm"} if runner == "auto" else {}
+            draft_a2a = getattr(view, "speculative_moe_a2a_backend", None)
+            if draft_auto and getattr(draft_a2a, "value", draft_a2a) in (None, "deepep"):
+                values["speculative_moe_runner_backend"] = "deep_gemm"
+            if values:
+                _declare_values(server_args, "hcu_sglang:glm53_flash_deepep", **values)
+
     if (
         view.moe_a2a_backend == "megamoe"
         and envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower() == "megamoe"
@@ -226,6 +253,9 @@ def enforce_hcu_mla_page_size(result: Any, server_args: Any) -> Any:
 
 
 def after_add_cli_args(result: Any, parser: Any) -> Any:
+    from hcu_sglang.mem_cache.gdn_ssm_replay import add_cli_flag
+
+    add_cli_flag(parser)
     existing = parser._option_string_actions
     # The user's serving recipe uses the pre-split decode graph flag.
     # An exact alias also prevents argparse's ambiguous-prefix rejection.
@@ -287,6 +317,9 @@ def before_from_cli_args(cls, args):
 
 
 def after_from_cli_args(result: Any, cls: Any, args: Any) -> Any:
+    from hcu_sglang.mem_cache.gdn_ssm_replay import configure_from_cli
+
+    configure_from_cli(result, args)
     configure_custom_all_reduce_backend(getattr(args, "custom_all_reduce_backend", None))
     configure_minimax_opt(getattr(args, "minimax_opt", None))
     configure_hy3_sp(getattr(args, "hy3_sp", None))
@@ -298,6 +331,22 @@ def after_from_cli_args(result: Any, cls: Any, args: Any) -> Any:
 
 
 _RESOLUTION_REGISTERED = False
+
+
+def _validate_external_linker_cache(view):
+    if view.enable_unified_cache_external_linker and view.disable_radix_cache:
+        raise ValueError(
+            "--enable-unified-cache-external-linker requires radix cache; "
+            "remove --disable-radix-cache."
+        )
+    return {}
+
+
+def _cache_resolution(server_args, previous):
+    _validate_external_linker_cache(_resolving_view(server_args))
+    result = previous(server_args)
+    _validate_external_linker_cache(_resolving_view(server_args))
+    return result
 
 
 def _hcu_model_defaults(server_args, hf_config):
@@ -324,6 +373,14 @@ def _hcu_post_process(view):
 
 
 def _model_resolution(server_args, previous):
+    cfg = _resolving_view(server_args)
+    if (
+        is_hcu()
+        and cfg.speculative_algorithm == "DSPARK"
+        and cfg.linear_attn_verify_backend is None
+        and _model_arch(server_args) in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
+    ):
+        _declare_values(server_args, "hcu_sglang:kimi_dspark", linear_attn_verify_backend="triton")
     if is_hcu() and _resolving_view(server_args).enable_dsa_cache_layer_split:
         from hcu_sglang.layer_split_pipeline import adapt_model_adjustments
 
@@ -342,15 +399,95 @@ def _attention_resolution(server_args, previous):
     return enforce_hcu_mla_page_size(result, server_args)
 
 
+def _load_balance_resolution(server_args, previous):
+    from sglang.srt.environ import envs
+
+    cfg = _resolving_view(server_args)
+    if (
+        envs.SGLANG_HCU_PD_BALANCE.get()
+        and cfg.disaggregation_mode in ("prefill", "decode")
+        and cfg.load_balance_method == "auto"
+    ):
+        _declare_values(
+            server_args,
+            "hcu_sglang:pd_balance",
+            load_balance_method=(
+                "round_robin" if cfg.disaggregation_mode == "prefill" else "total_requests"
+            ),
+        )
+    return previous(server_args)
+
+
 def _moe_resolution(server_args, previous):
     result = previous(server_args)
     return handle_a2a_moe(result, server_args)
+
+
+def _load_format_resolution(server_args, previous):
+    if not is_hcu():
+        return previous(server_args)
+    view = _resolving_view(server_args)
+    try:
+        return previous(server_args)
+    except ValueError as err:
+        if (
+            view.weight_cache_mode != "off"
+            and view.speculative_algorithm in ("EAGLE", "EAGLE3", "DSPARK")
+            and "--weight-cache-mode is not supported together with speculative decoding"
+            in str(err)
+        ):
+            return None
+        raise
+
+
+def around_check_mega_moe_compat(original, server_args):
+    from importlib.util import find_spec
+    from sglang.srt.environ import envs
+
+    if not is_hcu():
+        return original(server_args)
+    view = _resolving_view(server_args)
+    provider = envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower()
+    if (
+        view.moe_a2a_backend != "megamoe"
+        or provider not in {"megamoe", "deep_gemm"}
+    ):
+        return original(server_args)
+    if view.enable_two_batch_overlap or view.enable_single_batch_overlap:
+        raise ValueError("HCU MegaMoE does not support two-batch or single-batch overlap")
+    is_prefill_cp = (
+        view.disaggregation_mode == "null"
+        and getattr(view, "enable_prefill_cp", False)
+        and getattr(view, "attn_cp_size", 1) > 1
+    )
+    is_dp_decode = (
+        view.disaggregation_mode == "null"
+        and (
+            getattr(view, "enable_dp_attention", False)
+            or getattr(view, "attn_dp_size", 1) > 1
+        )
+    )
+    if provider == "deep_gemm":
+        if view.disaggregation_mode not in {"prefill", "decode"} and not (
+            is_prefill_cp or is_dp_decode
+        ):
+            raise ValueError(
+                "HCU deep_gemm MegaMoE requires prefill/decode disaggregation, standalone prefill CP, or DP attention"
+            )
+    elif view.disaggregation_mode != "prefill" and not is_prefill_cp:
+        raise ValueError("HCU MegaMoE requires prefill disaggregation or standalone prefill CP")
+    if provider == "deep_gemm":
+        if find_spec("deepgemm") is None:
+            raise RuntimeError("HCU W4A8 MegaMoE requires the deep_gemm provider package")
+    elif find_spec("megamoe") is None:
+        raise RuntimeError("HCU standalone MegaMoE requires the megamoe provider package")
 
 
 def register() -> None:
     """Use official named resolution seams instead of removed ServerArgs methods."""
     global _RESOLUTION_REGISTERED
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from hcu_sglang.disagg.decode_routing import register_hooks as register_decode_routing
     from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
     from sglang.srt.arg_groups.model_override_base import register_model_override_predicate
     from sglang.srt.arg_groups.overrides import register_post_process
@@ -368,14 +505,23 @@ def register() -> None:
     HookRegistry.register(
         "sglang.srt.arg_groups.mega_moe_hook.check_mega_moe_compat",
         around_check_mega_moe_compat, HookType.AROUND)
+    register_decode_routing()
     if not _RESOLUTION_REGISTERED:
         from hcu_sglang.disagg.glm53_decode_radix import resolve_pd_disaggregation
+        from hcu_sglang.mem_cache.gdn_ssm_replay import validate_resolution
+        from hcu_sglang.models.hyv4_prefill_cp import resolve_hyv4_parallelism
 
         for name, wrapper in (
+            ("handle_context_parallelism", resolve_hyv4_parallelism),
             ("handle_pd_disaggregation", resolve_pd_disaggregation),
+            ("handle_hicache_ratio_default", _cache_resolution),
+            ("handle_cache_compatibility", _cache_resolution),
             ("handle_model_specific_adjustments", _model_resolution),
             ("handle_attention_backend_compatibility", _attention_resolution),
             ("handle_a2a_moe", _moe_resolution),
+            ("handle_load_balance_method", _load_balance_resolution),
+            ("handle_load_format", _load_format_resolution),
+            ("handle_other_validations", validate_resolution),
         ):
             register_resolution_hook(name)(wrapper)
         register_model_override_predicate(lambda _architecture: True)(_hcu_model_defaults)

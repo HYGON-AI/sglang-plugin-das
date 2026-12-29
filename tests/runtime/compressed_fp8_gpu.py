@@ -8,6 +8,8 @@ from hcu_sglang.compat.aiter import bootstrap_aiter_compat
 bootstrap_aiter_compat()
 from hcu_sglang.environ import register_envs
 register_envs()
+import os
+os.environ.setdefault('SGLANG_USE_LIGHTOP_CHANNEL_FP8','1')  # the opt-in path under test
 from hcu_sglang.layers.quantization import compressed_fp8 as C, w8a8_fp8 as H, fp8_block as B
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsLinearMethod
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8 import CompressedTensorsW8A8Fp8

@@ -1,7 +1,10 @@
 """DSpark attention bound to the current HCU MQA base."""
 from __future__ import annotations
+
+from hcu_sglang.layers.quantization import channelwise_fp8, channelwise_int8
 import sglang.srt.models.deepseek_v4_dspark as upstream
 globals().update({name:value for name,value in vars(upstream).items() if not name.startswith('__')})
+from sglang.srt.runtime_context import get_forward
 from .attention import MqaAttentionBase, _is_cuda
 from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
 
@@ -45,6 +48,7 @@ class DSparkAttention(MqaAttentionBase):
 
         self._use_fast_kernel = envs.SGLANG_DSPARK_FAST_KERNEL.get()
         self.alt_streams = alt_streams
+        self._is_npu_arch22 = is_npu_arch22()
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
         if _is_npu:
             self.register_buffer(
@@ -97,11 +101,16 @@ class DSparkAttention(MqaAttentionBase):
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
-        q = self.q_norm(q)
-        q, _ = self.wq_b(q)
+        _, q_for_wqb = self._normalize_q_lora(q)
+        q, _ = self.wq_b(q_for_wqb)
         q = q.view(-1, self.n_local_heads, self.head_dim)
-        if not self.q_head_norm:
+        # The no-head-norm path indexes complex RoPE frequencies, unsupported on arch22.
+        if not self.q_head_norm and not self._is_npu_arch22:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
+                fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
+                return q_out
+            if _is_cuda and q_out is not None:
+                # RoPE written straight into q_out (eps None: no norm), no copy.
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
                 return q_out
             if self._use_fast_kernel and not _is_npu:
@@ -132,7 +141,8 @@ class DSparkAttention(MqaAttentionBase):
                     Dsv4NpuRoPE,
                 )
 
-                q = torch_npu.npu_rms_norm(q, self._q_post_norm_weight, self.eps)[0]
+                if self.q_head_norm:
+                    q = torch_npu.npu_rms_norm(q, self._q_post_norm_weight, self.eps)[0]
                 cos4, sin4 = Dsv4NpuRoPE.for_freqs(self.freqs_cis).get_cos_sin(
                     positions,
                     q.dtype,
@@ -247,7 +257,19 @@ class DSparkAttention(MqaAttentionBase):
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]
 
-        if self._use_fast_kernel:
+        fp8_input_quant_args = None
+        if self.fuse_fp8_small_ops and self._use_fast_kernel:
+            fp8_input_quant_args = channelwise_fp8.rope_grouped_input(
+                o, self.freqs_cis, positions, self.n_local_groups, rd
+            )
+        input_quant_args = None
+        if self.fuse_int8_small_ops and self._use_fast_kernel:
+            input_quant_args = channelwise_int8.rope_grouped_input(
+                o, self.freqs_cis, positions, self.n_local_groups, self.o_lora_rank, rd
+            )
+        if fp8_input_quant_args is not None or input_quant_args is not None:
+            pass
+        elif self._use_fast_kernel:
             fused_rope_inplace(
                 o[..., -rd:], None, self.freqs_cis, positions=positions, inverse=True
             )
@@ -278,8 +300,25 @@ class DSparkAttention(MqaAttentionBase):
             o.shape[1] * o.shape[2] // self.n_local_groups,
         )
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        if self._use_fast_kernel:
-            o = _apply_wo_a_bf16_matmul(
+        if self.wo_a_channelwise_fp8:
+            o = channelwise_fp8.grouped(
+                o,
+                self.wo_a,
+                self.n_local_groups,
+                self.o_lora_rank,
+                quantized=fp8_input_quant_args,
+                quantize_output=(self.fuse_wo_b_fp8 and not get_forward().sp_active),
+            )
+        elif self.wo_a_int8:
+            o = channelwise_int8.grouped(
+                o, self.wo_a, self.n_local_groups, self.o_lora_rank,
+                input_quant_args=input_quant_args,
+                quantize_output=(self.fuse_wo_b_int8 and o.dtype == torch.bfloat16
+                                 and not get_forward().sp_active),
+            )
+        elif self._use_fast_kernel:
+            from .execution.wo_a import apply_wo_a_bf16_matmul
+            o = apply_wo_a_bf16_matmul(
                 o,
                 wo_a,
                 is_decode=forward_batch.forward_mode.is_decode(),
@@ -288,7 +327,7 @@ class DSparkAttention(MqaAttentionBase):
             )
         else:
             o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
-        value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
+        value = o.flatten(1) if isinstance(o, torch.Tensor) else o
         out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
         return (
             mhc.AttnOutput(out)

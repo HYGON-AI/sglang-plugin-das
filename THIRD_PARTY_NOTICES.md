@@ -19,12 +19,24 @@
   `tools/build_migration_manifest.py` 生成的迁移清单）
 - 本地路径：[cpu_cache_methods.py](hcu_sglang/mem_cache/cpu_cache_methods.py)，抽取 Tensorcast、HF3FS、SeaweedFS、token-major、multimodal、StorageAttachment、Mamba 和 UnifiedCacheLinkerWrapper 构造方法；保留 Tensorcast 原 SPDX 与 SGLang 版权行。逐定义来源 SHA 见 [CPU 来源合同](tests/contracts/cpu_cache_sources.json)，目标文件 SHA 与接线归属见 [运行时来源合同](tests/contracts/runtime_owned_sources.json)。
 - HYGON 修改：hook 接线与 HCU 适配，见各文件与 docs/migration.md
+- 本地路径：`sgl-router/` 与 `sgl-router/rust/{sglang-processor,sglang-api-types}`——迁入 sgl-router 与共享 Rust crate，固定上游基线 `7b45c744300d009291840da94a548e95303474b0` + PR #56947 head `99ad11895c`；保留源文件 SPDX/版权声明，未含 SGLang 引擎源码；差异与同步方式见 [sgl-router/UPSTREAM.md](sgl-router/UPSTREAM.md)
 - 本轮 DAS 增量路径：`hcu_sglang/layers/attention/glm5_next/`、
   `hcu_sglang/layers/attention/index_topk_share.py`、
   `hcu_sglang/layers/quantization/{kv_cache.py,moe_wna16.py,auto_round.py,quark_w8a8_fp8_moe.py}`、
   `hcu_sglang/multimodal/encoder_preprocessing.py`；固定 DAS SHA
   `15c7204b7a3b6edaa222cff80018d8e5f2b2ad0e`，方法级/导入级差异见
   `tests/contracts/runtime_owned_sources.json`
+
+
+- Qwen4 QSA 多行投机状态环和 Graph 元数据兼容代码位于
+  hcu_sglang/models/qwen/qsa_mtp_ring.py 与
+  hcu_sglang/models/qwen/qsa_mtp_graph.py。上游来源为
+  [SGLang Qwen4 Day‑0](https://github.com/sgl-project/sglang/pull/55182)
+  的 b69214f35e86050e9e7663fefb0836c2b630b323，
+  通过 [HCU Plugin #194](https://github.com/HYGON-AI/sglang-plugin-das/pull/194)
+  的 bb72ff5872d6f591861460a1b2e36a6260df4a71 移植。
+  逐片段来源和校验值见
+  [QSA 来源清单](tests/contracts/qwen4_qsa_mtp_sources.json)。
 
 ### vLLM（Apache-2.0）
 
@@ -96,6 +108,15 @@
   该主干 LICENSE 与上述 fork 分支的 LICENSE 实测逐字相同（`Copyright (c) 2025 DeepSeek`）
 - 本地路径：`hcu_sglang/jit_overlay/csrc/sparse_mla_q8kv8_prefill_sm90/dense_fp8_utils.h`、`dense_fp8_transpose_v.h`；同目录 `kernel.cuh` 文件头为 `Copyright 2025 SGLang Team` 且注明 clean-room re-implementation，不在本条目归属范围内
 - HYGON 修改：HCU 接线与 JIT 适配
+
+### semantic-block-sparse-attention / semblo（BSD-3-Clause）
+
+- 项目：Coarse Semantic Blocks (`semblo`)，`Copyright (c) 2026, Preferred Networks, Inc.`
+- 论文：Sosuke Kobayashi, Shoichiro Yamaguchi, Seiya Tokui, *Coarse Semantic Blocks for Efficient Training-Free Sparse Attention*, <https://arxiv.org/abs/2611.04313>
+- 仓库：<https://github.com/pfnet-research/semantic-block-sparse-attention>（BSD-3-Clause，全文见 [licenses/semblo.LICENSE](licenses/semblo.LICENSE)，逐字未改）
+- 引入方式：最小化抽取 CSB 稀疏预填充与解码所需的球面 k-means 索引、trivial router、theta-select、`kv_outer` 反向索引注意力、`fused_decode` 核及分页对齐辅助函数，各文件头保留原 BSD-3-Clause 版权声明，不叠加 HYGON 文件头；未引入上游 `vllm_plugin` 模型改写或评测脚手架
+- 本地路径：`hcu_sglang/layers/attention/csb/_semblo/` 下 `__init__.py`、`flat_index.py`、`trivial_router.py`、`fused_select.py`、`kv_outer.py`、`fused_decode.py`、`page_align.py`
+- HYGON 修改：包内相对导入整理，并将 `kv_outer.py` 对 `vllm.vllm_flash_attn.flash_attn_varlen_func` 的引用改接本仓 HCU 适配层 `hcu_sglang.layers.attention.csb.fa_shim.hcu_flash_attn_varlen_func`；SGLang Hook 接线与 HCU FlashAttention 适配位于同目录独立原创模块（Apache-2.0）
 
 ## 1.1 仅注释/信用引用，不构成再分发（不录许可证副本）
 

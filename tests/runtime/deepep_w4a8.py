@@ -59,7 +59,9 @@ class DeepEPW4A8Tests(unittest.TestCase):
         layer = SimpleNamespace(
             deprecate_flag=False,
             use_w4afp8=False,
+            quant_method=SimpleNamespace(hcu_w4a8_hipc=True),
             _hcu_slimquant_w4a8_hipc=True,
+            dispatcher=object(),
             moe_runner_config=SimpleNamespace(activation="silu", swiglu_limit=None),
             w13_weight=torch.empty(2, 8, 4, dtype=torch.int8),
             w13_weight_scale=torch.ones(2, 8, 1),
@@ -77,16 +79,60 @@ class DeepEPW4A8Tests(unittest.TestCase):
             patch.object(hooks, "_is_hcu", True),
             patch.object(deepgemm, "m_grouped_w4a8_gemm_nt_masked_hipc", side_effect=gemm) as op,
             patch("lightop.activation.fuse_silu_mul_quant_ep", return_value=a2),
+            patch.object(hooks.D, "record_combine_input_ready_event") as record_event,
         ):
             combined = hooks.around_run_moe_core(DeepEPMoE.run_moe_core, layer, dispatch)
 
         self.assertEqual(op.call_count, 2)
+        record_event.assert_called_once_with(layer.dispatcher, dispatch)
         self.assertIs(op.call_args_list[0].args[0][0], dispatch.hidden_states)
         self.assertIs(op.call_args_list[1].args[0], a2)
         self.assertIs(combined.topk_ids, dispatch.topk_ids)
         self.assertIs(combined.topk_weights, dispatch.topk_weights)
         self.assertEqual(combined.hidden_states.dtype, torch.bfloat16)
 
+
+    def test_aiter_packed_weights_configure_deepep_hipc(self):
+        import deepgemm
+        from hcu_sglang.layers.moe import deepep_current
+        from hcu_sglang.layers.quantization import slimquant_w4a8_marlin as marlin
+
+        method = SimpleNamespace(use_deepep=True, quant_config=Mock())
+        for mode, masked, contiguous in (
+            (DeepEPMode.AUTO, True, True),
+            (DeepEPMode.LOW_LATENCY, True, False),
+            (DeepEPMode.NORMAL, False, True),
+        ):
+            dispatcher = object.__new__(deepep_current.DeepEPDispatcher)
+            dispatcher.deepep_mode = mode
+            dispatcher.quant_config = {}
+            dispatcher.set_quant_config = Mock()
+            layer = SimpleNamespace(
+                dispatcher=dispatcher,
+                moe_runner_config=SimpleNamespace(activation="silu"),
+                w13_weight=torch.zeros(1, 8, 4, dtype=torch.int8),
+                w2_weight=torch.zeros(1, 8, 2, dtype=torch.int8),
+                w13_weight_scale=torch.full((1, 8, 1), 0.5),
+                w2_weight_scale=torch.full((1, 8, 1), 0.25),
+            )
+            with (
+                self.subTest(mode=mode),
+                patch.object(marlin, "_is_hcu", True),
+                patch.object(deepep_current, "use_groupgemm", True),
+                patch.object(deepep_current, "_DEEPEP_LL_DISPATCH_USES_QUANT_TYPE", True),
+                patch.object(deepgemm, "pack_w4a8_moe_hipc_weight", side_effect=torch.clone),
+            ):
+                marlin.SlimQuantW4A8Int8AiterMoEMethod.process_weights_after_loading(
+                    method, layer
+                )
+                dispatcher.set_quant_config.assert_called_once()
+                config = dispatcher.set_quant_config.call_args.args[0]
+                self.assertEqual(config.get("hcu_slimquant_w4a8_masked_hipc", False), masked)
+                self.assertEqual(config.get("hcu_slimquant_w4a8_contiguous_hipc", False), contiguous)
+                self.assertEqual(layer._hcu_slimquant_w4a8_hipc, masked)
+                self.assertEqual(layer._hcu_slimquant_w4a8_contiguous_hipc, contiguous)
+                self.assertTrue(torch.all(layer.w13_weight_scale == 0.5))
+                self.assertTrue(torch.all(layer.w2_weight_scale == 0.25))
 
     def test_masked_dispatch_config_leaves_normal_dispatch_untouched(self):
         from hcu_sglang.layers.moe import deepep_current, deepep_w4a8
@@ -97,6 +143,8 @@ class DeepEPW4A8Tests(unittest.TestCase):
         dispatcher._normal_dispatcher = Mock()
         ll = object.__new__(deepep_current._DeepEPDispatcherImplLowLatency)
         ll.set_deepep_dispatcher_dtype = Mock()
+        ll._combine_input_ready_event = None
+        ll.device_module = SimpleNamespace(Event=Mock())
         dispatcher._low_latency_dispatcher = ll
         layer = SimpleNamespace(
             dispatcher=dispatcher, moe_runner_config=SimpleNamespace(activation="silu")
@@ -128,6 +176,8 @@ class DeepEPW4A8Tests(unittest.TestCase):
             dispatcher._normal_dispatcher = Mock()
             ll = object.__new__(deepep_current._DeepEPDispatcherImplLowLatency)
             ll.set_deepep_dispatcher_dtype = Mock()
+            ll._combine_input_ready_event = None
+            ll.device_module = SimpleNamespace(Event=Mock())
             dispatcher._low_latency_dispatcher = ll
             return dispatcher, ll
 
@@ -296,6 +346,7 @@ class DeepEPW4A8Tests(unittest.TestCase):
             deprecate_flag=False,
             use_w4afp8=False,
             quant_config=object(),
+            quant_method=SimpleNamespace(hcu_w4a8_hipc=True),
             _hcu_slimquant_w4a8_contiguous_hipc=True,
             moe_runner_config=SimpleNamespace(swiglu_limit=None),
             w13_weight=torch.empty(2, 8, 4, dtype=torch.int8),
@@ -351,6 +402,8 @@ class DeepEPW4A8Tests(unittest.TestCase):
         normal = object.__new__(d._DeepEPDispatcherImplNormal)
         normal.num_experts = 16
         normal.async_finish = False
+        # Constructor state since #312: None keeps whatever runner backend the model runs with.
+        normal.runner_backend = None
         normal.set_deepep_dispatcher_dtype = Mock()
         dispatcher._normal_dispatcher = normal
         layer = SimpleNamespace(

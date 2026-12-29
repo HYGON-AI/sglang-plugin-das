@@ -31,6 +31,24 @@ _REQUIRED_ABI = 2
 _PAIRED_ROWS_ABI = 3
 
 @functools.cache
+def _fp4_paged_logits_backend() -> str:
+    value = envs.SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND.get().strip().lower()
+    if value not in ('lightop', 'deepgemm'):
+        raise ValueError(
+            f'Invalid SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND={value!r} (expected lightop or deepgemm)'
+        )
+    return value
+
+@functools.cache
+def _deepgemm_module():
+    try:
+        import deepgemm
+    except (ImportError, OSError) as exc:
+        logger.warning('DeepGEMM unavailable for the DSV4.1 paged FP4 indexer: %s', exc)
+        return None
+    return deepgemm
+
+@functools.cache
 def _lightop_modules():
     try:
         from lightop import attention as lightop_attention
@@ -58,8 +76,26 @@ def candidate_block_mask(logits: torch.Tensor, seq_lens: torch.Tensor, topk_bloc
 def lightop_paged_indexer_available() -> bool:
     """True when the paged fp4 decode indexer can run on LightOp: HCU, the flag
     on, and a LightOp build providing the paged ABI and the candidate table."""
-    if not (_is_hcu and envs.SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER.get()):
+    if not _is_hcu:
         return False
+    if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get():
+        validate_int8_indexer()
+        return True
+    if not envs.SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER.get():
+        return False
+    fp4_backend = _fp4_paged_logits_backend()
+    if fp4_backend == 'deepgemm':
+        dg = _deepgemm_module()
+        dg_missing = [
+            name for name in ('paged_mqa_logits_fp4', 'get_paged_mqa_logits_fp4_metadata')
+            if not callable(getattr(dg, name, None))
+        ]
+        if dg is None or dg_missing:
+            raise RuntimeError(
+                f'SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND=deepgemm requires deepgemm symbols: {dg_missing}'
+            )
+        logger.info('Using DeepGEMM for the DSV4.1 paged fp4 decode indexer')
+        return True
     mods = _lightop_modules()
     if mods is None:
         return False
@@ -75,8 +111,11 @@ def lightop_paged_indexer_available() -> bool:
 @functools.cache
 def lightop_paired_rows_available() -> bool:
     """True when paged_mqa_logits_fp4 accepts rows_per_request > 1."""
-    if not lightop_paged_indexer_available():
+    if envs.SGLANG_DSV41_HCU_INT8_INDEXER.get() or not lightop_paged_indexer_available():
         return False
+    if _fp4_paged_logits_backend() == 'deepgemm':
+        dg = _deepgemm_module()
+        return int(getattr(dg, 'PAGED_MQA_LOGITS_FP4_ABI', 0)) >= _PAIRED_ROWS_ABI
     (_, attention) = _lightop_modules()
     return attention.PAGED_MQA_LOGITS_FP4_ABI >= _PAIRED_ROWS_ABI
 
@@ -90,6 +129,61 @@ def _int32_lens(lens: torch.Tensor) -> torch.Tensor:
     if lens.dtype != torch.int32:
         lens = lens.to(torch.int32)
     return lens.contiguous()
+
+
+@functools.cache
+def validate_int8_indexer() -> None:
+    if not _is_hcu:
+        raise RuntimeError("SGLANG_DSV41_HCU_INT8_INDEXER=1 requires HCU")
+    modules = _lightop_modules()
+    if modules is None:
+        raise RuntimeError("SGLANG_DSV41_HCU_INT8_INDEXER=1 requires LightOp INT8 Indexer")
+    op, attention = modules
+    for module, names in (
+        (op, (
+            "dsv41_indexer_rope_int8", "dsv41_gather_index_k_int8",
+            "_indexer_logits_paged_int8", "prefill_sparse_native_prepare_query",
+            "dsv41_candidate_block_table", "dsv41_mqa_prefill_metadata",
+        )),
+        (attention, (
+            "dsv41_indexer_rope_int8", "dsv41_gather_index_k_int8",
+            "paged_mqa_logits", "sparse_paged_mqa_logits", "mqa_logits",
+            "dsv41_candidate_block_table",
+        )),
+    ):
+        for name in names:
+            if not callable(getattr(module, name, None)):
+                raise RuntimeError(f"DSV4.1 INT8 Indexer LightOp is missing {name}")
+    if getattr(op, "_indexer_logits_paged_int8_abi", 0) < 1:
+        raise RuntimeError("DSV4.1 INT8 Indexer requires LightOp paged/consumer ABI 1")
+
+
+def paged_mqa_logits_int8(q, k_cache, weights, context_lens, block_table, width, page_size):
+    from lightop.attention import paged_mqa_logits
+
+    if page_size != k_cache.shape[1]:
+        raise ValueError("full INT8 Indexer page table must match its storage page")
+    return paged_mqa_logits(
+        q, k_cache.view(torch.int8), weights, _int32_lens(context_lens),
+        block_table, None, width, clean_logits=False,
+    )
+
+
+def mqa_logits_int8_chunk(q, kv, weights, lengths, key_starts, segments, start, end, width):
+    from lightop.attention import mqa_logits
+
+    logits = torch.full((end - start, width), -torch.inf, device=q.device, dtype=torch.float32)
+    for request, lc, _, lo, hi in segments:
+        if lc:
+            keys = slice(key_starts[request], key_starts[request + 1])
+            mqa_logits(
+                q[lo:hi], kv[0][keys], weights[lo:hi], torch.zeros_like(lengths[lo:hi]),
+                lengths[lo:hi].contiguous(), kv_scale=kv[1][keys], clean_logit=True,
+                D_out=logits[lo - start:hi - start], native_int8=True,
+            )
+    return logits
+
+
 _SCHEDULE_BLOCK_KV = 64
 _LEGACY_SCHEDULE_ALIGNED_ROWS = frozenset(list(range(64, 1025, 64)) + [2048, 4096, 8192])
 MAX_SCHEDULE_ROWS = 16384
@@ -109,6 +203,12 @@ def schedule_rows_supported(num_rows: int, rows_per_request: int=1) -> bool:
     if num_rows <= 0 or rows_per_request <= 0 or num_rows % rows_per_request:
         return False
     routes = _fp4_schedule_rows(num_rows, rows_per_request)
+    if _fp4_paged_logits_backend() == 'deepgemm':
+        dg = _deepgemm_module()
+        if dg is None or not callable(getattr(dg, 'get_paged_mqa_logits_fp4_metadata', None)):
+            return False
+        max_rows = int(getattr(dg, 'PAGED_MQA_LOGITS_FP4_MAX_SCHEDULE_ROWS', MAX_SCHEDULE_ROWS))
+        return routes <= max_rows
     modules = _lightop_modules()
     if modules is None:
         return False
@@ -124,8 +224,11 @@ def get_paged_mqa_logits_schedule(context_lens: torch.Tensor, rows_per_request: 
     rows' ``context_lens`` (``[rows]`` or ``[rows, 1]``), split 256 positions.
     With ``rows_per_request > 1`` it is planned on the kernel's row pairs instead,
     and only valid for paged_mqa_logits_fp4 called with the same value."""
-    (op, attention) = _lightop_modules()
     lens = _int32_lens(context_lens)
+    if _fp4_paged_logits_backend() == 'deepgemm':
+        dg = _deepgemm_module()
+        return dg.get_paged_mqa_logits_fp4_metadata(lens, _SCHEDULE_BLOCK_KV, _num_cus(lens.device.index), rows_per_request)
+    (op, attention) = _lightop_modules()
     if hasattr(op, 'get_paged_mqa_logits_fp4_metadata'):
         return op.get_paged_mqa_logits_fp4_metadata(lens, _SCHEDULE_BLOCK_KV, _num_cus(lens.device.index), rows_per_request)
     if rows_per_request > 1:
@@ -143,8 +246,11 @@ def paged_mqa_logits_fp4(q: Tuple[torch.Tensor, torch.Tensor], k_cache: torch.Te
     every that many rows one verify request, all reading the block table row of
     the first; the kernel then reads each KV tile once per pair of rows, with
     bit-identical logits. ``schedule`` must be planned with the same value."""
-    (op, _) = _lightop_modules()
     (q_fp4, q_sf) = q
+    if _fp4_paged_logits_backend() == 'deepgemm':
+        dg = _deepgemm_module()
+        return dg.paged_mqa_logits_fp4(q_fp4, q_sf, k_cache, weights, _int32_lens(context_lens), block_table, schedule, max_context_len, table_block_size, None, rows_per_request)
+    (op, _) = _lightop_modules()
     paired = (rows_per_request,) if rows_per_request > 1 else ()
     return op.paged_mqa_logits_fp4(q_fp4, q_sf, k_cache, weights, _int32_lens(context_lens), block_table, schedule, max_context_len, table_block_size, None, *paired)
 

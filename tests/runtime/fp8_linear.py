@@ -19,6 +19,9 @@ class Fp8LinearTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         HookRegistry.reset();H.register_hooks();HookRegistry.apply_hooks()
+        # The GEMM op bound at import time is a native kernel and these tests feed host tensors: route the
+        # calls to the call-time deepgemm seam that the tests stand in for.
+        bound=patch.object(C,'_DG_OP_FP8_GEMM',None);bound.start();cls.addClassCleanup(bound.stop)
 
     def setUp(self):
         self.q=torch.tensor([[1.,2.,3.,4.],[2.,3.,1.,0.]]).to(torch.float8_e4m3fn)
@@ -115,7 +118,7 @@ class Fp8LinearTests(unittest.TestCase):
         with self.assertRaises(AssertionError):C.N.scaled_fp8_quant(torch.ones(1,2,4))
         with self.assertRaises(AssertionError):C.N.scaled_fp8_quant(torch.ones(2,4),torch.ones(2))
         marker=object();original=Mock(return_value=marker)
-        with patch.object(F,'is_hcu',return_value=False):self.assertIs(F.around_scaled_fp8_quant(original,'input',setting=True),marker)
+        with patch.object(F,'_IS_HCU',False):self.assertIs(F.around_scaled_fp8_quant(original,'input',setting=True),marker)
         original.assert_called_once_with('input',setting=True)
 
     def test_backend_failure_propagates_and_non_hcu_retains_original(self):
@@ -124,7 +127,7 @@ class Fp8LinearTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as caught:C.N.apply_fp8_linear(self.q,self.w,self.ws,input_scale=self.s,cutlass_fp8_supported=False)
         self.assertIs(caught.exception,error)
         marker=object();original=Mock(return_value=marker)
-        with patch.object(C,'is_hcu',return_value=False):self.assertIs(C.around_apply_fp8_linear(original,'input',setting=True),marker)
+        with patch.object(C,'_is_hcu',False):self.assertIs(C.around_apply_fp8_linear(original,'input',setting=True),marker)
         original.assert_called_once_with('input',setting=True)
 
 

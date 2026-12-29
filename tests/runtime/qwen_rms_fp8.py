@@ -88,7 +88,8 @@ class QwenRmsFp8Tests(TestCase):
             self.assertIsNone(fusion.take_prequantized_input(self.proj, x))
             return output
 
-        with patch.object(compressed_fp8.Q, "apply_fp8_linear", return_value=gemm_result) as gemm:
+        from hcu_sglang.layers.quantization import fp8_linear as L
+        with patch.object(L, "apply_fp8_linear", return_value=gemm_result) as gemm:
             self.assertIs(fusion.around_decoder_forward(forward, self.decoder), gemm_result)
 
         q, scale = gemm.call_args.kwargs["input"]

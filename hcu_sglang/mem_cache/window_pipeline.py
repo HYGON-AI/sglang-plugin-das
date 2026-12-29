@@ -283,12 +283,17 @@ class BufferModePipeline(N.BufferModePipeline):
                 prefix_keys = extend_storage_prefix(
                     self._cache.cache_controller, prefix_keys, snapshot.hash_values[:skipped_pages]
                 )
+        # Passed only when present, keeping every other call shape.
+        event_kwargs = {}
+        if entry.kv_event_metadata is not None:
+            event_kwargs["kv_event_metadata"] = entry.kv_event_metadata
         operation_id = self._cache.cache_controller.write_storage(
             entry.host_indices,
             snapshot.key.token_ids,
             hash_value,
             prefix_keys,
             extra_pools=storage_xfers or None,
+            **event_kwargs,
         )
         self.ongoing_backup[operation_id] = entry
 
@@ -301,9 +306,13 @@ class BufferModePipeline(N.BufferModePipeline):
                 self._clear_storage_hit(req)
             return True
         joint_len = req.prefix_len
-        if joint_len >= f.matched_len + f.num_tokens:
+        staged_end = f.matched_len + f.num_tokens
+        if joint_len >= staged_end or (
+            req.bidir_prefix_len >= 0 and staged_end < req.bidir_prefix_len
+        ):
             # The joint match already covers the staged span; a shorter FULL-only
             # prefix would strand the slots recomputed below cache_protected_len.
+            # A bidir state block matches only whole; drop a shorter staged prefix.
             self._resolve_device_covered(req)
             return True
         key = N.RadixKey(
@@ -311,14 +320,46 @@ class BufferModePipeline(N.BufferModePipeline):
             extra_key=f.extra_key,
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=f.cache_salt,
+            media_identity=f.media_identity,
+            request_cache_salt=f.request_cache_salt,
         )
-        matched_len, node_id, _ = self._cache.tree_core.match_full_device_prefix(key)
+        matched_len, node_id = self._match_full_device_anchor(key)
         if matched_len < f.matched_len:
             N.logger.warning(
                 "HiCache staged prefetch deferred req=%s reason=shrunk "
                 "matched=%d now=%d tokens=%d",
                 req.rid,
                 f.matched_len,
+                matched_len,
+                f.num_tokens,
+            )
+            self._refetch_staged(f)
+            return False
+        head_end = self._window_head_end(f)
+        if joint_len < head_end:
+            # Only the joint match vouches that the head is still resident: the
+            # hold pins FULL, not SWA.
+            N.logger.warning(
+                "HiCache staged prefetch deferred req=%s reason=window_head "
+                "joint=%d head_end=%d",
+                req.rid,
+                joint_len,
+                head_end,
+            )
+            self._refetch_staged(f)
+            return False
+        rotation_base = self._staged_rotation_base(f)
+        if (
+            rotation_base is not None
+            and matched_len > 0
+            and self._cache.tree_core.rotation_base_of(node_id) != rotation_base
+        ):
+            # Logical-page KV sharding: the device prefix is now a chain whose
+            # page owners the staged slots do not continue.
+            N.logger.warning(
+                "HiCache staged prefetch deferred req=%s reason=rotation "
+                "matched=%d tokens=%d",
+                req.rid,
                 matched_len,
                 f.num_tokens,
             )

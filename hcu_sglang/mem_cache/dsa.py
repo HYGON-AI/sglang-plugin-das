@@ -15,7 +15,11 @@ from hcu_sglang.utils.detection import (
 
 
 def _uses_bf16_index_cache(pool: Any) -> bool:
-    return is_hcu() and not getattr(pool, "use_fp8_index_k_cache", True)
+    return (
+        is_hcu()
+        and not getattr(pool, "use_fp8_index_k_cache", True)
+        and not getattr(pool, "use_int8_index_k_cache", False)
+    )
 
 
 def _should_use_bf16_index_cache(dtype: torch.dtype) -> bool:
@@ -205,6 +209,40 @@ def around_get_kv_size_bytes(original, pool, *args, **kwargs):
     return P.get_kv_size_bytes(pool, *args, **kwargs)
 
 
+def resolve_configured_dsa_index_k_cache_mode(kvc):
+    from hcu_sglang.mem_cache.dsa_index_cache_mode import (
+        get_dsa_index_page_size,
+        resolve_dsa_index_k_cache_mode,
+    )
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_head_dim,
+        get_dsa_index_kpool,
+        get_dsa_index_kpool_compress,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    hf_config = kvc.model_config.hf_config
+    text = getattr(hf_config, "text_config", None) or hf_config
+    index_kpool = get_dsa_index_kpool(text)
+    pool_page_size = kvc.pool_page_size
+    index_page_size = get_dsa_index_page_size(
+        pool_page_size,
+        index_kpool,
+        hcu_device=is_hcu(),
+        dcp_size=get_parallel().attn_dcp_size,
+        dcp_replicated=kvc.loc_space_scale > 1,
+    )
+    return resolve_dsa_index_k_cache_mode(
+        kvc.kv_cache_dtype,
+        pool_page_size,
+        index_page_size,
+        get_dsa_index_head_dim(hf_config),
+        index_kpool=index_kpool,
+        index_kpool_compress=get_dsa_index_kpool_compress(text),
+        hy4_flash=getattr(hf_config, "model_type", None) == "hy_v4_flash",
+    )
+
+
 def around_compute_dsa_indexer_cell_size(
     original: Callable[..., int],
     configurator: Any,
@@ -212,33 +250,30 @@ def around_compute_dsa_indexer_cell_size(
     kvc: Any,
     num_layers: int,
     allocate_all_layers: bool = False,
+    kv_cache_dtype: Optional[torch.dtype] = None,
 ) -> int:
-    workspace_bytes = 0.0
-    use_bf16_index_cache = _should_use_bf16_index_cache(kvc.kv_cache_dtype)
-    if use_bf16_index_cache:
-        from sglang.srt.configs.model_config import get_dsa_index_head_dim
-        from hcu_sglang.mem_cache.dsa_index_cache_mode import (
-            IndexKCacheMode,
-            index_k_workspace_bytes_per_token,
-            resolve_index_k_cache_mode,
-        )
+    # sglang v1.0.1 adds keyword-only ``kv_cache_dtype`` (the main KV dtype the
+    # indexer sits next to; a draft with its own dtype passes that,
+    # pool_configurator.py:822-827). Size the HCU BF16 index cache with the
+    # effective dtype, mirroring the upstream NPU branch.
+    dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
+    from hcu_sglang.mem_cache.dsa_index_cache_mode import (
+        IndexKCacheMode,
+        index_k_workspace_bytes_per_token,
+    )
 
-        from hcu_sglang.mem_cache.glm5_index_cache import uses_glm53_flash_fp8
-
-        cache_mode = resolve_index_k_cache_mode(
-            kvc.kv_cache_dtype,
-            kvc.page_size,
-            get_dsa_index_head_dim(kvc.model_config.hf_config),
-            force_fp8=uses_glm53_flash_fp8(kvc.model_config.hf_config),
-        )
-        workspace_bytes = index_k_workspace_bytes_per_token(cache_mode)
-        use_bf16_index_cache = cache_mode is IndexKCacheMode.BF16
+    cache_mode = resolve_configured_dsa_index_k_cache_mode(kvc)
+    workspace_bytes = index_k_workspace_bytes_per_token(
+        cache_mode, pool_page_size=kvc.pool_page_size
+    )
+    use_bf16_index_cache = cache_mode is IndexKCacheMode.BF16
     if not use_bf16_index_cache:
         persistent_bytes = original(
             configurator,
             kvc=kvc,
             num_layers=num_layers,
             allocate_all_layers=allocate_all_layers,
+            kv_cache_dtype=kv_cache_dtype,
         )
         return math.ceil(persistent_bytes + workspace_bytes)
 
@@ -292,7 +327,7 @@ def around_compute_dsa_indexer_cell_size(
 
     index_head_dim = get_dsa_index_head_dim(kvc.model_config.hf_config)
     return int(
-        _index_cache_bytes_per_token(kvc.kv_cache_dtype, index_head_dim)
+        _index_cache_bytes_per_token(dtype, index_head_dim)
         * num_indexer_layers
         * indexer_ratio
     )
@@ -355,10 +390,13 @@ def register_hooks() -> None:
     dsa_layer_split_integration.register_hooks()
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    from hcu_sglang.mem_cache import glm53_index_k_host
+
+    glm53_index_k_host.register_hooks()
     _install_compat_members()
     target = "sglang.srt.mem_cache.memory_pool.DSATokenToKVPool"
     hooks = {
-        "host_pool_decls": around_host_pool_decls,
+        "get_device_pool_infos": around_get_device_pool_infos,
         "__init__": around_init,
         "_create_index_key_cache": around_create_index_key_cache,
         "_clear_buffers": around_clear_buffers,
@@ -411,9 +449,9 @@ def around_set_index_k_scale_buffer(original, pool, *args, **kwargs):
     return P.set_index_k_scale_buffer(pool, *args, **kwargs)
 
 
-def around_host_pool_decls(original, pool, *args, **kwargs):
-    if not is_hcu():
-        return original(pool, *args, **kwargs)
+def around_get_device_pool_infos(original, pool):
+    if not is_hcu() or not hasattr(pool, "indexer_layer_id_to_index"):
+        return original(pool)
     from hcu_sglang.mem_cache import dsa_pool_methods as P
 
-    return P.host_pool_decls(pool, *args, **kwargs)
+    return P.get_device_pool_infos(pool)

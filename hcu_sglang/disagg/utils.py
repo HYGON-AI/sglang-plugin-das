@@ -29,11 +29,7 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import (
-    get_disagg,
-    get_parallel,
-    get_spec,
-)
+from sglang.srt.runtime_context import get_disagg
 from sglang.srt.utils import is_npu
 
 from hcu_sglang.disagg.state_layout import (
@@ -512,9 +508,12 @@ class MetadataBuffers:
         )
         return ret
 
-    def set_buf(self, req: Req):
-
-        self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]
+    def set_buf(self, req: Req, first_output_id: Optional[int] = None):
+        # first_output_id: the sampled first token, for a send made before the
+        # request's result appends it to output_ids.
+        self.output_ids[req.metadata_buffer_index][0] = (
+            req.output_ids[0] if first_output_id is None else first_output_id
+        )
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.
@@ -761,8 +760,16 @@ def build_kv_layer_ids(
     draft_token_to_kv_pool,
     num_draft_entries: int,
     num_hidden_layers: int,
+    storage=None,
 ) -> List[int]:
     """Return a global layer id for every target and draft KV entry."""
+    if storage is not None:
+        return _NATIVE.build_kv_layer_ids(
+            token_to_kv_pool=token_to_kv_pool,
+            draft_token_to_kv_pool=draft_token_to_kv_pool,
+            num_draft_entries=num_draft_entries, num_hidden_layers=num_hidden_layers,
+            storage=storage,
+        )
     if not hasattr(token_to_kv_pool, "get_kv_layer_ids"):
         return []
     layer_ids = token_to_kv_pool.get_kv_layer_ids()
@@ -825,8 +832,17 @@ def append_state_component(
     conv_shard_groups: Optional[List[Optional[List[int]]]] = None,
     slice_outer_counts: Optional[List[int]] = None,
     layer_ids: Optional[List[int]] = None,
+    sub_pool: str | None = None,
+    wire_key: str | None = None,
+    *,
     data_format: str = "",
 ) -> None:
+    if sub_pool is not None or wire_key is not None or hasattr(kv_args, "state_sub_pools"):
+        return _NATIVE.append_state_component(
+            kv_args, state_type, data_ptrs, data_lens, item_lens,
+            dim_per_tensor, conv_shard_groups, slice_outer_counts, layer_ids,
+            sub_pool=sub_pool, wire_key=wire_key,
+        )
     kv_args.state_types.append(state_type)
     kv_args.state_data_ptrs.append(data_ptrs)
     kv_args.state_data_lens.append(data_lens)
@@ -953,9 +969,11 @@ def setup_state_kv_args(
         # DeepSeekV4TokenToKVPool inherits BaseSWAKVPool; its heterogeneous
         # state list is described per-entry via get_state_buf_infos.
         if isinstance(token_to_kv_pool, BaseSWAKVPool):
-            append_state_component(
-                kv_args, StateType.SWA, data_ptrs, data_lens, item_lens
-            )
+            # Request-window-only targets expose no page-addressed SWA component.
+            if data_ptrs or getattr(token_to_kv_pool, "request_window", None) is None:
+                append_state_component(
+                    kv_args, StateType.SWA, data_ptrs, data_lens, item_lens
+                )
             if isinstance(token_to_kv_pool, SWAKVPool) and isinstance(
                 token_to_kv_pool.swa_kv_pool, MHATokenToKVPool
             ):
@@ -1004,6 +1022,15 @@ def setup_state_kv_args(
                         c128_lens,
                         c128_item_lens,
                     )
+            window = getattr(token_to_kv_pool, "request_window", None)
+            if window is not None:
+                from hcu_sglang.disagg.protocol import StateType as HCUStateType
+                from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import window_transfer_buf_infos
+
+                append_state_component(
+                    kv_args, HCUStateType.DSV41_SWA_WINDOW, *window_transfer_buf_infos(window),
+                    data_format=f"dsv41_swa_window_v1/{window.capacity}/{window.state.kv_layout.value}",
+                )
         elif isinstance(token_to_kv_pool, HybridLinearKVPool):
             kv_args.hcu_kda_state_sharded = getattr(token_to_kv_pool.mamba_pool, "use_hcu_kda", False)
             dim = (
@@ -1279,19 +1306,21 @@ def setup_state_kv_args(
                 raise RuntimeError(
                     "DSV4 target and draft pools must share the SWA index mapping"
                 )
-            # Under encoder replay the target window and the draft ring address SWA
-            # by request slot; equal rows per slot let them share one page list.
-            request_window = token_to_kv_pool.request_window
             target_geometry = (
                 token_to_kv_pool.page_size,
                 token_to_kv_pool.sliding_window,
-                request_window.capacity if request_window is not None else None,
             )
             draft_geometry = (
                 draft_token_to_kv_pool.page_size,
                 draft_token_to_kv_pool.sliding_window,
-                draft_token_to_kv_pool.swa_req_ring_size,
             )
+            draft_ring_size = draft_token_to_kv_pool.swa_req_ring_size
+            if draft_ring_size is not None:
+                request_window = token_to_kv_pool.request_window
+                target_geometry += (
+                    request_window.capacity if request_window is not None else None,
+                )
+                draft_geometry += (draft_ring_size,)
             if target_geometry != draft_geometry:
                 raise RuntimeError(
                     "DSV4 target and draft pools must share SWA geometry: "
@@ -1353,76 +1382,8 @@ def setup_state_kv_args(
 
 
 def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
-    """Describe the positional transfer layout without pool capacities or pointers."""
-    ratios = getattr(kv_args, "mla_compression_ratios", None) or []
-    if 2 not in ratios or str(get_spec().speculative_algorithm).upper() != "DSPARK":
-        return None
-
-    from sglang.srt.disaggregation.base.conn import StateType
-
-    if kv_args.state_types.count(StateType.SWA) != 2:
-        raise RuntimeError(
-            "DeepSeek-V4.1 DSpark PD requires target and draft SWA state"
-        )
-
-    layout = {
-        "num_draft_tokens": get_spec().speculative_num_draft_tokens,
-        "compression_ratios": list(ratios),
-        "kv_layer_ids": list(kv_args.kv_layer_ids),
-        "kv_item_lens": list(kv_args.kv_item_lens),
-        "state_types": [state_type.value for state_type in kv_args.state_types],
-        "state_item_lens": [list(items) for items in kv_args.state_item_lens],
-    }
-    if getattr(kv_args, "cp_cache_layer_split", False):
-        # Handshake against the global logical layout, not a rank's owned
-        # buffers. Actual copies still use v4_transfer_metadata descriptors.
-        metadata = kv_args.v4_transfer_metadata
-        descriptors = [metadata["kv"], *metadata["states"]]
-        item_lens = [kv_args.kv_item_lens, *kv_args.state_item_lens]
-        if len(descriptors) != len(item_lens) or any(
-            len(keys) != len(sizes) for keys, sizes in zip(descriptors, item_lens)
-        ):
-            raise RuntimeError("Incomplete LayerSplit DSPARK transfer descriptors")
-        local = [list(zip(keys, sizes)) for keys, sizes in zip(descriptors, item_lens)]
-        ranks = get_parallel().attn_cp_group.all_gather_object(local)
-        merged = [{} for _ in local]
-        for rank in ranks:
-            if len(rank) != len(merged):
-                raise RuntimeError("Incomplete LayerSplit DSPARK transfer descriptors")
-            for entries, destination in zip(rank, merged):
-                for descriptor, size in entries:
-                    key = tuple(descriptor)
-                    if key in destination and destination[key] != size:
-                        raise RuntimeError(
-                            f"LayerSplit DSPARK page ABI differs across CP ranks: {key}"
-                        )
-                    destination[key] = size
-        # V4.1's unsharded pool registers ratio-1 then ratio-2, each with
-        # KV, indexer and optional separate scales, in source-layer order.
-        family_order = {
-            f"c{ratio}_{family}": order
-            for order, (ratio, family) in enumerate(
-                (ratio, family)
-                for ratio in (1, 2)
-                for family in ("kv", "indexer", "indexer_scale")
-            )
-        }
-        kv_keys = sorted(merged[0], key=lambda key: (family_order[key[0]], key[1]))
-        # Layer IDs must describe the same global positional ABI as sizes,
-        # not this CP rank's subset of owned KV and replicated indexer pages.
-        layout["kv_layer_ids"] = [key[1] for key in kv_keys]
-        layout["kv_item_lens"] = [merged[0][key] for key in kv_keys]
-        layout["state_item_lens"] = [
-            [entries[key] for key in sorted(entries)] for entries in merged[1:]
-        ]
-    elif metadata := getattr(kv_args, "v4_transfer_metadata", None):
-        # The unsharded V4.1 pool's legacy layer IDs only cover C4/C128
-        # (and are empty for C1/C2). Use its complete transfer descriptors
-        # so decode and LayerSplit prefill compare the same logical layout.
-        if len(metadata["kv"]) != len(kv_args.kv_item_lens):
-            raise RuntimeError("Incomplete DSPARK transfer descriptors")
-        layout["kv_layer_ids"] = [key[1] for key in metadata["kv"]]
-    return layout
+    from hcu_sglang.mem_cache.cp_cache_layer_split.handshake import get_dsv41_spec_layout as describe_layout
+    return describe_layout(kv_args)
 
 
 def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:
@@ -1455,8 +1416,11 @@ poll_and_all_reduce_pp = _NATIVE.poll_and_all_reduce_pp
 poll_and_all_reduce_prefill_pp = _NATIVE.poll_and_all_reduce_prefill_pp
 get_dsa_seed_metadata_dim = _NATIVE.get_dsa_seed_metadata_dim
 get_qsa_pending_state_indices = _NATIVE.get_qsa_pending_state_indices
-DisaggregationMode = _NATIVE.DisaggregationMode
-unified_memory_disagg_move_gate = _NATIVE.unified_memory_disagg_move_gate
+if hasattr(_NATIVE, "DisaggregationMode"):
+    DisaggregationMode = _NATIVE.DisaggregationMode
+else:
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+unified_memory_disagg_move_gate = getattr(_NATIVE, "unified_memory_disagg_move_gate", None)
 _poll_with_failure_injection = _NATIVE._poll_with_failure_injection
 _poll_with_failure_injection_pp = _NATIVE._poll_with_failure_injection_pp
 _is_fake_transfer = _NATIVE._is_fake_transfer

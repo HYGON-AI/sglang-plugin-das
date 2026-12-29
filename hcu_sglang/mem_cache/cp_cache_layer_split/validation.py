@@ -44,10 +44,8 @@ def validate_cp_cache_layer_split(args, hf_config):
         "does not yet support HiSparse or HiCache in this HCU port",
     )
     require(not args.prefill_only_disable_kv_cache, "requires the prefill KV cache")
-    require(
-        not args.enable_encoder_swa_bounded_replay,
-        "does not support encoder SWA bounded replay",
-    )
+    if args.enable_encoder_swa_bounded_replay:
+        require(is_hcu(), "encoder SWA bounded replay requires HCU")
     require(envs.SGLANG_OPT_USE_COMPRESSOR_V2.get(), "requires Compressor V2")
     require(
         not envs.SGLANG_DISAGG_STAGING_BUFFER.get(),
@@ -62,9 +60,14 @@ def validate_cp_cache_layer_split(args, hf_config):
             bool(getattr(text_config, "dspark_target_layer_ids", None)),
             "requires a DSPARK model configuration",
         )
-    from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
-        is_unified_kv_triton,
-    )
+    try:
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+            is_unified_kv_triton,
+        )
+    except ImportError:
+        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+            is_unified_kv_triton,
+        )
 
     require(not is_unified_kv_triton(), "does not support unified_kv_triton")
     from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (

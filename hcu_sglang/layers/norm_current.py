@@ -24,11 +24,13 @@ import torch
 from torch import nn
 from lightop import op
 from sglang.srt.layers import layernorm as N
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils.common import get_bool_env_var
 from hcu_sglang.layers import qwen_rms_fp8, qwen_rms_int8
 from hcu_sglang.utils.detection import is_hcu
 
 _is_hcu = is_hcu()
-_use_hcu_lightop_gemma_rmsnorm = _is_hcu and N.get_bool_env_var(
+_use_hcu_lightop_gemma_rmsnorm = _is_hcu and get_bool_env_var(
     "SGLANG_USE_LIGHTOP_GEMMA_RMSNORM"
 )
 
@@ -111,7 +113,7 @@ def rms_forward_hip(
         if (
             residual is not None
             or self.cast_x_before_out_mul
-            or N.get_exec().deterministic.rl_on_policy_target == "fsdp"
+            or get_exec().deterministic.rl_on_policy_target == "fsdp"
         ):
             return self.forward_native(x, residual, post_residual_addition)
         return N.rms_norm_batch_invariant(
@@ -264,7 +266,7 @@ def around_gemma_forward_cuda(original, self, x, residual=None, post_residual_ad
                 fused = fusion.try_fused_norm(self, x, residual)
                 if fused is not None:
                     return fused
-    return original(self, x, residual, post_residual_addition)
+    return around_gemma_forward_hip(original, self, x, residual, post_residual_addition)
 
 
 def register_hooks():
@@ -275,7 +277,7 @@ def register_hooks():
         around_gemma_forward_hip,
         HookType.AROUND,
     )
-    if qwen_rms_int8.enabled or qwen_rms_fp8.enabled:
+    if is_hcu() or qwen_rms_int8.enabled or qwen_rms_fp8.enabled:
         HookRegistry.register(
             "sglang.srt.layers.layernorm.GemmaRMSNorm.forward_cuda",
             around_gemma_forward_cuda,

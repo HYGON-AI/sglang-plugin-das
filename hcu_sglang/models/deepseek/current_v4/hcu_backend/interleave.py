@@ -26,6 +26,36 @@ _is_hcu = is_hcu()
 _HCU_GATHER_CHUNK_THRESHOLD_BYTES = 512 * 1024 * 1024
 _HCU_GATHER_CHUNK_BYTES = 64 * 1024 * 1024
 
+def _gather_interleaved_tensor_chunked(
+    x, cp_size, physical_rank_len, local_logical_len, total_tokens, *, output_buffer=None
+):
+    """Restore token order without a second full-size global output."""
+    rows_per_chunk = max(
+        1, _HCU_GATHER_CHUNK_BYTES // (cp_size * x.shape[1] * x.element_size())
+    )
+    rows_per_chunk = min(rows_per_chunk, physical_rank_len)
+    ordered_shape = (physical_rank_len, cp_size, x.shape[1])
+    ordered = x.new_empty(ordered_shape) if output_buffer is None else output_buffer.view(*ordered_shape)
+    with use_symmetric_memory(
+        get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
+    ):
+        scratch = x.new_empty((cp_size * rows_per_chunk, x.shape[1]))
+    for start in range(0, physical_rank_len, rows_per_chunk):
+        end = min(start + rows_per_chunk, physical_rank_len)
+        chunk = scratch[: cp_size * (end - start)]
+        local_end = min(end, local_logical_len)
+        if local_end == end:
+            local_chunk = x[start:end].contiguous()
+        else:
+            local_chunk = x.new_zeros((end - start, x.shape[1]))
+            valid_rows = max(0, local_end - start)
+            local_chunk[:valid_rows] = x[start:local_end]
+        attn_cp_all_gather_into_tensor(chunk, local_chunk)
+        ordered[start:end].copy_(
+            chunk.view(cp_size, end - start, x.shape[1]).transpose(0, 1)
+        )
+    return ordered.view(-1, x.shape[1])[:total_tokens]
+
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):
     """Gather equal padded interleave shards in rank order, not token order.
 
@@ -163,7 +193,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
     def shard_per_request(self, extend_seqs_cpu: List[int], extend_seqs: Any):
         """Build device outputs in the shared kernel to keep the split graph-safe."""
-        from sglang.kernels.ops.attention.dsa.cp_split import dsa_cp_interleave_q_seqs_kernel
+        from hcu_sglang.layers.attention.current_dsa.cp_interleave_compat import dsa_cp_interleave_q_seqs_into
         cp_size = self.cp_size
         cp_rank = self.cp_rank
         extra_seq = 0
@@ -177,7 +207,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         q_lens_cpu = [q_len for q_len in q_lens_cpu if q_len > 0]
         q_lens = torch.empty((len(bs_idx_cpu),), device=extend_seqs.device, dtype=extend_seqs.dtype)
         bs_idx = torch.empty((len(bs_idx_cpu),), device=extend_seqs.device, dtype=torch.int32)
-        dsa_cp_interleave_q_seqs_kernel[1,](extend_seqs, q_lens, bs_idx, len(extend_seqs), cp_size, cp_rank)
+        dsa_cp_interleave_q_seqs_into(extend_seqs, q_lens, bs_idx, cp_size, cp_rank)
         return (q_lens_cpu, q_lens, bs_idx_cpu, bs_idx)
 
     def gather_hidden_states(self, x: Any, forward_batch, stream: Optional[Any]=None) -> Any:
@@ -201,24 +231,9 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         if physical_rank_len == 0:
             return x.new_empty((0, *x.shape[1:]))
         if chunk_large_output and x.ndim == 2 and (metadata.gather_index is None) and (total_tokens * x.shape[1] * x.element_size() >= _HCU_GATHER_CHUNK_THRESHOLD_BYTES):
-            rows_per_chunk = max(1, _HCU_GATHER_CHUNK_BYTES // (self.cp_size * x.shape[1] * x.element_size()))
-            rows_per_chunk = min(rows_per_chunk, physical_rank_len)
-            ordered = x.new_empty((physical_rank_len, self.cp_size, x.shape[1]))
-            with use_symmetric_memory(get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()):
-                scratch = x.new_empty((self.cp_size * rows_per_chunk, x.shape[1]))
-            for start in range(0, physical_rank_len, rows_per_chunk):
-                end = min(start + rows_per_chunk, physical_rank_len)
-                chunk = scratch[:self.cp_size * (end - start)]
-                local_end = min(end, local_logical_len)
-                if local_end == end:
-                    local_chunk = x[start:end].contiguous()
-                else:
-                    local_chunk = x.new_zeros((end - start, x.shape[1]))
-                    valid_rows = max(0, local_end - start)
-                    local_chunk[:valid_rows] = x[start:local_end]
-                attn_cp_all_gather_into_tensor(chunk, local_chunk)
-                ordered[start:end].copy_(chunk.view(self.cp_size, end - start, x.shape[1]).transpose(0, 1))
-            return ordered.view(-1, x.shape[1])[:total_tokens]
+            return _gather_interleaved_tensor_chunked(
+                x, self.cp_size, physical_rank_len, local_logical_len, total_tokens
+            )
         padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
         padded_x[:local_logical_len] = x[:local_logical_len]
         with use_symmetric_memory(get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()):

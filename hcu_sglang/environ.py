@@ -54,16 +54,48 @@ def apply_qwen36_serve_defaults() -> None:
         logger.info("Applied HCU Qwen3.6 serve defaults: %s", ", ".join(defaults))
 
 
+class _DecodeGemmMode(EnvStr):
+    def parse(self, value: str) -> str:
+        value = value.strip().lower()
+        if value in ("blas", "hybrid"):
+            return value
+        if value in ("0", "false", "no", "n"):
+            return "blas"
+        if value in ("1", "true", "yes", "y", "blas+triton", "blas+手写"):
+            return "hybrid"
+        raise ValueError("expected blas or hybrid")
+
+
 _ENV_SPECS: dict[str, tuple[type, Any]] = {
+    "SGLANG_KDA_USE_TILELANG_VERIFY": (EnvBool, False),
+    "SGLANG_KDA_REPLAYSSM_DEFER_COMMIT": (EnvBool, False),
+    "SGLANG_HCU_KPOOL_EAGER_HEAD_GATE": (EnvBool, False),
+    "SGLANG_HCU_TOPK_SEGMENTED": (EnvBool, False),
     "SGLANG_OPT_HY4_IHC_TILELANG": (EnvBool, False),
     "SGLANG_HY4_LINEAR_GATE_CP_SHARD": (EnvBool, False),
     "SGLANG_ENABLE_HCU_CONCAT_MLA_ABSORB_Q": (EnvBool, False),
     "SGLANG_DSA_LIGHTOP_PREFILL_DEQUANT_KV": (EnvBool, False),
+    "SGLANG_DSV41_VIT_FUSED_KERNELS": (EnvBool, False),
+    "SGLANG_DSV41_VIT_CUDA_GRAPH_BUCKET_PATCHES": (EnvInt, 256),
+    "SGLANG_DSV41_VIT_CUDA_GRAPH_MAX_PATCHES": (EnvInt, 8192),
+    "SGLANG_DSV41_VIT_CUDA_GRAPH_CACHE_CAPACITY": (EnvInt, 24),
+    "SGLANG_DSV41_VIT_CUDA_GRAPH_WARMUP_PACKS": (EnvStr,
+        "1:1536,1:1792,1:2048,1:2304,1:2560,1:2816,1:3072,1:3328,1:3584,1:3840,"
+        "1:4096,1:4608,1:5120,1:6144,1:7168,1:8192,2:1536,2:2304,2:3072,3:2048,3:3584"),
+    "SGLANG_HCU_OPT_WO_A_TOKEN_MAJOR": (EnvBool, False),
+    "SGLANG_HCU_FUSE_INDEX_Q_ROPE_PACK": (EnvBool, False),
+    "SGLANG_DSV41_INT8_SERVICE_OPT": (EnvBool, False),
+    "SGLANG_HCU_DSV41_DECODE_GEMM": (_DecodeGemmMode, "blas"),
+    "SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE": (EnvBool, False),
+
     "SGLANG_MOE_C_NATIVE_SORT": (EnvBool, False),
     "SGLANG_HCU_QWEN_SILU_INT8_FUSION": (EnvBool, False),
     "SGLANG_QWEN4_COMPACT_PREFILL": (EnvBool, False),
     "SGLANG_QWEN4_LOCAL_ROUTING": (EnvBool, False),
     "SGLANG_QWEN4_ROUTED_INT8": (EnvBool, False),
+    "SGLANG_QWEN4_PAD_LM_HEAD": (EnvBool, False),
+    "SGLANG_QWEN4_BLAS_HC_MIX": (EnvBool, False),
+    "SGLANG_QWEN4_ALIGN_GDN_IN_PROJ": (EnvBool, False),
     "SGLANG_QWEN4_SPLIT_HC_MIX": (EnvBool, False),
     "SGLANG_QWEN4_FLAT_STATE_SCATTER": (EnvBool, False),
     "SGLANG_QWEN4_PREFILL_DIAGNOSTICS": (EnvBool, False),
@@ -72,8 +104,16 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_QSA_PREFILL_LOGITS_MIB": (EnvInt, 0),
     "SGLANG_HCU_QSA_PREFILL_KEY_SPAN": (EnvInt, 0),
     "SGLANG_HCU_QSA_PREFILL_TP_ROWS": (EnvInt, 0),
+    "SGLANG_HCU_QWEN4_W4A8": (EnvBool, False),
+    "SGLANG_HCU_QWEN4_KV_STORAGE": (EnvBool, False),
+    "SGLANG_HCU_QWEN4_PD": (EnvBool, False),
+    "SGLANG_HCU_PD_BALANCE": (EnvBool, False),
+    "SGLANG_HCU_PD_BOOTSTRAP_TIMEOUT": (EnvInt, 0),
+    "SGLANG_HCU_QSA_DETERMINISTIC": (EnvBool, False),
     "SGLANG_HCU_PD_PREFILL_DRAIN_MODE": (EnvStr, "off"),
     "SGLANG_HCU_PREFILL_MIXED_TIMEOUT": (EnvBool, False),
+    "SGLANG_HCU_DEEPEP_DECODE_RAILS": (EnvStr, ""),
+    "SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT": (EnvBool, False),
     "SGLANG_QWEN4_PLE_PREFILL_INPLACE_SILU": (EnvBool, False),
     "SGLANG_ENABLE_DP_GATHER_INT8": (EnvBool, False),
     "SGLANG_PLE_ETP_REDUCE_SCATTER": (EnvBool, True),
@@ -123,13 +163,25 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_HCU_USE_LIGHTOP_ROPE": (EnvBool, False),
     "SGLANG_LIGHTOP_KVALLOC_KERNEL": (EnvBool, False),
     "SGLANG_USE_FUSED_SILU_MUL_CLAMP_QUANT": (EnvBool, False),
+    "SGLANG_HCU_FUSED_MHC_BOUNDARY": (EnvBool, False),
+    "SGLANG_HCU_DSV41_MHC_BLOCK32": (EnvBool, True),
+    "SGLANG_HCU_LIGHTOP_MHC_BOUNDARY": (EnvInt, 0),
+    "SGLANG_HCU_LIGHTOP_RMS_INT8_SINKHORN": (EnvBool, False),
+    "SGLANG_HCU_DSV41_W4A8_HIPC_TUNING": (EnvBool, False),
+    "SGLANG_OPT_DSV41_SMALL_OP_FUSION": (EnvBool, False),
+    "SGLANG_HCU_OPT_QNORM_STRIDED": (EnvBool, True),
+    'SGLANG_HCU_OPT_DSV41_CP_POOL_NORM': (EnvBool, True),
+    'SGLANG_HCU_OPT_DSV41_ROPE_FQ_STORE': (EnvBool, True),
+    'SGLANG_HCU_ROCBLAS_NN': (EnvBool, True),
+    'SGLANG_LPLB_HIP_SOLVER': (EnvStr, 'host'),
+    'SGLANG_LPLB_HOST_PASSES': (EnvInt, 4),
+    'SGLANG_LPLB_HOST_MIN_PAIRS': (EnvInt, 6144),
     'SGLANG_EXPERIMENTAL_LPLB_STATIC_PROBS': (EnvStr, None),
     'SGLANG_SIMULATED_EXPERT_BALANCE': (EnvBool, False),
     'SGLANG_MOE_ROUTER_USE_CONFIG_DTYPE': (EnvBool, False),
     'SGLANG_REQUIRE_KV_CACHE_SCALES': (EnvBool, False),
     'SGLANG_USE_FUSED_METADATA_COPY': (EnvBool, True),
 
-    'SGLANG_OPT_USE_FUSED_CLAMP_ACT_MUL': (EnvBool, True),
     'SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT': (EnvBool, False),
     "SGLANG_HCU_QWEN_ATTN_SIGMOID_FP8_FUSION": (EnvBool, False),
     "SGLANG_HCU_QWEN_GDN_RMS_FP8_FUSION": (EnvBool, False),
@@ -141,7 +193,13 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     'SGLANG_USE_LIGHTOP_CHANNEL_FP8': (EnvBool, False),
     'SGLANG_USE_LIGHTOP_PREFILL_DEQUANT': (EnvBool, True),
     'SGLANG_DSV4_DENSE_MXSCALE_SHAPES': (EnvStr, ''),
-    'SGLANG_DSV4_FUSE_MHC_REPEAT_CP_SPLIT': (EnvBool, False),
+    'SGLANG_DSV4_FUSE_MHC_REPEAT_CP_SPLIT': (EnvBool, True),
+    "SGLANG_DSV41_CP_PRUNE_FINISHING_PREFILL": (EnvBool, True),
+    'SGLANG_DSV4_CP_OUTPUT_INPLACE': (EnvBool, True),
+    'SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE': (EnvInt, 128),
+    'SGLANG_DSV4_HC_BF16X3_MIN_ROWS': (EnvInt, 128),
+    'SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION': (EnvBool, False),
+    'SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK': (EnvBool, False),
     "SGLANG_W4A8_TPMOE_BACKEND": (EnvStr, "auto"),
     "SGLANG_FORCE_AITER_MOE_C": (EnvBool, False),
     "SGLANG_DSPARK_FORCE_W4A8_TPMOE_BACKEND": (EnvStr, None),
@@ -165,19 +223,44 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     'SGLANG_OPT_DSV41_BF16_INDEX_LOGITS': (EnvBool, False),
     'SGLANG_PREFILL_CP_MIN_TOKENS_PER_SEQUENCE': (EnvInt, 0),
 
-    "SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA": (EnvBool, False),
-    "SGLANG_DSV4_HCU_USE_LIGHTOP_BF16_GATHER": (EnvBool, False),
+    "SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA": (EnvBool, True),
+    "SGLANG_DSV41_HCU_INT8_INDEXER": (EnvBool, False),
+    "SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER": (EnvBool, False),
+    "SGLANG_DSV4_HCU_USE_LIGHTOP_BF16_GATHER": (EnvBool, True),
+    "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP": (EnvBool, True),
+    "SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP": (EnvBool, False),
+    "SGLANG_DSV4_HCU_BF16_GATHER_DEDUP_MAX_QUERIES": (EnvInt, 8192),
+    "SGLANG_DSPARK_SIMULATE_FOLD": (EnvBool, True),
     "SGLANG_LIGHTOP_DEQUANTIZE_K_CACHE_PAGED": (EnvBool, False),
     "SGLANG_DSV4_HCU_INT8_INDEX_K_CACHE": (EnvBool, False),
     "SGLANG_HIP_DSV41_INDEX_K_PAGE8": (EnvBool, False),
+    "SGLANG_HCU_MEGA_MHC_OPT": (EnvBool, True),
     "SGLANG_HCU_HC_MIX_STATS_OPT": (EnvBool, True),
     "SGLANG_USE_LIGHTOP_PAGED_MQA_LOGITS_FP4": (EnvBool, True),
+    "SGLANG_DSV41_PAGED_MQA_LOGITS_FP4_BACKEND": (EnvStr, "lightop"),
+    "SGLANG_DSV4_HCU_BF16_GATHER_BACKEND": (EnvStr, "lightop"),
+    "SGLANG_DSV41_SWIGLU_QUANT_BACKEND": (EnvStr, "lightop"),
     "SGLANG_USE_LIGHTOP_DSV41_PAGED_INDEXER": (EnvBool, True),
     "SGLANG_USE_LIGHTOP_DSV41_CANDIDATE_BLOCKS": (EnvBool, True),
+    "SGLANG_HCU_OPT_INDEXER_PREP": (EnvBool, True),
+    "SGLANG_HCU_INDEX_Q_ROPE_PACK": (EnvBool, True),
+    "SGLANG_HCU_OPT_DSV41_PREFILL_CONSUMER_40352": (EnvBool, True),
     "SGLANG_HCU_PREFILL_PAGED_SPARSE": (EnvBool, True),
     "SGLANG_HCU_PREFILL_SPARSE_FUSION": (EnvBool, True),
+    "SGLANG_DSV41_PREFILL_TOPK_KV_WORKSPACE": (EnvBool, True),
+    "SGLANG_DSV41_FUSED_WO_A": (EnvBool, True),
+    "SGLANG_DSV41_TORCH_PREFILL_INDEXER": (EnvBool, False),
+    "SGLANG_OPT_USE_AITER_INDEXER": (EnvBool, False),
+    "SGLANG_DSPARK_FAST_KERNEL": (EnvBool, True),
+    "SGLANG_DSV41_WO_A_QUANT_BEFORE_TRANSPOSE": (EnvBool, True),
+    "SGLANG_DSV41_CHANNELWISE_FP8_RUNTIME": (EnvStr, "auto"),
     "SGLANG_DSV41_SKIP_MID_CHUNK_DECODER": (EnvBool, True),
+    "SGLANG_HCU_OPT_ENGRAM_HASH_IDS": (EnvBool, True),
+    "SGLANG_HCU_OPT_ENGRAM_GATE": (EnvBool, True),
+    "SGLANG_HCU_ENABLE_DSV41_ENGRAM_HOST_TABLE": (EnvBool, True),
+    "SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT": (EnvStr, "shared"),
     "SGLANG_HCU_ENABLE_DSV41_W4A8_ENGRAM_LOAD_OPTIMIZATION": (EnvBool, False),
+    "SGLANG_HCU_PD_AUX_SINGLE_SENDER": (EnvBool, False),
     "SGLANG_DSV41_PAGED_MQA_LOGITS_FREE_MEM_FRACTION": (EnvFloat, None),
     "SGLANG_CUTLASS_MOE": (EnvBool, False),
     "SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK": (EnvBool, False),
@@ -192,6 +275,9 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_FIX_MTP_HC_HIDDEN": (EnvBool, False),
     "SGLANG_HACK_SKIP_FP4_FP8_GEMM": (EnvBool, False),
     "SGLANG_HCU_MEGA_MOE_RUNTIME": (EnvStr, "deep_gemm"),
+    "SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION": (EnvBool, False),
+    "SGLANG_HCU_DSV41_PREFILL_COMM_OVERLAP": (EnvBool, True),
+    "SGLANG_HCU_PREFILL_JIT_TOPK_RAGGED": (EnvBool, False),
     "SGLANG_K3_DENSE_MLP_ATTN_TP": (EnvBool, False),
     "SGLANG_K3_SHARED_EXPERTS_ATTN_TP": (EnvBool, False),
     # HCU FA page-major KV layout: opt-in only. 2026-11 reversed the 2025
@@ -249,7 +335,10 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_USE_LIGHTOP_MOE_SUM_MUL_ADD": (EnvBool, False),
     "SGLANG_USE_LINEAR_BF16_FP32_USE_BLASLT": (EnvBool, False),
     "SGLANG_USE_OPT_CAT": (EnvBool, False),
+    "SGLANG_HCU_AUTO_NUMA_BIND": (EnvBool, False),
     "SGLANG_HCU_USE_LIGHTOP_ROPE": (EnvBool, False),
+    "SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH": (EnvBool, False),
+    "SGLANG_ENABLE_DSA_Q8KV8_KV_CAT_FUSION": (EnvBool, False),
 }
 
 _HCU_DEFAULT_OVERRIDES: dict[str, tuple[type, Any]] = {
@@ -270,6 +359,21 @@ def _install_field(name: str, field_type: type, default: Any, *, replace: bool) 
     setattr(Envs, name, field)
 
 
+def _refused_by_sglang(name: str) -> bool:
+    """Whether this SGLang stops the server while `name` is set.
+
+    SGLang 1.0 rejects every name it removed and every legacy `SGL_` spelling of a field it
+    still has (validate_removed_options); the hosts before it let both through.
+    """
+    environ = sys.modules.get("sglang.srt.environ")
+    removed = getattr(environ, "REMOVED_ENVS", None)
+    if removed is None:
+        return False
+    return name in removed or (
+        name.startswith("SGL_") and hasattr(getattr(environ, "envs", None), "SGLANG_" + name[4:])
+    )
+
+
 def register_envs() -> None:
     """Install fork-only fields and HCU-specific default overrides."""
     import os
@@ -282,6 +386,9 @@ def register_envs() -> None:
     ):
         if legacy in os.environ:
             os.environ.setdefault(current, os.environ[legacy])
+            if _refused_by_sglang(legacy):
+                # The value lives on in the current name; the old one would stop the launch.
+                del os.environ[legacy]
 
     for name, alias in {
         "SGLANG_DSA_HCU_LIGHTOP_MASK_TOPK": "SGLANG_USE_LIGHTOP_MASK_TOPK",

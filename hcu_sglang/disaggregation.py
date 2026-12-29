@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, List, Tuple
 
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage, use_qwen4_kv_storage
 from hcu_sglang.disagg import state_layout as _state_layout
 
 logger = logging.getLogger(__name__)
@@ -45,8 +45,13 @@ def after_prefill_bootstrap_queue_init(result: Any, queue: Any, *args, **kwargs)
 
 
 def hcu_get_mha_kv_ptrs_with_pp(
-    self, src_kv_ptrs: List[int], dst_kv_ptrs: List[int]
+    self,
+    src_kv_ptrs: List[int],
+    dst_kv_ptrs: List[int],
+    state_type=None,
 ) -> Tuple[List[int], List[int], List[int], List[int], int]:
+    # v1.0.1 passes the state list's StateType so a sliding-window list is
+    # sliced from prefill_swa_start_layer instead of prefill_start_layer.
     total_draft_layers = getattr(self.kv_args, "total_draft_kv_layers", None) or 0
     total_main_layers = getattr(self.kv_args, "total_main_kv_layers", None) or 0
     if total_draft_layers > 0 and total_main_layers > 0:
@@ -91,7 +96,14 @@ def hcu_get_mha_kv_ptrs_with_pp(
             )
         return src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, src_num_layers
 
-    start_layer = self.kv_args.prefill_start_layer
+    state_type_name = getattr(state_type, "name", None)
+    start_layer = (
+        getattr(self.kv_args, "prefill_swa_start_layer", None)
+        if state_type_name in ("SWA", "BLOCK_SCALE_SWA")
+        else None
+    )
+    if start_layer is None:
+        start_layer = self.kv_args.prefill_start_layer
     num_kv_layers = len(src_kv_ptrs) // 2
     configured_end_layer = getattr(self.kv_args, "prefill_end_layer", None)
     end_layer = start_layer + num_kv_layers
@@ -285,22 +297,87 @@ def around_get_mha_kv_ptrs_with_pp(
     self: Any,
     src_kv_ptrs: List[int],
     dst_kv_ptrs: List[int],
+    *args,
 ):
+    # v1.0.1 appends a positional ``state_type``; forward whatever the caller
+    # passed so both the HCU path and the upstream fallback see it.
     if not is_hcu():
-        return original(self, src_kv_ptrs, dst_kv_ptrs)
+        return original(self, src_kv_ptrs, dst_kv_ptrs, *args)
     if not hasattr(self, "model_config"):
         from sglang.srt.configs.model_config import ModelConfig
 
         self.model_config = ModelConfig.from_server_args(self.server_args)
-    return hcu_get_mha_kv_ptrs_with_pp(self, src_kv_ptrs, dst_kv_ptrs)
+    return hcu_get_mha_kv_ptrs_with_pp(self, src_kv_ptrs, dst_kv_ptrs, *args)
+
+
+def after_storage_setup(result, kv_args, storage, draft_token_to_kv_pool=None, *args, **kwargs):
+    from hcu_sglang.mem_cache.cp_cache_layer_split.transfer import configure_v4_transfer
+    from hcu_sglang.mem_cache.hcu_v4_pool import DeepSeekV4TokenToKVPool
+
+    pool = storage.view(storage.owner)
+    if not isinstance(pool, DeepSeekV4TokenToKVPool) or pool._unified_kv or 2 not in pool.compression_ratios:
+        return result
+    configure_v4_transfer(kv_args, pool, draft_token_to_kv_pool)
+    metadata = kv_args.v4_transfer_metadata
+    families = ("c1_kv", "c1_indexer", "c1_indexer_scale", "c2_kv", "c2_indexer", "c2_indexer_scale")
+    kv_args.kv_layer_ids = [
+        layer * len(families) + families.index(family)
+        for family, layer in metadata["kv"]
+    ]
+    for i, layout in enumerate(metadata["states"]):
+        if layout:
+            kv_args.state_layer_ids[i] = [layer for _, layer in layout]
+    return result
+
+
+def around_cp_filter(original, kv_mgr, kv_indices, index_slice, total_pages=None):
+    if getattr(kv_mgr.kv_args, "cp_cache_layer_split", False):
+        return kv_indices, index_slice
+    return original(kv_mgr, kv_indices, index_slice, total_pages=total_pages)
+
+
+def around_skip_replicated_state(original, manager):
+    if getattr(manager.kv_args, "cp_cache_layer_split", False):
+        return False
+    return original(manager)
 
 
 def register_hooks() -> None:
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    if is_hcu() and sglang_has_kv_storage():
+        from hcu_sglang.disagg import encoder_receiver
+
+        encoder_receiver.register_hooks()
+
+    if use_qwen4_kv_storage():
+        from sglang.srt.environ import envs
+
+        if is_hcu() and envs.SGLANG_HCU_QWEN4_PD.get():
+            from hcu_sglang.disagg import qwen4
+
+            qwen4.register_hooks()
+        return
+
     from hcu_sglang.disagg.integration import register_hooks as register_pd
     register_pd()
     from hcu_sglang.disaggregation_glm5 import register_hooks as register_glm5_pd
     register_glm5_pd()
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    if sglang_has_kv_storage():
+        HookRegistry.register(
+            "sglang.srt.disaggregation.utils.setup_state_kv_args",
+            after_storage_setup, HookType.AFTER,
+        )
+        HookRegistry.register(
+            "sglang.srt.disaggregation.utils.filter_kv_indices_for_cp_rank",
+            around_cp_filter, HookType.AROUND,
+        )
+        HookRegistry.register(
+            "sglang.srt.disaggregation.common.conn.CommonKVManager._should_skip_cp_replicated_state_transfer",
+            around_skip_replicated_state, HookType.AROUND,
+        )
+        return
 
     HookRegistry.register(
         "sglang.srt.disaggregation.prefill.PrefillBootstrapQueue.__init__",

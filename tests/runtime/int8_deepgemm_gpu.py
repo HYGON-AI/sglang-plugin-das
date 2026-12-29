@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 import traceback
 import types
@@ -83,17 +84,19 @@ def tensor_info(tensor):
     }
 
 
-def main():
+def main(argv=None):  # argv None: the command line, as before
     parser = argparse.ArgumentParser(
         description="Real gedf118 packing/GEMM/Graph contract probe; no pack or GEMM mocks."
     )
-    parser.add_argument("--plugin-dir", required=True, type=Path)
-    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--plugin-dir", default=Path(__file__).resolve().parents[2], type=Path)
+    parser.add_argument("--out", default=None, type=Path)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--experts", type=int, default=3)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.experts < 3:
         parser.error("--experts must be at least 3")
+    if args.out is None:  # made only when no output is named: it is the evidence of the run
+        args.out = Path(tempfile.mkdtemp(prefix="int8_deepgemm_gpu_"))
     out = args.out if args.out.suffix == ".json" else args.out / "gpu-int8-contract.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     result = {
@@ -329,4 +332,19 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1:
+        main()  # explicit plugin-dir/out evidence run, unchanged
+    else:
+        import unittest
+        class Int8DeepgemmGpuContract(unittest.TestCase):
+            def test_gfx936_vendor_contract(self):
+                import torch
+                if not torch.cuda.is_available():
+                    self.skipTest("no HIP device visible; the pinned gedf118 probe runs on gfx936")
+                properties = torch.cuda.get_device_properties(0)
+                arch = getattr(properties, "gcnArchName", properties.name).split(":")[0]
+                if arch != "gfx936":
+                    self.skipTest("the pinned gedf118 comparison is defined for gfx936; this card is " + arch)
+                with tempfile.TemporaryDirectory() as tmp:
+                    main(["--out", tmp])  # removed with the test
+        unittest.main()

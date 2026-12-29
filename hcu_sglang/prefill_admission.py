@@ -15,7 +15,13 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
-from sglang.srt.managers import schedule_policy as N
+# sglang v1.0.1 split schedule_policy; the admission pieces it still exports
+# (PrefillAdder, AddReqResult, the budget constants and the names that module
+# imports) live in scheduler_components.prefill_admission
+from sglang.srt.managers.scheduler_components import prefill_admission as N
+# sglang v1.0.0's schedule_policy no longer re-exports these two
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.components.base import CacheTransferPhase
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from hcu_sglang import encoder_swa_replay
 from hcu_sglang.utils.detection import is_hcu
@@ -173,7 +179,9 @@ class PrefillAdder(N.PrefillAdder):
         )
         self._account_prefill_cache_admission(req, prefix_len)
 
-    def add_chunked_req(self, req: Req):
+    def add_chunked_req(
+        self, req: Req, truncation_align_size: Optional[int] = None
+    ):
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens(req)
         else:
@@ -216,6 +224,11 @@ class PrefillAdder(N.PrefillAdder):
             return req
         truncated = cand_extend_input_len > _rem_tokens
         new_len = min(cand_extend_input_len, _rem_tokens)
+        if truncation_align_size is not None:
+            new_len = new_len // truncation_align_size * truncation_align_size
+        if new_len <= 0:
+            # No progress this pass: wait rather than run an empty chunk.
+            return req
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
@@ -492,9 +505,9 @@ class PrefillAdder(N.PrefillAdder):
                         # Reuse the FULL transfer spec to count only new slots.
                         full_transfer = (
                             self.tree_cache.tree_core.build_hicache_transfers(
-                                N.ComponentType.FULL,
+                                ComponentType.FULL,
                                 req.best_match_node,
-                                N.CacheTransferPhase.LOAD_BACK,
+                                CacheTransferPhase.LOAD_BACK,
                             )[0]
                         )
                         full_load_tokens = len(full_transfer.host_indices)
@@ -663,7 +676,9 @@ class PrefillAdder(N.PrefillAdder):
                     )
                 end = (prefix_len + extend_len) // self.page_size * self.page_size
                 extend_len = end - prefix_len
-            if extend_len <= 0:
+            if extend_len <= 0 or self._cuts_bidir_prompt(
+                req=req, cut=prefix_len + extend_len
+            ):
                 return N.AddReqResult.OTHER
             is_chunked = True
             max_new_tokens = 0
@@ -699,8 +714,30 @@ class PrefillAdder(N.PrefillAdder):
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
 
+def host_carries_prefill_admission() -> bool:
+    """Whether the host's PrefillAdder already carries the prefill admission this module backports.
+
+    SGLang v1.0.0 took the fork's work upstream -- bounded encoder replay
+    (``_replay_len``), the staged-admission deferral when idle, and the
+    window host-hit accounting -- and then went on from there (state slots,
+    request rows, admitted chunk limits). The class above is the v0.5.22 shape
+    of that work: against v1.0.0 it only lacks behind. On a host that has the
+    set, hooking would trade the newer implementation for the older copy.
+    """
+    return all(
+        hasattr(N.PrefillAdder, name)
+        for name in ("_replay_len", "_defer_staged_for_capacity_if_idle", "_select_prefill_admission")
+    )
+
+
 def register_hooks():
     if not is_hcu():
         return
+    from sglang.srt.mem_cache import prefill_budget
+
+    if hasattr(prefill_budget, "ChainPrefillBudget"):
+        return
+    if host_carries_prefill_admission():
+        return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    HookRegistry.register("sglang.srt.managers.schedule_policy.PrefillAdder", PrefillAdder, HookType.REPLACE)
+    HookRegistry.register("sglang.srt.managers.scheduler_components.prefill_admission.PrefillAdder", PrefillAdder, HookType.REPLACE)

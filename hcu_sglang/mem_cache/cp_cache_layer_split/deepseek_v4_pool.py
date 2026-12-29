@@ -9,6 +9,7 @@ from typing import Optional
 
 import torch
 from sglang.srt.utils import get_bool_env_var
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from hcu_sglang.utils.detection import is_hcu as is_hcu
 
 from hcu_sglang.mem_cache.cp_cache_layer_split.broadcast import (
@@ -56,6 +57,13 @@ class _BatchActivePages:
     selected_pages: Optional[torch.Tensor] = None
     remapped: Optional[torch.Tensor] = None
     static_selected_pages: bool = False
+    source_indices_ref: Optional[torch.Tensor] = None
+    source_indices_key: Optional[tuple[int, int, Optional[int]]] = None
+    remapped_indices_ref: Optional[torch.Tensor] = None
+    remapped_indices_version: int = -1
+    flat_remapped_ref: Optional[torch.Tensor] = None
+    flat_remapped_version: int = -1
+    flat_remapped_out: Optional[torch.Tensor] = None
 
 
 class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
@@ -75,6 +83,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         self._clear_swa_read_state()
         self._clear_extra_read_state()
         self._clear_indexer_read_state()
+        self._extra_full_read_key: Optional[tuple[int, int]] = None
 
         # SWA, C128, and page-table-driven C4/indexer selections are constant
         # within one forward. Sparse C4 indices remain layer-specific.
@@ -224,7 +233,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             self._swa_global_to_local,
             key=lambda layer_id: self._swa_global_to_local[layer_id],
         )
-        swa_layers = swa_layers[: len(self.swa_kv_pool.kv_buffer)]
+        swa_layers = [] if self.request_window is not None else swa_layers[: len(self.swa_kv_pool.kv_buffer)]
         layout.extend((DSV4_TRANSFER_SWA_KV, layer_id) for layer_id in swa_layers)
 
         layout.extend(
@@ -240,6 +249,9 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             and self._owns_indexer_state_layer_id(layer_id)
         )
         return layout
+
+    def get_swa_window_layer_ids(self):
+        return sorted(self._swa_global_to_local, key=self._swa_global_to_local.get)
 
     def get_c128_state_transfer_layout(self) -> list:
         """Descriptors parallel to this rank's C128 state buffer list."""
@@ -262,7 +274,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         swa_layers_sorted = sorted(
             self._swa_global_to_local.items(), key=lambda kv: kv[1]
         )
-        swa_layers_kept = swa_layers_sorted[: len(self.swa_kv_pool.kv_buffer)]
+        swa_layers_kept = [] if self.request_window is not None else swa_layers_sorted[: len(self.swa_kv_pool.kv_buffer)]
         swa_map: dict[int, int] = {
             gid - pp_start: local_id for gid, local_id in swa_layers_kept
         }
@@ -402,6 +414,8 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                 f"active_pages={selected_pages.numel()}, capacity={staging.shape[0]}"
             )
 
+        if broadcast_kind == "extra":
+            self._extra_full_read_key = None
         if broadcast_kind == "extra" and not in_broadcast_slot:
             # A zero-query rank can skip attention and leave the previous extra
             # broadcast active. Drain it before the owner's compact copy writes
@@ -465,6 +479,13 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             )
         return buffer
 
+    def _swa_read_pool(self):
+        if self.request_window is not None:
+            # Stores and reads address this forward's GLOBAL workspace, not
+            # the persistent request ring nor allocator-global paged SWA.
+            return self.request_window.workspace
+        return self.swa_kv_pool
+
     def _allocate_staging_buffers(self) -> None:
         """Allocate the budgeted worst-case read scratch before serving."""
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
@@ -473,10 +494,11 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                 if self.custom_mem_pool
                 else nullcontext()
             ):
+                swa_pool = self._swa_read_pool()
                 self._staging.allocate(
                     "swa",
-                    self._pool_num_pages(self.swa_kv_pool),
-                    lambda n: self.swa_kv_pool.create_buffer(num_pages=n),
+                    self._pool_num_pages(swa_pool),
+                    lambda n: swa_pool.create_buffer(num_pages=n),
                 )
                 # C4 and C128 are mutually exclusive within a layer. Both use
                 # the same "extra" broadcast slot; the eager layer loop consumes
@@ -508,13 +530,33 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                     )
 
     def reset_batch_active_pages(self) -> None:
-        """Invalidate batch-constant active-page caches."""
-        for cache in self._batch_active_pages.values():
+        """Reset query plans; a full-history payload also covers replay tails."""
+        for family, cache in self._batch_active_pages.items():
+            if (
+                self._extra_full_read_key is not None
+                and family == self._extra_family_name(self._extra_full_read_key[0])
+            ):
+                cache.remapped = None
+                cache.remapped_indices_ref = None
+                cache.remapped_indices_version = -1
+                cache.flat_remapped_ref = None
+                cache.flat_remapped_version = -1
+                cache.flat_remapped_out = None
+                continue
             cache.selected_pages = None
             cache.remapped = None
             cache.static_selected_pages = False
+            cache.source_indices_ref = None
+            cache.source_indices_key = None
+            cache.remapped_indices_ref = None
+            cache.remapped_indices_version = -1
+            cache.flat_remapped_ref = None
+            cache.flat_remapped_version = -1
+            cache.flat_remapped_out = None
 
     def _clear_swa_read_state(self) -> None:
+        self._window_read_layer = None
+        self._replicated_window_rows = None
         self._swa_remapped_indices: Optional[torch.Tensor] = None
         self._swa_remapped_layer_id: Optional[int] = None
 
@@ -588,8 +630,32 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         """Start current-layer SWA page broadcast; caller waits before attention."""
         self.wait_layer_transfer(layer_id)
         self._clear_extra_read_state()
-        max_pages = self._pool_num_pages(self.swa_kv_pool)
-        page_size = self.swa_kv_pool.page_size
+        window = self.request_window
+        if (window is not None and window.layout is not None
+                and not get_is_capture_mode() and not torch.cuda.is_current_stream_capturing()):
+            owner = self._get_layer_owner_rank(layer_id)
+            buffer = (self.get_swa_raw_buffer(layer_id) if self.cp_rank == owner
+                      else window.workspace.kv_buffer[0])
+            rows = window.layout.size
+            replicated = self._replicated_window_rows
+            self._replicated_window_rows = None
+            if replicated is not None and replicated[0] == layer_id:
+                rows = replicated[1]
+            pages = (rows + window.page_size - 1) // window.page_size
+            if pages > buffer.shape[0]:
+                raise RuntimeError(f"Invalid request window broadcast size: {pages} pages")
+            if pages:
+                self._broadcast_slots.start(
+                    "swa", layer_id, buffer[:pages], owner, get_pynccl_broadcast_comm()
+                )
+            self._window_read_layer = layer_id
+            self._swa_remapped_layer_id = layer_id
+            self._swa_remapped_indices = indices
+            return
+        self._window_read_layer = None
+        swa_pool = self._swa_read_pool()
+        max_pages = self._pool_num_pages(swa_pool)
+        page_size = swa_pool.page_size
         swa_cache = self._batch_active_pages["swa"]
         if swa_cache.selected_pages is None:
             static_size = None
@@ -624,7 +690,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         owner_cp = self._get_layer_owner_rank(layer_id)
         owner_buf = None
         if self.cp_rank == owner_cp:
-            owner_buf = self.swa_kv_pool.kv_buffer[self._swa_local_layer_id(layer_id)]
+            owner_buf = self.get_swa_raw_buffer(layer_id)
         self._compact_broadcast_for_read(
             layer_id,
             indices,
@@ -795,6 +861,8 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         read_indices: Optional[torch.Tensor] = None,
         num_reqs: Optional[int] = None,
         read_token_capacity: Optional[int] = None,
+        cache_full_read: bool = False,
+        defer_remap: bool = False,
     ) -> None:
         """Fetch all pages read by attention or sparse-prefill dequantization."""
         ratio = self.compression_ratios[layer_id]
@@ -804,12 +872,23 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         pool = self.kv_pools[ratio]
         assert pool is not None
         max_pages = self._pool_num_pages(pool)
+        source = self.source_layer_of(layer_id)
+        selected_cache = self._batch_active_pages[self._extra_family_name(ratio)]
+        reuse_full_read = (
+            self._extra_full_read_key == (ratio, source)
+            and layer_id > source
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        if reuse_full_read:
+            # A rank with no queries may not have consumed the source's fetch.
+            self._broadcast_slots.clear("extra")
         static_size = None
         if (
             _USE_STATIC_CP_LAYER_SPLIT_PAGES
             and (read_indices is not None or read_token_capacity is not None)
             and num_reqs is not None
-            and getattr(self, "request_window", None) is None
+            and (getattr(self, "request_window", None) is None or cache_full_read
+                 or (read_indices is None and read_token_capacity is not None))
         ):
             static_size = contiguous_request_page_capacity(
                 read_indices.numel() if read_indices is not None else read_token_capacity,
@@ -818,7 +897,9 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
                 max_pages,
             )
         async_pages = (
-            static_size is not None and not torch.cuda.is_current_stream_capturing()
+            not reuse_full_read
+            and static_size is not None
+            and not torch.cuda.is_current_stream_capturing()
         )
         # Page-mask all-reduce shares the KV communicator. Keep it off the
         # main stream too, otherwise it serializes Q behind the SWA broadcast.
@@ -829,42 +910,102 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             if async_pages
             else nullcontext()
         ):
-            selected_pages = self._active_pages_for_indices(
-                read_indices if read_indices is not None else indices,
-                pool.page_size,
-                max_pages,
-                static_size,
-            )
-            selected_cache = self._batch_active_pages[self._extra_family_name(ratio)]
-            selected_cache.selected_pages = selected_pages
-            selected_cache.static_selected_pages = static_size is not None
-            staging = self._get_staging_buffer(self._extra_family_name(ratio))
-            source = self.source_layer_of(layer_id)
-            owner_buf = None
-            if self._is_layer_owned(source):
-                owner_buf = pool.kv_buffer[self._low_owner_local_by_source[source]]
-            self._compact_broadcast_for_read(
-                layer_id,
-                indices,
-                owner_buf,
-                staging,
-                selected_pages,
-                pool.page_size,
-                max_pages,
-                broadcast_kind="extra",
-                remap_indices=False,
-                selected_pages_static=selected_cache.static_selected_pages,
-                in_broadcast_slot=async_pages,
-            )
+            if not reuse_full_read:
+                active_src = read_indices if read_indices is not None else indices
+                active_key = (id(active_src), active_src._version, static_size)
+                if (
+                    selected_cache.selected_pages is None
+                    or selected_cache.source_indices_ref is not active_src
+                    or selected_cache.source_indices_key != active_key
+                    or torch.cuda.is_current_stream_capturing()
+                ):
+                    selected_cache.selected_pages = self._active_pages_for_indices(
+                        active_src,
+                        pool.page_size,
+                        max_pages,
+                        static_size,
+                    )
+                    selected_cache.static_selected_pages = static_size is not None
+                    selected_cache.source_indices_ref = active_src
+                    selected_cache.source_indices_key = active_key
+                    selected_cache.remapped = None
+                    selected_cache.remapped_indices_ref = None
+                    selected_cache.remapped_indices_version = -1
+                    selected_cache.flat_remapped_ref = None
+                    selected_cache.flat_remapped_version = -1
+                    selected_cache.flat_remapped_out = None
+                staging = self._get_staging_buffer(self._extra_family_name(ratio))
+                owner_buf = None
+                if self._is_layer_owned(source):
+                    owner_buf = pool.kv_buffer[self._low_owner_local_by_source[source]]
+                self._compact_broadcast_for_read(
+                    layer_id,
+                    indices,
+                    owner_buf,
+                    staging,
+                    selected_cache.selected_pages,
+                    pool.page_size,
+                    max_pages,
+                    broadcast_kind="extra",
+                    remap_indices=False,
+                    selected_pages_static=selected_cache.static_selected_pages,
+                    in_broadcast_slot=async_pages,
+                )
+                if (
+                    cache_full_read
+                    and read_indices is not None
+                    and ratio in (1, 2)
+                    and layer_id == source
+                    and async_pages
+                ):
+                    self._extra_full_read_key = (ratio, source)
             self._extra_staging_layer_id = layer_id
-            self._extra_remapped_indices = remap_indices_to_staging(
-                indices,
-                selected_pages,
-                pool.page_size,
-                max_pages,
-                static_selected_pages=selected_cache.static_selected_pages,
-            )
-            self._extra_remapped_layer_id = layer_id
+            if not defer_remap:
+                if (
+                    not torch.cuda.is_current_stream_capturing()
+                    and selected_cache.remapped is not None
+                    and selected_cache.remapped_indices_ref is indices
+                    and selected_cache.remapped_indices_version == indices._version
+                ):
+                    self._extra_remapped_indices = selected_cache.remapped
+                else:
+                    remapped = remap_indices_to_staging(
+                        indices,
+                        selected_cache.selected_pages,
+                        pool.page_size,
+                        max_pages,
+                        static_selected_pages=selected_cache.static_selected_pages,
+                    )
+                    self._extra_remapped_indices = remapped
+                    if not torch.cuda.is_current_stream_capturing():
+                        selected_cache.remapped = remapped
+                        selected_cache.remapped_indices_ref = indices
+                        selected_cache.remapped_indices_version = indices._version
+                self._extra_remapped_layer_id = layer_id
+
+    def finish_low_ratio_extra_remap(self, layer_id: int, indices: torch.Tensor) -> None:
+        """Remap sparse_page_indices after indexer completes for a deferred-remap prefetch."""
+        ratio = self.compression_ratios[layer_id]
+        assert ratio in (1, 2)
+        pool = self.kv_pools[ratio]
+        assert pool is not None
+        max_pages = self._pool_num_pages(pool)
+        selected_cache = self._batch_active_pages[self._extra_family_name(ratio)]
+        assert selected_cache.selected_pages is not None
+        self._broadcast_slots.finish("extra", layer_id)
+        remapped = remap_indices_to_staging(
+            indices,
+            selected_cache.selected_pages,
+            pool.page_size,
+            max_pages,
+            static_selected_pages=selected_cache.static_selected_pages,
+        )
+        self._extra_remapped_indices = remapped
+        if not torch.cuda.is_current_stream_capturing():
+            selected_cache.remapped = remapped
+            selected_cache.remapped_indices_ref = indices
+            selected_cache.remapped_indices_version = indices._version
+        self._extra_remapped_layer_id = layer_id
 
     def _rebuild_compressed_layer_mapping_for_cp(self) -> None:
         """``compress_layer_id`` counts only layers owned by this CP rank."""
@@ -934,6 +1075,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
     def clear_staging_remap_for_read(self) -> None:
         for kind in self._broadcast_slots.kinds():
             self._broadcast_slots.clear(kind)
+        self._extra_full_read_key = None
         self._clear_swa_read_state()
         self._clear_extra_read_state()
         self._clear_indexer_read_state()
@@ -953,6 +1095,8 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             )
 
     def get_swa_key_buffer(self, layer_id: int) -> torch.Tensor:
+        if self._window_read_layer == layer_id:
+            return self.request_window.workspace.kv_buffer[0]
         if self._swa_remapped_layer_id == layer_id:
             return self._get_staging_buffer("swa")
         if self._owns_swa_layer_id(layer_id):
@@ -961,6 +1105,8 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         return self._get_staging_buffer("swa")
 
     def get_swa_key_buffer_radix(self, layer_id: int) -> torch.Tensor:
+        if self._window_read_layer == layer_id:
+            return self.request_window.workspace.kv_buffer[0]
         if self._swa_remapped_layer_id == layer_id:
             return self._get_staging_buffer("swa")
         if self._owns_swa_layer_id(layer_id):
@@ -983,8 +1129,10 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         above, so they must be remapped independently without replacing them.
         """
         if family == "swa":
+            if self._window_read_layer == layer_id:
+                return indices
             assert self._swa_remapped_layer_id == layer_id
-            pool = self.swa_kv_pool
+            pool = self._swa_read_pool()
             selected_cache = self._batch_active_pages["swa"]
         else:
             assert self._extra_staging_layer_id == layer_id
@@ -996,13 +1144,25 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
             selected_cache = self._batch_active_pages[key]
         selected = selected_cache.selected_pages
         assert selected is not None
-        return remap_indices_to_staging(
+        if (
+            not torch.cuda.is_current_stream_capturing()
+            and selected_cache.flat_remapped_out is not None
+            and selected_cache.flat_remapped_ref is indices
+            and selected_cache.flat_remapped_version == indices._version
+        ):
+            return selected_cache.flat_remapped_out
+        remapped = remap_indices_to_staging(
             indices,
             selected,
             pool.page_size,
             self._pool_num_pages(pool),
             static_selected_pages=selected_cache.static_selected_pages,
         )
+        if not torch.cuda.is_current_stream_capturing():
+            selected_cache.flat_remapped_ref = indices
+            selected_cache.flat_remapped_version = indices._version
+            selected_cache.flat_remapped_out = remapped
+        return remapped
 
     def set_swa_key_buffer(
         self,
@@ -1058,7 +1218,25 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         eps: float,
         freqs_cis: torch.Tensor,
         positions: torch.Tensor,
+        *,
+        replicated_cold: Optional[bool] = None,
     ) -> None:
+        if replicated_cold is not None:
+            from sglang.kernels.ops.attention.dsv4 import fused_k_norm_rope_flashmla
+            window = self.request_window
+            buffer = window.workspace.kv_buffer[0]
+            if self._owns_swa_layer_id(layer_id):
+                if replicated_cold:
+                    window.prepared = (self._swa_local_layer_id(layer_id), False)
+                else:
+                    buffer = self.get_swa_raw_buffer(layer_id)
+            fused_k_norm_rope_flashmla(
+                kv=kv, kv_weight=kv_weight, eps=eps, freqs_cis=freqs_cis,
+                positions=positions, out_loc=swa_loc, kvcache=buffer,
+                page_size=self.swa_page_size, layout=self.kv_layout, q=None,
+            )
+            self._replicated_window_rows = (layer_id, 0 if replicated_cold else window.layout.history_loc.numel())
+            return
         if not self._owns_swa_layer_id(layer_id):
             return
         return super().set_swa_key_buffer_radix_fused_norm_rope(
@@ -1088,6 +1266,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         return self._get_staging_buffer(self._extra_family_name(item.compress_ratio))
 
     def get_extra_key_buffer_for_write(self, layer_id: int) -> torch.Tensor | None:
+        self._extra_full_read_key = None
         # Read staging is compact and cannot be addressed with global write
         # slots. Non-owners still compute latents and replicated index-K/state.
         if not self._owns_extra_key_layer_id(layer_id):
@@ -1134,6 +1313,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         loc: torch.Tensor,
         cache_nope_fp8_rope_bf16_pack: NopeFp8RopeBf16Pack,
     ) -> None:
+        self._extra_full_read_key = None
         if not self._owns_extra_key_layer_id(layer_id):
             return
         if self.compression_ratios[layer_id] in (1, 2):
@@ -1189,6 +1369,7 @@ class CpCacheLayerSplitDeepSeekV4TokenToKVPool(
         freqs_cis: Optional[torch.Tensor] = None,
         valid_mask: Optional[torch.Tensor] = None,
     ) -> None:
+        self._extra_full_read_key = None
         if not self._owns_extra_key_layer_id(layer_id):
             return
         if self.compression_ratios[layer_id] in (1, 2):

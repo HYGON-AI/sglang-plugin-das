@@ -1,0 +1,181 @@
+# Reference only: replace every __PLACEHOLDER__ before applying.
+# Do not apply this file to production unchanged. Real API keys belong in a
+# secret injection mechanism, not in this file.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sgl-router-pd
+  namespace: __NAMESPACE__
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sgl-router-pd
+  namespace: __NAMESPACE__
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sgl-router-pd
+  namespace: __NAMESPACE__
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sgl-router-pd
+subjects:
+  - kind: ServiceAccount
+    name: sgl-router-pd
+    namespace: __NAMESPACE__
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sgl-router-pd
+  namespace: __NAMESPACE__
+  labels:
+    app: sgl-router-pd
+    model: __MODEL_LABEL__
+    role: router
+spec:
+  type: ClusterIP
+  selector:
+    app: sgl-router-pd
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8000
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sgl-router-pd
+  namespace: __NAMESPACE__
+  labels:
+    app: sgl-router-pd
+    component: router
+    model: __MODEL_LABEL__
+    role: router
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sgl-router-pd
+  template:
+    metadata:
+      labels:
+        app: sgl-router-pd
+        component: router
+        model: __MODEL_LABEL__
+        role: router
+    spec:
+      serviceAccountName: sgl-router-pd
+      terminationGracePeriodSeconds: 300
+      containers:
+        - name: sgl-router
+          image: __ROUTER_IMAGE__
+          imagePullPolicy: IfNotPresent
+          args:
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8000"
+            - --model-id
+            - __MODEL_ID__
+            - --tokenizer-path
+            - __TOKENIZER_PATH__
+            - --service-discovery
+            - --service-discovery-namespace
+            - __NAMESPACE__
+            # EndpointSlice labels, not the legacy SMG Pod component/rank
+            # selectors. The router reads role and bootstrap from /server_info.
+            - --prefill-selector
+            - app=__PREFILL_APP__,role=prefill
+            - --decode-selector
+            - app=__DECODE_APP__,role=decode
+            - --policy
+            - cache_aware
+            - --decode-policy
+            - power_of_two
+            - --request-timeout-secs
+            - "72000"
+            - --stream-idle-timeout-secs
+            - "72000"
+            - --stale-request-timeout-secs
+            - "72000"
+            - --retry-max-attempts
+            - "2"
+            - --worker-management-api-key
+            - __MANAGEMENT_API_KEY__
+            - --api-key
+            - __ROUTER_API_KEY__
+            - --forward-request-headers
+            - x-req-id
+            - x-request-id
+            - --request-id-headers
+            - x-req-id
+            - x-request-id
+            - x-correlation-id
+            - x-trace-id
+            - --log-format
+            - json
+            - --enable-trace
+            - --otlp-traces-endpoint
+            - __OTLP_ENDPOINT__
+          env:
+            - name: SGLANG_ROUTER_MAX_BODY_BYTES
+              value: "536870912"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: TZ
+              value: Asia/Shanghai
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 180
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            periodSeconds: 20
+            failureThreshold: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            # /health is the liveness alias and is always 200. Readiness must
+            # use /readyz: it checks the pool, bootstrap gate and worker set.
+            httpGet:
+              path: /readyz
+              port: 8000
+            periodSeconds: 5
+            failureThreshold: 12
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: "2"
+              memory: 4Gi
+            limits:
+              cpu: "4"
+              memory: 8Gi
+          volumeMounts:
+            - name: model
+              mountPath: /data/models
+              readOnly: true
+      volumes:
+        - name: model
+          hostPath:
+            # Replace with the model directory available on the target node(s).
+            path: __MODEL_HOST_PATH__
+            type: Directory

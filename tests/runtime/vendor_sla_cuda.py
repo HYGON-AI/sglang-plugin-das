@@ -5,6 +5,9 @@ from unittest.mock import patch
 
 import torch
 
+# These tests exercise the HCU hooks bound to the vendor CUDA platform (current_platform.is_cuda() below): name that
+# platform, so the import does not depend on platform plugin discovery.
+os.environ.setdefault('SGLANG_DIFFUSION_PLATFORM_OVERRIDE', 'cuda')
 import sgl_kernel
 from hcu_sglang.multimodal_gen import attention, wan_sla
 from hcu_sglang.multimodal_gen.rocm_sparse_linear_attn import RocmSparseLinearAttentionImpl

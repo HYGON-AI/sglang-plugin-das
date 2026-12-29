@@ -42,7 +42,19 @@ def isolated_runtime():
     module('sglang.srt.layers.moe.token_dispatcher.standard')
     config_module = module('sglang.srt.configs.model_config')
     config_module.is_glm_moe_dsa = lambda c: getattr(c, 'model_type', '') == 'glm_moe_dsa'
-    module('hcu_sglang.utils.detection').is_hcu = lambda: True
+    detection = module('hcu_sglang.utils.detection')
+    detection.is_hcu = lambda: True
+    # deepseek_gate (since d8fe17f) imports both names; the stub package has
+    # __path__=[] so the real modules cannot resolve. Both stay False so the
+    # fp8 CP-router gate stays off exactly as before d8fe17f.
+    detection.is_hcu_native_fp8_supported = lambda: False
+    # deepseek_gate (since 869c98c0) imports the GLM-5 next policy too; the same stub
+    # package cannot resolve it. The tests' models are not GLM-5.3 Flash channel-FP8.
+    module('hcu_sglang.glm5_next_policy').is_glm5_flash_channel_fp8 = lambda config, quant_config: False
+    # deepseek_nextn.methods.model asks the same policy whether a model is a GLM-5 next one
+    # before its eh-norm scope; these tests' models are glm_moe_dsa / deepseek_v3.
+    module('hcu_sglang.glm5_next_policy').is_glm5_next_hcu = lambda config: False
+    module('hcu_sglang.layers.rotary')._glm53_fp8_model = lambda config: False
     compat = module('hcu_sglang.models.deepseek.current_v4.hcu_backend.compat')
     compat.is_hcu = lambda: True
     cp = module('hcu_sglang.models.deepseek.current_v4.hcu_backend.hcu_cp_utils')
@@ -67,6 +79,9 @@ def isolated_runtime():
     native.use_intel_amx_backend = lambda _: False
     native.get_exec = lambda: types.SimpleNamespace(deterministic=types.SimpleNamespace(enable_deterministic_inference=False))
     native.tiny_gemm_bf16 = lambda x, w, **_: torch.nn.functional.linear(x.float(), w.float())
+    # deepseek_gate (since 34ff4e9) routes the FP32 router GEMM through this upstream entry, which the stub package
+    # cannot resolve. Same CPU reference as tiny_gemm_bf16: bf16 x bf16 -> FP32.
+    module('sglang.kernels.ops.gemm.bf16_fp32').linear_bf16_fp32 = lambda x, w: torch.nn.functional.linear(x.float(), w.float())
     previous = {name: sys.modules.get(name) for name in modules}
     sys.modules.update(modules)
     try:

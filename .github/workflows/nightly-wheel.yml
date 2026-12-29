@@ -3,9 +3,9 @@
 
 name: Nightly Wheel
 
-# release 线构建 hcu-sglang-plugin 纯 python wheel，
+# main 与 release 线构建 hcu-sglang-plugin 纯 python wheel，
 # 版本在构建期打成 +hcu.<时间>.g<commit6>，产物即最终包（不走 CIUpload REPAIR / 上传后改写）。
-# push release/** 直接上传 nightly 归档；main 是开发线，不再触发打包。
+# push main / release/** 直接上传 nightly 归档；main 上传 dev 版本。
 # workflow_dispatch 只构建并保留 artifact。
 # 手动触发一律构建发起本次运行所在分支的 HEAD，不提供 ref 输入：编包不允许
 # 指定分支/tag/commit，产物来源只能是实际被检出的这一次提交。
@@ -13,6 +13,7 @@ name: Nightly Wheel
 on:
   push:
     branches:
+      - main
       - 'release/**'
   # 无 ref 输入：手动触发只构建当前分支（发起运行所在分支），无法指定分支或提交
   workflow_dispatch:

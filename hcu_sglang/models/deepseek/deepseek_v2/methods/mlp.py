@@ -51,9 +51,14 @@ def forward(
         and self.swiglu_limit is None
         and not isinstance(x, tuple)
     ):
-        from sglang.kernels.ops.quantization.nvfp4_gemm_swiglu_nvfp4_quant import (
-            nvfp4_gemm_swiglu_nvfp4_quant,
-        )
+        try:
+            from sglang.kernels.ops.gemm.nvfp4_gemm_swiglu_nvfp4_quant import (
+                nvfp4_gemm_swiglu_nvfp4_quant,
+            )
+        except ImportError:
+            from sglang.kernels.ops.quantization.nvfp4_gemm_swiglu_nvfp4_quant import (
+                nvfp4_gemm_swiglu_nvfp4_quant,
+            )
         from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
 
         x_fp4, x_scale = fp4_quantize(
@@ -113,6 +118,7 @@ def forward(
         self.swiglu_limit is not None
         and gate_up.dim() == 2
         and gate_up.is_contiguous()
+        and gate_up.dtype == N0.torch.bfloat16
         and self.down_proj.supports_fused_silu_mul_quant_input()
     ):
         output, _ = self.down_proj(

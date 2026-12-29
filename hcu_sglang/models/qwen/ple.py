@@ -25,13 +25,21 @@ _PLE_OOM_EXCEPTIONS = (RuntimeError, getattr(torch, "AcceleratorError", RuntimeE
 
 import functools
 from hcu_sglang.layers.dp_attention import _aiter_reduce_scatter_tensor
-from hcu_sglang.models.qwen.ple_probe import probe_ngram_quant_flags
+from hcu_sglang.models.qwen.ple_probe import is_qwen4_35b_ple, probe_ngram_quant_flags
 
 @functools.lru_cache(maxsize=1)
 def _etp_rs_min_tokens() -> int:
     from sglang.srt.environ import envs
 
     return envs.SGLANG_PLE_ETP_REDUCE_SCATTER_MIN_TOKENS.get()
+
+
+@functools.lru_cache(maxsize=1)
+def _mapped_host_dtk():
+    """The adapter module that maps host memory, under its current name first (hcu_sglang.utils.adapter_modules)."""
+    from hcu_sglang.utils.adapter_modules import adapter_module
+
+    return adapter_module("hcu_adapter.infra.mapped_host_dtk", "hcu_adapter.mapped_host_dtk")
 
 
 def dp_reduce_scatter_etp(
@@ -52,7 +60,7 @@ def dp_reduce_scatter_etp(
     if global_tokens.shape[0] < _etp_rs_min_tokens():
         # Small-message regime: reduce-scatter (and reduce_scatterv) lose to
         # the fused all-reduce on tiny payloads; keep the legacy pair.
-        tensor_model_parallel_all_reduce(global_tokens)
+        global_tokens = tensor_model_parallel_all_reduce(global_tokens)
         dp_scatter(local_tokens, global_tokens, forward_batch)
         return
     if get_parallel().attn_cp_size == 1 and _is_etp_reduce_scatter_shape_ok(
@@ -79,7 +87,7 @@ def dp_reduce_scatter_etp(
                 global_tokens, output=local_tokens[:n], sizes=sizes
             )
             return
-    tensor_model_parallel_all_reduce(global_tokens)
+    global_tokens = tensor_model_parallel_all_reduce(global_tokens)
     dp_scatter(local_tokens, global_tokens, forward_batch)
 
 
@@ -205,9 +213,7 @@ def _try_host_register(tensor: torch.Tensor) -> bool:
     nbytes = tensor.numel() * tensor.element_size()
     ptr = int(tensor.data_ptr())
     device = torch.cuda.current_device() if torch.cuda.is_initialized() else -1
-    from hcu_adapter.mapped_host_dtk import _hip_runtime
-
-    hip = _hip_runtime()
+    hip = _mapped_host_dtk()._hip_runtime()
     register = getattr(torch.cuda.cudart(), "cudaHostRegister", None)
     for flags in _HOST_REGISTER_FLAGS:
         if hip is not None:
@@ -300,6 +306,14 @@ def _ple_pin_requested() -> bool:
     return os.environ.get(_PLE_PIN_ENV, "auto").strip().lower() != "off"
 
 
+def _prefer_pinned_bf16_ple(config) -> bool:
+    return (
+        os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
+        and _ple_pin_requested()
+        and is_qwen4_35b_ple(config)
+    )
+
+
 def _alloc_cpu_table(
     shape: Tuple[int, ...], dtype: torch.dtype, *, name: str
 ) -> torch.Tensor:
@@ -362,7 +376,10 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         "num_added_embeddings_per_partition",
     )
 
-    def __init__(self, embedding: VocabParallelEmbedding, gather_dp_tokens: bool = False, *, backend="pinned", table_dir=None) -> None:
+    def __init__(
+        self, embedding: VocabParallelEmbedding, gather_dp_tokens: bool = False,
+        *, backend="pinned", table_dir=None, prefer_pinned_bf16: bool = False,
+    ) -> None:
         nn.Module.__init__(self)
         if backend != "pinned":
             raise NotImplementedError("HCU mapped PLE requires ple_offload_backend=pinned")
@@ -401,7 +418,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             for name, value in vars(source_weight).items()
             if name != "data"
         }
-        if source_weight.dtype == torch.bfloat16:
+        if source_weight.dtype == torch.bfloat16 and not prefer_pinned_bf16:
             # BF16 ngram tables are ~12.8GB/rank at TP8. hipHostMalloc of a
             # pinned twin OOMs on HCU GTT. Keep the pageable CPU copy and
             # hostRegister it below for graph-safe UVA. INT8/FP8 stay pinned.
@@ -428,6 +445,11 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             table = _alloc_cpu_table(
                 tuple(source_weight.shape), source_weight.dtype, name="ngram weight"
             )
+            if source_weight.dtype == torch.bfloat16:
+                logger.info(
+                    "PLE BF16 HSA_USERPTR_FOR_PAGED_MEM=0 pinned=%s size=%.2f GiB",
+                    table.is_pinned(), table.nbytes / (1024**3),
+                )
             cpu_weight = nn.Parameter(table, requires_grad=False)
             # This wrapper is installed while the model is being constructed;
             # the checkpoint loader fills cpu_weight afterwards. Copying the
@@ -464,7 +486,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             )
         if (not released_source_weight) and cpu_weight is not source_weight:
             del embedding.weight
-        from hcu_adapter.mapped_host_dtk import _device_ptr_for_host_tensor
+        _device_ptr_for_host_tensor = _mapped_host_dtk()._device_ptr_for_host_tensor
 
         self._kernel_weight_ptr = None
         self._kernel_scale_ptr = None
@@ -499,7 +521,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             return
         # hostRegister is a host-side map; skipping it during CUDA graph
         # capture leaves the pageable D2H path inside the graph.
-        from hcu_adapter.mapped_host_dtk import _device_ptr_for_host_tensor
+        _device_ptr_for_host_tensor = _mapped_host_dtk()._device_ptr_for_host_tensor
 
         logger.info(
             "PLE hostRegister begin dtype=%s nbytes=%.2fGB device=%s",
@@ -548,10 +570,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             return
         if not torch.cuda.is_available():
             return
-        from hcu_adapter.mapped_host_dtk import (
-            _device_ptr_for_host_tensor,
-            _wrap_mapped_host_as_cuda_tensor,
-        )
+        _device_ptr_for_host_tensor = _mapped_host_dtk()._device_ptr_for_host_tensor
+        _wrap_mapped_host_as_cuda_tensor = _mapped_host_dtk()._wrap_mapped_host_as_cuda_tensor
 
         ptr = self._kernel_weight_ptr or _device_ptr_for_host_tensor(self.weight)
         try:
@@ -604,10 +624,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             return
         if self.weight_scale.device.type != "cpu" or not self.weight_scale.is_pinned():
             return
-        from hcu_adapter.mapped_host_dtk import (
-            _device_ptr_for_host_tensor,
-            _wrap_mapped_host_as_cuda_tensor,
-        )
+        _device_ptr_for_host_tensor = _mapped_host_dtk()._device_ptr_for_host_tensor
+        _wrap_mapped_host_as_cuda_tensor = _mapped_host_dtk()._wrap_mapped_host_as_cuda_tensor
 
         try:
             scale_ptr = self._kernel_scale_ptr or _device_ptr_for_host_tensor(
@@ -918,6 +936,7 @@ class NGramMethods:
                 self.ngram_embedding, gather_dp_tokens=self.gather_dp_tokens,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
                 table_dir=getattr(config, "ple_offload_dir", None),
+                prefer_pinned_bf16=_prefer_pinned_bf16_ple(config),
             )
 
 

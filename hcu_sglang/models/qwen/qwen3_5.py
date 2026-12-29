@@ -12,7 +12,7 @@ from hcu_sglang.models.fused_rotary import (
     use_fused_rms_rotary,
 )
 from hcu_sglang.layers import qwen_rms_fp8, qwen_rms_int8
-from hcu_sglang.models.qwen import gdn_int8, qwen3_5_mtp
+from hcu_sglang.models.qwen import gdn_int8, gdn_lora, qwen3_5_mtp
 from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.utils.module_patch import get_original_attr
 
@@ -24,12 +24,14 @@ _GDN_INIT_TARGET = _MODULE + ".Qwen3_5GatedDeltaNet.__init__"
 
 
 def register() -> None:
+    gdn_lora.register_hooks()
     HookRegistry.register(
         "sglang.srt.models.qwen3_5_mtp.Qwen3_5ForCausalLMMTP.__init__",
         qwen3_5_mtp.around_init,
         HookType.AROUND,
     )
-    if get_bool_env_var("SGLANG_HCU_QWEN_GDN_RMS_FP8_FUSION"):
+    gdn_fp8_enabled = get_bool_env_var("SGLANG_HCU_QWEN_GDN_RMS_FP8_FUSION")
+    if gdn_fp8_enabled:
         from hcu_sglang.models.qwen import gdn_fp8
 
         HookRegistry.register(
@@ -55,6 +57,12 @@ def register() -> None:
             _MODULE + ".Qwen3_5GatedDeltaNet.forward",
             gdn_int8.around_forward,
             HookType.AROUND,
+        )
+    elif not gdn_fp8_enabled:
+        from hcu_sglang.layers.attention.linear.gdn_ssm_replay import integration
+
+        HookRegistry.register(
+            _MODULE + ".Qwen3_5GatedDeltaNet.forward", integration.around_forward, HookType.AROUND
         )
     for fusion in (qwen_rms_int8, qwen_rms_fp8):
         if fusion.enabled:

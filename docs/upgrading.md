@@ -32,6 +32,7 @@ HCU 来源：<fork 路径与基点>；官方升级目标：<明确 ref/SHA>。
 | 最小实现调整 | 保留必要 HCU 差异，删除或收敛已被官方覆盖的补丁 | [能力开发](plugins.md)、[原生与状态契约](../skills/upgrading-sglang-hcu-upstream-first/references/native-contracts.md) |
 | 构建与来源核验 | 核对 ABI、依赖、资源和实际模块路径，按交付形态留证 | [兼容与产物](../skills/upgrading-sglang-hcu-upstream-first/references/compatibility-and-artifacts.md) |
 | 验收与交接 | 执行本次必测行，记录已验证范围、剩余问题和回退版本 | [发版验收](../skills/upgrading-sglang-hcu-upstream-first/references/release-validation.md)、[验证规范](validation.md) |
+| 拉发版线 | 全绿后对账上一条线、从 main 拉 release 线、写线卡，两仓同笔 | [发版线](../skills/upgrading-sglang-hcu-upstream-first/references/release-lines.md)、[治理](governance.md#7-分支与发版线2026-12-08-定) |
 
 ## 验收标准与执行边界
 

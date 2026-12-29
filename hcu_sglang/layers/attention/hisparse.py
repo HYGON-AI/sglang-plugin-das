@@ -172,6 +172,8 @@ def around_sparse_module(
     top_k_is_blocks=False,
     record_miss_plan=False,
     skip_io=False,
+    pass_through_device_locs=False,
+    late_bound_host_base=False,
 ):
     values = (
         item_size_bytes,
@@ -184,6 +186,8 @@ def around_sparse_module(
         top_k_is_blocks,
         record_miss_plan,
         skip_io,
+        pass_through_device_locs,
+        late_bound_host_base,
     )
     if not enabled():
         return original(*values)
@@ -242,7 +246,8 @@ def around_validate_feature_combos(original, server_args):
         )
     if view.pp_size != 1 or view.dcp_size != 1:
         raise ValueError("HCU GLM FP8 HiSparse MTP requires PP=1 and DCP=1.")
-    if view.enable_two_batch_overlap or view.enable_pdmux:
+    # SGLang 1.0 removed PD multiplexing: a host without the switch has nothing to refuse here.
+    if view.enable_two_batch_overlap or getattr(view, "enable_pdmux", False):
         raise ValueError("HCU GLM FP8 HiSparse MTP requires one verify transaction.")
     if view.disaggregation_mode == "decode" and (
         view.disaggregation_transfer_backend not in ("mooncake", "fake")

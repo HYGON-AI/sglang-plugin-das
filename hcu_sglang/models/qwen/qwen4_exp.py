@@ -14,6 +14,7 @@ from sglang.srt.layers import dp_attention as DP
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutputChecker
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from hcu_sglang.layers.moe import qwen4_verify
 from hcu_sglang.models.qwen.prefill_policy import compact_prefill_counts, pure_prefill_modes
 from hcu_sglang.utils.detection import is_hcu
 
@@ -68,10 +69,12 @@ def around_ffn(original, layer, hidden_states, forward_batch):
     active = (getattr(forward_batch, "qwen4_compact_prefill", False)
               and envs.SGLANG_QWEN4_LOCAL_ROUTING.get())
     wire_int8 = envs.SGLANG_ENABLE_DP_GATHER_INT8.get()
-    if not active and not wire_int8:
+    verify_route = not active and not wire_int8 and qwen4_verify.use_for_batch(forward_batch)
+    if not active and not wire_int8 and not verify_route:
         return original(layer, hidden_states, forward_batch)
     state = {"mlp": layer.mlp, "local": active, "batch": forward_batch,
-             "prequant": None, "topk": None, "consumed": False}
+             "prequant": None, "topk": None, "consumed": False,
+             "verify_route": verify_route}
     token = _ffn.set(state)
     try:
         result = original(layer, hidden_states, forward_batch)
@@ -94,7 +97,8 @@ def _dequant(q, scale, output, HIDDEN: tl.constexpr, BLOCK: tl.constexpr):
 
 def around_dp_gather(original, hidden_states, forward_batch, cp_shard_counts=None):
     state = _ffn.get()
-    if state is None or state["batch"] is not forward_batch or forward_batch.dp_padding_mode.is_max_len():
+    if (state is None or state.get("verify_route", False)
+            or state["batch"] is not forward_batch or forward_batch.dp_padding_mode.is_max_len()):
         return original(hidden_states, forward_batch, cp_shard_counts)
     sizes = DP.get_dp_global_num_tokens()
     mlp = state["mlp"]
@@ -112,11 +116,19 @@ def around_dp_gather(original, hidden_states, forward_batch, cp_shard_counts=Non
         if not TopKOutputChecker.format_is_standard(selected):
             raise RuntimeError("Qwen4 local routing requires StandardTopKOutput")
     group = get_tp_group()
-    output = DP.get_global_dp_buffer(group)
+    preserve_shared = use_int8 and state["local"] and mlp.shared_expert is not None
     if use_int8:
         if not getattr(mlp.experts.quant_method, "supports_int8_prequant", False):
             raise RuntimeError("Qwen4 INT8 transport requires an explicit INT8 quant method")
         from lightop.quant import per_token_quant_int8
+    if preserve_shared:
+        output, weights, ids = group.all_gatherv(
+            [hidden_states.contiguous(), selected.topk_weights, selected.topk_ids],
+            sizes=sizes,
+        )
+        state["prequant"] = per_token_quant_int8(output)
+    elif use_int8:
+        output = DP.get_global_dp_buffer(group)
         q, scale = per_token_quant_int8(hidden_states.contiguous())
         inputs = [q, scale]
         if state["local"]:
@@ -128,19 +140,29 @@ def around_dp_gather(original, hidden_states, forward_batch, cp_shard_counts=Non
         if state["local"]:
             weights, ids = gathered[2:]
     else:
+        output = DP.get_global_dp_buffer(group)
         group.all_gatherv(hidden_states, sizes=sizes, output=output)
         weights, ids = group.all_gatherv([selected.topk_weights, selected.topk_ids], sizes=sizes)
     if state["local"]:
         state["topk"] = StandardTopKOutput(topk_weights=weights, topk_ids=ids, router_logits=None)
     if not getattr(around_dp_gather, "reported", False):
-        logger.info("QWEN4_LOCAL_ROUTING sizes=%s local=%s int8_direct=%s", sizes, state["local"], use_int8)
+        logger.info(
+            "QWEN4_LOCAL_ROUTING sizes=%s local=%s int8_direct=%s preserve_shared=%s",
+            sizes, state["local"], use_int8, preserve_shared,
+        )
         around_dp_gather.reported = True
     return output
 
 
 def around_router(original, mlp, hidden_states, *, defer_finalize=False):
     state = _ffn.get()
-    if state is None or state["mlp"] is not mlp or state["topk"] is None:
+    if state is None or state["mlp"] is not mlp:
+        return original(mlp, hidden_states, defer_finalize=defer_finalize)
+    if state["topk"] is None:
+        if state.get("verify_route", False) and not defer_finalize:
+            output = qwen4_verify.try_route(mlp, hidden_states, state["batch"])
+            if output is not None:
+                return output
         return original(mlp, hidden_states, defer_finalize=defer_finalize)
     if defer_finalize:
         raise RuntimeError("Qwen4 INT8 routing cannot defer finalize")
@@ -299,7 +321,7 @@ def consume_prefetched(layer, forward_batch):
     return embeddings
 
 
-def after_capture_prepare(result, runner, bs, stream_idx=None, num_tokens=None):
+def after_capture_prepare(result, runner, bs, *args, **kwargs):
     if not runner.require_mlp_tp_gather:
         return result
     fb = result[0]
@@ -326,11 +348,24 @@ def after_load_batch(result, runner, *args, **kwargs):
 def register_hooks():
     if not is_hcu():
         return
-    from hcu_sglang.models.qwen import ple, qsa, qsa_kv, qsa_prefill, qsa_tuning, qsa_tp_rows, qwen4_exp_mtp, fla_prefill, hc_mix, state_scatter
+    from hcu_sglang.models.qwen import ple, qsa, qsa_kv, qsa_prefill, qsa_select, qsa_tuning, qsa_tp_rows, qwen4_exp_mtp, fla_prefill, hc_mix, state_scatter
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    from hcu_sglang.models.qwen import ple_activation
+    from hcu_sglang.models.qwen import ple_activation, qsa_mtp_ring, qwen4_kv_fp4
+    qsa_mtp_ring.register_hooks()
+    qwen4_kv_fp4.register_hooks()
     def register(target, fn, kind=HookType.AROUND):
         HookRegistry.register(target, fn, kind)
+    if envs.SGLANG_QWEN4_PAD_LM_HEAD.get():
+        from hcu_sglang.models.qwen.lm_head import around_compute_lm_head
+
+        register("sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head", around_compute_lm_head)
+    if envs.SGLANG_QWEN4_BLAS_HC_MIX.get():
+        register("sglang.srt.layers.hyperconnection.GatedResidual.__init__", hc_mix.after_init, HookType.AFTER)
+    if envs.SGLANG_QWEN4_ALIGN_GDN_IN_PROJ.get():
+        from hcu_sglang.models.qwen import gdn_alignment
+
+        register("sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.finalize_fused_in_proj", gdn_alignment.finalize)
+        register("sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_input_proj", gdn_alignment.project)
     register("sglang.srt.layers.hyperconnection.fused_hc_mix", hc_mix.around_fused_hc_mix)
     register("sglang.srt.layers.attention.hybrid_linear_attn_backend.fused_mamba_state_scatter_with_mask", state_scatter.around_state_scatter)
     register("sglang.srt.models.qwen4_exp.Qwen4ExpPinnedHostEmbedding", ple.Qwen4ExpPinnedHostEmbedding, HookType.REPLACE)
@@ -351,6 +386,10 @@ def register_hooks():
     for name in ("_init_pre_fc_norms", "_init_linear_projections", "_fuse_residual_linear_shared"):
         register("sglang.srt.models.qwen4_exp_mtp.Qwen4ExpForCausalLMMTP."+name, getattr(qwen4_exp_mtp, name), HookType.REPLACE)
     register("sglang.srt.models.qwen4_exp.Qwen4ExpLayerExtensionMixin._run_ffn_stage", around_ffn)
+    register(
+        "sglang.srt.model_executor.runner_backend.full_cuda_graph_backend.FullCudaGraphBackend.capture_one",
+        qwen4_verify.around_capture_one,
+    )
     register("sglang.srt.layers.layer_boundary.ops.dp_gather", around_dp_gather)
     register("sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock._forward_router_experts", around_router)
     register("sglang.srt.layers.moe.fused_moe_triton.layer.FusedMoE.run_moe_core", around_moe_core)
@@ -363,12 +402,16 @@ def register_hooks():
     register("sglang.srt.layers.attention.qsa.qsa_indexer._qsa_prefill_row_chunk_size", qsa_tuning.around_row_chunk_size)
     register("sglang.srt.layers.attention.qsa.qsa_indexer.qsa_mqa_prefill", qsa_tuning.around_mqa_prefill)
     register("sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_prefill_tokens", qsa_tp_rows.around_select_prefill_tokens)
+    register("sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_decode_tokens", qsa_select.around_select_decode_tokens)
+    from hcu_sglang.models.qwen.qsa_order import around_expand_blocks
+    register("sglang.srt.layers.attention.qsa.kernel.expand_qsa_block_indices", around_expand_blocks)
     register("sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._metadata_from_forward_batch", qsa.after_metadata, HookType.AFTER)
     register("sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend.forward_extend", qsa_prefill.around_forward_extend)
     register("sglang.srt.model_executor.forward_batch_info.ForwardBatch._compute_mrope_positions_extend", qsa_prefill.around_mrope_extend)
     register("sglang.srt.layers.attention.qsa.metadata.QSAIndexerMetadata.get_prefill_mqa_inputs", qsa.around_prefill_inputs)
     register("sglang.srt.layers.attention.qwen_sparse_attn_backend.QwenSparseAttnBackend._forward_paged_attention", qsa_kv.around_paged_attention)
     register("sglang.srt.layers.attention.qsa.sparse_attn.pack_qsa_prefill_kv", qsa_kv.around_pack_prefill)
+    register("sglang.srt.layers.attention.qsa.sparse_attn.qwen_sparse_kv_extraction_compact_triton", qsa_kv.around_compact_kv)
     register("sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend.init_forward_metadata", fla_prefill.after_gdn_metadata, HookType.AFTER)
     register("sglang.kernels.ops.attention.fla.index.prepare_chunk_indices", fla_prefill.around_indices)
     register("sglang.kernels.ops.attention.fla.index.prepare_chunk_offsets", fla_prefill.around_offsets)

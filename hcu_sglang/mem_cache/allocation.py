@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any, Callable
 
 import torch
@@ -38,6 +39,12 @@ def _enabled(name: str) -> bool:
     return get_bool_env_var(name, default="true")
 
 
+@lru_cache(maxsize=None)
+def _has_native_kvcacheio_op(name: str) -> bool:
+    ns = getattr(torch.ops, "sgl_kernel", None)
+    return ns is not None and getattr(ns, name, None) is not None
+
+
 def _load_kvcacheio():
     from sgl_kernel import kvcacheio
 
@@ -50,7 +57,7 @@ def around_get_last_loc(
     req_pool_indices_tensor: torch.Tensor,
     prefix_lens_tensor: torch.Tensor,
 ) -> torch.Tensor:
-    if not is_hcu() or not _enabled("SGLANG_GET_LAST_LOC"):
+    if not is_hcu() or not _enabled("SGLANG_GET_LAST_LOC") or not _has_native_kvcacheio_op("hcu_get_last_loc"):
         return original(
             req_to_token,
             req_pool_indices_tensor,
@@ -72,7 +79,7 @@ def around_assign_req_to_token_pool(
     out_cache_loc: torch.Tensor,
     batch_size: int,
 ) -> Any:
-    if not is_hcu() or not _enabled("SGLANG_ASSIGN_REQ_TO_TOKEN_POOL"):
+    if not is_hcu() or not _enabled("SGLANG_ASSIGN_REQ_TO_TOKEN_POOL") or not _has_native_kvcacheio_op("hcu_assign_req_to_token_pool"):
         return original(
             req_pool_indices,
             req_to_token,
@@ -113,7 +120,13 @@ def around_alloc_extend(
     extend_num_tokens: int,
     num_new_pages: int | None = None,
 ) -> torch.Tensor | None:
-    if not is_hcu() or not getattr(allocator, "sglang_kvalloc_kernel", False):
+    kernel = None
+    if is_hcu() and getattr(allocator, "sglang_kvalloc_kernel", False):
+        if getattr(allocator, "lightop_kvalloc_kernel", False):
+            kernel = _get_lightop_alloc_extend_kernel()
+        if kernel is None and _has_native_kvcacheio_op("hcu_alloc_extend_kernel"):
+            kernel = _load_kvcacheio().hcu_alloc_extend_kernel
+    if kernel is None:
         return original(
             allocator,
             prefix_lens,
@@ -125,7 +138,10 @@ def around_alloc_extend(
             num_new_pages,
         )
 
-    from sglang.srt.utils import get_num_new_pages
+    try:
+        from sglang.srt.mem_cache.utils import get_num_new_pages
+    except ImportError:
+        from sglang.srt.utils import get_num_new_pages
 
     if allocator.debug_mode:
         assert torch.all(
@@ -151,11 +167,7 @@ def around_alloc_extend(
         dtype=torch.int64,
         device=allocator.device,
     )
-    kernel = None
-    if getattr(allocator, "lightop_kvalloc_kernel", False):
-        kernel = _get_lightop_alloc_extend_kernel()
-    if kernel is None:
-        kernel = _load_kvcacheio().hcu_alloc_extend_kernel
+
     kernel(
         pre_lens_ptr=prefix_lens.to(torch.int64),
         seq_lens_ptr=seq_lens.to(torch.int64),
@@ -188,16 +200,33 @@ def around_alloc_decode(
     seq_lens: torch.Tensor,
     seq_lens_cpu: torch.Tensor,
     last_loc: torch.Tensor,
+    req_to_token_write=None,
+    swa=None,
 ) -> torch.Tensor | None:
-    if not is_hcu() or not getattr(allocator, "sglang_kvalloc_kernel", False):
+    # sglang v1.0.1 adds ``req_to_token_write`` / ``swa`` (allocator/paged.py:293-300):
+    # the fused launch must also write the new slot into req_to_token and map the
+    # SWA slot, which hcu_alloc_decode_kernel cannot do, so those calls take the
+    # upstream path.
+    if (
+        not is_hcu()
+        or req_to_token_write is not None
+        or swa is not None
+        or not getattr(allocator, "sglang_kvalloc_kernel", False)
+        or not _has_native_kvcacheio_op("hcu_alloc_decode_kernel")
+    ):
         return original(
             allocator,
             seq_lens,
             seq_lens_cpu,
             last_loc,
+            req_to_token_write=req_to_token_write,
+            swa=swa,
         )
 
-    from sglang.srt.utils import get_num_new_pages
+    try:
+        from sglang.srt.mem_cache.utils import get_num_new_pages
+    except ImportError:
+        from sglang.srt.utils import get_num_new_pages
 
     if allocator.debug_mode:
         assert torch.all(

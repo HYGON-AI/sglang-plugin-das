@@ -18,13 +18,14 @@ Scheme (fold-every-commit, no circular ring / periodic flush):
     directly as its initial state (no lag, no chunked reconstruction).
 
 The exact-fold is a BITWISE CLONE of ``fused_recurrent_gated_delta_rule_fwd_kernel``'s
-``IS_KDA`` branch (fused_recurrent.py): same [BK, BV] fp32 tile (K rows, V cols),
-same division-form L2 norm (eps inside sqrt), same per-K gate decay
-``h *= exp(gk)``, same decay→delta→rank-1 op order. Given identical inputs the
-folded checkpoint is bit-identical to the recurrent baseline's committed state
-(the delta-rule recurrence is contractive, so no length-dependent error). Do NOT
-reorder into tl.dot / reciprocal-multiply; keep num_warps=1 so the reduction
-trees match.
+``IS_KDA`` branch (fused_recurrent.py): same full-K fp32 rows with num_warps=1, so
+each V column's K reduction matches; BV only partitions independent V columns
+across programs and need not match the recurrent kernel's. Same division-form L2
+norm (eps inside sqrt), same per-K gate decay ``h *= exp(gk)``, same
+decay -> delta -> rank-1 op order. Given identical inputs the folded checkpoint
+is bit-identical to the recurrent baseline's committed state (the delta-rule
+recurrence is contractive, so no length-dependent error). Do NOT reorder into
+tl.dot / reciprocal-multiply; keep num_warps=1 so the reduction trees match.
 
 Linear chain only (dspark γ chain, topk<=1).
 """
@@ -34,6 +35,9 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+
+# Measured on GB300 (K=V=128); any BV keeps the fold bit-identical, re-tune freely.
+KDA_FOLD_BLOCK_V = 8
 
 
 @triton.jit
@@ -71,6 +75,9 @@ def kda_replayssm_exact_fold_kernel(
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     NULL_BLOCK_ID: tl.constexpr,
     HAS_TRACK: tl.constexpr,
+    ring_indices,
+    stride_ring: tl.constexpr,
+    SEPARATE_RING_INDEX: tl.constexpr,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -92,6 +99,13 @@ def kda_replayssm_exact_fold_kernel(
     state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
     if state_idx <= NULL_BLOCK_ID:
         return
+    if SEPARATE_RING_INDEX:
+        ring_idx = tl.load(ring_indices + i_n * stride_ring).to(tl.int64)
+        # Padding rows are -1. A negative slot aliases request 0's ring.
+        if ring_idx < 0:
+            return
+    else:
+        ring_idx = state_idx
     n_commit = tl.load(accept_lens + i_n * stride_accept).to(tl.int32)
     if n_commit <= 0:
         return
@@ -122,35 +136,24 @@ def kda_replayssm_exact_fold_kernel(
     )
     b_h = tl.load(p_h0, mask=mask_h, other=0.0).to(tl.float32)
 
+    p_k = rawk_cache + ring_idx * stride_rawk_slot + i_h * MAX_CACHE_LEN * K + o_k
+    p_v = rawv_cache + ring_idx * stride_rawv_slot + i_hv * MAX_CACHE_LEN * V + o_v
+    p_g = gk_cache + ring_idx * stride_gk_slot + i_hv * MAX_CACHE_LEN * K + o_k
+    p_b = beta_cache + ring_idx * stride_beta_slot + i_hv * MAX_CACHE_LEN
+    nxt_k = tl.load(p_k, mask=mask_k, other=0.0)
+    nxt_v = tl.load(p_v, mask=mask_v, other=0.0)
+    nxt_g = tl.load(p_g, mask=mask_k, other=0.0)
+    nxt_b = tl.load(p_b)
     for t in range(0, n_commit):
-        phys = t.to(tl.int64)
-        b_k = tl.load(
-            rawk_cache
-            + state_idx * stride_rawk_slot
-            + (i_h * MAX_CACHE_LEN + phys) * K
-            + o_k,
-            mask=mask_k,
-            other=0.0,
-        ).to(tl.float32)
-        b_v = tl.load(
-            rawv_cache
-            + state_idx * stride_rawv_slot
-            + (i_hv * MAX_CACHE_LEN + phys) * V
-            + o_v,
-            mask=mask_v,
-            other=0.0,
-        ).to(tl.float32)
-        b_gk = tl.load(
-            gk_cache
-            + state_idx * stride_gk_slot
-            + (i_hv * MAX_CACHE_LEN + phys) * K
-            + o_k,
-            mask=mask_k,
-            other=0.0,
-        ).to(tl.float32)
-        b_beta = tl.load(
-            beta_cache + state_idx * stride_beta_slot + i_hv * MAX_CACHE_LEN + phys
-        ).to(tl.float32)
+        b_k = nxt_k.to(tl.float32)
+        b_v = nxt_v.to(tl.float32)
+        b_gk = nxt_g.to(tl.float32)
+        b_beta = nxt_b.to(tl.float32)
+        has_next = t + 1 < n_commit
+        nxt_k = tl.load(p_k + (t + 1) * K, mask=mask_k & has_next, other=0.0)
+        nxt_v = tl.load(p_v + (t + 1) * V, mask=mask_v & has_next, other=0.0)
+        nxt_g = tl.load(p_g + (t + 1) * K, mask=mask_k & has_next, other=0.0)
+        nxt_b = tl.load(p_b + (t + 1), mask=has_next, other=0.0)
 
         # --- verbatim recurrent update, IS_KDA branch (see module docstring) ---
         if USE_QK_L2NORM_IN_KERNEL:
@@ -190,19 +193,20 @@ def commit_kda_replayssm_spec(
     mamba_steps_to_track: torch.Tensor | None = None,  # [B] crossing step (or -1)
     use_qk_l2norm_in_kernel: bool = True,
     null_block_id: int = 0,
+    ring_indices: torch.Tensor | None = None,
 ) -> None:
     """Replay each request's accepted window into its fp32 checkpoint in place.
 
-    Tiling clones the recurrent kernel (full-K rows, BV = min(np2(V), 32) cols,
-    num_warps=1) so the folded checkpoint is bit-identical to the recurrent
-    baseline's committed state. With extra_buffer (mamba_track_indices given) the
-    same replay snapshots the interval-crossing state into the track slot in one
-    pass, so no separate track scatter / force-flush is needed.
+    Full-K rows with num_warps=1 keep each V column's K reduction identical to the
+    recurrent kernel, so the folded checkpoint is bit-identical to the recurrent
+    baseline's committed state for any BV. With extra_buffer (mamba_track_indices
+    given) the same replay snapshots the interval-crossing state into the track
+    slot in one pass, so no separate track scatter / force-flush is needed.
     """
     num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    BV = min(triton.next_power_of_2(V), 32)
+    BV = min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
     grid = (triton.cdiv(V, BV), B, HV)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
@@ -249,6 +253,9 @@ def commit_kda_replayssm_spec(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         NULL_BLOCK_ID=null_block_id,
         HAS_TRACK=has_track,
+        ring_indices=ssm_state_indices if ring_indices is None else ring_indices,
+        stride_ring=0 if ring_indices is None else ring_indices.stride(0),
+        SEPARATE_RING_INDEX=ring_indices is not None,
         num_warps=1,
         num_stages=3,
     )
@@ -268,6 +275,7 @@ def commit_kda_replayssm_spec_all_layers(
     mamba_steps_to_track: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = True,
     null_block_id: int = 0,
+    ring_indices: torch.Tensor | None = None,
 ) -> None:
     """Fold every layer's accepted window in a single launch.
 
@@ -281,7 +289,7 @@ def commit_kda_replayssm_spec_all_layers(
     num_layers, num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    BV = min(triton.next_power_of_2(V), 32)
+    BV = min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
@@ -328,6 +336,9 @@ def commit_kda_replayssm_spec_all_layers(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         NULL_BLOCK_ID=null_block_id,
         HAS_TRACK=has_track,
+        ring_indices=ssm_state_indices if ring_indices is None else ring_indices,
+        stride_ring=0 if ring_indices is None else ring_indices.stride(0),
+        SEPARATE_RING_INDEX=ring_indices is not None,
         num_warps=1,
         num_stages=3,
     )
@@ -344,6 +355,8 @@ def commit_kda_replayssm_after_verify(
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
     use_hcu_kda: bool = False,
+    ring_indices: torch.Tensor | None = None,
+    pending: torch.Tensor | None = None,
 ) -> None:
     """Fold each layer's accepted window into `temporal` and roll back conv.
 
@@ -356,10 +369,29 @@ def commit_kda_replayssm_after_verify(
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
     )
+    from sglang.srt.environ import envs
 
     L = spec_state.replayssm_rawv.shape[-2]
     num_k_heads = spec_state.replayssm_rawk.shape[2]
-    if use_hcu_kda:
+    defer = (
+        pending is not None
+        and use_hcu_kda
+        and envs.SGLANG_KDA_REPLAYSSM_DEFER_COMMIT.get()
+        and envs.SGLANG_KDA_USE_TILELANG_VERIFY.get()
+        and 2 <= L <= 8
+        and mamba_track_indices is None
+        and mamba_steps_to_track is None
+        and ring_indices is None
+    )
+    if pending is not None and not defer:
+        set_kda_replayssm_pending(
+            pending, state_batch_indices.contiguous(), torch.zeros_like(accept_lens)
+        )
+    if defer:
+        set_kda_replayssm_pending(
+            pending, state_batch_indices.contiguous(), accept_lens.contiguous()
+        )
+    elif use_hcu_kda:
         from hcu_sglang.layers.attention.linear.kda_kernels.kda_replayssm_spec_decode import (
             commit_kda_replayssm_spec_all_layers as commit_hcu_kda,
         )
@@ -369,6 +401,7 @@ def commit_kda_replayssm_after_verify(
             rawv_cache=spec_state.replayssm_rawv,
             rawk_cache=spec_state.replayssm_rawk,
             g_cache=spec_state.replayssm_g,
+            ring_indices=ring_indices,
             beta_cache=spec_state.replayssm_beta,
             ssm_state_indices=state_batch_indices,
             accept_lens=accept_lens,
@@ -390,6 +423,7 @@ def commit_kda_replayssm_after_verify(
             mamba_track_indices=mamba_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
             null_block_id=null_block_id,
+            ring_indices=ring_indices,
         )
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track
@@ -412,3 +446,38 @@ def commit_kda_replayssm_after_verify(
                 mamba_steps_to_track,
                 src_indices_raw,
             )
+
+
+@triton.jit
+def _kda_replayssm_set_pending_kernel(
+    pending,
+    ssm_state_indices,
+    accept_lens,
+    batch,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.arange(0, BLOCK)
+    mask = offs < batch
+    slot = tl.load(ssm_state_indices + offs, mask=mask, other=-1).to(tl.int64)
+    n = tl.load(accept_lens + offs, mask=mask, other=0)
+    tl.store(pending + slot, n.to(tl.int32), mask=mask & (slot >= 0))
+
+
+def set_kda_replayssm_pending(
+    pending: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    accept_lens: torch.Tensor,
+) -> None:
+    """Park this step's accept lengths; the next verify folds them."""
+    batch = ssm_state_indices.shape[0]
+    if batch == 0:
+        return
+    if not (ssm_state_indices.is_contiguous() and accept_lens.is_contiguous()):
+        raise ValueError("KDA ReplaySSM pending scatter expects contiguous inputs")
+    _kda_replayssm_set_pending_kernel[(1,)](
+        pending,
+        ssm_state_indices,
+        accept_lens,
+        batch,
+        BLOCK=triton.next_power_of_2(batch),
+    )

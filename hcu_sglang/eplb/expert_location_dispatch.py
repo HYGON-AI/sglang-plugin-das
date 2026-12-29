@@ -40,20 +40,44 @@ class ExpertLocationDispatchInfo(N.ExpertLocationDispatchInfo):
     rank_invariant: bool = False
     layer_id: int = 0
     source_rank: int = 0
+    ep_size: int = 0
 
     @classmethod
     def init_new(cls, layer_id: int):
         ep_dispatch_algorithm = get_exec().moe.ep_dispatch_algorithm
         if ep_dispatch_algorithm is None:
             return None
+        if ep_dispatch_algorithm in ("lp", "load_aware"):
+            from hcu_sglang.config import get_lplb_selected_layers
+
+            selected_layers = get_lplb_selected_layers()
+            if selected_layers is not None and layer_id not in selected_layers:
+                ep_dispatch_algorithm = "static"
 
         expert_location_metadata = get_global_expert_location_metadata()
         assert expert_location_metadata is not None
+        if (
+            ep_dispatch_algorithm == "static"
+            and expert_location_metadata.logical_to_rank_dispatch_physical_map is None
+        ):
+            from sglang.srt.eplb.expert_location import (
+                compute_logical_to_rank_dispatch_physical_map,
+            )
+
+            expert_location_metadata.logical_to_rank_dispatch_physical_map = (
+                compute_logical_to_rank_dispatch_physical_map(
+                    logical_to_all_physical_map=expert_location_metadata.logical_to_all_physical_map,
+                    ep_size=expert_location_metadata.ep_size,
+                    num_physical_experts=expert_location_metadata.num_physical_experts,
+                    ep_rank=get_parallel().moe_ep_rank,
+                )
+            )
 
         return cls(
             ep_dispatch_algorithm=ep_dispatch_algorithm,
             layer_id=layer_id,
             source_rank=get_parallel().moe_ep_rank,
+            ep_size=expert_location_metadata.ep_size,
             rank_invariant=get_exec().moe.moe_a2a_backend == "none",
             partial_logical_to_rank_dispatch_physical_map=(
                 expert_location_metadata.logical_to_rank_dispatch_physical_map[
@@ -120,6 +144,25 @@ def topk_ids_logical_to_physical(
 def _topk_ids_logical_to_physical_static(
     topk_ids: torch.Tensor, info: Optional[ExpertLocationDispatchInfo]
 ) -> torch.Tensor:
+    from hcu_sglang.config import ep_static_dispatch_policy
+
+    if (
+        info is not None
+        and ep_static_dispatch_policy() in ("striped", "waterfill")
+        and not getattr(info, "rank_invariant", False)
+        and getattr(info, "partial_logical_to_all_physical_map", None) is not None
+        and topk_ids.ndim >= 1
+    ):
+        orig_shape = topk_ids.shape
+        orig_dtype = topk_ids.dtype
+        ids = topk_ids if topk_ids.ndim == 2 else topk_ids.unsqueeze(0)
+        num_valid = info.partial_logical_to_all_physical_map_num_valid[ids]
+        row_idx = torch.arange(ids.shape[0], dtype=num_valid.dtype, device=ids.device)[:, None]
+        col = (row_idx + int(getattr(info, "source_rank", 0))) % num_valid.clamp_min(1)
+        physical_topk_ids = info.partial_logical_to_all_physical_map[ids, col]
+        if physical_topk_ids.dtype != orig_dtype:
+            physical_topk_ids = physical_topk_ids.to(orig_dtype)
+        return physical_topk_ids.view(orig_shape)
     physical_topk_ids = info.partial_logical_to_rank_dispatch_physical_map[topk_ids]
     if physical_topk_ids.dtype != topk_ids.dtype:
         physical_topk_ids = physical_topk_ids.to(topk_ids.dtype)
@@ -186,12 +229,19 @@ def _topk_ids_logical_to_physical_probability(
     from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
 
     layer_id = getattr(info, "layer_id", None)
-    solver = get_global_lplb_solver(layer_id) if layer_id is not None else None
-    dispatch_map = getattr(solver, "static_dispatch_map", None)
-    if dispatch_map is None:
-        dispatch_map = info.partial_logical_to_all_physical_map
-    if dispatch_map.shape != log2phy_prob.shape:
-        raise ValueError("LP probabilities and replica map must have the same shape")
-    return cuda_solver.dispatch_probability(
-        topk_ids, log2phy_prob, dispatch_map
-    )
+    replica_map = info.partial_logical_to_all_physical_map
+    if layer_id is not None:
+        solver = get_global_lplb_solver(layer_id)
+        static_map = getattr(solver, "static_dispatch_map", None)
+        if static_map is not None and static_map.shape == log2phy_prob.shape:
+            replica_map = static_map
+        elif replica_map.shape != log2phy_prob.shape:
+            from hcu_sglang.eplb.lplb_solver import get_global_lplb_solver as get_hcu_lplb_solver
+
+            solver = get_hcu_lplb_solver(layer_id)
+            replica_map = getattr(solver, "dispatch_map", None)
+            if replica_map is None:
+                replica_map = getattr(solver, "static_dispatch_map", None)
+    if replica_map is None or replica_map.shape != log2phy_prob.shape:
+        raise ValueError("LP replica probabilities have no matching physical expert map")
+    return cuda_solver.dispatch_probability(topk_ids, log2phy_prob, replica_map)

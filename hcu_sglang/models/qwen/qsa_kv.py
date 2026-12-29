@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as N
-from sglang.srt.environ import envs
+from hcu_sglang.models.qwen.qsa_select import _supports_paged_qsa
 
 logger = logging.getLogger("sglang.srt.layers.attention.qwen_sparse_attn_backend")
 
@@ -16,29 +16,45 @@ _FP8_DTYPES = tuple(getattr(torch, name) for name in (
 ) if hasattr(torch, name))
 
 
+def graph_safe_scratch(backend, meta, capacity, num_kv_heads, head_dim, dtype, device):
+    packed_k, packed_v = backend._get_fa2_scratch(
+        capacity, num_kv_heads, head_dim, dtype, device
+    )
+    if meta.is_cuda_graph:
+        if not hasattr(backend, "_hcu_fa2_graph_scratch"):
+            backend._hcu_fa2_graph_scratch = {}
+        backend._hcu_fa2_graph_scratch[(packed_k.data_ptr(), packed_v.data_ptr())] = (packed_k, packed_v)
+    return packed_k, packed_v
+
+
+def read_kv(pool, layer_id):
+    if hasattr(pool, "layer_router"):
+        view = pool.layer_router.read(layer_id)
+        return view.key(), view.value()
+    return pool.get_key_buffer(layer_id), pool.get_value_buffer(layer_id)
+
+
 def around_paged_attention(original, backend, q, layer, forward_batch, topk_indices):
     if not q.is_cuda:
         return original(backend, q, layer, forward_batch, topk_indices)
     pool = backend.token_to_kv_pool
-    k = pool.get_key_buffer(layer.layer_id)
-    v = pool.get_value_buffer(layer.layer_id)
+    from sglang.srt.environ import envs
+
+    k, v = read_kv(pool, layer.layer_id)
     impl = envs.SGLANG_HCU_QSA_DECODE_IMPL.get()
     if impl not in ("triton", "native-paged"):
         raise ValueError(f"Unsupported HCU QSA decode implementation: {impl}")
-    meta = indices = None
+    meta = backend._resolve_metadata(forward_batch)
+    indices = backend._expand_block_indices(topk_indices, meta).to(torch.int32).contiguous()
     if impl == "native-paged":
-        meta = backend._resolve_metadata(forward_batch)
-        indices = backend._expand_block_indices(topk_indices, meta).to(torch.int32).contiguous()
         output = native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta)
         if output is not None:
             return output.flatten(1)
+    indices = compact_indices(indices, meta.sequence_lengths)
     if k.ndim != 4 or v.ndim != 4:
-        return original(backend, q, layer, forward_batch, topk_indices)
+        return original(backend, q, layer, forward_batch, indices)
     if k.shape != v.shape:
         raise ValueError("QSA expected HCU FA BHSD K/V layout")
-    if meta is None:
-        meta = backend._resolve_metadata(forward_batch)
-        indices = backend._expand_block_indices(topk_indices, meta).to(torch.int32).contiguous()
     batch, topk = indices.shape
     if meta.is_cuda_graph:
         counts, cu_k, cu_q = meta.fa2_valid_counts, meta.fa2_cu_seqlens_k, meta.fa2_cu_seqlens_q
@@ -48,7 +64,7 @@ def around_paged_attention(original, backend, q, layer, forward_batch, topk_indi
         cu_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
     N.qwen_sparse_fa2_cu_seqlens_triton(meta.sequence_lengths, indices, counts, cu_k, batch, topk)
     capacity = backend._cuda_graph_max_tokens * topk if meta.is_cuda_graph else batch * topk
-    packed_k, packed_v = backend._get_fa2_scratch(capacity, k.shape[1], k.shape[3], q.dtype, k.device)
+    packed_k, packed_v = graph_safe_scratch(backend, meta, capacity, k.shape[1], k.shape[3], q.dtype, k.device)
     requests = meta.row_req_pool_indices if meta.row_req_pool_indices is not None else forward_batch.req_pool_indices
     qwen_sparse_kv_extraction_compact_hcu_fa_triton(
         k, v, backend.req_to_token_pool.req_to_token, requests, indices,
@@ -61,18 +77,56 @@ def around_paged_attention(original, backend, q, layer, forward_batch, topk_indi
     return output.reshape(q.shape[0], -1)
 
 
-def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
-    from hcu_sglang.utils.detection import get_gcn_arch, is_hcu
+@triton.jit
+def _compact_indices_kernel(source, lengths, output, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    values = tl.load(source + row * WIDTH + cols, cols < WIDTH, other=-1)
+    valid = (values >= 0) & (values < tl.load(lengths + row))
+    ranks = tl.cumsum(valid.to(tl.int32))
+    total = tl.sum(valid.to(tl.int32), 0)
+    tl.store(output + row * WIDTH + tl.maximum(ranks - 1, 0), values, valid)
+    tl.store(output + row * WIDTH + cols, -1, (cols >= total) & (cols < WIDTH))
 
-    if (not q.is_cuda or not is_hcu() or q.dtype != torch.bfloat16
+
+def compact_indices(indices, sequence_lengths):
+    if indices.is_cuda and indices.shape[0]:
+        result = torch.empty_like(indices, memory_format=torch.contiguous_format)
+        width = indices.shape[1]
+        _compact_indices_kernel[(indices.shape[0],)](
+            indices.contiguous(), sequence_lengths.contiguous(), result, width,
+            triton.next_power_of_2(width), num_warps=8,
+        )
+        return result
+    valid = (indices >= 0) & (indices < sequence_lengths[:, None])
+    order = (~valid).to(torch.int32).argsort(dim=-1, stable=True)
+    return indices.masked_fill(~valid, -1).gather(-1, order)
+
+
+def supports_paged_gqa_heads(query_heads: int, kv_heads: int) -> bool:
+    return query_heads > 0 and kv_heads > 0 and query_heads % kv_heads == 0
+
+
+def resolve_paged_attention(kv_dtype):
+    try:
+        from flash_attn import flash_attn_interface
+    except ImportError:
+        return None
+    if kv_dtype == torch.bfloat16:
+        return getattr(flash_attn_interface, "sparse_gqa_paged_attn_func", None)
+    return getattr(flash_attn_interface, "sparse_gqa_paged_attn_fp8_func", None)
+
+
+def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
+    if (not q.is_cuda or q.dtype != torch.bfloat16
         or q.ndim != 3 or q.shape[-1] != 256 or k.ndim not in (3, 4)
         or k.shape != v.shape or k.dtype != v.dtype
         or k.dtype not in (torch.bfloat16, torch.float8_e5m2, torch.float8_e4m3fn)
-        or q.shape[1] != k.shape[1] * 12
+        or not supports_paged_gqa_heads(q.shape[1], k.shape[1])
         or k.shape[-1] != q.shape[-1] or k.stride(-1) != 1 or v.stride(-1) != 1
         or layer.scaling != q.shape[-1] ** -.5):
         return None
-    if get_gcn_arch(q.device.index or 0).split(":", 1)[0] != "gfx936":
+    if not _supports_paged_qsa(q):
         return None
     from hcu_sglang.mem_cache.hcu_mha_pool import HCUMHATokenToKVPool
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
@@ -100,6 +154,9 @@ def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
         return None
     if q.shape[0] == 0:
         return torch.empty_like(q)
+    attention = resolve_paged_attention(k.dtype)
+    if attention is None:
+        return None
     requests = meta.row_req_pool_indices
     if requests is None:
         requests = forward_batch.req_pool_indices
@@ -108,9 +165,7 @@ def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
     token_to_req = torch.arange(q.shape[0], dtype=torch.int32, device=q.device)
     indices = indices.masked_fill(indices >= meta.sequence_lengths[:, None], -1)
     if k.dtype == torch.bfloat16:
-        from flash_attn.flash_attn_interface import sparse_gqa_paged_attn_func
-
-        output = sparse_gqa_paged_attn_func(q.contiguous(), paged_k, paged_v, indices, block_table, token_to_req)
+        output = attention(q.contiguous(), paged_k, paged_v, indices, block_table, token_to_req)
     else:
         ks = _unit_scale(getattr(layer, "k_scale_float", None))
         vs = _unit_scale(getattr(layer, "v_scale_float", None))
@@ -123,9 +178,7 @@ def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
         if key not in scales:
             scales[key] = (torch.full((1,), ks, device=q.device, dtype=torch.float32),
                            torch.full((1,), vs, device=q.device, dtype=torch.float32))
-        from flash_attn.flash_attn_interface import sparse_gqa_paged_attn_fp8_func
-
-        output = sparse_gqa_paged_attn_fp8_func(
+        output = attention(
             q.contiguous(), paged_k, paged_v, indices, block_table, token_to_req,
             k_scale=scales[key][0], v_scale=scales[key][1],
         )
@@ -137,10 +190,16 @@ def native_paged_decode(backend, q, k, v, layer, forward_batch, indices, meta):
     return output
 
 
-def around_pack_prefill(original, *, k, v, req_to_token, req_indices, cu_k, total_k, max_k, output_dtype=None):
-    if k.ndim != 4 or v.ndim != 4:
+def around_pack_prefill(original, *, k, v, req_to_token, req_indices, cu_k, total_k, max_k, output_dtype=None,
+                        k_scales=None, v_scales=None):
+    # sglang v1.0.1 (qsa/sparse_attn.py:365-373) adds keyword-only ``k_scales`` /
+    # ``v_scales``: with them the upstream kernel packs FP4 code pairs (dim*2) and
+    # applies the block scales. The HCU FA gather below only handles element-wise
+    # dtypes, so FP4 packing stays on the upstream kernel.
+    if k_scales is not None or v_scales is not None or k.ndim != 4 or v.ndim != 4:
         return original(k=k, v=v, req_to_token=req_to_token, req_indices=req_indices,
-                        cu_k=cu_k, total_k=total_k, max_k=max_k, output_dtype=output_dtype)
+                        cu_k=cu_k, total_k=total_k, max_k=max_k, output_dtype=output_dtype,
+                        k_scales=k_scales, v_scales=v_scales)
     packed = torch.arange(total_k, device=k.device)
     rows = torch.bucketize(packed, cu_k[1:], right=True)
     slots = req_to_token[req_indices[rows].long(), packed - cu_k[rows]].long()
@@ -200,12 +259,15 @@ def _compact_kv_hcu_fa(
     under SGLANG_KV_LAYOUT_HCU_FA. This does not change the pool layout.
     """
     batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
+    pack_start = tl.load(cu_k + batch)
+    valid_count = tl.load(cu_k + batch + 1) - pack_start
+    col_start = block * BLOCK_TOPK
+    if col_start >= valid_count:
+        return
+    cols = col_start + tl.arange(0, BLOCK_TOPK)
     dims = tl.arange(0, BLOCK_D)
     length = tl.load(seq_lens + batch)
     req = tl.load(req_indices + batch)
-    pack_start = tl.load(cu_k + batch)
-    valid_count = tl.load(cu_k + batch + 1) - pack_start
     positions = tl.load(indices + batch * idx_stride + cols, mask=cols < topk, other=-1)
     valid = (cols < valid_count) & (positions >= 0) & (positions < length)
     slots = tl.load(
@@ -301,4 +363,24 @@ def qwen_sparse_kv_extraction_compact_hcu_fa_triton(
         BLOCK_D=triton.next_power_of_2(dim),
         DEQUANTIZE_FP8=dequantize_fp8,
         num_warps=8,
+    )
+
+
+def around_compact_kv(
+    original, k, v, req_to_token, req_indices, indices, seq_lens, cu_k,
+    out_k, out_v, batch, topk, zero_fill_cols=0, k_scales=None, v_scales=None,
+):
+    # sglang v1.0.1 (qsa/sparse_attn.py:1029-1036) adds ``k_scales`` / ``v_scales``
+    # (FP4 code pairs with block scales); the HCU compact kernel below dequantizes
+    # FP8 with scalar scales only, so FP4 stays on the upstream kernel.
+    if (k_scales is not None or v_scales is not None or zero_fill_cols
+            or k.ndim != 3 or v.ndim != 3):
+        return original(
+            k, v, req_to_token, req_indices, indices, seq_lens, cu_k,
+            out_k, out_v, batch, topk, zero_fill_cols,
+            k_scales=k_scales, v_scales=v_scales,
+        )
+    return qwen_sparse_kv_extraction_compact_hcu_fa_triton(
+        k.unsqueeze(2), v.unsqueeze(2), req_to_token, req_indices, indices,
+        seq_lens, cu_k, out_k, out_v, batch, topk, page_size=1,
     )

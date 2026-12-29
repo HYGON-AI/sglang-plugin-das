@@ -10,11 +10,13 @@ def register() -> None:
     """Entry point for sglang.srt.plugins (called by load_plugins)."""
     from hcu_sglang import hook_guard
 
-    hook_guard.install()
+    hook_guard.register_once(_register, guard_targets=True)
 
-    from hcu_sglang.serve_defaults import apply_qwen4_serve_defaults
+def _register() -> None:
+    from hcu_sglang.serve_defaults import apply_glm53_serve_defaults, apply_qwen4_serve_defaults
 
     apply_qwen4_serve_defaults()
+    apply_glm53_serve_defaults()
 
     from hcu_sglang.compat.aiter import install_aiter_compat
 
@@ -25,6 +27,14 @@ def register() -> None:
     apply_qwen36_serve_defaults()
     register_envs()
 
+    from hcu_sglang.utils.detection import has_visible_device
+
+    # A process that reaches no card (SGLang's CPU-only workers with the cards
+    # hidden) has nothing to bind the registrations to.
+    if not has_visible_device():
+        logger.info("[hcu_sglang] no card is visible in this process: nothing to register")
+        return
+
     if os.environ.get("HCU_KIMI31_DAY0") == "1":
         from hcu_sglang.kimi31_day0 import register_hooks
         register_hooks()
@@ -32,6 +42,7 @@ def register() -> None:
 
     from hcu_sglang import (
         batch_overlap,
+        chat_template,
         configs,
         disaggregation,
         distributed,
@@ -54,6 +65,7 @@ def register() -> None:
         dsa_packed_kv,
         dsa_topk,
         current_dsa,
+        csb,
         hisparse,
         dsv4_compressor,
         flashattention_backend,
@@ -90,6 +102,8 @@ def register() -> None:
     from hcu_sglang.models.qwen import qwen2, qwen3, qwen3_5, qwen3_moe, silu_int8
 
 
+    from hcu_sglang import weight_cache
+    weight_cache.register_hooks()
     jit_overlay_loader.register_hooks()
     configs.register_hooks()
     from hcu_sglang import configs_mamba
@@ -97,19 +111,25 @@ def register() -> None:
     server_args.register()
     server_args_hooks.register()
     speculative_compat.register_hooks()
+    chat_template.register_hooks()
     multimodal_processor.register_hooks()
+    from hcu_sglang.multimodal.dsv41 import epd
+    epd.register_hooks()
     batch_overlap.register_hooks()
     quick_all_reduce.register_hooks()
     distributed.register_hooks()
     grammar_sync.register_hooks()
     disaggregation.register_hooks()
     kernel_compat.register_hooks()
-    from hcu_sglang import sampling
+    from hcu_sglang import reasoning_parser, sampling
+    reasoning_parser.register_hooks()
     sampling.register_hooks()
     hcu_mla_registry.register()
     base_backend.register_hooks()
     flashattention_backend.register()
     debug_flash_mla_adapter.register_hooks()
+    from hcu_sglang.layers import logits_gather
+    logits_gather.register_hooks()
     dsa_kernels.register_hooks()
     dsa_empty_batch.register_hooks()
     dsa_lightop_mla.register_hooks()
@@ -120,6 +140,7 @@ def register() -> None:
     dsa_packed_kv.register_hooks()
     dsa_topk.register_hooks()
     current_dsa.register_hooks()
+    csb.register_hooks()
     hisparse.register_hooks()
     dsv4_compressor.register_hooks()
     index_topk_share.register_hooks()
@@ -170,6 +191,8 @@ def register() -> None:
     from hcu_sglang import replay_validation, model_replay_budget
     replay_validation.register_hooks()
     model_replay_budget.register_hooks()
+    from hcu_sglang import hisparse
+    hisparse.register_hooks()
     from hcu_sglang import v4_defaults
     v4_defaults.register_hooks()
     from hcu_sglang.mem_cache import window_tree, window_rust
@@ -212,11 +235,16 @@ def register() -> None:
     from hcu_sglang import http_worker
 
     http_worker.register_hooks()
+    from hcu_sglang import serving_tokenize
+
+    serving_tokenize.register_hooks()
     quantization.register_hooks()
     norm_activation.register_hooks()
     linear_fusion.register_hooks()
     layer_boundary.register_hooks()
     rotary.register_hooks()
+    from hcu_sglang.layers import engram
+    engram.register_hooks()
     mem_cache_allocation.register_hooks()
     kv_cache_dtype.register_hooks()
     swa.register_hooks()
@@ -225,10 +253,12 @@ def register() -> None:
     hcu_mha_pool.register_hooks()
     from hcu_sglang.mem_cache import qwen_direct_linker
 
-    qwen_direct_linker.register_hooks()
+    qwen_direct_linker.register_hooks(register_mamba=False)
     mla.register_hooks()
     dsa.register_hooks()
     dsv4.register_hooks()
+    from hcu_sglang.mem_cache import dsv41_request_window
+    dsv41_request_window.register_hooks()
     bailing_moe.register()
     dspark.register_hooks()
     hunyuan.register_hooks()
@@ -252,8 +282,11 @@ def register() -> None:
     silu_fp8.register()
     from hcu_sglang.models.qwen import qwen4_exp
     qwen4_exp.register_hooks()
-    from hcu_sglang import speculative_dspark
+    from hcu_sglang import speculative_dspark, numa_utils
     speculative_dspark.register_hooks()
+    numa_utils.register_hooks()
+    from hcu_sglang.speculative_vp import dspark as dspark_vp
+    dspark_vp.register_hooks()
     from hcu_sglang.layers.gemm import hooks as gemm_hooks
     gemm_hooks.register()
     logger.info("[hcu_sglang] optimization hooks registered")

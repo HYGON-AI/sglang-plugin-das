@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
 import unittest
 
 import torch
 
+# CPU loader tests: name the built-in CPU platform, so the import does not depend on platform plugin discovery.
+os.environ.setdefault('SGLANG_DIFFUSION_PLATFORM_OVERRIDE', 'cpu')
 from hcu_sglang.multimodal_gen.loader import utils
 from sglang.multimodal_gen.runtime.loader import utils as upstream
 

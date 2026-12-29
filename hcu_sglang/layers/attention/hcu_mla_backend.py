@@ -20,9 +20,12 @@ from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
 
 import torch
 import triton
-from sgl_kernel.flash_mla import hcu_create_flashmla_kv_indices
 
-from sglang.kernels.ops.kvcache.kv_indices import create_flashmla_kv_indices_triton
+try:
+    from sglang.kernels.ops.attention import kv_indices as _kv_indices
+except ImportError:
+    from sglang.kernels.ops.kvcache import kv_indices as _kv_indices
+
 from hcu_sglang.layers.attention.hcu_mla_utils import (
     get_hcu_mla_fp8_kv_cache_dim,
     should_pad_hcu_mla_fp8_kv_cache,
@@ -30,7 +33,7 @@ from hcu_sglang.layers.attention.hcu_mla_utils import (
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.utils import get_bool_env_var
 
 _use_fused_mla_cat = get_bool_env_var("SGLANG_USE_FUSED_MLA_CAT")
@@ -97,6 +100,33 @@ except Exception:  # TODO: need remove
         )
 
 PAGE_SIZE = 64  # 强制64
+
+
+def _create_flashmla_kv_indices(
+    req_to_token_ptr,
+    req_pool_indices_ptr,
+    page_kernel_lens_ptr,
+    kv_start_idx,
+    kv_indices_ptr,
+    req_to_token_ptr_stride,
+    kv_indices_ptr_stride,
+):
+    batch = req_pool_indices_ptr.numel()
+    width = kv_indices_ptr.shape[1]
+    if not batch or not width:
+        return
+    grid = (batch,)
+    if hasattr(_kv_indices, "get_num_kv_index_blocks_flashmla"):
+        grid = (batch, _kv_indices.get_num_kv_index_blocks_flashmla(width, PAGE_SIZE))
+    _kv_indices.create_flashmla_kv_indices_triton[grid](
+        req_to_token_ptr,
+        req_pool_indices_ptr,
+        page_kernel_lens_ptr,
+        kv_start_idx,
+        kv_indices_ptr,
+        req_to_token_ptr_stride,
+        kv_indices_ptr_stride,
+    )
 
 
 def is_bmz_fp8(kv_cache: torch.Tensor) -> bool:
@@ -171,10 +201,13 @@ class HCUMLABackend(AttentionBackend):
     ):
         super().__init__()
 
-        if model_runner.server_args.page_size != PAGE_SIZE:
+        # SGLang 1.0 keeps server_args.page_size as given (None unless the launch
+        # names it) and resolves the effective page size on the runner.
+        page_size = model_runner.page_size
+        if page_size != PAGE_SIZE:
             raise ValueError(
                 f"hcu_mla backend requires page_size={PAGE_SIZE}, "
-                f"but got the {model_runner.server_args.page_size}"
+                f"but got the {page_size}"
             )
 
         self.num_q_heads = (
@@ -208,7 +241,7 @@ class HCUMLABackend(AttentionBackend):
         self.k_scale = torch.ones((1), dtype=torch.float32, device=self.device)
         self.q_scale = torch.ones((1), dtype=torch.float32, device=self.device)
         self.max_context_len = model_runner.model_config.context_len
-        self.num_draft_tokens = model_runner.server_args.speculative_num_draft_tokens
+        self.num_draft_tokens = get_spec().speculative_num_draft_tokens
 
         self.forward_metadata: Union[VllmMLADecodeMetadata] = None
         self.metadata_interface_arguments = len(
@@ -245,7 +278,7 @@ class HCUMLABackend(AttentionBackend):
                 device=forward_batch.seq_lens.device,
             )
             if use_sglang_create_flashmla_kv_indices_triton:
-                hcu_create_flashmla_kv_indices(
+                _create_flashmla_kv_indices(
                     req_to_token_ptr=self.req_to_token.to(torch.int32),
                     req_pool_indices_ptr=forward_batch.req_pool_indices.to(torch.int32),
                     page_kernel_lens_ptr=seq_lens_for_kv.to(torch.int32),
@@ -256,7 +289,7 @@ class HCUMLABackend(AttentionBackend):
                 )
 
             else:
-                create_flashmla_kv_indices_triton[(bs,)](
+                _create_flashmla_kv_indices(
                     self.req_to_token,
                     forward_batch.req_pool_indices,
                     seq_lens_for_kv,
@@ -305,7 +338,7 @@ class HCUMLABackend(AttentionBackend):
                 device=seq_lens.device,
             )
             if use_sglang_create_flashmla_kv_indices_triton:
-                hcu_create_flashmla_kv_indices(
+                _create_flashmla_kv_indices(
                     req_to_token_ptr=self.req_to_token.to(torch.int32),
                     req_pool_indices_ptr=forward_batch.req_pool_indices.to(torch.int32),
                     page_kernel_lens_ptr=seq_lens.to(torch.int32),
@@ -316,7 +349,7 @@ class HCUMLABackend(AttentionBackend):
                 )
 
             else:
-                create_flashmla_kv_indices_triton[(bs,)](
+                _create_flashmla_kv_indices(
                     self.req_to_token,
                     forward_batch.req_pool_indices,
                     seq_lens,
@@ -362,7 +395,7 @@ class HCUMLABackend(AttentionBackend):
 
                     # 调用 Triton kernel 生成 block_kv_indices
                     if use_sglang_create_flashmla_kv_indices_triton:
-                        hcu_create_flashmla_kv_indices(
+                        _create_flashmla_kv_indices(
                             req_to_token_ptr=self.req_to_token.to(torch.int32),
                             req_pool_indices_ptr=forward_batch.req_pool_indices.to(
                                 torch.int32
@@ -375,7 +408,7 @@ class HCUMLABackend(AttentionBackend):
                         )
 
                     else:
-                        create_flashmla_kv_indices_triton[(bs,)](
+                        _create_flashmla_kv_indices(
                             self.req_to_token,
                             forward_batch.req_pool_indices,
                             forward_batch.seq_lens,
@@ -520,7 +553,7 @@ class HCUMLABackend(AttentionBackend):
             seq_lens_for_kv = seq_lens
             max_seqlen_pad = triton.cdiv(seq_lens_for_kv.max().item(), PAGE_SIZE)
             if use_sglang_create_flashmla_kv_indices_triton:
-                hcu_create_flashmla_kv_indices(
+                _create_flashmla_kv_indices(
                     req_to_token_ptr=self.req_to_token.to(torch.int32),
                     req_pool_indices_ptr=req_pool_indices.to(torch.int32),
                     page_kernel_lens_ptr=seq_lens_for_kv.to(torch.int32),
@@ -531,7 +564,7 @@ class HCUMLABackend(AttentionBackend):
                 )
 
             else:
-                create_flashmla_kv_indices_triton[(bs,)](
+                _create_flashmla_kv_indices(
                     self.req_to_token,
                     req_pool_indices,
                     seq_lens_for_kv,
@@ -572,7 +605,7 @@ class HCUMLABackend(AttentionBackend):
             max_seqlen_pad = triton.cdiv(seq_lens.max().item(), PAGE_SIZE)
 
             if use_sglang_create_flashmla_kv_indices_triton:
-                hcu_create_flashmla_kv_indices(
+                _create_flashmla_kv_indices(
                     req_to_token_ptr=self.req_to_token.to(torch.int32),
                     req_pool_indices_ptr=req_pool_indices.to(torch.int32),
                     page_kernel_lens_ptr=seq_lens.to(torch.int32),
@@ -583,7 +616,7 @@ class HCUMLABackend(AttentionBackend):
                 )
 
             else:
-                create_flashmla_kv_indices_triton[(bs,)](
+                _create_flashmla_kv_indices(
                     self.req_to_token,
                     req_pool_indices,
                     seq_lens,
@@ -636,7 +669,7 @@ class HCUMLABackend(AttentionBackend):
             seq_lens_cpu = seq_lens_cpu[:bs]
             max_seqlen_pad = triton.cdiv(seq_lens_cpu.max().item(), PAGE_SIZE)
             if use_sglang_create_flashmla_kv_indices_triton:
-                hcu_create_flashmla_kv_indices(
+                _create_flashmla_kv_indices(
                     req_to_token_ptr=self.req_to_token.to(torch.int32),
                     req_pool_indices_ptr=req_pool_indices[:bs].to(torch.int32),
                     page_kernel_lens_ptr=seq_lens.to(torch.int32),
@@ -647,7 +680,7 @@ class HCUMLABackend(AttentionBackend):
                 )
 
             else:
-                create_flashmla_kv_indices_triton[(bs,)](
+                _create_flashmla_kv_indices(
                     self.req_to_token,
                     req_pool_indices[:bs],
                     seq_lens,
@@ -688,7 +721,7 @@ class HCUMLABackend(AttentionBackend):
                 seq_lens_cpu = seq_lens_cpu + self.num_draft_tokens
             max_seqlen_pad = triton.cdiv(seq_lens_cpu.max().item(), PAGE_SIZE)
             if use_sglang_create_flashmla_kv_indices_triton:
-                hcu_create_flashmla_kv_indices(
+                _create_flashmla_kv_indices(
                     req_to_token_ptr=self.req_to_token.to(torch.int32),
                     req_pool_indices_ptr=req_pool_indices[:bs].to(torch.int32),
                     page_kernel_lens_ptr=seq_lens.to(torch.int32),
@@ -699,7 +732,7 @@ class HCUMLABackend(AttentionBackend):
                 )
 
             else:
-                create_flashmla_kv_indices_triton[(bs,)](
+                _create_flashmla_kv_indices(
                     self.req_to_token,
                     req_pool_indices[:bs],
                     seq_lens,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os
+os.environ.setdefault('SGLANG_USE_LIGHTOP','1')  # the opt-in path under test
 from types import SimpleNamespace as S
 import unittest
 from unittest.mock import patch
@@ -7,6 +8,23 @@ from hcu_sglang.compat.aiter import bootstrap_aiter_compat
 bootstrap_aiter_compat()
 from hcu_sglang import register
 from sglang.srt.plugins.hook_registry import HookRegistry
+
+try:
+    from lightop import moe as _lightop_moe
+except ImportError:
+    _lightop_moe=None
+_V41_GATE_OPS=('moe_fused_gate_sqrtsoftplus','moe_fused_gate_sqrtsoftplus_v41_hcu','moe_fused_gate_sqrtsoftplus_v41_hcu_fused')
+if _lightop_moe is None:
+    _V41_GATE_MISSING='lightop.moe is not installed'
+else:
+    _missing=[name for name in _V41_GATE_OPS if not hasattr(_lightop_moe,name)]
+    _V41_GATE_MISSING=('lightop.moe lacks '+', '.join(_missing)) if _missing else ''
+
+
+def shared_experts(num_fused_shared_experts=0,use_waterfill=False):
+    """what SGLang 1.0's get_model() hands the routers: the model's shared-expert layout"""
+    from sglang.srt.configs.shared_experts import SharedExpertsConfig
+    return S(shared_experts=SharedExpertsConfig(num_fused_shared_experts=num_fused_shared_experts,use_waterfill=use_waterfill))
 
 
 class RoutingContractTests(unittest.TestCase):
@@ -16,29 +34,34 @@ class RoutingContractTests(unittest.TestCase):
     def test_shared_config_output_checker_and_format_types_keep_native_identity(self):
         from hcu_sglang.layers.moe import topk_source as T
         from sglang.srt.layers.moe import topk as N
-        for name in ['TopKConfig','TopKOutputChecker','TopKOutputFormat','TopKOutput','StandardTopKOutput','StandardTopKOutputPacked','TritonKernelTopKOutput','BypassedTopKOutput','PackedTopKOutput']:
+        for name in ['TopKConfig','TopKOutputChecker','TopKOutputFormat','TopKOutput','StandardTopKOutput','StandardTopKOutputPacked','BypassedTopKOutput','PackedTopKOutput']:
             self.assertIs(getattr(T,name),getattr(N,name))
+        # SGLang 1.0 retired the Triton-kernel output; the copy follows whatever the host has
+        self.assertIs(T.TritonKernelTopKOutput,getattr(N,'TritonKernelTopKOutput',None))
 
     def test_both_native_and_owned_topk_constructors_keep_native_config_identity(self):
         from hcu_sglang.layers.moe import topk_source as T
         from sglang.srt.layers.moe import topk as N
-        with patch.object(T,'get_exec',return_value=S(moe=S(enable_waterfill=False,ep_num_redundant_experts=0))):
+        with patch.object(T,'get_model',return_value=shared_experts(num_fused_shared_experts=1)):
             for cls in [N.TopK,T.TopK]:
-                obj=cls(4,layer_id=3,num_fused_shared_experts=1)
+                obj=cls(4,layer_id=3,is_draft=False)
                 self.assertIs(type(obj.topk_config),N.TopKConfig)
-                self.assertEqual(obj.layer_id,3);self.assertEqual(obj.topk_config.top_k,4)
+                self.assertEqual(obj.layer_id,3)
+                # since SGLang 1.0 top_k counts the shared TopK slots behind the 4 routed experts
+                self.assertEqual(obj.topk_config.top_k,5);self.assertEqual(obj.topk_config.num_shared_topk_slots,1)
                 self.assertFalse(obj.enable_waterfill)
 
     def test_synthetic_routing_rejects_redundant_placement_and_waterfill(self):
         from hcu_sglang.layers.moe import topk_source as T,hash_topk_source as H
         from sglang.srt.layers.moe import topk as N,hash_topk as NH
         for redundant,waterfill in [(1,False),(0,True)]:
-            config=S(moe=S(enable_waterfill=waterfill,ep_num_redundant_experts=redundant))
-            with patch.object(T,'get_exec',return_value=config),patch.object(H,'get_exec',return_value=config),patch.object(T,'_simulated_expert_balance',True),patch.dict(os.environ,{'SGLANG_SIMULATED_EXPERT_BALANCE':'1'}):
+            config=S(moe=S(ep_num_redundant_experts=redundant))
+            layout=shared_experts(num_fused_shared_experts=1,use_waterfill=waterfill)
+            with patch.object(T,'get_exec',return_value=config),patch.object(H,'get_exec',return_value=config),patch.object(T,'get_model',return_value=layout),patch.object(H,'get_model',return_value=layout),patch.object(T,'_simulated_expert_balance',True),patch.dict(os.environ,{'SGLANG_SIMULATED_EXPERT_BALANCE':'1'}):
                 for cls in [N.TopK,T.TopK]:
-                    with self.assertRaises(ValueError):cls(4,layer_id=3,num_fused_shared_experts=1)
+                    with self.assertRaises(ValueError):cls(4,layer_id=3,is_draft=False)
                 for cls in [NH.HashTopK,H.HashTopK]:
-                    with self.assertRaises(ValueError):cls(4,16,1,17)
+                    with self.assertRaises(ValueError):cls(4,16,vocab_size=17,is_draft=False)
 
     def test_synthetic_mode_rejects_eplb_before_routing_compute(self):
         from hcu_sglang.layers.moe import topk_source as T
@@ -50,15 +73,41 @@ class RoutingContractTests(unittest.TestCase):
                 N.select_experts(torch.empty(3,8),torch.empty(3,16),cfg,expert_location_dispatch_info=object())
 
 
+    @unittest.skipUnless(_V41_GATE_MISSING=='',_V41_GATE_MISSING+'; the fused V4.1 gate under test needs it')
     def test_fused_gate_uses_actual_remapping_predicate_and_rejects_eplb(self):
         import torch
         from hcu_sglang.layers.moe import topk_source as T
         from sglang.srt.layers.moe import utils as U
         config=S(moe=S(enable_eplb=False,init_expert_location='trivial',ep_num_redundant_experts=0))
-        with patch.object(T,'get_server_args',return_value=object()),patch.object(T,'get_exec',return_value=config),patch.object(T,'get_moe_a2a_backend',return_value=U.MoeA2ABackend.DEEPEP),patch.object(T,'get_deepep_mode',return_value=U.DeepEPMode.LOW_LATENCY):
+        with patch.multiple(T,_use_lightop_moe_gate_pad_int64_fusion=True,_use_aiter=False,_skip_hip_pad_mask=False),patch.object(T,'get_server_args',return_value=object()),patch.object(T,'get_exec',return_value=config),patch.object(T,'get_moe_a2a_backend',return_value=U.MoeA2ABackend.DEEPEP),patch.object(T,'get_deepep_mode',return_value=U.DeepEPMode.LOW_LATENCY):
             self.assertTrue(T._can_use_lightop_moe_gate_pad_int64_fusion(torch.empty(3,384),6,0,False))
             config.moe.enable_eplb=True
             self.assertFalse(T._can_use_lightop_moe_gate_pad_int64_fusion(torch.empty(3,384),6,0,False))
+            config.moe.enable_eplb=False
+            for name,value in [('_use_lightop_moe_gate_pad_int64_fusion',False),('_use_aiter',True),('_skip_hip_pad_mask',True)]:
+                with patch.object(T,name,value):
+                    self.assertFalse(T._can_use_lightop_moe_gate_pad_int64_fusion(torch.empty(3,384),6,0,False))
+
+    def test_hcu_topk_postprocess_folds_padding_into_compiled_remap(self):
+        import torch
+        from hcu_sglang.layers.moe import topk_source as T
+        implementation=getattr(T._topk_ids_postprocess_torch,'_torchdynamo_orig_callable',T._topk_ids_postprocess_torch)
+        ids=torch.arange(12,dtype=torch.int32).reshape(4,3)
+        count=torch.tensor(2,dtype=torch.int32)
+        with patch.object(T,'_is_hip',False),patch.object(T,'_is_hcu',True),patch.object(T,'topk_ids_logical_to_physical',side_effect=lambda value,_:value.clone()),patch.object(T,'_mask_topk_ids_padded_region',side_effect=AssertionError('HCU must keep padding in the compiled remap')):
+            result=implementation(ids,None,count)
+        torch.testing.assert_close(result[:2],ids[:2],rtol=0,atol=0)
+        torch.testing.assert_close(result[2:],torch.full_like(result[2:],-1),rtol=0,atol=0)
+
+    def test_precomputed_topk_verdict_is_the_copy_and_refuses_the_synthetic_balance(self):
+        """SGLang 1.0 renamed precomputed_topk_postprocess_is_noop; the hook follows the new name."""
+        from hcu_sglang.layers.moe import topk_source as T
+        from sglang.srt.layers.moe import topk as N
+        cfg=N.TopKConfig(top_k=4,allow_routed_experts_capture=False)
+        with patch.object(T,'_is_cuda',True),patch.dict(os.environ,{'SGLANG_SIMULATED_EXPERT_BALANCE':'0'}):
+            self.assertTrue(N.can_postprocess_precomputed_topk(cfg))
+            with patch.dict(os.environ,{'SGLANG_SIMULATED_EXPERT_BALANCE':'1'}):
+                self.assertFalse(N.can_postprocess_precomputed_topk(cfg))
 
     def test_non_hcu_around_preserves_effective_prior_callable(self):
         from hcu_sglang.layers.moe import routing as R

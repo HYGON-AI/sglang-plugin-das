@@ -26,6 +26,36 @@ def around_apply_qk_norm(
     return q_norm(q), k_norm(k)
 
 
+def after_dit_init(result, model, config, hf_config, quant_config=None, *args, **kwargs):
+    if (
+        not is_hcu()
+        or quant_config is not None
+        or not model.arch.checkpoint_uses_diffusers_layout
+    ):
+        return result
+
+    preprocess = model.preprocess_loaded_state_dict
+    length = model.arch.rope_inv_freq_len
+    theta = hf_config.get("rope_theta", 10000.0)
+
+    def with_rope(weights):
+        seen = False
+        for name, tensor in preprocess(weights):
+            if name == "rope.inv_freq":
+                seen = True
+            yield name, tensor
+        if not seen:
+            powers = torch.tensor(
+                [theta ** (i / length) for i in range(length)],
+                dtype=torch.float32,
+                device="cpu",
+            )
+            yield "rope.inv_freq", powers.reciprocal()
+
+    model.preprocess_loaded_state_dict = with_rope
+    return result
+
+
 def after_post_load_weights(result: Any, model: Any) -> Any:
     if is_hcu():
         model._resolve_attention_backend_once()
@@ -35,10 +65,19 @@ def after_post_load_weights(result: Any, model: Any) -> Any:
 def after_video_request_extra_fields(
     fields: frozenset[str], _cls: type
 ) -> frozenset[str]:
-    return fields | {"enable_spectrum", "spectrum_params"}
+    return fields | {"enable_spectrum", "spectrum_params", "teacache_params"}
 
 
 def around_denoising_full_loop(original, stage, batch, server_args):
+    if getattr(batch, "enable_teacache", False):
+        from hcu_sglang.multimodal_gen.minimax_h3_teacache import request_scope
+
+        with request_scope(batch, server_args):
+            return _run_denoising_full_loop(original, stage, batch, server_args)
+    return _run_denoising_full_loop(original, stage, batch, server_args)
+
+
+def _run_denoising_full_loop(original, stage, batch, server_args):
     if not is_hcu():
         return original(stage, batch, server_args)
 
@@ -46,7 +85,8 @@ def around_denoising_full_loop(original, stage, batch, server_args):
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
     try:
-        return original(stage, batch, server_args)
+        from .minimax_h3_runtime import run_video
+        return run_video(original, stage, batch, server_args)
     finally:
         if _A2A_STAGING_BUFFERS:
             import torch
@@ -59,18 +99,29 @@ def around_denoising_full_loop(original, stage, batch, server_args):
                         _A2A_STAGING_BUFFERS.pop(key, None)
 
 
-
-
 def register_hooks(registry=None) -> None:
     from hcu_sglang.multimodal_gen import minimax_h3_quant_loader, minimax_h3_modulation
 
     minimax_h3_quant_loader.register_hooks(registry)
     minimax_h3_modulation.register_hooks(registry)
+    from hcu_sglang.multimodal_gen import minimax_h3_image_dit
+
+    minimax_h3_image_dit.register_hooks(registry)
 
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
     if registry is not None:
+        from hcu_sglang.multimodal_gen import minimax_h3_teacache
+
         HookRegistry = registry
+        minimax_h3_teacache.register_hooks(registry, HookType)
+
     from hcu_sglang.multimodal_gen import minimax_h3_vae
+    from hcu_sglang.multimodal_gen import minimax_h3_image_padding
+
+    minimax_h3_image_padding.register_hooks(registry)
+    from .minimax_h3_runtime import register_hooks as register_h3_video
+    register_h3_video(HookRegistry, HookType.AROUND)
 
     HookRegistry.register(
         "sglang.multimodal_gen.configs.sample.minimax_h3."
@@ -96,11 +147,16 @@ def register_hooks(registry=None) -> None:
         minimax_h3_vae.around_setup_forward,
         HookType.AROUND,
     )
-
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.models.dits.minimax_h3._apply_qk_norm",
         around_apply_qk_norm,
         HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
+        "MiniMaxH3DiTModel.__init__",
+        after_dit_init,
+        HookType.AFTER,
     )
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.models.dits.minimax_h3."

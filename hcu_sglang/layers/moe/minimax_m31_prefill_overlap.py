@@ -27,8 +27,8 @@ def _lightop_swiglu_int8():
 
 
 @cache
-def _announce_swiglu_int8():
-    LOG.info("MiniMax CP Prefill shared expert uses LightOp OAI INT8 quantization")
+def _announce_swiglu_int8(context):
+    LOG.info("%s shared expert uses LightOp OAI INT8 quantization", context)
 
 
 def _shared_int8_kernel(shared):
@@ -48,7 +48,7 @@ def _shared_int8_kernel(shared):
     return _lightop_swiglu_int8()
 
 
-def _shared_down(shared, gate_up, quantize):
+def _shared_down(shared, gate_up, quantize, *, context="MiniMax CP Prefill"):
     if (
         quantize is not None
         and gate_up.is_cuda
@@ -72,7 +72,7 @@ def _shared_down(shared, gate_up, quantize):
             output = down.quant_method.apply(
                 down, gate_up[:, : q.shape[1]], bias=None, input_quant_args=(q, scales)
             )
-        _announce_swiglu_int8()
+        _announce_swiglu_int8(context)
         return output
 
     activated = shared._swiglu_oai_mxfp8(gate_up)
@@ -91,7 +91,9 @@ def _forward_deepep(original, moe, hidden_states, forward_batch, *, method, use_
     dispatcher = resolve_single_dispatcher(moe.experts.dispatcher)
     if (
         not torch.version.hip
-        or forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.SPLIT_PREFILL)
+        # SGLang 1.0 has no SPLIT_PREFILL; where the host has it, it is a prefill batch too.
+        or forward_batch.forward_mode
+        not in (ForwardMode.EXTEND, getattr(ForwardMode, "SPLIT_PREFILL", ForwardMode.EXTEND))
         or hidden_states.shape[0] == 0
         or moe.shared_experts is None
         or moe.num_fused_shared_experts

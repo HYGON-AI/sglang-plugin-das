@@ -1,6 +1,7 @@
 import functools
 import importlib.util
 import logging
+import os
 from typing import Optional
 import torch
 from sglang.kernels.jit.utils import cache_once
@@ -19,6 +20,9 @@ _HCU_AUTO_N256_SGL_PROFILE_K = 4096
 _AUTO_AITER_DISABLED = False
 _AUTO_SGL_DISABLED = False
 _HIP_BF16_OUT_DTYPE_SUPPORTED: Optional[bool] = None
+_HCU_NN_WEIGHT_CACHE_ATTR = "_sglang_hcu_nn_weight_cache"
+_HCU_ROCBLAS_NN_MIN_OUT_FEATURES = 128
+_HCU_ROCBLAS_NN_ENABLED = _is_hcu and get_bool_env_var("SGLANG_HCU_ROCBLAS_NN", "true")
 _HPC_GEMM_WEIGHT_CACHE_ATTR = '_sglang_bf16xfp32_weight_cache'
 _HPC_GEMM_WEIGHT_SCALE = 1.0 / 256.0
 _hpc_gemm_enabled = False
@@ -96,11 +100,103 @@ def _hip_bf16_out_dtype_error(exc: BaseException) -> bool:
     message = str(exc).lower()
     return 'out_dtype' in message or 'not implemented' in message
 
+def prepare_hcu_nn_weight(y: torch.Tensor, *, refresh: bool = False) -> Optional[torch.Tensor]:
+    """Return a cached contiguous (K, M) BF16 transpose of (M, K) weight `y`
+    so `torch.mm(x, y_t)` dispatches rocBLAS `NN` (`Cijk_Ailk_Bljk_BBH`) instead of `TN`.
+    """
+    if not _HCU_ROCBLAS_NN_ENABLED:
+        return None
+    if (
+        not isinstance(y, torch.Tensor)
+        or not y.is_cuda
+        or y.device.type == "meta"
+        or y.dtype != torch.bfloat16
+        or y.dim() != 2
+        or not y.is_contiguous()
+        or y.requires_grad
+        or y.shape[0] < _HCU_ROCBLAS_NN_MIN_OUT_FEATURES
+    ):
+        return None
+
+    cache_key = (
+        y.data_ptr(),
+        tuple(y.shape),
+        tuple(y.stride()),
+        y.device.index,
+        y.dtype,
+    )
+    cache = getattr(y, _HCU_NN_WEIGHT_CACHE_ATTR, None)
+    if cache is not None and cache[0] == cache_key:
+        if refresh:
+            with torch.no_grad():
+                cache[1].copy_(y.t())
+        version = None if y.is_inference() else y._version
+        y._hcu_nn = (y.data_ptr(), version, cache[1])
+        return cache[1]
+
+    # Never allocate into a CUDA/HIP graph private pool during stream capture.
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
+    with torch.no_grad():
+        y_t = y.t().contiguous()
+    setattr(y, _HCU_NN_WEIGHT_CACHE_ATTR, (cache_key, y_t))
+    version = None if y.is_inference() else y._version
+    y._hcu_nn = (y.data_ptr(), version, y_t)
+    return y_t
+
+
+def prepare_hcu_nn_weights(model):
+    """Prepare readonly NN operands locally after model loading or IPC attach."""
+    import os
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    if not _is_hcu or not envs.SGLANG_HCU_ROCBLAS_NN.get() or os.getenv("WEIGHT_CACHE") == "daemon":
+        return
+    for module in model.modules():
+        if type(module).__name__ != "MoEGate" and not (
+            isinstance(getattr(module, "quant_method", None), UnquantizedLinearMethod)
+            and getattr(module, "bias", None) is None
+        ):
+            continue
+        prepare_hcu_nn_weight(getattr(module, "weight", None), refresh=True)
+
+
+def _nn_operand(weight):
+    entry = getattr(weight, "_hcu_nn", None)
+    if entry is None:
+        return None
+    ptr, version, packed = entry
+    if weight.data_ptr() == ptr and (version is None or version == weight._version):
+        return packed
+    return None
+
+
+def around_unquantized_linear(original, method, layer, x, bias=None):
+    if torch.compiler.is_compiling():
+        return original(method, layer, x, bias)
+    if bias is None and x.dtype == torch.bfloat16 and x.ndim >= 2 and x.shape[-1] in (5120, 15360):
+        from hcu_sglang.layers.quantization.dsv41_decode_gemm import try_linear
+
+        result = try_linear(x, layer.weight)
+        if result is not None:
+            return result
+    rhs = _nn_operand(layer.weight)
+    if rhs is not None and bias is None and x.dtype == torch.bfloat16 and x.is_contiguous():
+        # Preserve upstream explicit backend selection and compilation paths.
+        from sglang.srt.layers.quantization import unquant
+        if not unquant._use_aiter and not unquant.get_bf16_gemm_backend().is_cutedsl():
+            y = torch.mm(x.reshape(-1, x.shape[-1]), rhs, out_dtype=x.dtype)
+            return y.view(*x.shape[:-1], rhs.shape[1])
+    return original(method, layer, x, bias)
+
+
 def _linear_bf16_fp32_cublas(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     global _HIP_BF16_OUT_DTYPE_SUPPORTED
     if x.is_cuda and x.dtype == torch.bfloat16 and (y.dtype == torch.bfloat16):
         if _is_hcu:
-            return torch.mm(x, y.t(), out_dtype=x.dtype).float()
+            rhs = _nn_operand(y)
+            return torch.mm(x, rhs if rhs is not None else y.t(), out_dtype=x.dtype).float()
         if not _is_hip:
             return torch.mm(x, y.t(), out_dtype=torch.float32)
         if _HIP_BF16_OUT_DTYPE_SUPPORTED is not False:
@@ -267,8 +363,19 @@ def linear_bf16_fp32(x: torch.Tensor, y: torch.Tensor, *, hpc_kernel_min_m: Opti
         z = torch.empty(x.size(0), y.size(0), dtype=torch.float32, device=x.device)
         deep_gemm_wrapper.gemm_nt_bf16bf16f32(x, y, z)
         return z
-    elif _linear_bf16_fp32_algo == 'lightop':
+    elif _linear_bf16_fp32_algo == 'lightop' or (
+        _is_hcu and _linear_bf16_fp32_algo == 'cublas'
+        and envs.SGLANG_HCU_DSV41_DECODE_GEMM.get() == "hybrid"
+    ):
+        from hcu_sglang.layers.quantization.dsv41_decode_gemm import try_linear
+
+        result = try_linear(x, y, fp32_output=True)
+        if result is not None:
+            return result
+        if _linear_bf16_fp32_algo == 'cublas':
+            return _linear_bf16_fp32_cublas(x, y)
         from lightop import gemm_ops
+
         return gemm_ops.gemm(x, y, out_dtype=torch.float32)
     else:
         return _linear_bf16_fp32_cublas(x, y)

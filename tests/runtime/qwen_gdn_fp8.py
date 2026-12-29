@@ -90,18 +90,23 @@ class QwenGdnFp8Tests(TestCase):
             self.assertFalse(gdn_fp8._supports_fusion(self.layer, self.launch_input))
 
     def test_opt_in_registers_gdn_forward(self):
+        from hcu_sglang.layers.attention.linear.gdn_ssm_replay import integration
+
         target = "sglang.srt.models.qwen3_5.Qwen3_5GatedDeltaNet.forward"
         for enabled in (False, True):
             with (
                 self.subTest(enabled=enabled),
-                patch.object(qwen3_5, "get_bool_env_var", return_value=enabled),
+                patch.object(
+                    qwen3_5, "get_bool_env_var",
+                    side_effect=lambda name: enabled and name == "SGLANG_HCU_QWEN_GDN_RMS_FP8_FUSION",
+                ),
+                patch.object(qwen3_5.gdn_int8, "enabled", False),
                 patch.object(HookRegistry, "register") as register,
             ):
                 qwen3_5.register()
             calls = [call for call in register.call_args_list if call.args[0] == target]
-            self.assertEqual(len(calls), int(enabled))
-            if enabled:
-                self.assertIs(calls[0].args[1], gdn_fp8.around_forward)
+            expected = gdn_fp8.around_forward if enabled else integration.around_forward
+            self.assertEqual([call.args for call in calls], [(target, expected, qwen3_5.HookType.AROUND)])
 
     def test_provider_selection_with_current_and_new_lightop(self):
         from hcu_sglang.layers.attention.fla import gated_norm_fp8
@@ -173,7 +178,7 @@ class QwenGdnFp8Tests(TestCase):
                     (compressed_fp8.Q, "apply_fp8_linear", fp8_linear.apply_fp8_linear),
                     (compressed_fp8.Q.CompressedTensorsW8A8Fp8, "apply_weights", compressed_fp8.apply_weights),
                     (fp8_linear, "_is_hcu", True),
-                    (fp8_linear, "fp8_gemm", gemm),
+                    (fp8_linear, "fast_fp8_gemm", gemm),
                     (fp8_linear.N, "scaled_fp8_quant", Mock(side_effect=AssertionError("requantization"))),
                 )
                 for obj, name, value in replacements:

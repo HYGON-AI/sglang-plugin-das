@@ -55,7 +55,11 @@ from sglang.srt.layers.quantization.compressed_tensors.utils import (
 )
 from hcu_sglang.layers.quantization.slimquant_w4a8 import SlimQuantW4A8Int8LinearMethod
 from hcu_sglang.layers.quantization.w4a8_utils import w4a8_weight_repack_impl
-from sglang.srt.utils import get_bool_env_var, set_weight_attrs
+from sglang.srt.utils import get_bool_env_var
+try:
+    from sglang.srt.layers.utils import set_weight_attrs
+except ImportError:
+    from sglang.srt.utils import set_weight_attrs
 from hcu_sglang.utils.detection import is_hcu as is_hcu
 
 _is_hcu = is_hcu()
@@ -397,6 +401,19 @@ def _resolve_w4a8_tpmoe_backend(
 ) -> str:
     backend = normalize_w4a8_tpmoe_backend(requested_backend, env_name=env_name)
     if backend == W4A8_TPMOE_BACKEND_AUTO:
+        # Select the native plugin W4A8 path before packing TP weights. With
+        # LightOp Marlin disabled, the legacy method would pass use_int4_w4a8
+        # to upstream TritonMoeQuantInfo, which has no such field in SGLang 1.0.
+        if (
+            _use_int4_w4a8
+            and not _use_lightop_w4a8_marlin_moe
+            and get_moe_a2a_backend().is_none()
+        ):
+            if _use_aiter_moe:
+                _ensure_aiter_w4a8_marlin_available()
+                return W4A8_TPMOE_BACKEND_AITER
+            _ensure_lightop_w4a8_triton_available()
+            return W4A8_TPMOE_BACKEND_TRITON
         if _try_ensure_backend_available(_ensure_lightop_w4a8_marlin_available):
             return W4A8_TPMOE_BACKEND_LIGHTOP
         if _try_ensure_backend_available(_ensure_aiter_w4a8_marlin_available):
@@ -708,10 +725,13 @@ def fused_experts_impl_w4a8_triton(
         if qactivated is None:
             gate, up = cache1.chunk(2, dim=-1)
             if activation == "silu":
-                if swiglu_limit is not None:
-                    gate = gate.clamp(max=swiglu_limit)
-                    up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
-                activated = F.silu(gate) * up
+                if swiglu_limit is None:
+                    activated = F.silu(gate) * up
+                else:
+                    activated = (
+                        F.silu(gate.float().clamp(max=swiglu_limit))
+                        * up.float().clamp(-swiglu_limit, swiglu_limit)
+                    ).to(cache1.dtype)
             elif activation == "gelu":
                 activated = F.gelu(gate) * up
             elif activation == "situ":
@@ -821,6 +841,31 @@ def _layer_in_w8a8_include(
     return any(_w8a8_glob_match(layer_name, pat) for pat in include_list)
 
 
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod as _DenseLinear
+
+
+class _KimiMixedQKVG(_DenseLinear):
+    def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
+                       input_size, output_size, params_dtype, **attrs):
+        from sglang.srt.layers.parameter import ChannelQuantScaleParameter
+
+        if len(output_partition_sizes) != 4:
+            raise ValueError("Kimi mixed projection requires Q, K, V and gate partitions")
+        super().create_weights(layer, input_size_per_partition, output_partition_sizes,
+                               input_size, output_size, params_dtype, **attrs)
+        self.qkv_rows = sum(output_partition_sizes[:3])
+        layer.register_parameter("weight_scale", ChannelQuantScaleParameter(
+            data=torch.ones((sum(output_partition_sizes), 1), dtype=torch.float32),
+            output_dim=0, weight_loader=attrs.get("weight_loader"),
+        ))
+
+    def process_weights_after_loading(self, layer):
+        rows = self.qkv_rows
+        qkv = layer.weight.data[:rows]
+        qkv.copy_(qkv.float() * layer.weight_scale.data[:rows])
+        super().process_weights_after_loading(layer)
+
+
 class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
     supports_kimi_k3_quantized_latent_projections = True
 
@@ -845,6 +890,7 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
         # default; DeepSeek / Kimi still quantize dense Linear unless listed
         # in ignore. Mixed W4+W8 checkpoints also list dense W8 modules in
         # mixed_precision.w8a8_include.
+        self.kimi_mixed_qkvg = False
         self.experts_only_linear = experts_only_linear
         self.w8a8_include = list(w8a8_include or [])
         self.packed_modules_mapping = packed_modules_mapping or {}
@@ -872,6 +918,20 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
     def from_config(cls, config: Dict[str, any]) -> "SlimQuantW4A8Int8MarlinConfig":
         archs = _hf_architectures(config.get("hf_config"))
         experts_only_linear = any(arch in _QWEN4_EXP_ARCHS for arch in archs)
+        mixed_qkvg = False
+        ignore = config.get("ignore")
+        if any(a in ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration") for a in archs):
+            excluded = config.get("modules_to_not_convert") or []
+            if excluded:
+                mixed_qkvg = "self_attn.g_proj" in excluded and not any(
+                    f"self_attn.{p}_proj" in excluded for p in "qkv"
+                )
+                ignore = list(ignore or []) + [
+                    rf"re:(?:.*\.)?{re.escape(name)}(?:\..*)?$" for name in excluded
+                ]
+            elif ignore and "re:.*self_attn.*" in ignore and "re:.*shared_experts.*" in ignore:
+                experts_only_linear = True
+            logger.info("Kimi SlimQuant experts_only_linear=%s exclusions=%d", experts_only_linear, len(ignore or []))
         mixed = config.get("mixed_precision") or {}
         w8a8 = mixed.get("w8a8_include") or {}
         checkpoint_format = config.get("checkpoint_format")
@@ -898,8 +958,8 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
                 if group["weights"]["num_bits"] == 8
                 for target in group["targets"]
             ]
-        return cls(
-            ignore=config.get("ignore"),
+        result = cls(
+            ignore=ignore,
             experts_only_linear=experts_only_linear,
             w8a8_include=list(w8a8.get("modules") or []),
             packed_modules_mapping=config.get("packed_modules_mapping") or {},
@@ -907,6 +967,8 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
             checkpoint_format=checkpoint_format,
             linear_targets=linear_targets,
         )
+        result.kimi_mixed_qkvg = mixed_qkvg
+        return result
 
     @staticmethod
     def _supports_compressed_config(config) -> bool:
@@ -966,6 +1028,8 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
         if isinstance(layer, LinearBase):
+            if self.kimi_mixed_qkvg and prefix.endswith(".self_attn.fused_qkvg_proj"):
+                return _KimiMixedQKVG()
             fused_mapping = getattr(self, "packed_modules_mapping", {}) or {}
             # Kimi-K3 INT4 (from mxfp4_to_int4.py) only quantizes the routed
             # experts; dense layers stay in BF16 and are listed in the
@@ -1093,7 +1157,277 @@ class SlimQuantW4A8Int8MarlinConfig(QuantizationConfig):
             getattr(layer, name + "_scale").data.div_(16.0)
 
 
-from hcu_sglang.layers.quantization.compressed_w4a8 import HCUW4A8Int8DeepEPMoEMethod
+class _DeferredW4A8Transpose:
+    def __init__(self, source):
+        self.source = source
+        self.value = None
+
+    def materialize(self):
+        if self.value is None:
+            self.value = self.source.t().contiguous()
+        return self.value
+
+
+def _load_local_w4a8(impl, param, loaded_weight, *args, **kwargs):
+    if isinstance(loaded_weight, _DeferredW4A8Transpose):
+        loaded_weight = loaded_weight.materialize()
+    return impl(param, loaded_weight, *args, **kwargs)
+
+
+class HCUW4A8Int8DeepEPMoEMethod(FusedMoEMethodBase):
+    # DeepEPMoE selects this method independently of the global CT config,
+    # which still resolves mixed W8A8 Linear layers.
+    hcu_w4a8_hipc = True
+
+    def __init__(self, quant_config, *, use_mega_moe=False):
+        if use_mega_moe:
+            from hcu_sglang.layers.moe.mega_moe import get_hcu_mega_moe_runtime
+            from sglang.srt.runtime_context import get_disagg
+            if (
+                get_hcu_mega_moe_runtime() != "deep_gemm"
+                and get_disagg().disaggregation_mode != "prefill"
+            ):
+                raise ValueError("HCU compressed-tensors W4A8 MegaMoE is prefill-only")
+        self.quant_config = quant_config
+        self.use_mega_moe = use_mega_moe
+
+    @staticmethod
+    def _load_compressed_weight(loader, param, loaded_weight, *args, layer=None, **kwargs):
+        skip = layer is not None and getattr(layer, "_skip_expert_location", False)
+        if skip and getattr(layer, "uses_expert_location", True):
+            # Legacy physical-id trees: draft experts keep logical ids and are
+            # remapped through the static draft EPLB map. This path transposes
+            # eagerly and is unchanged by the deferred transpose below, which
+            # only serves the native loader.
+            draft_map = getattr(layer, "_draft_logical_to_all_physical_map", None)
+            if draft_map is not None and "expert_id" in kwargs:
+                transposed = loaded_weight.t().contiguous()
+                eid = int(kwargs["expert_id"])
+                for pid in draft_map[eid]:
+                    if pid < 0:
+                        break
+                    kw = dict(kwargs)
+                    kw["expert_id"] = int(pid)
+                    layer._weight_loader_physical(param, transposed, *args, **kw)
+                return
+            return layer._weight_loader_physical(
+                param, loaded_weight.t().contiguous(), *args, **kwargs
+            )
+        # main #418: a remote expert never reaches a local write, so defer the
+        # transpose until _load_local_w4a8 materializes it on the first local
+        # replica.
+        if getattr(layer, "_hcu_defer_w4a8", False) and (
+            skip or loader == layer.weight_loader
+        ):
+            payload = _DeferredW4A8Transpose(loaded_weight)
+        else:
+            payload = loaded_weight.t().contiguous()
+        return loader(param, payload, *args, **kwargs)
+
+    def create_weights(
+        self,
+        layer,
+        num_experts,
+        hidden_size,
+        intermediate_size_per_partition,
+        params_dtype,
+        **extra_weight_attrs,
+    ):
+        if not getattr(layer, "_hcu_defer_w4a8", False) and callable(
+            getattr(layer, "_weight_loader_impl", None)
+        ):
+            layer._weight_loader_impl = functools.partial(
+                _load_local_w4a8, layer._weight_loader_impl
+            )
+            layer._hcu_defer_w4a8 = True
+
+        # Retain checkpoint names and CT loader partitioning until post-load.
+        # No actorder indices or zero points are needed for this qualified path.
+        extra_weight_attrs.update(is_transposed=True, quant_method="channel")
+        extra_weight_attrs["weight_loader"] = functools.partial(
+            self._load_compressed_weight, extra_weight_attrs["weight_loader"], layer=layer
+        )
+        shapes = {
+            "w13_weight_packed": (
+                num_experts,
+                hidden_size // 8,
+                2 * intermediate_size_per_partition,
+            ),
+            "w2_weight_packed": (
+                num_experts,
+                intermediate_size_per_partition // 8,
+                hidden_size,
+            ),
+            "w13_weight_scale": (num_experts, 1, 2 * intermediate_size_per_partition),
+            "w2_weight_scale": (num_experts, 1, hidden_size),
+            "w13_weight_shape": (num_experts, 2),
+            "w2_weight_shape": (num_experts, 2),
+        }
+        for name, shape in shapes.items():
+            dtype = params_dtype if name.endswith("scale") else torch.int32
+            param = torch.nn.Parameter(
+                torch.empty(shape, dtype=dtype), requires_grad=False
+            )
+            layer.register_parameter(name, param)
+            set_weight_attrs(param, extra_weight_attrs)
+
+    def create_moe_runner(self, layer, moe_runner_config):
+        if moe_runner_config.activation != "silu" or not moe_runner_config.is_gated:
+            raise ValueError("HCU W4A8 HIPC supports gated SiLU only")
+        if moe_runner_config.apply_router_weight_on_input:
+            raise ValueError("HCU W4A8 HIPC applies router weights on output only")
+        self.moe_runner_config = moe_runner_config
+        self.runner = None  # DeepEPMoE owns contiguous/masked compute.
+
+    @staticmethod
+    def _convert_packed_weight(weight):
+        weight = weight.transpose(1, 2).contiguous().view(torch.uint8)
+        # CT stores offset-8, low nibble first; HIPC reads signed, high first.
+        high = weight >> 4
+        weight <<= 4
+        weight |= high
+        weight ^= 0x88
+        return weight.view(torch.int8)
+
+    @staticmethod
+    def _channel_scale(scale):
+        scale = scale.transpose(1, 2).squeeze(-1).contiguous().float().unsqueeze(-1)
+        # CT has true scales; the reference SlimQuant checkpoint has scale/16.
+        scale.div_(16)
+        # Preserve the tested HCU vector-read mapping guard.
+        storage = torch.empty(
+            scale.numel() + (2 * 1024 * 1024) // 4,
+            dtype=torch.float32,
+            device=scale.device,
+        )
+        storage[: scale.numel()].copy_(scale.reshape(-1))
+        return storage[: scale.numel()].view_as(scale)
+
+    def process_weights_after_loading(self, layer):
+        if self.use_mega_moe:
+            if getattr(layer, "_mega_moe_weights_built", False):
+                return
+            from hcu_sglang.layers.moe.mega_moe import (
+                build_hcu_w4a8_mega_moe_experts_weights,
+            )
+            for prefix in ("w13", "w2"):
+                weight = self._convert_packed_weight(
+                    getattr(layer, prefix + "_weight_packed").data
+                )
+                layer.register_parameter(
+                    prefix + "_weight", Parameter(weight, requires_grad=False)
+                )
+                scale_name = prefix + "_weight_scale"
+                scale = self._channel_scale(getattr(layer, scale_name).data)
+                setattr(layer, scale_name, Parameter(scale, requires_grad=False))
+                delattr(layer, prefix + "_weight_packed")
+            build_hcu_w4a8_mega_moe_experts_weights(layer)
+            return
+
+        import deepgemm
+        from hcu_sglang.layers.moe.deepep_w4a8 import _hcu_deepep_dispatcher, configure_hipc
+
+        dispatcher = _hcu_deepep_dispatcher(layer)
+        mode = dispatcher.deepep_mode if dispatcher._dsv41_prefill_graphs else get_deepep_mode()
+        _use_w4a8_contiguous_hipc = get_bool_env_var("SGLANG_USE_W4A8_CONTIGUOUS_HIPC")
+        _use_w4a8_masked_hipc = get_bool_env_var("SGLANG_USE_W4A8_MASKED_HIPC")
+        configure_hipc(
+            layer,
+            masked=_use_w4a8_masked_hipc and mode.enable_low_latency(),
+            contiguous=_use_w4a8_contiguous_hipc and mode.enable_normal(),
+        )
+        normal_layout = "hipc" if _use_w4a8_contiguous_hipc else "marlin"
+        ll_layout = "hipc" if _use_w4a8_masked_hipc else "marlin_masked"
+        layout = normal_layout if mode.enable_normal() else ll_layout
+        layouts = {layout}
+        if mode.enable_low_latency():
+            layouts.add(ll_layout)
+        if mode.enable_normal() and normal_layout == "marlin":
+            if self.moe_runner_config.swiglu_limit is not None:
+                raise RuntimeError(
+                    "LightOp Marlin apply_ep does not support V4.1 swiglu_limit; "
+                    "set SGLANG_USE_W4A8_CONTIGUOUS_HIPC=1"
+                )
+        for name in (() if "hipc" not in layouts else (
+            "pack_w4a8_moe_hipc_weight",
+            "m_grouped_w4a8_gemm_nt_contiguous_hipc",
+            "m_grouped_w4a8_gemm_nt_masked_hipc",
+        )):
+            if not hasattr(deepgemm, name):
+                raise RuntimeError(f"HCU W4A8 DeepEP requires deepgemm.{name}")
+        w13 = self._convert_packed_weight(layer.w13_weight_packed.data)
+        w2 = self._convert_packed_weight(layer.w2_weight_packed.data)
+        intermediate_size = w2.shape[-1] * 2
+        padded_size = ((intermediate_size + 127) // 128) * 128
+        layer.w4a8_intermediate_size = intermediate_size
+        layer.w4a8_padded_intermediate_size = (
+            padded_size if layout == "hipc" else intermediate_size
+        )
+        layer.w4a8_ll_padded_intermediate_size = (
+            padded_size if ll_layout == "hipc" else intermediate_size
+        )
+        for prefix, weight in (("w13", w13), ("w2", w2)):
+            packed_layouts = {}
+            for target_layout in layouts:
+                # HIPC packing mutates its input. Clone only when auto mode
+                # genuinely requires different normal and low-latency layouts.
+                current = weight.clone() if len(layouts) > 1 else weight
+                if target_layout == "hipc":
+                    if prefix == "w2" and padded_size != intermediate_size:
+                        current = F.pad(current, (0, (padded_size - intermediate_size) // 2))
+                    packed = deepgemm.pack_w4a8_moe_hipc_weight(current)
+                else:
+                    packed = w4a8_weight_repack_impl(
+                        current, use_deepep=target_layout == "marlin_masked"
+                    )
+                packed_layouts[target_layout] = packed
+            layer.register_parameter(
+                prefix + "_weight",
+                torch.nn.Parameter(packed_layouts[layout], requires_grad=False),
+            )
+            if mode.is_auto() and ll_layout != layout:
+                layer.register_parameter(
+                    prefix + "_weight_low_latency",
+                    torch.nn.Parameter(packed_layouts[ll_layout], requires_grad=False),
+                )
+            delattr(layer, prefix + "_weight_packed")
+            scale_name = prefix + "_weight_scale"
+            scale = self._channel_scale(getattr(layer, scale_name).data)
+            setattr(layer, scale_name, torch.nn.Parameter(scale, requires_grad=False))
+        self.configure_deepep_dispatcher(layer, dispatcher=dispatcher)
+        logger.info_once(
+            "HCU W4A8 reference DeepEP enabled: normal=INT8, low_latency=INT8; "
+            f"contiguous_hipc={_use_w4a8_contiguous_hipc}, masked_hipc={_use_w4a8_masked_hipc}"
+        )
+
+    @staticmethod
+    def configure_deepep_dispatcher(layer, dispatcher=None):
+        if dispatcher is None:
+            from hcu_sglang.layers.moe.deepep_w4a8 import _hcu_deepep_dispatcher
+
+            dispatcher = _hcu_deepep_dispatcher(layer)
+        layer.dispatcher.set_quant_config(
+            {
+                **(dispatcher.quant_config or {}),
+                "normal_dispatcher_output_dtype": "int8",
+                "low_latency_dispatcher_output_dtype": "int8",
+                "normal_expert_alignment": 256,
+                "hcu_w4a8_int8_dispatch": True,
+                "hcu_w4a8_deepep_ll_producer_event": True,
+            }
+        )
+
+    def apply(self, layer, dispatch_output):
+        return layer.run_moe_core(dispatch_output)
+
+    def apply_ep(self, **kwargs):
+        # Keep the reference Marlin fallback without recreating the CT scheme.
+        if self.moe_runner_config.swiglu_limit is not None:
+            raise RuntimeError(
+                "LightOp Marlin apply_ep does not support V4.1 swiglu_limit; "
+                "set SGLANG_USE_W4A8_CONTIGUOUS_HIPC=1"
+            )
+        return SlimQuantW4A8Int8MarlinMoEMethod.apply_ep(self, **kwargs)
 
 
 @torch._dynamo.disable()
@@ -1248,7 +1582,7 @@ class SlimQuantW4A8Int8MarlinMoEMethod:
             build_hcu_w4a8_mega_moe_experts_weights(layer)
             return
         if not _use_lightop_w4a8_marlin_moe:
-            if self.use_deepep:
+            if self.use_deepep or getattr(getattr(layer, "dispatcher", None), "hcu_mori_hipc", False):
                 from deepgemm import pack_w4a8_moe_hipc_weight
 
                 if _is_hcu and get_bool_env_var("SGLANG_USE_W4A8_CONTIGUOUS_HIPC"):
@@ -1927,6 +2261,10 @@ class SlimQuantW4A8Int8AiterMoEMethod:
             layer.w2_weight_scale = Parameter(
                 layer.w2_weight_scale.data * scale_mul, requires_grad=False
             )
+            if _is_hcu:
+                from hcu_sglang.layers.quantization.slimquant_deepep import configure_layer
+
+                configure_layer(layer)
             self._ep_use_marlin = False
             return
 
@@ -2033,6 +2371,14 @@ class SlimQuantW4A8Int8AiterMoEMethod:
             assert x.size(0) == e, f"{x.size(0)} == {e}"
             m = x.size(1)
 
+        # K3 SiTU needs the same activation at kernel selection and execution.
+        activation = self.moe_runner_config.activation
+        epilogue = {}
+        if activation == "situ":
+            epilogue = dict(
+                gemm1_alpha=self.moe_runner_config.gemm1_alpha,
+                gemm1_limit=self.moe_runner_config.gemm1_clamp_limit,
+            )
         status, moe_config = _lookup_aiter_w4a8_config(
             **_aiter_w4a8_config_kwargs(
                 M=m,
@@ -2044,6 +2390,7 @@ class SlimQuantW4A8Int8AiterMoEMethod:
                 block_size=None,
                 dtype=x.dtype,
                 quant_type=MoeQuantType.W4A8,
+                activation=activation,
             )
         )
         if not status:
@@ -2076,7 +2423,8 @@ class SlimQuantW4A8Int8AiterMoEMethod:
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             moe_config=moe_config,
-            activation="silu",
+            activation=activation,
+            **epilogue,
             w1_scale=layer.w13_weight_scale,
             w2_scale=layer.w2_weight_scale,
             global_num_experts=global_num_experts,

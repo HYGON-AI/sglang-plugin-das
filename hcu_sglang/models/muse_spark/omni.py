@@ -24,11 +24,8 @@ from hcu_sglang.layers.muse_spark.muse_spark_navit import (
     get_navit_video_patch_count,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from hcu_sglang.models.muse_spark.model import MuseSparkTextForCausalLM
@@ -38,7 +35,11 @@ from sglang.srt.multimodal.mm_utils import (
     get_dp_encoder_lb_assignment,
 )
 from sglang.srt.runtime_context import get_disagg, get_mm, get_parallel
-from sglang.srt.utils import add_prefix, is_cpu
+from sglang.srt.utils import is_cpu
+try:
+    from sglang.srt.layers.utils import add_prefix
+except ImportError:
+    from sglang.srt.utils import add_prefix
 
 
 def _run_dp_sharded_encode(

@@ -9,7 +9,7 @@ import inspect
 from functools import lru_cache
 from types import FunctionType
 
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage
 
 
 def supports_decode_radix_mtp(cfg):
@@ -56,15 +56,13 @@ def _allow_glm53_mtp(original):
 
 
 def resolve_pd_disaggregation(server_args, previous):
-    if is_hcu():
+    if is_hcu() and not sglang_has_kv_storage():
         from hcu_sglang.layers.glm53_decode import model_matches
         from sglang.srt.arg_groups.model_override_base import model_config_of
         from sglang.srt.arg_groups.overrides import resolving_view
 
-        if (
-            supports_decode_radix_mtp(resolving_view(server_args))
-            and model_matches(model_config_of(server_args).hf_config)
-        ):
+        view = resolving_view(server_args)
+        if supports_decode_radix_mtp(view) and model_matches(model_config_of(server_args).hf_config):
             return _allow_glm53_mtp(previous)(server_args)
     return previous(server_args)
 

@@ -1,0 +1,18 @@
+{
+  "line": "main",
+  "kind": "development",
+  "sglang": "1.0.1",
+  "upstream_ref": "v1.0.1",
+  "upstream_sha": "48602b700b00aab999a28a1925c8012bec4c604a",
+  "base_image": "10.16.1.152:5000/hcu/base_env/sglang:1.0.0.dev0-ubuntu22.04-dtk2610-py3.12-20261223-2203",
+  "environment": "main tracks latest sglang release tag (v1.0.1); daily 1.0.0.dev0 image packages replaced by adapter-das main + upstream v1.0.1 + plugin main",
+  "validation": {
+    "L0": "pass",
+    "L1": "not-run",
+    "L1.5": "not-run",
+    "L1.6": "not-run",
+    "coverage": "not-run",
+    "L2": "not-run"
+  },
+  "validated_at": "2026-12-24"
+}

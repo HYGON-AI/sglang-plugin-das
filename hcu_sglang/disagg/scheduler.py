@@ -24,11 +24,15 @@ def init_disaggregation(self):
 
     self.mm_receiver = None
     self.disagg_prefill_bootstrap_queue = None
+    # The scheduler core reads this list in every mode (request_lists, abort bookkeeping).
+    # release 1.0.0 (2026-12-16): without it the scheduler died at its first idle iteration.
+    self.disagg_prefill_transfer_queue = native.IndexedReqList(
+        native.ListKind.PD_SENDING, abort=self._abort_prefill_transfer
+    )
     self.disagg_prefill_inflight_queue = None
     self.disagg_decode_prealloc_queue = None
     self.disagg_decode_transfer_queue = None
 
-    self.disaggregation_mode = native.DisaggregationMode(native.get_disagg().disaggregation_mode)
     self.transfer_backend = native.TransferBackend(
         native.get_disagg().disaggregation_transfer_backend
     )
@@ -124,6 +128,9 @@ def init_disaggregation(self):
         if self.draft_worker is not None
         else None
     )
+    # DFLASH draft KV rings are not part of the HCU PD transfer path; the
+    # v1.0.1 queue constructors require the argument, so pass it empty.
+    draft_kv_ring = None
 
     if self.spec_algorithm.carries_draft_hidden_states():
         # Derive the rank-uniform PD wire schema from config because only the
@@ -216,6 +223,7 @@ def init_disaggregation(self):
             max_total_num_tokens=self.max_total_num_tokens,
             num_reserved_decode_tokens=native.get_disagg().num_reserved_decode_tokens,
             transfer_backend=self.transfer_backend,
+            draft_kv_ring=draft_kv_ring,
         )
 
     elif self.disaggregation_mode == native.DisaggregationMode.PREFILL:
@@ -246,6 +254,7 @@ def init_disaggregation(self):
             scheduler=self,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
             transfer_backend=self.transfer_backend,
+            draft_kv_ring=draft_kv_ring,
         )
         # The prefill requests that are in the middle of kv sending
         self.disagg_prefill_inflight_queue: native.List[native.Req] = []
@@ -274,6 +283,13 @@ def init_disaggregation(self):
             scheduler=self,
         )
 
+
+
+def _process_deferred_reqs_default(self):
+    deferred = getattr(self, "_forward_deferred_reqs", None)
+    if deferred:
+        self._forward_deferred_reqs = []
+        self.process_input_requests(deferred)
 
 
 def register_hooks():
@@ -309,6 +325,9 @@ def register_hooks():
         native.Scheduler._begin_scheduler_iteration = (
             _begin_scheduler_iteration_default
         )
+
+    if not hasattr(native.Scheduler, "_process_deferred_reqs"):
+        native.Scheduler._process_deferred_reqs = _process_deferred_reqs_default
 
     HookRegistry.register(
         "sglang.srt.managers.scheduler.Scheduler.init_disaggregation",

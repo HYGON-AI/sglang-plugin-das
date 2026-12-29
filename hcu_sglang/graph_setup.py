@@ -8,6 +8,7 @@ if TYPE_CHECKING:
 
 from typing import Any, Optional
 from sglang.srt.model_executor.model_runner_components import cuda_graph_setup as N
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils import get_bool_env_var
 from hcu_sglang.utils.detection import is_hcu
 
@@ -127,11 +128,11 @@ def refresh_deep_gemm_layout_memory_budget(
     else:
         if model_runner.is_draft_worker:
             moe_runner_backend = (
-                N.get_spec().speculative_moe_runner_backend
+                get_spec().speculative_moe_runner_backend
                 or N.get_exec().moe.moe_runner_backend
             )
             moe_a2a_backend = (
-                N.get_spec().speculative_moe_a2a_backend or N.get_exec().moe.moe_a2a_backend
+                get_spec().speculative_moe_a2a_backend or N.get_exec().moe.moe_a2a_backend
             )
         else:
             moe_runner_backend = N.get_exec().moe.moe_runner_backend
@@ -158,12 +159,16 @@ def refresh_deep_gemm_layout_memory_budget(
         set_masked_standard_layout_memory_budget,
     )
 
+    from hcu_sglang.disagg.pp_nextn import _draft_group
+
     parallel = N.get_parallel()
-    if parallel.pp_size > 1:
+    memory_group = _draft_group.get()
+    if memory_group is None and parallel.pp_size > 1:
         # The speculative draft runner exists only on the last PP stage, so a
         # world-group all-reduce here would deadlock against the collectives
         # the other stages enter. Every rank of this TP group runs this branch.
         memory_group = parallel.tp_group
+    if memory_group is not None:
         distributed = memory_group.world_size > 1
     else:
         memory_group = parallel.world_group

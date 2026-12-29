@@ -62,6 +62,28 @@ def register() -> None:
     )
 
 
+def _constructor_stand_ins(flash_attn_varlen_func, flash_attn_with_kvcache):
+    """Modules under the names the host constructor binds its FlashAttention functions from. SGLang v0.5.22
+    takes all three names from sgl_kernel.flash_attn; v1.0.0 takes the scheduler metadata from sgl_fa3 and the
+    two kernels from sglang.kernels.ops.attention.flash_attention_v3 -- CUDA builds the HCU image does not carry,
+    so those imports fail there before anything else. For the length of the constructor each name answers with
+    HCU's: the no-op metadata, and the two kernels of the interface that _fa_kernels[3] is bound to below."""
+    stand_ins = {}
+    stand_in = types.ModuleType("sgl_kernel.flash_attn")
+    stand_in.flash_attn_varlen_func = flash_attn_varlen_func
+    stand_in.flash_attn_with_kvcache = flash_attn_with_kvcache
+    stand_in.get_scheduler_metadata = lambda *args, **kwargs: None
+    stand_ins["sgl_kernel.flash_attn"] = stand_in
+    stand_in = types.ModuleType("sgl_fa3")
+    stand_in.get_scheduler_metadata = lambda *args, **kwargs: None
+    stand_ins["sgl_fa3"] = stand_in
+    stand_in = types.ModuleType("sglang.kernels.ops.attention.flash_attention_v3")
+    stand_in.flash_attn_varlen_func = flash_attn_varlen_func
+    stand_in.flash_attn_with_kvcache = flash_attn_with_kvcache
+    stand_ins["sglang.kernels.ops.attention.flash_attention_v3"] = stand_in
+    return stand_ins
+
+
 def around_init(original_fn, backend, *args, **kwargs):
     if not is_hcu():
         return original_fn(backend, *args, **kwargs)
@@ -71,31 +93,34 @@ def around_init(original_fn, backend, *args, **kwargs):
         flash_attn_with_kvcache,
     )
 
-    module_name = "sgl_kernel.flash_attn"
-    previous = sys.modules.get(module_name)
-    compatibility_module = types.ModuleType(module_name)
-    compatibility_module.flash_attn_varlen_func = flash_attn_varlen_func
-    compatibility_module.flash_attn_with_kvcache = flash_attn_with_kvcache
-    compatibility_module.get_scheduler_metadata = lambda *args, **kwargs: None
-    sys.modules[module_name] = compatibility_module
+    stand_ins = _constructor_stand_ins(flash_attn_varlen_func, flash_attn_with_kvcache)
+    previous = {name: sys.modules.get(name) for name in stand_ins}
+    sys.modules.update(stand_ins)
     try:
         result = original_fn(backend, *args, **kwargs)
     finally:
-        if previous is None:
-            sys.modules.pop(module_name, None)
-        else:
-            sys.modules[module_name] = previous
-    # 0.5.22 binds both names at module import and the forward methods call
-    # those module globals. Assign the module's current values, not the raw
-    # plugin functions: the registry's wrapper chain (BEFORE/AFTER hooks) must
-    # stay in front of the plugin AROUND hook.
-    fb_module = sys.modules.get("sglang.srt.layers.attention.flashattention_backend")
-    if fb_module is not None:
-        backend.flash_attn_varlen_func = fb_module.flash_attn_varlen_func
-        backend.flash_attn_with_kvcache = fb_module.flash_attn_with_kvcache
+        for name, module in previous.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+    if hasattr(backend, "_fa_kernels"):
+        # 1.0 dispatches through per-version entries, not module globals.
+        # The HCU interface handles both standard BSHD and opt-in BHSD pages.
+        if 3 in backend._fa_kernels:
+            backend._fa_kernels[3] = (flash_attn_varlen_func, flash_attn_with_kvcache)
     else:
-        backend.flash_attn_varlen_func = flash_attn_varlen_func
-        backend.flash_attn_with_kvcache = flash_attn_with_kvcache
+        # 0.5.22 binds both names at module import and the forward methods call
+        # those module globals. Assign the module's current values, not the raw
+        # plugin functions: the registry's wrapper chain (BEFORE/AFTER hooks) must
+        # stay in front of the plugin AROUND hook.
+        fb_module = sys.modules.get("sglang.srt.layers.attention.flashattention_backend")
+        if fb_module is not None:
+            backend.flash_attn_varlen_func = fb_module.flash_attn_varlen_func
+            backend.flash_attn_with_kvcache = fb_module.flash_attn_with_kvcache
+        else:
+            backend.flash_attn_varlen_func = flash_attn_varlen_func
+            backend.flash_attn_with_kvcache = flash_attn_with_kvcache
     backend._get_scheduler_metadata = None
     backend._get_fa_runtime_policy = None
     from hcu_sglang.utils.detection import get_gcn_arch
@@ -110,6 +135,7 @@ def around_init(original_fn, backend, *args, **kwargs):
         and getattr(backend, "page_size", None) == 64
         and len(architectures) == 1
         and architectures[0] in (
+            "HYV3ForCausalLM",
             "Qwen3_5ForConditionalGeneration",
             "Qwen3_5MoeForConditionalGeneration",
             "Qwen3_5ForCausalLM",
@@ -124,7 +150,7 @@ def around_init(original_fn, backend, *args, **kwargs):
 
 def around_prepare_paged_mha_query(
     original, backend, q, q_rope, k_rope, layer, *,
-    logical_batch_size, kv_head_num, is_prefill,
+    logical_batch_size, kv_head_num, is_prefill, ver,
 ):
     import torch
 
@@ -133,7 +159,7 @@ def around_prepare_paged_mha_query(
             or q_rope is not None or k_rope is not None):
         return original(backend, q, q_rope, k_rope, layer,
             logical_batch_size=logical_batch_size, kv_head_num=kv_head_num,
-            is_prefill=is_prefill)
+            is_prefill=is_prefill, ver=ver)
     if layer.k_scale is not None or layer.v_scale is not None:
         raise RuntimeError(
             "HCU BF16 query with FP8 E5M2 KV requires unscaled KV cache; "
@@ -180,6 +206,26 @@ def _call_without_kv_store(original_fn, *args, **kwargs):
     return original_fn(*args, **kwargs)
 
 
+def _forward_with_activation_dtype(original_fn, backend, *args, **kwargs):
+    # FA3 quantizes Q internally for FP8 KV. The HCU wheel returns BF16
+    # without an output buffer, but the next projection expects the input dtype.
+    q = args[0] if args else kwargs.get("q")
+    result = _call_without_kv_store(original_fn, backend, *args, **kwargs)
+    if (
+        getattr(q, "dtype", None) != torch.float16
+        or getattr(backend, "fa_impl_ver", None) != 3
+        or getattr(backend, "kv_cache_dtype", None) not in (
+            torch.float8_e4m3fn, torch.float8_e5m2
+        )
+    ):
+        return result
+    output = result[0] if isinstance(result, tuple) else result
+    if getattr(output, "dtype", None) != torch.bfloat16:
+        return result
+    output = output.to(q.dtype)
+    return (output, *result[1:]) if isinstance(result, tuple) else output
+
+
 def around_forward_extend(original_fn, *args, **kwargs):
     if not is_hcu():
         return _call_without_kv_store(original_fn, *args, **kwargs)
@@ -189,13 +235,15 @@ def around_forward_extend(original_fn, *args, **kwargs):
     max_seq_len_k = getattr(metadata, "max_seq_len_k", None)
     previous = flashattention_interface._set_current_max_seq_len_k(max_seq_len_k)
     try:
-        return _call_without_kv_store(original_fn, *args, **kwargs)
+        return _forward_with_activation_dtype(original_fn, *args, **kwargs)
     finally:
         flashattention_interface._set_current_max_seq_len_k(previous)
 
 
 def around_forward_decode(original_fn, *args, **kwargs):
-    return _call_without_kv_store(original_fn, *args, **kwargs)
+    if not is_hcu():
+        return original_fn(*args, **kwargs)
+    return _forward_with_activation_dtype(original_fn, *args, **kwargs)
 
 
 def around_get_paged_mha_kv_cache(original_fn, backend, layer, *, head_group_num=1):
@@ -246,6 +294,7 @@ def prepare_paged_mha_query(
     logical_batch_size,
     kv_head_num,
     is_prefill,
+    ver,
 ):
     """Fill fp8 KV descales when the upstream path leaves them unset.
 
@@ -262,6 +311,7 @@ def prepare_paged_mha_query(
         logical_batch_size=logical_batch_size,
         kv_head_num=kv_head_num,
         is_prefill=is_prefill,
+        ver=ver,
     )
     if out[3] is not None or self.kv_cache_dtype_str == "auto":
         return out

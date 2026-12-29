@@ -26,7 +26,6 @@ import typing
 import sglang.srt.mem_cache.memory_pool as N
 from hcu_sglang.mem_cache import dsa_index_cache_mode as K
 from hcu_sglang.mem_cache.dsa_index_key_cache import IndexKeyCache
-from hcu_sglang.mem_cache.glm5_index_cache import fp8_index_cache_active
 from hcu_sglang.utils.detection import is_hcu
 
 _is_hcu = is_hcu()
@@ -52,9 +51,15 @@ def __init__(
     tail_extra_slots: int = 0,
     max_running_requests: N.Optional[int] = None,
     skip_topk_layers: N.Optional[N.List[bool]] = None,
-    indexer_layer_ids: N.Optional[typing.Sequence[int]] = None,
     dcp_replicated: bool = False,
+    kv_scale_ue8m0: bool = False,
+    fp8_cast_on_write: bool = False,
+    use_fp4_indexer: bool = False,
+    *,
+    indexer_layer_ids: N.Optional[typing.Sequence[int]] = None,
 ):
+    if _is_hcu and use_fp4_indexer:
+        raise NotImplementedError("HCU DSA index storage does not support FP4 keys")
     dcp_size = N.get_parallel().attn_dcp_size
     hcu_sharded_draft = _is_hcu and dcp_size > 1 and dcp_replicated
     if hcu_sharded_draft:
@@ -62,6 +67,17 @@ def __init__(
     override_dim = (
         kv_cache_dim if kv_cache_dim != kv_lora_rank + qk_rope_head_dim else None
     )
+
+    if _is_hcu and dtype == N.torch.float8_e4m3fn and override_dim is not None:
+        from sglang.srt.runtime_context import get_exec
+
+        args = get_exec().kernel
+        raw_mla = all(
+            (getattr(args, field, None) or args.attention_backend) == "hcu_mla"
+            for field in ("prefill_attention_backend", "decode_attention_backend")
+        )
+        if raw_mla:
+            override_dim = None
 
     super(N.DSATokenToKVPool, self).__init__(
         size,
@@ -80,18 +96,30 @@ def __init__(
     )
     # self.index_k_dtype = torch.float8_e4m3fn
     # self.index_k_scale_dtype = torch.float32
+    self.kv_scale_ue8m0 = kv_scale_ue8m0
+    self.fp8_cast_on_write = (
+        fp8_cast_on_write
+        and getattr(N, "_is_cuda", False)
+        and dtype == N.torch.float8_e4m3fn
+        and not self.dsa_kv_cache_store_fp8
+    )
     self.index_head_dim = index_head_dim
+    self.use_fp4_indexer = use_fp4_indexer
+    if use_fp4_indexer and index_kpool != 1:
+        raise ValueError("FP4 indexer does not yet support pooled index keys.")
+    if hasattr(self, "index_bytes_per_token_for"):
+        self.index_bytes_per_token = self.index_bytes_per_token_for(
+            index_head_dim, use_fp4_indexer
+        )
     self.index_kpool = index_kpool
     self.index_kpool_compress = index_kpool_compress
     self.tail_extra_slots = tail_extra_slots
     assert self.page_size % index_kpool == 0, (
         f"page_size {self.page_size} must be a multiple of index_kpool {index_kpool}"
     )
-    force_fp8_index_cache = fp8_index_cache_active()
-    self.index_page_size = (
-        self.page_size // dcp_size
-        if hcu_sharded_draft
-        else self.page_size if _is_hcu else self.page_size // index_kpool
+    self.index_page_size = K.get_dsa_index_page_size(
+        self.page_size, index_kpool, hcu_device=_is_hcu, dcp_size=dcp_size,
+        dcp_replicated=hcu_sharded_draft or dcp_replicated,
     )
     layer_range = range(self.start_layer, self.start_layer + self.layer_num)
     if skip_topk_layers is not None and len(skip_topk_layers) != self.layer_num:
@@ -133,8 +161,6 @@ def __init__(
     )
     if len(self.skip_topk_layers) != self.layer_num:
         raise ValueError("skip_topk_layers must have one entry per local layer")
-    if dcp_replicated and not _is_hcu:
-        self.index_page_size //= N.get_parallel().attn_dcp_size
     if index_buf_size is None:
         index_buf_size = (
             size
@@ -148,9 +174,30 @@ def __init__(
     self.index_buf_size = index_buf_size
     # num head == 1 and head dim == 128 for index_k in DSA
     assert index_head_dim == 128
-    self.index_k_cache_mode = K.resolve_index_k_cache_mode(
-        dtype, self.index_page_size, index_head_dim
+    self.index_k_fp4 = (
+        not _is_hcu and N._is_gfx95_supported and N.get_exec().kernel.enable_dsa_fp4_indexer
     )
+    if self.index_k_fp4:
+        from sglang.kernels.ops.attention.dsa.fp4_index_hip import check_pool
+
+        check_pool(dcp_replicated, index_kpool, self.index_page_size)
+    if self.index_k_fp4 or use_fp4_indexer:
+        from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout
+
+        self.index_k_cache_mode = (
+            IndexKeyLayout.PAGED_FP4_KEYS
+            if self.index_k_fp4
+            else IndexKeyLayout.PAGED_FP4_KEYS_WITH_SCALES
+        )
+    else:
+        self.index_k_cache_mode = K.resolve_dsa_index_k_cache_mode(
+            dtype,
+            self.page_size,
+            self.index_page_size,
+            index_head_dim,
+            index_kpool=index_kpool,
+            index_kpool_compress=index_kpool_compress,
+        )
     self.use_fp8_index_k_cache = (
         self.index_k_cache_mode is K.IndexKCacheMode.FP8_SCALED
     )
@@ -168,9 +215,8 @@ def __init__(
 
     physical_page_size = self.index_page_size
     if _is_hcu:
-        assert self.page_size == 64, (
-            f"HCU DSA requires a 64-token KV page, got page_size={self.page_size}"
-        )
+        if physical_page_size != 64:
+            raise ValueError(f"HCU DSA requires 64-token physical pages, got {physical_page_size}")
     elif N._is_hip:
         if N.aiter_can_use_preshuffle_paged_mqa():
             assert physical_page_size % 16 == 0, (
@@ -221,6 +267,12 @@ def __init__(
         )
 
 def _create_index_key_cache(self) -> N.Optional[IndexKeyCache]:
+    if self.index_k_fp4:
+        from sglang.srt.mem_cache.index_key_cache_hip import Fp4IndexKeyCache
+
+        return Fp4IndexKeyCache(self, self.index_buf_size)
+    if self.use_fp4_indexer:
+        return N.IndexKeyCache(self, self.index_buf_size)
     if self.index_k_cache_mode is K.IndexKCacheMode.BF16:
         # The official facade only implements the quantized (FP8 data +
         # FP32 scale) layout. HCU parts without a scaled cache fall back to
@@ -260,7 +312,7 @@ def _initialize_int8_index_k_workspace(self) -> None:
         self.index_k_dequant_workspace = N.torch.empty(
             (
                 num_pages,
-                self.page_size,
+                self.index_page_size,
                 1,
                 self.index_head_dim,
             ),
@@ -303,33 +355,51 @@ def _get_indexer_cache_index(self, layer_id: int) -> int:
             f"{self.indexer_layer_ids}"
         ) from exc
 
-def host_pool_decls(self):
-    # pool_host imports this module. Resolve the mirror side lazily.
-    from sglang.srt.mem_cache.pool_host.dsa import make_dsa_indexer_pool_decl
+def get_device_pool_infos(self):
+    from sglang.srt.mem_cache.device_pool_info import (
+        DevicePoolInfo,
+        IndexKeyBufferInfo,
+        IndexKeyLayout,
+    )
+    from sglang.srt.mem_cache.hicache_storage import PoolName
 
-    kv_decls = super(N.DSATokenToKVPool, self).host_pool_decls()
-    # Shared-topk layers own a 0-row placeholder, so a non-empty buffer list
-    # is not enough: some layer must actually hold index keys.
-    if (
-        not self.index_k_with_scale_buffer
-        and not (_is_hcu and getattr(self, "index_k_buffer", None))
-    ) or all(self.skip_topk_layers):
-        return kv_decls
-    index_k_decl = make_dsa_indexer_pool_decl(self)
-    if _is_hcu:
-        from hcu_sglang.layers.glm53_decode import model_matches
-        from sglang.srt.runtime_context import get_memory, process_model_config
+    kv_infos = super(N.DSATokenToKVPool, self).get_device_pool_infos()
+    if not self.indexer_layer_num:
+        return kv_infos
+    if (self.index_head_dim, self.quant_block_size) != (128, 128):
+        raise ValueError("DSA HiCache requires index_head_dim=quant_block_size=128")
 
-        memory = get_memory()
-        if (
-            memory.enable_hierarchical_cache
-            and memory.hicache_storage_backend is None
-            and model_matches(process_model_config().hf_config)
-        ):
-            from hcu_sglang.mem_cache.glm53_index_k_host import glm53_index_k_host_decl
+    layers = tuple(
+        i
+        for i in kv_infos[0].buffer_info.layer_indices
+        if self.start_layer + i in self.indexer_layer_id_to_index
+        and self._should_allocate_index_layer(i)
+    )
+    slots = [self._get_indexer_cache_index(self.start_layer + i) for i in layers]
+    if self.use_scaled_index_k_cache:
+        cache = self.index_key_cache
+        info = IndexKeyBufferInfo(
+            page_size=cache._storage_page_size,
+            compress_ratio=self.index_kpool,
+            kernel_page_size=self.index_page_size,
+            buffers=tuple(cache.buffer[slot] for slot in slots),
+            key_layout=IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES,
+        )
+    else:
+        info = IndexKeyBufferInfo(
+            page_size=self.page_size,
+            compress_ratio=1,
+            buffers=tuple(self.index_k_buffer[slot].flatten(0, 1) for slot in slots),
+            key_layout=IndexKeyLayout.KEY_ROWS,
+        )
+    index_info = DevicePoolInfo(
+        pool_name=PoolName.INDEXER,
+        indices_from_pool=PoolName.KV,
+        layer_ids=tuple(self.model_layer_ids[i] for i in layers),
+        buffer_info=info,
+    )
+    return (*kv_infos, index_info)
 
-            index_k_decl = glm53_index_k_host_decl(index_k_decl)
-    return (*kv_decls, index_k_decl)
 
 @property
 def index_k_with_scale_buffer(self):
@@ -516,6 +586,8 @@ def get_index_k_with_scale_buffer(self, layer_id: int) -> N.torch.Tensor:
 
 def get_index_k_with_scale_write_buffer(self, layer_id: int) -> N.torch.Tensor:
     assert self.use_scaled_index_k_cache, "Scaled index K cache is not enabled"
+    if self.use_fp4_indexer or self.index_k_fp4:
+        return self.index_key_cache.get_local_buffer(layer_id)
     return self.index_key_cache.get_write_buffer(layer_id)
 
 def get_index_k_buffer(self, layer_id: int) -> N.torch.Tensor:
@@ -532,7 +604,7 @@ def get_index_k_continuous(
     page_indices: N.torch.Tensor,
 ):
     if self.use_int8_index_k_cache:
-        num_pages = (seq_len + self.page_size - 1) // self.page_size
+        num_pages = (seq_len + self.index_page_size - 1) // self.index_page_size
         return self.index_k_dequant_workspace[page_indices[:num_pages]].view(
             -1, 1, self.index_head_dim
         )[:seq_len]
@@ -603,7 +675,7 @@ def get_index_k_scale_buffer(
              k_fp8: (seq_len, index_head_dim), uint8
              k_scale: (seq_len, 4), uint8
     """
-    assert self.use_fp8_index_k_cache, "FP8 index K cache is not enabled"
+    assert self.use_scaled_index_k_cache, "Scaled index K cache is not enabled"
     return self.index_key_cache.get_k_and_scale(
         layer_id, seq_len_tensor, page_indices, seq_len_sum, max_seq_len
     )
@@ -615,7 +687,7 @@ def set_index_k_scale_buffer(
     index_k: N.torch.Tensor,
     index_k_scale: N.torch.Tensor,
 ) -> None:
-    assert self.use_fp8_index_k_cache, "FP8 index K cache is not enabled"
+    assert self.use_scaled_index_k_cache, "Scaled index K cache is not enabled"
     self.index_key_cache.store_quantized(layer_id, loc, index_k, index_k_scale)
 
 def set_index_k_int8_buffer(
@@ -631,7 +703,7 @@ def set_index_k_int8_buffer(
         index_k,
         self.index_key_cache.buffer[cache_index],
         loc,
-        page_size=self.page_size,
+        page_size=self.index_page_size,
         int8_k=int8_k,
         fp32_scales=fp32_scales,
     )

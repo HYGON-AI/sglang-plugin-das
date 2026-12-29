@@ -51,6 +51,73 @@ set +a
 
 本仓 `hcu_sglang` 已包含来源插件的配置开关和 `hcu` 入口；具体以当前代码为准，不假定存在统一的 `HCU_DISABLE_OPS` 或额外配置服务。
 
+### FLUX.2 Klein 9B 的 FP8 FlashAttention
+
+在加载插件的服务进程启动前设置开关，重启后生效。
+
+```bash
+export SGLANG_HCU_FLUX2_FP8_FA=1
+```
+
+加载 E4M3FN 权重，保留 `--attention-backend torch_sdpa` 和 `--enable-torch-compile false`。
+开关默认关闭，取消变量或设为 `0` 即恢复原路径。仅对单卡 gfx938、单图、无掩码、
+512 个文本 token 和 4096 个图像 token 的 Klein 9B eager 前向启用。
+其他形状、BF16 权重和其他后端继续使用原路径。
+
+双流和单流首次命中时分别打印 `FLUX.2 double stream fused QKV + FP8 FA active`
+和 `FLUX.2 single stream fused QKV + FP8 FA active`。融合算子对 Q、K 做 RMSNorm 和 RoPE，
+将三路激活以单位缩放转换到 FP8 E4M3FN。现有 FlashAttention 库读取 FP8 并返回 BF16。
+需要支持该输入输出组合的海光 flash-attn 构建。FP8 会改变 BF16 注意力的数值结果。
+
+### Diffusion 在线 FP8 权重粒度
+
+```bash
+export HCU_PLUGIN_DIFFUSION_FP8_WEIGHT_SCALE=per_channel
+```
+
+普通在线 FP8 Linear 在加载时按配置量化 E4M3FN 权重。未设置或设为
+`auto` 时采用 `per_channel`，保存 FP32 `[N,1]` 权重 scale。
+`per_tensor` 保存一个 FP32 scale。`stock` 交给框架选择粒度。
+切换粒度需要重启并重新加载模型。
+
+前向使用按 HIP 设备缓存的 rowwise FP8 GEMM 探针。具备能力时逐 token
+量化激活，按权重粒度选 LightOp 算子，或在符合 BF16 和布局条件时采用
+PyTorch rowwise `torch._scaled_mm`。需要 W8A16 时，用已保存的 scale
+将权重反量化到激活 dtype，再执行 `F.linear`。PyTorch 的逐张量路径将
+标量 scale 广播给各输出通道。选定算子的执行错误直接传播。
+Marlin、blockwise 和已量化的 checkpoint 由各自的加载分支处理。
+
+### FP8 per-token/per-tensor GEMM 后端
+
+`HCU_PLUGIN_FP8_PER_TOKEN_PER_TENSOR_IMPL` 由 `hcu_sglang/config.py` 定义，取值为
+`auto`（默认）、`stock` 或 `lightop`。默认根据设备、输入契约和已安装 LightOp
+能力自动选择，不需要设置环境变量。FP8 fallback 模块首次导入时固定进程内取值，
+修改后需要新进程；该选项不改变 online quant 的量化粒度。
+
+```bash
+export HCU_PLUGIN_FP8_PER_TOKEN_PER_TENSOR_IMPL=stock
+```
+
+上例用于强制关闭自动选择。使用新路径需要已构建的 LightOp Python 接口 `hipblaslt_gemm_per_token_per_tensor`
+及 `lightop.op._lmslimquant_hipblaslt_gemm_per_token_per_tensor` native 绑定。
+源码位于 lightop 仓 `csrc/lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp`。
+旧安装包仅有 Python 文件或仅通过 focused benchmark 注入符号，不算模型部署完成。
+
+准入要求包括与逐通道路线共用的 HIP FP8 GEMM 能力探针、E4M3FN 输入和列主序权重、FP32 `[M,1]` 激活 scale、FP32
+scalar／`[1]` 权重 scale、BF16 输出，以及可选的连续 BF16 `[N]` bias；正数 K/N
+须能被 16 整除。入口在已经完成激活量化的 `_apply_fallback_scaled_mm`，保留
+真实行数裁剪和原输出形状恢复。输入不匹配时调用当前有效基线。
+选定 LightOp 后，算法选择和执行错误直接传播。
+使用该能力分流需要移除固定卡型限制的 LightOp 原生构建。
+
+`auto` 下未安装 LightOp 或安装包缺少新 Python／native 接口时使用当前有效基线，
+缺失能力按进程缓存。`lightop` 保留为显式诊断模式，缺少接口会报错；实际导入的
+ABI 错误和 kernel 计算错误在两种模式下均继续传播。
+
+Diffusion 注册器默认增加 fallback Hook，`stock` 下不增加。与 SRT 入口共同加载时，
+两种注册顺序都只执行一次匹配的新 GEMM。设置 `stock` 并启动新进程即可关闭；
+不会切换已有运行进程。模型级质量和性能状态见开发迁移记录。
+
 ### 当前 Qwen4 运行时配置
 
 以下字段由 `hcu_sglang/environ.py` 注册到官方 typed `Envs`，在服务启动前设置并继承给 worker；更改后重启服务。默认关闭的性能路径需按支持条件显式启用，checkpoint/INT8 PLE 支持不依赖这些性能开关。
@@ -59,14 +126,15 @@ set +a
 |---|---|---|
 | `SGLANG_QWEN4_COMPACT_PREFILL` | bool / false | 纯 EXTEND/IDLE 使用 SUM_LEN，idle rank 保留一行；TP=DP=EP、attention TP/CP=1、Gatherv、无 A2A/TBO、disabled prefill Graph |
 | `SGLANG_QWEN4_LOCAL_ROUTING` | bool / false | compact prefill 在量化前的本 rank BF16 输入上选专家；要求非融合 shared expert |
-| `SGLANG_QWEN4_ROUTED_INT8` | bool / false | 局部 routing 后传输 INT8 codes/scales，直接交给支持预量化的 AITER moe_c 一次 |
+| `SGLANG_QWEN4_ROUTED_INT8` | bool / false | 局部路由后，独立共享专家使用原精度聚合的激活，路由专家使用聚合后按 token 量化的 INT8 codes/scales。没有共享专家时仍传输 INT8 codes/scales。要求量化方法支持预量化输入 |
+| `SGLANG_HCU_QWEN4_VERIFY_MOE_FUSION` | bool / false | 对 gfx936 上 Qwen4-35B-A3B BF16 TP2 的四 token/请求 TARGET_VERIFY 启用 Triton TopK、清零和排序融合，覆盖 BS1–64。要求使用 `SGLANG_USE_FUSED_TOPK_SOFTMAX=1` 的 Lightop TopK 和 `SGLANG_ROCM_USE_AITER_MOE=1` 的 AITER W16A16。切换后重启服务并重新捕获 Graph。 |
 | `SGLANG_ENABLE_DP_GATHER_INT8` | bool / false | Qwen4 FFN 的独立 INT8 transport 入口；SUM_LEN/Gatherv、支持预量化的 quant method |
 | `SGLANG_MOE_C_NATIVE_SORT` | bool / false | E129/top-k10、HIP、支持的 block size 使用保留 drop-route 的 native sort；依赖 AITER sorting/conversion API |
-| `SGLANG_QWEN4_SPLIT_HC_MIX` | bool / false | gfx936/BF16、1–16 行、HC4/hidden2560/lowrank320 的分阶段 HC mix；保留确定性模式守卫 |
-| `SGLANG_QWEN4_FLAT_STATE_SCATTER` | bool / false | gfx936、36 层 FP32 48×128×128、1–16 条 metadata 的连续状态回写；保留 scratch 源行映射 |
+| `SGLANG_QWEN4_SPLIT_HC_MIX` | bool / false | gfx936 或 gfx938，BF16、1–16 行、HC4/hidden2560/lowrank320 的分阶段 HC mix；保留确定性模式守卫 |
+| `SGLANG_QWEN4_FLAT_STATE_SCATTER` | bool / false | gfx936 或 gfx938，36 层 FP32 48×128×128、1–16 条 metadata 的连续状态回写；保留 scratch 源行映射 |
 | `SGLANG_QWEN4_PREFILL_DIAGNOSTICS` | bool / false | 首次 compact 布局输出 rank/counts，和 routing 日志一起诊断实际路径 |
-| `SGLANG_QWEN4_PREFILL_QSA_IMPL` | str / `triton` | 实验性 QSA P 端 reader：`native-packed` 使用容器 FlashAttention 的 packed BF16 API；`native-paged` 在单位 scale、FP8 E5M2/E4M3、NHD 或 HCUMHA BHSD 分页缓存且各请求 prefix 不短于 top-k 槽位数时直接读分页缓存（该 paged provider 仅支持 GQA group12），其余受支持输入用 packed API。BF16 Q、head_dim=256、GQA group 1–16、CP=1；其他形状保留 Triton 路径。冷 prefill 保留 BF16 当前 K/V，不改 D 或 MTP。需包含这些专项 API 的 HCU FlashAttention；首次命中记录 provider/shape，缺依赖或内核错误直接传播。当前验证目标为 disabled prefill Graph，不能据此宣称 Graph 可用。`triton` 保留原有效路径；环境字段在 metadata 阶段读取，修改需重启 worker。 |
-| `SGLANG_HCU_QSA_DECODE_IMPL` | str / `triton` | `native-paged` 在 gfx936、CP1、page64、BF16 Q、D256、GQA group12、官方连续 NHD 或 HCUMHA BHSD 缓存及 BF16/E5M2/E4M3FN KV 下直接调用 HCU FA sparse paged GQA，省去 compact 和 BF16 scratch；支持 decode / MTP 的 eager 与 Graph。按当前 row request 从真实 `req_to_token` 生成页表，不能使用 Graph 的占位 token table；按每行 sequence length 屏蔽未来索引，保留空选择的 NaN。FP8 使用原 `k_scale_float/v_scale_float`（None 为 1）的设备 FP32 scalar，scale 在 Graph 捕获前固定。其他布局/dtype/形状/CP 保留现有 compact + Triton 路径；CPU 交给传入的 original。缺少 FA API 或 provider 报错直接传播，不伪装回退成功。`triton` 可显式回退；匹配下文 Qwen4 W4A8 配方时缺省设为 `native-paged`，其他模型默认不变。需要与 Torch ABI 匹配的 FA 构建。 |
+| `SGLANG_QWEN4_PREFILL_QSA_IMPL` | str / `triton` | 实验性 QSA P 端 reader：`native-packed` 使用容器 FlashAttention 的 packed BF16 API；`native-paged` 在单位 scale、FP8 E5M2/E4M3、NHD 或 HCUMHA BHSD 分页缓存且各请求 prefix 不短于 top-k 槽位数时直接读分页缓存（gfx936 或 gfx938，实测 GQA group12）。分页条件不满足时走 Triton。BF16 Q、head_dim=256、GQA group 1–16、CP=1；其他形状保留 Triton 路径。冷 prefill 保留 BF16 当前 K/V，不改 D 或 MTP。需包含这些专项 API 的 HCU FlashAttention；首次命中记录 provider/shape，分页 API 缺失时回退，内核错误直接传播。当前验证目标为 disabled prefill Graph，不能据此宣称 Graph 可用。`triton` 保留原有效路径；环境字段在 metadata 阶段读取，修改需重启 worker。 |
+| `SGLANG_HCU_QSA_DECODE_IMPL` | str / `triton` | `native-paged` 在 gfx936 或 gfx938 上，实测 CP1、page64、BF16 Q、D256、GQA group12、官方连续 NHD 或 HCUMHA BHSD 缓存及 BF16/E5M2/E4M3FN KV 下直接调用 HCU FA sparse paged GQA，省去 compact 和 BF16 scratch；支持 decode / MTP 的 eager 与 Graph。按当前 row request 从真实 `req_to_token` 生成页表，不能使用 Graph 的占位 token table；按每行 sequence length 屏蔽未来索引，保留空选择的 NaN。FP8 使用原 `k_scale_float/v_scale_float`（None 为 1）的设备 FP32 scalar，scale 在 Graph 捕获前固定。其他布局/dtype/形状/CP 保留现有 compact + Triton 路径；CPU 交给传入的 original。分页 FA API 缺失时回退，provider 执行错误直接传播。`triton` 可显式回退；匹配下文 Qwen4 W4A8 配方时缺省设为 `native-paged`，其他模型默认不变。需要与 Torch ABI 匹配的 FA 构建。 |
 | `SGLANG_QWEN4_PLE_PREFILL_INPLACE_SILU` | bool / `False` | 实验性 PLE 普通 EXTEND 临时激活复用：仅 HCU CUDA 张量、CP1、关闭 autograd 且非 decode fast path 时，对原 `_short_conv` 的独占 advanced-index 临时张量执行原生 inplace SiLU。卷积、状态和追踪写回保持社区方法；使用私有 functional facade，不改全局 Torch、社区文件或 D/MTP。首次启用验证固定目标方法的 AST 指纹，漂移直接拒绝并要求重新审查别名所有权；关闭或不满足条件保留传入的有效基线。验证边界见开发记录。 |
 | `SGLANG_PLE_ETP_REDUCE_SCATTER` | bool / true | 支持的 PLE 分片布局采用 reduce-scatter；其他布局保留 all-reduce + scatter |
 | `SGLANG_PLE_ETP_REDUCE_SCATTER_MIN_TOKENS` | int / 2048 | 小于阈值时使用 all-reduce + scatter |
@@ -75,9 +143,9 @@ set +a
 
 ### 当前 HCU FA KV 布局默认值
 
-`SGLANG_KV_LAYOUT_HCU_FA` 保持公司主线默认 `false`：未设置、显式 `0` 或 `false` 时使用官方布局，只有显式 `1` 或 `true` 才启用 HCU FA 布局。环境字段、KV 池、FA 读取和 Mooncake 传输的默认判断保持一致；传输标志在导入时读取，修改配置需要重启进程。
+`SGLANG_KV_LAYOUT_HCU_FA` 的全局默认值仍为 `false`。启动配方解析后，未设置、`0` 或 `false` 使用官方布局，`1` 或 `true` 启用 HCU FA 布局。环境字段、KV 池、FA 读取和 Mooncake 传输的默认判断保持一致；传输标志在导入时读取，修改配置需要重启进程。
 
-该开关只选择缓存布局，不负责选择 FA 后端，也不按模型自动开启。需要 HCU 布局的 HY3 已验证配方应显式设置 `SGLANG_KV_LAYOUT_HCU_FA=1`，并单独选择 `HCU_FA_IMPL=vendor`。本次只恢复默认行为，没有重新验证完整模型或 PD 跨节点传输。
+该开关只选择缓存布局。下文的 Qwen 27B 单实例 FA3 配方会自动补值。需要 HCU 布局的 HY3 已验证配方应显式设置 `SGLANG_KV_LAYOUT_HCU_FA=1`，并单独选择 `HCU_FA_IMPL=vendor`。跨节点传输需要两端采用相同的缓存布局。
 
 ## 3. 新增配置的设计检查
 
@@ -124,6 +192,28 @@ V3 的外部运行时输出实际引入 `HCU_PLUGIN_MINIMAX_OPT`，由 `--minima
 
 后端初始化日志记录 requested/selected transport、disabled、ranks与world size。参数解析通过不代表 communicator 初始化或模型正确；IPC、Fabric、Graph及各组拓扑分别验收，见[开发记录](hcu-sglang-development.md)。
 
+### MiniMax Mori 共享专家激活与量化
+
+`HCU_MORI_SHARED_OAI_INT8` 默认为 `0`。各进程在构造 Mori dispatcher 时读取，
+设为 `1` 后尝试使用 LightOp 的连续 SwiGLU-OAI 与逐行 INT8 融合算子。
+Prefill 需要 normal 和 `HCU_MORI_PREFILL_SHARED_OVERLAP=1`。
+Decode 需要 low_latency、`HCU_MORI_SPLIT_LL=1` 和已启用的共享专家重叠。
+两个进程可分别设置。`HCU_MORI_SHARED_OAI_INT8_MIN_ROWS` 是每卡每次调用的
+最少输入行数，使用正整数，默认 16。设为 1 可对照全部非空批次。
+以日志中 `HCU Mori Prefill` 或 `HCU Mori Decode` 的
+`shared expert uses LightOp OAI INT8 quantization` 确认成功调用。
+该选项不改变路由专家的量化配置。移除开关并重启对应服务即可恢复原路径。
+
+### MiniMax MoE 路由精度回放
+
+`hcu_minimax_m31` 的 `SGLANG_MINIMAX_BATCH_INVARIANT_ROUTER` 缺省为 `0`。
+启动前显式设置 `1` 会启用固定归约布局。
+支持 gfx938 上连续的同设备 BF16 路由输入，隐藏宽度为 6144，专家数为 128。
+各 worker 在注册 Hook 时读取此开关，覆盖符合条件的大小批次。
+
+缺省配置和显式设置 `0` 都按原配置选择路由。
+当 `SGLANG_OPT_USE_MINIMAX_ROUTER_GEMV=1` 时使用此前的 GEMV 优化路径。
+
 ## 5. 变更与排障记录
 
 每次配置改动同步默认值说明、支持范围、测试与启动日志示例。发生冲突时先列出“原始值 → 解析值 → 最终值 → 实际分支命中”，再修改实现。验证模板见 [validation-record](../templates/validation-record.md)，详细状态约束见开发 Skill 的 [runtime-and-env](../skills/hcu-plugin-dev/references/runtime-and-env.md)。
@@ -141,6 +231,8 @@ LightOp 自行选择 launch，不套用旧 sgl_kernel 的 256-thread head 分块
 ## 7. GLM CT W4A8 的公共 W8A8 GEMM 分发
 
 `SGLANG_HCU_W8A8_USE_LIGHTOP` 为插件布尔开关，默认 `False`。GLM CT W4A8 配方显式设置为 `1`，使既有 `triton_scaled_mm` 接口使用镜像内公共 LightOp 分发，跳过插件自行选择的 smooth ASM 快路径；公共接口内部仍可能使用 ASM。开关不改变输入 INT8 量化值、token scale、权重或输出 dtype；默认关闭及非 HCU 的行为保持原样。应在服务启动前设置，Graph 捕获后不要切换后端。
+
+两种取值下有一条相同的例外：K 不是 256 的整倍数且多于 16 token 的批不经公共分发，直接走镜像内 LightOp 的 Triton 内核。公共分发对这类批一律交给 smooth ASM 内核，而该内核在 K 不是完整 256 tile 时会算错——Hy3 TP8 的共享专家 down 投影是 N=4096、K=192，17–32 token 的请求整批得到非有限值。16 token 及以下的批不经过该内核，保持原路径；K 是 256 整倍数的形状不受影响。
 
 真实首层 Q-b 的两组八 rank 输入、权重和 scale 对照中，两套镜像的公共接口均逐元素重建原生输出；插件的 ASM 快路径有四个元素不同。该有限组件证据不证明所有 shape 或完整模型通过，后续分发和模型复测见[开发记录](hcu-sglang-development.md#2026-11-05-glm-ct-w4a8-的-w8a8-gemm-分发)。
 
@@ -285,13 +377,14 @@ DeepGEMM 分发，即使 runner 和 A2A backend 分别选择 `deep_gemm`、`deep
 
 `hcu_sglang.launch_server` 在导入服务之前调用
 `serve_defaults.apply_qwen4_serve_defaults()`；plugin 注册入口在加载 vendor
-与模型模块之前补调。仅匹配本地 `config.json` 的
+与模型模块之前补调。Mixed W4A8 配方仅匹配本地 `config.json` 的
 `model_type=qwen4_exp/qwen4_exp_text`、BF16 和
 `slimquant_w4a8/slimquant_w4a8_marlin`，不依赖权重目录名。
 显式 CLI dtype/quantization 优先于 checkpoint。未匹配、非 HCU、远程模型 ID
 及没有 argv 的程序化 Engine 不应用本配方。
 
-默认项由 `hcu_sglang/serve_defaults.py` 集中维护：QSA 4096 key span /
+默认项由 `hcu_sglang/launch_configs/qwen38-flash-next-mixed-w4a8.yaml` 维护，
+包括 QSA 4096 key span /
 512 MiB logits / native-paged，compact prefill、local routing、routed INT8、
 SiLU INT8 融合、split HC mix、flat scatter、LightOp、fused top-k、causal
 conv、AITER linear attention / AR、W8A8 method 3、AITER W4A8 MoE C / native
@@ -301,12 +394,22 @@ sort、DP gatherv、Python radix core 和 PD prefill DP rank 查询。
 
 只有 prefill 角色默认 drain=wait；只有显式启用 prefill delayer 且
 `--prefill-delayer-queue-min-ratio 0` 时默认 mixed timeout。避免影响默认队列
-参数下的启动。已有内核的 dtype/shape/parallel/架构回退不变；尤其 split HC
-和 flat scatter 保留 gfx936 准入，不声称在 gfx938 上实际命中。
+参数下的启动。gfx936 和 gfx938 上按输入形状和布局选择 QSA、split HC mix
+和 flat scatter。ReplaySSM 可以绕开状态写回。gfx938 启用 key 分段时，
+压缩键数达到 8192 的非确定性 prefill 优先使用分段 MQA，保留分页注意力。
+显式设 `SGLANG_HCU_QSA_PREFILL_KEY_SPAN=0` 可以恢复融合分页选点。
 
-所有项均使用 `setdefault`，显式环境变量（包括 `0`）优先；模块以 INFO 记录最终
-值及来源。该调用早于上游日志初始化时，默认启动日志可能不显示此记录；
-可检查 spawn worker 的继承环境及实际后端日志。可以用对应原值逐项回退，例如
+Mooncake prefill 默认启用 `SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING`。
+在 wait 模式下，单分片、attention CP=1、PP=1 时还会在下一批计算前
+补轮询已握手的新末块，`SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS` 配方值为 500。
+显式设为 0 可关闭补轮询。若与 D 同机的 P 经常需要超过 500 ms 确认传输，
+可仅在这些 P 上启动前设置 `SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS=2500`。
+队列完成时提前结束等待。增大上限也可能延后下一次计算，需按整轮 TTFT 验证。
+实测条件见[开发记录](hcu-sglang-development.md#2026-12-17-qwen38-w4a8-在-gfx938-上的-qsa-和-pd)。
+
+显式环境变量（包括 `0`）优先，其次是 adapter 的 HCU_CONFIG、配方条件规则和默认值。
+启动时检查标准错误流中的 `HCU recipe` 和各 worker 的实际后端日志。
+配方日志只列出本轮修改的变量。可以用对应原值逐项回退，例如
 `SGLANG_QWEN4_ROUTED_INT8=0`、`SGLANG_QWEN4_PREFILL_QSA_IMPL=triton`
 或 `SGLANG_HCU_QSA_DECODE_IMPL=triton`。
 这只是验证过的模型配方，不修改所有模型的 SGLang 全局默认值。
@@ -315,3 +418,158 @@ NUMA 两项和 AITER AG 在固定上游已默认开启，PLE inplace SiLU 已默
 部署可以省略这些重复 export。`GPU_MAX_HW_QUEUES`、网络/RDMA、缓存路径、
 插件启用、`HCU_SLIMQUANT`、bootstrap timeout 与超长上下文许可保留在部署层；
 不能把本节点的驱动绕行和资源选择作为所有模型的默认值。
+
+## DeepSeek V4.1 的逐通道 FP8 特殊投影
+
+`SGLANG_DSV41_WO_A_QUANT_BEFORE_TRANSPOSE=1` 使连续的分组 wo_a 输入先按行量化，再移动 FP8 行和 scale。设为 0 使用原始 BF16 转置顺序。
+
+`SGLANG_DSV41_CHANNELWISE_FP8_RUNTIME` 默认为 `auto`。插件根据 HCU、量化方案和本地 checkpoint 的 safetensors 元数据选择路径。目标与独立草稿各自检查自己的 checkpoint。符合条件的 wo_a、Markov 输出投影和 lm_head 保留 E4M3 权重及每输出行的 FP32 scale，Markov 的 BF16 embedding 沿用原加载器。要求 FP32 logits 时，lm_head 直接输出 FP32。
+
+`0` 关闭此路径。`1` 用于显式选择兼容量化方案的自定义加载器，权重类型、scale 形状和加载完整性仍由 loader 校验。修改环境变量后重新启动服务。FP8 lm_head 与 lm_head LoRA 的组合会在初始化时报告不支持。
+
+For HCU LP expert dispatch, `SGLANG_LPLB_HIP_SOLVER=device` selects the on-device water-filling solver. The default `host` solver also uses the compact replica layout. `SGLANG_LPLB_HOST_PASSES` (4) and `SGLANG_LPLB_HOST_MIN_PAIRS` (6144) control the iteration count and the threshold below which replicas are split evenly. Rank-local empty inputs still contribute to the EP count reduction. `SGLANG_HCU_ROCBLAS_NN` (default true) prepares contiguous transposes for eligible BF16 target projections after loading or IPC attachment. Set it to 0 before launch to use the original weight layout.
+
+### DeepSeek V4.1 的 HCU CP prefill 和 Engram 共享表
+
+| 环境变量 | 默认值 | 生效条件 |
+|---|---:|---|
+| `SGLANG_DSV4_HCU_USE_BF16_FLASH_MLA` | 自动 | HCU V4.1 的 FP8 routed experts、584 字节 V4 FP8 KV 启用 BF16 FlashMLA 读取。普通 decode、target verify、draft extend v2 在读取时反量化；常规 prefill 使用现有路径。置 0 恢复 FP8 FlashMLA。 |
+| `SGLANG_DSV4_HCU_USE_LIGHTOP_BF16_GATHER` | 自动 | 上述默认路径使用 LightOp 的单池或双池 gather。置 0 使用 Triton。自动选择时缺少任一基础导出会使用 Triton；显式置 1 时缺少导出或禁用 BF16 FlashMLA 会报错。 |
+| `SGLANG_USE_FUSED_SILU_MUL_FP8_QUANT` | DSV4.1 独立共享专家自动 | HCU 上单 P 的 replicated BF16 shared MLP 在 down_proj 支持动态 token／逐通道 FP8 时，使用 LightOp 的 SiLU、clamp 和 FP8 量化。显式设为 0 后继续按原有配置分发。修改后重启服务。 |
+| `SGLANG_USE_FUSED_RMS_QUANT` | DSV4.1 WQ-B 自动 | gfx938 的 DSV4.1 动态 token／逐通道 W8A8-FP8 WQ-B 使用 LightOp 合并 QNorm 和激活量化。设为 0 后，原 QNorm 和 CT GEMM 分别处理 BF16 输入。其他量化方案和模型继续使用各自的默认设置。 |
+| `SGLANG_HCU_OPT_QNORM_STRIDED` | 1 | LightOp v2 可以直接读取 packed Q。设为 0 时先复制成连续 Q 行，再执行同一融合。该开关在构造 attention 时读取。 |
+| `SGLANG_HCU_OPT_DSV41_CP_POOL_NORM` | 1 | C2 的 CP prefill 在 KV 宽 512、FP32 输入以及连续 BF16/FP32 norm 权重时使用 LightOp 合并成对池化与归一化。关闭后由 compressor 分步完成。 |
+| `SGLANG_HCU_OPT_INDEXER_PREP` | 1 | V4.1 稠密 prefill indexer 对连续 BF16 [T,H,128] 查询直接消费 complex64 频率表和 int32/int64 位置，在一次 LightOp 调用中完成 RoPE64 与每 32 通道 UE8M0/E2M1 fake quant。关闭后先 gather 频率并沿用原算子。 |
+| `SGLANG_HCU_INDEX_Q_ROPE_PACK` | 1 | single P 的 decode graph 在 HCU 缺少 AOT RoPE 算子且有 32/64 个 index heads 时，沿用 torch complex 旋转，再用 Triton 同时计算两阶段 FP4 pack 和 head weights。关闭后分别执行查询、量化和权重缩放。 |
+| `SGLANG_HCU_OPT_DSV41_ROPE_FQ_STORE` | 1 | 支持融合写入的分页 V4 FP8 池在连续 BF16 latent（宽 512、RoPE 宽 64）上合并 RoPE、量化与写回。关闭后由原 KV 写入流程完成，V4.1 FP4 的路径独立。 |
+| `SGLANG_DSV4_FUSE_MHC_REPEAT_CP_SPLIT` | 1 | 旧版 round-robin CP 在非 speculative extend 的首个 PP rank 直接复制本 rank 的 mHC 输入行，TBO 保留完整行。 |
+| `SGLANG_DSV41_CP_PRUNE_FINISHING_PREFILL` | 1 | DeepSeek-V4.1 CP 单 P 的 overlap 调度在 prefill 准入前移除已完成或最后一个输出已排队的请求。0 沿用当前框架调度。 |
+| `SGLANG_HCU_DEEPEP_DECODE_RAILS` | str / 空 | 双机各 8 卡的 EP16 Decode 可指定 8 个逗号分隔的本机 RDMA 端口，仅用于全程分层低延迟 DeepEP。要求 ROCSHMEM 支持 GDA 同轨连接。重启生效。 |
+| `SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT` | bool / false | 仅用于 EP16 同轨 Decode 的 DSV4.1 Channel FP8 DSpark，将 draft 的物理专家映射到 target 的通信布局。需在两个 Decode 节点同时启用并重启。 |
+| `SGLANG_HCU_DSV41_UNIFIED_PREFILL` | 0 | 显式启用后，满足条件的 CP Prefill 可使用增加的 MoE Graph 和 mHC 路径。未开启时保留已有的 mHC 投影行数判定。 |
+| `SGLANG_DSV41_VIT_FUSED_KERNELS` | 0 | 选择 V4.1 视觉编码器的融合算子。ViT Graph 单独由 `SGLANG_VIT_ENABLE_CUDA_GRAPH` 控制。 |
+| `SGLANG_HCU_OPT_WO_A_TOKEN_MAJOR` | 0 | 对满足形状和布局要求的 BF16 Decode 或 Verify，将 WoA 结果按 token 排列。 |
+| `SGLANG_HCU_AUTO_NUMA_BIND` | 0 | 设为 1 且检测到 HCU 时注册 NUMA 亲和性钩子。默认保留宿主的 NUMA 逻辑。 |
+| `SGLANG_HCU_ENABLE_DSV41_BF16_MEGA_GATE` | 0 | 允许符合条件的 BF16 专家路由使用融合算子。静态映射返回 BF16 logits，动态映射返回 FP32 logits。 |
+| `SGLANG_DSV41_INT8_SERVICE_OPT` | 0 | 为满足条件的 INT8 投影选择服务端实现。 |
+| `SGLANG_DSV41_HCU_INT8_INDEXER` | 0 | 选择 INT8 Indexer。涉及缓存布局，修改后重启各角色。 |
+| `SGLANG_HCU_DSV41_COMPACT_VERIFY_GATHER` | 0 | 为满足条件的 Verify 请求启用紧凑 KV 读取。 |
+| `SGLANG_HCU_DSV41_W4A8_HIPC_TUNING` | 0 | 允许 W4A8 HIPC 使用调优配置。 |
+| `SGLANG_DSV4_CP_OUTPUT_INPLACE` | 1 | 已完成的等长 round-robin all-gather 在独占输出上重排。带显式 gather index 的 tail 和 graph capture 保留原路径。 |
+| `SGLANG_DSV4_CP_OUTPUT_INPLACE_MAX_CYCLE` | 128 | 置 0 取消排列周期上限。正值限制 LightOp 就地重排的最长周期，超限的大规模二维模型输出可分块还原。 |
+| `SGLANG_DSV4_HC_BF16X3_MIN_ROWS` | 128 | 连续 BF16 mHC 投影在此行数至 65536 行间可使用 BF16x3，同时要求已加载拆分权重并关闭 batch invariant。 |
+| `SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION` | 0 | 本地完整 4096 行、全局长度恰为本地长度乘 CP 宽度、无 encoder replay 过滤时，可先投影再 gather。 |
+| `SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK` | 0 | PD prefill 的 DSpark 草稿在加载完成后重排连续 BF16 main_proj。single P 的 DSPARK=0 不创建该层。 |
+| `SGLANG_HCU_ENABLE_DSV41_ENGRAM_HOST_TABLE` | 1 | HCU 可使用 Engram 主机表，也可由官方 `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE` 请求。 |
+| `SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT` | shared | `shared` 每个主机组共享一份 HSA IPC 表，要求在 HIP 初始化前设置 `HSA_USERPTR_FOR_PAGED_MEM=0`。未满足此条件时使用设备分片。`per_rank` 使用各 rank 的主机分片，weight-cache IPC 需要 shared。 |
+
+`SGLANG_HCU_MEGA_MHC_OPT`（默认 true）控制 DeepSeek V4.1 attention→FFN 的 DeepGEMM Mega mHC 打包与融合。在 CP 配置下仅用于非 speculative extend；设置为 0 可按相同输入对照普通 mHC 边界。进程需重新加载模型以应用配置。
+
+### DeepSeek V4.1 single-P 稀疏注意力
+
+- `SGLANG_DSV41_PREFILL_TOPK_KV_WORKSPACE=1` 默认在 HCU eager EXTEND 的 C1/C2 使用当前层 TopK 所选 KV。全容量 V4 在 gfx936/gfx938 按所选位置反量化，其他可压缩情况按 GPU 有效行计数解包。设为 `0` 可对照逐行 gather。Graph、TBO、request-window replay 及 decode 保留原路径。
+- `SGLANG_DSV41_PAGED_MQA_LOGITS_FREE_MEM_FRACTION` 沿用已有 MQA 显存预算；触发切块时将各请求的有效 Q 行合并填充每块，并保留各自的 K 偏移和 candidate 数据。
+- `SGLANG_HCU_OPT_DSV41_PREFILL_CONSUMER_40352=1` 默认跳过覆盖全部历史的候选筛选，按 late-layer tail 实际需要的行发布候选。设为 `0` 可对照完整候选发布。gfx938 默认使用 dense 候选消费者；显式设置 `SGLANG_HCU_PREFILL_PAGED_SPARSE` 可覆盖此选择。
+
+#### DeepSeek V4.1 Engram
+
+| Environment variable | Default | Scope |
+|---|---|---|
+| `SGLANG_HCU_OPT_ENGRAM_HASH_IDS` | `1` | Enable LightOp hashing for the supported EXTEND and fixed-block TARGET_VERIFY layouts. Set to `0` to call the active official provider. |
+| `SGLANG_HCU_OPT_ENGRAM_GATE` | `1` | Enable the additional HCU fused-gate route where the official platform check selects torch. Set to `0` to follow the official gate dispatch. |
+
+The official `SGLANG_OPT_ENGRAM_EXTEND_HASH` selects a separate fused
+extend-and-commit kernel and takes precedence for eligible batches.
+
+### DSV4.1 CP prefill 的 mHC residual 写回
+
+gfx938 上，使用前一子层 pre 系数的 HC4、hidden 5120 CP 路径对连续 BF16 激活和 FP32 混合系数调用 AITER mHC post，与参考 fork 使用相同的 BF16 写回舍入。设置 `SGLANG_OPT_USE_AITER_MHC_POST=0`，或显式选择 `SGLANG_OPT_USE_TILELANG_MHC_POST=1`，可沿用既有分发。修改配置后重启 client。
+
+V4.1 的 gfx938 HC4 / hidden 5120 CP 路径在 mHC combine 后对 BF16 行使用 HCU RMSNorm。显式设置 `SGLANG_USE_DPSKV4_LIGHTOP_RMSNORM=0` 可恢复原有 RMSNorm 分发。此处仅处理无额外量化、普通方差和乘权重约定的输入。
+
+启用 NUMA 开关后仍需核实节点探测结果。1.0.0 的自动探测依赖设备管理接口，
+在缺少 `pynvml` 的 HCU 环境中可能跳过绑定。Qwen3.8 Flash Next Mixed W4A8
+的 [DPEP 示例](../examples/README.md#qwen38-flash-next-mixed-w4a8) 按物理卡顺序
+查询本机拓扑，在 P 和 D 两端显式传入 `--numa-node` 和 `--ple-offload-embedding`。
+核对各 rank 的 CPU 亲和性及内存策略。保留 `SGLANG_PLE_PIN_MEMORY` 默认值
+`auto`，使 INT8 表优先尝试锁页分配。设为 `off` 会跳过该尝试，仍会尝试注册
+主机内存并映射到设备。
+
+## Qwen3.5、3.6、3.8 的 27B 启动配方
+
+启动器根据本地 `config.json` 识别 `qwen3_5` 的 27B 稠密模型。文本模型为
+`qwen3_5_text`，层数为 64，隐藏维度为 5120，前馈中间维度为 17408。
+`qwen3-27b.yaml` 支持 BF16，以及计算精度为 BF16、权重按通道量化、
+激活按 token 动态量化的 compressed-tensors FP8 和 INT8 权重。
+配方读取 `quantization_config` 或 `compression_config`。两者冲突时跳过。
+
+在 HCU 上，配方默认设置 `SGLANG_USE_CAUSAL_CONV1D=1`。GDN 在加载时选择
+HCU 的 causal convolution 实现。导入失败时沿用原有的 Triton 回退路径。
+启动前设置 `SGLANG_USE_CAUSAL_CONV1D=0` 可关闭该选择。
+
+在 HCU 上，单实例启动显式指定 `--attention-backend fa3` 且没有单独指定预填充或
+解码后端时，配方自动设置 `SGLANG_KV_LAYOUT_HCU_FA=1`。该值在 KV 池、FA 和传输模块
+加载前生效。P/D 分离部署或其他后端不自动设置此值。启动前设置
+`SGLANG_KV_LAYOUT_HCU_FA=0` 可使用官方布局。
+
+在 HCU 上，配方默认设置 `SGLANG_USE_AITER_LINEAR_ATTN=1`。预填充、解码和投机验证
+在加载对应模块时读取该开关。启动前设置 `SGLANG_USE_AITER_LINEAR_ATTN=0`
+可恢复原有选择。
+
+## Qwen3.8 和 Qwen4 的其他精度配方
+
+`hcu_sglang/recipes.py` 从本地配置读取模型类型、文本维度、精度和量化分组。
+可在 `hcu_sglang/launch_configs/` 下核对以下配方。
+
+| 配方 | 匹配条件与限制 |
+| --- | --- |
+| `qwen38-flash-next-bf16` | 未量化的 qwen4_exp，保留原配方的 TP8 检查，排除下列 35B 规格 |
+| `qwen4-35b-a3b-bf16` | 未量化的 qwen4_moe 或 qwen4_exp，hidden_size 为 2048 且 num_experts 为 256，可用 DP2/EP2 和 DP4/EP4 |
+| `qwen38-flash-next-channel-fp8` | qwen4_exp，逐通道 FP8 权重和逐 token 动态 FP8 激活 |
+| `qwen38-flash-next-channel-int8` | qwen4_exp 或 qwen4_moe，逐通道 INT8 权重和逐 token 动态 INT8 激活，也匹配仅提供 slimquant_w8a8 压缩配置的 qwen4_moe |
+
+### Qwen4-35B-A3B BF16 的 PLE offload
+
+使用本地正式权重或带 `text_config.source_model_type=qwen4_moe` 的转换配置，
+显式传入 `--ple-offload-embedding` 后，[35B BF16 启动配方](../hcu_sglang/launch_configs/qwen4-35b-a3b-bf16.yaml)
+会核对 PLE 表的形状和类型。后端为默认的 `pinned` 或显式指定为 `pinned` 时，
+配方自动提供 `HSA_USERPTR_FOR_PAGED_MEM=0`。该变量影响整个服务进程的 HSA
+分配，启动器在需要补值时用更新后的环境重新执行命令。可在启动日志中核对
+`HSA_USERPTR_FOR_PAGED_MEM=0(auto)` 和各 rank 的 `pinned=True`。
+
+若希望沿用 USERPTR，在启动前显式导出 `HSA_USERPTR_FOR_PAGED_MEM=1`。
+显式环境变量优先于配置和自动值。省略 offload 参数、使用
+`--no-ple-offload-embedding`、选择 `file` 后端或设置
+`SGLANG_PLE_PIN_MEMORY=off` 都会跳过自动补值。仅在外部配置中启用 offload
+的调用方仍可手动设置 HSA 变量。GTT 不足时原有的普通内存注册回退仍然有效，
+此时可能再次使用 USERPTR。
+
+对满足上述条件且 `HSA_USERPTR_FOR_PAGED_MEM=0` 的启动，配方在重新执行进程前补入
+`PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:1024`。这项设置对进程内的
+PyTorch 锁页内存分配都生效。日志里可核对 `pinned_max_round_threshold_mb:1024(auto)`。
+如需调整阈值，请在启动前指定完整的 `PYTORCH_ALLOC_CONF`。已有分配器设置会原样保留，
+包括通过 `PYTORCH_CUDA_ALLOC_CONF` 或 `PYTORCH_HIP_ALLOC_CONF` 指定的配置。
+
+### 通用配置
+
+这些 BF16 计算配方默认设置 `SGLANG_HCU_QWEN4_KV_STORAGE=1`，使用 1.0.0 原生
+KVStorage 接口。PD 角色另启用 `SGLANG_HCU_QWEN4_PD`。W4A8 保留原有专用开关。
+在标准 dispatcher 的 BF16 gated SiLU EP 路径上，AITER 按本地专家数选择
+W16A16 MoE-C，保留全局 top-k ID 和专家映射。缺少对应的 MoE-C 配置时尝试
+Triton，权重保持原布局。检查 `HCU AITER W16A16` 日志确认实际命中的实现。
+
+## LTX-2.3 VAE 空间分块并行解码
+仅在启用空间分块的 LTX-2.3 视频 VAE 上使用。两个 HCU worker 启动前设置相同的
+`HCU_PLUGIN_LTX_VAE_TILE_PARALLEL=1` 即可使用默认尺寸。选项由 plugin 解析。
+| 环境变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `HCU_PLUGIN_LTX_VAE_TILE_PARALLEL` | `0` | 布尔开关。关闭时不注册解码 Hook，忽略以下尺寸设置 |
+| `HCU_PLUGIN_LTX_VAE_TILE_SIZE` | `384` | 正方形分块的边长，单位为输出像素 |
+| `HCU_PLUGIN_LTX_VAE_TILE_STRIDE` | `320` | 相邻分块起点间距，单位为输出像素 |
+边长和步长都必须为 32 的正整数倍，步长小于边长。仅在符合条件的解码调用内覆盖
+空间尺寸并启用按样本切片。编码与时间分块配置保持不变。日志中的
+`LTX VAE parallel decode` 表示实际完成了分块合并和广播。修改后重启 worker 生效。
+独立分块的卷积边界与原生跨卡卷积边界可能不同。仅在两卡解码组与 TP2 组一致、
+HIP 推理且输入超过单块时启用。CPU、梯度计算、图捕获、外层编译和带时间条件
+张量的多样本输入沿用原调用。关闭开关并重启即可恢复原解码路径。
+验证范围见[开发记录](hcu-sglang-development.md#2026-12-15-ltx-23-vae-空间分块并行解码)。

@@ -22,11 +22,22 @@ from __future__ import annotations
 
 import logging
 from functools import lru_cache
+from contextlib import nullcontext
 
 from hcu_sglang.models.deepseek.deepseek_v2 import constants as C
 from sglang.srt import utils as U
 from hcu_sglang.models.deepseek.deepseek_v2.methods import moe_graph as G
 import sglang.srt.models.deepseek_v2 as N0
+# sglang v0.5.23 and v1.0.0 no longer import these into deepseek_v2;
+# their homes exist on every supported release.
+from sglang.srt.layers.moe.utils import is_shared_experts_fusion_disabled
+from sglang.srt.layers.moe.topk import BypassedTopKOutput
+from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+from hcu_sglang.layers.fused_rms_quant import Int8PerTokenInput
+from hcu_sglang.multimodal.dsv41.vl_routing import (
+    batch_uses_vl_routing as _batch_uses_vl_routing,
+    vision_topk,
+)
 
 
 _logger = logging.getLogger(__name__)
@@ -59,11 +70,15 @@ def __init__(
     n_shared_experts = (
         0 if config.n_shared_experts is None else int(config.n_shared_experts)
     )
-    _fusion_disabled = N0.is_shared_experts_fusion_disabled()
 
     # num_fused_shared_experts drives weight remapping in deepseek_weight_loader:
     # mlp.shared_experts → mlp.experts.256 when > 0.
-    self.num_fused_shared_experts = 0 if _fusion_disabled else n_shared_experts
+    if hasattr(N0, "get_num_fused_shared_experts"):
+        self.num_fused_shared_experts = N0.get_num_fused_shared_experts()
+    else:
+        self.num_fused_shared_experts = (
+            0 if is_shared_experts_fusion_disabled() else n_shared_experts
+        )
 
     # DeepEP and MegaMOE shared expert fusion: shared expert is fused into
     # the same MoE kernel as a local expert at each EP rank. Expert layout
@@ -136,42 +151,61 @@ def __init__(
         # with fused_shared_experts
         fused_shared_experts_scaling_factor = 1.0 / float(self.moe_ep_size)
 
-    self.experts = N0.get_moe_impl_class(quant_config)(
-        num_experts=num_experts_for_moe + N0.get_exec().moe.ep_num_redundant_experts,
-        num_fused_shared_experts=self.num_fused_shared_experts,
-        top_k=top_k_for_moe,
-        hidden_size=config.hidden_size,
-        intermediate_size=config.moe_intermediate_size,
-        layer_id=self.layer_id,
-        quant_config=quant_config,
-        routed_scaling_factor=self.routed_scaling_factor,
-        routing_method_type=getattr(
-            config, "routing_method_type", N0.RoutingMethodType.DeepSeekV3
-        ),
-        swiglu_limit=getattr(config, "swiglu_limit", None),
-        prefix=N0.add_prefix("experts", prefix),
-    )
+    graph_dispatchers = nullcontext()
+    if (
+        C._is_hcu
+        and is_deepseek_v4
+        and not is_nextn
+        and getattr(config, "model_type", None) == "deepseek_v41"
+        and config.moe_intermediate_size == 2304
+        and self.tp_size == self.moe_ep_size == N0.get_parallel().attn_cp_size == 8
+        and N0.get_moe_a2a_backend().is_deepep()
+        and N0.get_exec().features.enable_decoder_swa_bounded_replay
+        and U.get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL")
+        and U.get_bool_env_var("SGLANG_USE_W4A8_CONTIGUOUS_HIPC")
+        and U.get_bool_env_var("SGLANG_USE_W4A8_MASKED_HIPC")
+    ):
+        from hcu_sglang.layers.moe.deepep_current import dsv41_prefill_dispatchers, is_tbo_enabled
+        from sglang.srt.runtime_context import get_disagg
+
+        if get_disagg().disaggregation_mode == "prefill" and not is_tbo_enabled():
+            graph_dispatchers = dsv41_prefill_dispatchers()
+    with graph_dispatchers:
+        self.experts = N0.get_moe_impl_class(quant_config)(
+            num_experts=num_experts_for_moe + N0.get_exec().moe.ep_num_redundant_experts,
+            num_fused_shared_experts=self.num_fused_shared_experts,
+            top_k=top_k_for_moe,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+            layer_id=self.layer_id,
+            quant_config=quant_config,
+            routed_scaling_factor=self.routed_scaling_factor,
+            routing_method_type=getattr(
+                config, "routing_method_type", N0.RoutingMethodType.DeepSeekV3
+            ),
+            swiglu_limit=getattr(config, "swiglu_limit", None),
+            prefix=N0.add_prefix("experts", prefix),
+        )
 
     if self.is_hash and not (is_nextn and is_deepseek_v4):
         self.topk = N0.HashTopK(
-            topk=config.num_experts_per_tok + self.num_fused_shared_experts,
+            topk=config.num_experts_per_tok,
             num_experts=config.n_routed_experts,
-            num_fused_shared_experts=self.num_fused_shared_experts,
             vocab_size=config.vocab_size,
             scoring_func=config.scoring_func,
             routed_scaling_factor=self.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
             layer_id=self.layer_id,
         )
+        self.routed_scaling_factor_fused_in_topk = self.topk.apply_routed_scaling_factor_on_output
     else:
         # Default: grouped noaux_tc top-k. Covers V3/V3.2/GLM-5/Glm4MoeLite.
         topk_kwargs = dict(
-            top_k=config.num_experts_per_tok + self.num_fused_shared_experts,
+            top_k=config.num_experts_per_tok,
             layer_id=self.layer_id,
             renormalize=config.norm_topk_prob,
             use_grouped_topk=True,
             num_expert_group=config.n_group,
-            num_fused_shared_experts=self.num_fused_shared_experts,
             topk_group=config.topk_group,
             scoring_func=config.scoring_func,
             correction_bias=self.gate.e_score_correction_bias,
@@ -207,6 +241,14 @@ def __init__(
                 ),
             )
         self.topk = N0.TopK(**topk_kwargs)
+        if hasattr(self.topk, "bind_runner_backend"):
+            self.topk.bind_runner_backend(
+                self.experts.runner_backend,
+                routing_method_type=self.experts.routing_method_type,
+            )
+            self.routed_scaling_factor_fused_in_topk = N0.is_routed_scaling_factor_fused_in_topk(
+                self.topk.topk_config
+            )
 
     self.shared_experts_is_int8 = False
     self.shared_experts_is_fp8 = False
@@ -448,9 +490,7 @@ def forward(
         if forward_batch is not None
         else None
     )
-    use_vision_topk = self.gate.e_score_correction_bias_vl is not None
-    if use_vision_topk and N0._is_hip:
-        use_vision_topk = N0._hip_moe.batch_has_images(forward_batch)
+    use_vision_topk = _batch_uses_vl_routing(self.gate, forward_batch)
     if not self._enable_a2a_moe:
         if self._can_dual_stream_graph(hidden_states):
             fwd = N0.get_forward()
@@ -552,7 +592,7 @@ def forward_normal(
     ):
         return self.forward_cpu(hidden_states)
     dispatch_info = (
-        N0.ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
+        ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
         if N0.get_exec().moe.enable_eplb and not self.is_nextn
         else None
     )
@@ -598,11 +638,12 @@ def forward_normal(
         if router_logits_partials is not None:
             topk_kwargs["router_logits_partials"] = router_logits_partials
         if use_vision_topk:
-            topk_output = N0.vision_topk(
+            topk_output = vision_topk(
                 self,
                 router_logits,
                 input_ids_global,
                 num_token_non_padded=num_token_non_padded,
+                expert_location_dispatch_info=dispatch_info,
             )
         else:
             topk_output = self.topk(
@@ -762,6 +803,17 @@ def forward_deepep(
     forward_batch: N0.ForwardBatch,
     input_ids_global: N0.Optional[N0.torch.Tensor] = None,
 ) -> N0.torch.Tensor:
+    if (
+        C._is_hcu
+        and self.is_deepseek_v4
+        and not self.is_nextn
+        and U.get_bool_env_var("SGLANG_HCU_DSV41_UNIFIED_PREFILL")
+    ):
+        from hcu_sglang.layers.moe.dsv41_prefill_graph import maybe_forward
+
+        output = maybe_forward(self, hidden_states, forward_batch)
+        if output is not None:
+            return output
     shared_output = None
     shared_event = None
     prefill_stream = None
@@ -775,8 +827,25 @@ def forward_deepep(
     )
 
     if hidden_states.shape[0] > 0:
-        # router_logits: (num_tokens, n_experts)
-        router_logits = self.gate(hidden_states, forward_batch=forward_batch)
+        use_vision_topk = _batch_uses_vl_routing(self.gate, forward_batch)
+        expert_location_dispatch_info = (
+            ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
+            if not self.is_nextn else None
+        )
+        fused_topk_output = (
+            self.topk.forward_hcu_mega_gate(
+                hidden_states, self.gate.weight,
+                getattr(forward_batch, "hcu_moe_valid_token_mask", None),
+                expert_location_dispatch_info=expert_location_dispatch_info,
+                num_token_non_padded=forward_batch.moe_num_token_non_padded(),
+            )
+            if C._is_hcu and not self.is_hash and not self.is_nextn and not use_vision_topk
+            else None
+        )
+        router_logits = (
+            fused_topk_output.router_logits if fused_topk_output is not None
+            else self.gate(hidden_states, forward_batch=forward_batch)
+        )
         if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
             if N0.envs.SGLANG_GLM_PREFILL_SHARED_OVERLAP.get():
                 prefill_stream = _try_glm_prefill_shared_stream(
@@ -802,25 +871,23 @@ def forward_deepep(
             if getattr(self, "is_hash", False)
             else {}
         )
-        if self.gate.e_score_correction_bias_vl is not None:
-            topk_output = N0.vision_topk(
+        if fused_topk_output is not None:
+            topk_output = fused_topk_output
+            self.topk.record_mega_gate_output(topk_output)
+        elif use_vision_topk:
+            topk_output = vision_topk(
                 self,
                 router_logits,
                 input_ids_global,
                 num_token_non_padded=forward_batch.moe_num_token_non_padded(),
+                expert_location_dispatch_info=expert_location_dispatch_info,
             )
         else:
             topk_output = self.topk(
                 hidden_states,
                 router_logits,
                 num_token_non_padded=forward_batch.moe_num_token_non_padded(),
-                expert_location_dispatch_info=(
-                    N0.ExpertLocationDispatchInfo.init_new(
-                        layer_id=self.layer_id,
-                    )
-                    if not self.is_nextn
-                    else None
-                ),
+                expert_location_dispatch_info=expert_location_dispatch_info,
                 **topk_kwargs,
             )
     else:
@@ -1066,7 +1133,7 @@ def forward_normal_dual_stream(
         hidden_states.shape[0] > 0 and self.num_fused_shared_experts == 0
     )
     dispatch_info = (
-        N0.ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
+        ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
         if N0.get_exec().moe.enable_eplb and not self.is_nextn
         else None
     )
@@ -1083,7 +1150,7 @@ def forward_normal_dual_stream(
         router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
         router_logits_partials = None
     if use_flashinfer_trtllm_bypass:
-        topk_output = N0.BypassedTopKOutput(
+        topk_output = BypassedTopKOutput(
             hidden_states=hidden_states,
             router_logits=router_logits,
             topk_config=self.topk.topk_config,
@@ -1097,11 +1164,12 @@ def forward_normal_dual_stream(
         if router_logits_partials is not None:
             topk_kwargs["router_logits_partials"] = router_logits_partials
         if use_vision_topk:
-            topk_output = N0.vision_topk(
+            topk_output = vision_topk(
                 self,
                 router_logits,
                 input_ids_global,
                 num_token_non_padded=num_token_non_padded,
+                expert_location_dispatch_info=dispatch_info,
             )
         else:
             topk_output = self.topk(
@@ -1233,13 +1301,14 @@ def _forward_shared_experts(
     pre_quant_input: N0.Optional[N0.Tuple[N0.torch.Tensor, N0.torch.Tensor]] = None,
 ):
     if (hidden_states.shape[0] > 0) and (self.num_fused_shared_experts == 0):
-        if pre_quant_input is None and N0._is_hip:
-            # SGLANG_HIP_FFN_NORM_MXFP8: the FFN norm launch's fp8 + ue8m0 of these rows
+        if pre_quant_input is None and (N0._is_hip or C._is_hcu):
             pre_quant_input = getattr(hidden_states, "_hip_mxfp8_operand", None)
+        if isinstance(pre_quant_input, Int8PerTokenInput):
+            return self.shared_experts(
+                hidden_states,
+                input_quant_args=(pre_quant_input.q, pre_quant_input.scale),
+            )
         if pre_quant_input is not None:
-            # SGLANG_OPT_MOE_QUANT_ONCE: (q, s) rows may be padded to a
-            # multiple of 4; the padded rows flow through the MLP (all ops
-            # are row-local) and are sliced off here.
             out = self.shared_experts(
                 hidden_states, gateup_pre_quant=pre_quant_input
             )

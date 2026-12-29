@@ -40,7 +40,6 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
-from hcu_sglang.compat.cache_kernels import dsa_index_k_cache
 from hcu_sglang.mem_cache.dsa_index_cache_mode import (
     IndexKCacheMode,
     quantize_and_store_index_k_int8,
@@ -218,6 +217,18 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         self.pending_layer_id: Optional[int] = None
         self.pending_broadcast = False
 
+    @property
+    def _storage_page_size(self) -> int:
+        return self.pool.page_size
+
+    def _index_page_view(self, buffer: torch.Tensor) -> torch.Tensor:
+        if (
+            getattr(self, "_hcu_linear_fp8_index_cache", False)
+            and self.pool.page_size != self.pool.index_page_size
+        ):
+            return self._kernel_view(buffer)
+        return buffer
+
     def _buffer_shape(self, num_pages: int) -> tuple[int, ...]:
         if self.pool.index_k_cache_mode is IndexKCacheMode.BF16:
             return (
@@ -274,7 +285,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
             # Still participate in the collective before reading persistent
             # physical pages. The owner need not mirror current K into scratch.
             return self.buffer[self.pool._get_indexer_cache_index(layer_id)]
-        return remote_buffer
+        return self._index_page_view(remote_buffer)
 
     def get_write_buffer(self, layer_id: int) -> torch.Tensor:
         if not self.prepare_remote_write(layer_id):
@@ -288,7 +299,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         # Non-owner local buffers have zero rows. HCU still needs to run the
         # fused Q/K quant kernel to produce Q, so write this step's Index-K
         # directly into the already-prefetched remote scratch.
-        return self.remote_buffer
+        return self._index_page_view(self.remote_buffer)
 
     def commit_write_buffer(self, layer_id: int, loc: torch.Tensor) -> None:
         """Mirror an owner's fused Index-K writes into prefetched scratch."""
@@ -306,7 +317,10 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         if loc.numel() == 0:
             return
 
-        local_buffer = self.buffer[self.pool._get_indexer_cache_index(layer_id)]
+        local_buffer = self._index_page_view(
+            self.buffer[self.pool._get_indexer_cache_index(layer_id)]
+        )
+        remote_buffer = self._index_page_view(self.remote_buffer)
         index_page_size = self.pool.index_page_size
         page_indices = torch.div(loc, index_page_size, rounding_mode="floor")
         token_offsets = loc % index_page_size
@@ -320,7 +334,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         local_k = local_buffer[:, :k_bytes_per_page].view(
             -1, index_page_size, self.pool.index_head_dim
         )
-        remote_k = self.remote_buffer[:, :k_bytes_per_page].view(
+        remote_k = remote_buffer[:, :k_bytes_per_page].view(
             -1, index_page_size, self.pool.index_head_dim
         )
         remote_k[page_indices, token_offsets] = local_k[page_indices, token_offsets]
@@ -328,7 +342,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         local_scale = local_buffer[:, k_bytes_per_page:].view(
             -1, index_page_size, scale_bytes_per_token
         )
-        remote_scale = self.remote_buffer[:, k_bytes_per_page:].view(
+        remote_scale = remote_buffer[:, k_bytes_per_page:].view(
             -1, index_page_size, scale_bytes_per_token
         )
         remote_scale[page_indices, token_offsets] = local_scale[
@@ -345,7 +359,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
     ):
         buf = self.get_buffer(layer_id)
         self.pool.prefetch_kv_buffer(layer_id)
-        return dsa_index_k_cache.GetKAndS.execute(
+        return self._k_and_scale_reader()(
             self.pool,
             buf,
             page_indices=page_indices,
@@ -366,9 +380,8 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         if not (
             self.pool._compact_index_k_enabled and self.pool._is_layer_owned(layer_id)
         ):
-            dsa_index_k_cache.SetKAndS.execute(
-                pool=self.pool,
-                buf=self.remote_buffer,
+            self._store_quantized_buffer(
+                buf=self._index_page_view(self.remote_buffer),
                 loc=self.pool.translate_index_k_write_loc(layer_id, loc),
                 index_k=index_k,
                 index_k_scale=index_k_scale,
@@ -421,7 +434,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
                 index_k,
                 self.remote_buffer,
                 self.pool.translate_index_k_write_loc(layer_id, loc),
-                page_size=self.pool.page_size,
+                page_size=self.pool.index_page_size,
                 int8_k=remote_int8_k,
                 fp32_scales=remote_fp32_scales,
             )
@@ -434,7 +447,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
             index_k,
             self.buffer[cache_idx],
             loc,
-            page_size=self.pool.page_size,
+            page_size=self.pool.index_page_size,
             int8_k=local_int8_k,
             fp32_scales=local_fp32_scales,
         )

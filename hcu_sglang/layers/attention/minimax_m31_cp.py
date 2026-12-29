@@ -1,5 +1,6 @@
 import logging
 from functools import cache, partial
+from types import MethodType
 
 import torch
 
@@ -10,6 +11,35 @@ from .minimax_m31_flashmla import flash_mla_gfx938_available
 from .minimax_m31_sparse import cp_prefill_metadata
 
 LOG = logging.getLogger(__name__)
+
+
+def _prepare_multimodal_cp_inputs(model, forward_batch, **kwargs):
+    input_embeds = kwargs.get("input_embeds")
+    model_kwargs = {}
+    pp_proxy_tensors = kwargs.get("pp_proxy_tensors")
+    if pp_proxy_tensors is not None:
+        model_kwargs["pp_proxy_tensors"] = pp_proxy_tensors
+
+    if forward_batch.contains_mm_inputs():
+        from sglang.srt.managers.mm_utils import prepare_mm_inputs
+
+        input_embeds = prepare_mm_inputs(
+            forward_batch.input_ids,
+            forward_batch,
+            model.model,
+            model_kwargs,
+            multimodal_model=model,
+        )
+    elif input_embeds is None:
+        input_embeds = model.get_input_embeddings()(forward_batch.input_ids)
+
+    positions = forward_batch.mrope_positions if model.is_mrope_enabled else forward_batch.positions
+    return input_embeds, positions, model_kwargs
+
+
+def _install_multimodal_cp_inputs(_result, model, *_args, **_kwargs):
+    if getattr(model, "prepare_cp_inputs", None) is None:
+        model.prepare_cp_inputs = MethodType(_prepare_multimodal_cp_inputs, model)
 
 
 @cache
@@ -65,13 +95,13 @@ def _pack_prefill_pieces(meta, pieces):
 
 
 def _prefill_cp(original, self, q, k, v, layer, forward_batch, save_kv_cache=True,
-                *, idx_q, idx_k, idx_v, pack_prefill_segments=False):
+                *, idx_q, idx_k, idx_v, pack_prefill_segments=False, out_quant=""):
     from sglang.srt.layers.cp.utils import get_cp_strategy, is_cp_active
 
     if not is_cp_active(forward_batch):
         return original(
             self, q, k, v, layer, forward_batch, save_kv_cache,
-            idx_q=idx_q, idx_k=idx_k, idx_v=idx_v,
+            idx_q=idx_q, idx_k=idx_k, idx_v=idx_v, out_quant=out_quant,
         )
     strategy = get_cp_strategy()
     if strategy.name != "zigzag" or self.is_npu or self._loc_mapping is not None:
@@ -187,7 +217,14 @@ def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     HookRegistry.register(
-        "sglang.srt.layers.attention.minimax_sparse_backend.MiniMaxSparseAttnBackend.forward_extend",
+        "sglang.srt.models.minimax_m3_vl.MiniMaxM3SparseForConditionalGeneration.__init__",
+        _install_multimodal_cp_inputs,
+        HookType.AFTER,
+    )
+    # sglang v1.0.1: retargeted to the concrete backend that resolve_minimax_sparse_backend_cls
+    # builds on HCU (the ROCm subclass inherits this forward_extend); see minimax_m31_sparse.py.
+    HookRegistry.register(
+        "sglang.srt.layers.attention.minimax_sparse.bf16_backend.MiniMaxBF16SparseAttnBackend.forward_extend",
         partial(_prefill_cp, pack_prefill_segments=minimax_cp_pack_prefill_segments_enabled()),
         HookType.AROUND,
     )

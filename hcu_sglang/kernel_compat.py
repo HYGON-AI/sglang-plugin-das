@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import importlib
 import logging
+import os
 from typing import Any, Callable
 
 import torch
@@ -12,7 +13,12 @@ import torch
 from hcu_sglang.utils.detection import is_hcu
 
 
-def after_get_default_target_flags(flags: list[str], arch: Any = None) -> list[str]:
+def after_get_default_target_flags(
+    flags: list[str], arch: Any = None, *, with_device: bool = True
+) -> list[str]:
+    # v1.0.1 added the keyword-only ``with_device`` (arch.py:178): a module
+    # hipcc never compiles skips the GPU probe, so the result then carries no
+    # FP8 flag at all and the remap below is a no-op, which is correct.
     if "-DUSE_ROCM" not in flags:
         return flags
     fp8_flag = "-DHIP_FP8_TYPE_E4M3=1"
@@ -119,22 +125,39 @@ def around_mhc_post(original: Callable[..., Any], *args: Any, **kwargs: Any):
 
 
 @functools.lru_cache(maxsize=1)
-def _native_mhc_functions():
+def _load_native_mhc_functions():
     from aiter.ops.tilelang import mhc_post_fwd, mhc_pre_big_fuse
 
+    try:
+        from hcu_adapter.bridges.aiter_mhc_tilelang import native_mhc_functions
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"hcu_adapter", "hcu_adapter.bridges", "hcu_adapter.bridges.aiter_mhc_tilelang"}:
+            raise
+        native_mhc_functions = None
+
     logging.getLogger(__name__).info(
-        "HCU native mHC enabled by SGLANG_HCU_NATIVE_MHC=1; "
-        "AITER pre/post, output normalization remains with the caller"
+        "HCU AITER TileLang mHC enabled; output normalization remains with the caller"
     )
-    return mhc_pre_big_fuse, mhc_post_fwd
+    return mhc_pre_big_fuse, mhc_post_fwd, native_mhc_functions
 
 
-def _native_mhc_enabled(residual: torch.Tensor) -> bool:
+def _native_mhc_functions(device):
+    pre, post, resolve = _load_native_mhc_functions()
+    return (pre, post) if resolve is None else resolve(device, pre, post)
+
+
+def _native_mhc_enabled(residual: torch.Tensor, *, pre: bool) -> bool:
     from sglang.srt.environ import envs
 
     return (
         is_hcu()
-        and envs.SGLANG_HCU_NATIVE_MHC.get()
+        and (
+            envs.SGLANG_HCU_NATIVE_MHC.get()
+            or (
+                envs.SGLANG_ROCM_USE_AITER_TILELANG_MHC.get()
+                and (envs.SGLANG_OPT_USE_TILELANG_MHC_PRE if pre else envs.SGLANG_OPT_USE_TILELANG_MHC_POST).get()
+            )
+        )
         and residual.ndim == 3
         and residual.shape[0] > 0
         and residual.shape[1:] == (4, 4096)
@@ -147,10 +170,10 @@ def _native_mhc_enabled(residual: torch.Tensor) -> bool:
 def around_native_mhc_pre(
     original, residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
     hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
-    norm_weight=None, norm_eps=None,
+    norm_weight=None, norm_eps=None, n_splits_pre=32,
 ):
     if not (
-        _native_mhc_enabled(residual)
+        _native_mhc_enabled(residual, pre=True)
         and fn.shape == (24, 16384)
         and hc_scale.shape == (3,)
         and hc_base.shape == (24,)
@@ -165,9 +188,9 @@ def around_native_mhc_pre(
             "_mhc_pre_dispatch", original,
             residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
             hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
-            norm_weight, norm_eps,
+            norm_weight, norm_eps, n_splits_pre=n_splits_pre,
         )
-    pre, _ = _native_mhc_functions()
+    pre, _ = _native_mhc_functions(residual.device)
     post, comb, output = pre(
         residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
         hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat, n_splits=16,
@@ -177,7 +200,7 @@ def around_native_mhc_pre(
 
 def around_native_mhc_post(original, x, residual, post_layer_mix, comb_res_mix):
     if not (
-        _native_mhc_enabled(residual)
+        _native_mhc_enabled(residual, pre=False)
         and x.shape == (residual.shape[0], 4096)
         and x.dtype == torch.bfloat16
         and x.device == residual.device
@@ -192,7 +215,7 @@ def around_native_mhc_post(original, x, residual, post_layer_mix, comb_res_mix):
         )
     ):
         return original(x, residual, post_layer_mix, comb_res_mix)
-    _, post = _native_mhc_functions()
+    _, post = _native_mhc_functions(residual.device)
     return post(x, residual, post_layer_mix.squeeze(-1), comb_res_mix)
 
 
@@ -229,6 +252,16 @@ def around_vision_flash3_init(
         vision._is_cuda = previous_is_cuda
 
 
+def around_try_small_copy(
+    original: Callable[..., bool], dsts: Any, srcs: Any
+) -> bool:
+    if is_hcu() and os.environ.get(
+        "SGLANG_HCU_DISABLE_TRITON_SMALL_COPY", "1"
+    ).strip().lower() not in ("0", "false", "no", "off"):
+        return False
+    return original(dsts, srcs)
+
+
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -262,5 +295,10 @@ def register_hooks() -> None:
     HookRegistry.register(
         "sglang.kernels.ops.moe.moe_route_radix.covered",
         around_moe_route_radix_covered,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.kernels.ops.memory.small_copy.try_small_copy",
+        around_try_small_copy,
         HookType.AROUND,
     )

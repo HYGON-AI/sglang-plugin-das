@@ -9,6 +9,8 @@ from hcu_sglang.compat.aiter import bootstrap_aiter_compat
 bootstrap_aiter_compat()
 from hcu_sglang.environ import register_envs
 register_envs()
+import os
+os.environ.setdefault('SGLANG_USE_LEGACY_FUSED_RMS_QUANT','1')  # the opt-in path under test
 from hcu_sglang.layers import current_linear as C,linear_fusion as H,fused_rms_quant as F
 from hcu_sglang.layers.quantization import slimquant_w4a8 as Q
 from sglang.srt.plugins.hook_registry import HookRegistry

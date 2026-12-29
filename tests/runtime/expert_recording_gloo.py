@@ -4,6 +4,9 @@ from pathlib import Path
 from types import SimpleNamespace as S
 import json
 import os
+import sys
+import tempfile
+import unittest
 import torch
 import torch.distributed as dist
 from hcu_sglang.compat.aiter import bootstrap_aiter_compat
@@ -15,8 +18,9 @@ from sglang.srt.eplb import expert_distribution as N
 from sglang.srt.plugins.hook_registry import HookRegistry
 
 
-def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path,required=True);parser.add_argument('--backend',choices=['gloo','nccl'],default='gloo');args=parser.parse_args()
+def main(argv=None):  # argv None: the command line, as before
+    parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path,default=None);parser.add_argument('--backend',choices=['gloo','nccl'],default='gloo');args=parser.parse_args(argv)
+    if args.output_dir is None:args.output_dir=Path(tempfile.mkdtemp(prefix='expert_recording_gloo_'))  # made only when no directory is named: it is the evidence of the run
     torch.set_num_threads(1)
     if args.backend=='nccl':torch.cuda.set_device(int(os.environ['LOCAL_RANK']))
     HookRegistry.reset();recording.register_hooks();HookRegistry.apply_hooks()
@@ -44,4 +48,12 @@ def main():
     finally:dist.destroy_process_group()
 
 
-if __name__=='__main__':main()
+class ExpertRecordingGlooTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('RANK') is not None and os.environ.get('WORLD_SIZE') in ('2','8') and os.environ.get('MASTER_ADDR'),'needs a 2- or 8-rank gloo launch providing RANK, WORLD_SIZE and MASTER_ADDR; bare python3 cannot form the process group')
+    def test_logical_count_int64_reduce_across_ranks(self):
+        with tempfile.TemporaryDirectory() as tmp:main(['--output-dir',tmp])  # removed with the test
+
+
+if __name__=='__main__':
+    if len(sys.argv)>1:main()   # explicit arguments: the original driver, as before
+    else:unittest.main()

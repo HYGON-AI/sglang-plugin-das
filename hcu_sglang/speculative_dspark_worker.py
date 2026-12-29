@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+from hcu_sglang.layers.quantization import channelwise_fp8, channelwise_int8
+
 import types
 import dis
 import builtins
 import inspect
+import logging
+
+logger = logging.getLogger(__name__)
 from dataclasses import replace
 from contextlib import contextmanager, nullcontext, ExitStack
-from sglang.srt.layers.moe.utils import speculative_moe_backend_context, speculative_moe_a2a_backend_context
+from sglang.srt.configs.model_execution import draft_model_scope
 from typing import List, Optional
 import sglang.srt.models.deepseek_v4_dspark as M
 import sglang.srt.speculative.dspark_components.dspark_worker_v2 as W
+import msgspec
 import sglang.srt.speculative.dspark_components.dspark_kv_inject as I
+import sglang.srt.speculative.dspark_components.dspark_verify as V
 from sglang.srt.speculative.dspark_components import dspark_config as C
 
 globals().update({name: value for name, value in vars(M).items() if not name.startswith("__")})
@@ -29,7 +36,7 @@ from sglang.srt.layers.quantization.fp8_utils import inverse_transform_scale_ue8
 from hcu_sglang.models.deepseek.current_v4.execution.core import DeepseekV4PlatformDecoderLayer
 from hcu_sglang.models.deepseek.current_v4.execution.platform_stage import NonCudaDSparkMixin
 from hcu_sglang.models.deepseek.current_v4.dspark import DSparkAttention
-from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage
 _is_hcu = is_hcu()
 
 def build_verify_generation_result(target_verify, **fields):
@@ -219,7 +226,11 @@ class DSparkV4StageMixin:
         )
         # Draft stage IDs overlap target layers, but draft experts are not EPLB-reordered.
         self.mlp.experts._skip_expert_location = True
+        if hasattr(self.mlp.experts, "uses_expert_location"):
+            self.mlp.experts.uses_expert_location = False
         self.stage_id = stage_id
+        from hcu_sglang.eplb.draft_static import maybe_attach_draft_eplb
+        maybe_attach_draft_eplb(self.mlp.experts, stage_id)
         self.dim = config.hidden_size
 
         if stage_id == 0:
@@ -285,6 +296,10 @@ class _ModelMethods:
         super(DeepseekV4ForCausalLMDSpark, self).__init__()
         self.config = config
         self.quant_config = quant_config
+        self._dsv41_channelwise_fp8 = False
+        if getattr(config, "model_type", None) == "deepseek_v41":
+            channelwise_fp8.configure_checkpoint(quant_config, config)
+            self._dsv41_channelwise_fp8 = channelwise_fp8.enabled(quant_config)
         self.num_fused_shared_experts = (
             0 if is_shared_experts_fusion_disabled() else config.n_shared_experts
         )
@@ -407,6 +422,12 @@ class _ModelMethods:
             markov_rank=int(dspark_config.markov_rank),
             is_dsv41=getattr(config, "model_type", None) == "deepseek_v41",
         )
+        if self._dsv41_channelwise_fp8:
+            channelwise_fp8.install(self.markov_head.markov_w2)
+        elif (getattr(config, "model_type", None) == "deepseek_v41"
+            and channelwise_int8.enabled(self.markov_head.markov_w2, quant_config,
+                                         add_prefix("markov_head.head", prefix))):
+            channelwise_int8.install(self.markov_head.markov_w2)
         self.confidence_head = build_dspark_v4_confidence_head(
             config=config, markov_rank=int(dspark_config.markov_rank)
         )
@@ -427,6 +448,9 @@ class _ModelMethods:
             self.embed_tokens: Optional[nn.Module] = None
             self.lm_head: Optional[nn.Module] = None
         if self.lm_head is not None:
+            if (getattr(config, "model_type", None) == "deepseek_v41"
+                and channelwise_int8.enabled(self.lm_head, quant_config, add_prefix("lm_head", prefix))):
+                channelwise_int8.install(self.lm_head)
             self.markov_head.configure_tp_shard(lm_head=self.lm_head)
 
     def prune_to_ctx_projection(self) -> None:
@@ -630,12 +654,15 @@ class _ModelMethods:
             if self.hc_pre_from_prev_sublayer:
                 pre, x = x.pre, x.residual
         if self.hc_pre_from_prev_sublayer:
-            from sglang.kernels.ops.layernorm.mhc import hc_combine
+            from hcu_sglang.models.deepseek.current_v4.execution.mhc import hc_combine
 
             x = hc_combine(x.flatten(1).float(), pre, self.hc_mult, x.dtype)
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
+        reason = getattr(self, "_dspark_vp_weight_update_error", None)
+        if reason is not None:
+            raise RuntimeError(reason)
         if vars(self).get("is_lifecycle_only", False):
             return
         params_dict = dict(self.named_parameters())
@@ -654,7 +681,8 @@ class _ModelMethods:
             else "weight_scale_inv"
         )
 
-        weights = _dequant_fp8_wo_a_streaming(weights)
+        if not self._dsv41_channelwise_fp8:
+            weights = _dequant_fp8_wo_a_streaming(weights)
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -674,6 +702,13 @@ class _ModelMethods:
             )
             if mapped is None:
                 continue
+            if self._dsv41_channelwise_fp8 and mapped not in params_dict:
+                module, _, field = mapped.rpartition(".")
+                candidate = module + ".weight_scale_inv"
+                if (field in ("scale", "weight_scale") and
+                    (module == "markov_head.markov_w2" or module.endswith(".self_attn.wo_a")) and
+                    candidate in params_dict):
+                    mapped = candidate
             if self.num_fused_shared_experts > 0 and ".mlp.shared_experts." in mapped:
                 mapped = mapped.replace(
                     ".mlp.shared_experts.",
@@ -728,6 +763,37 @@ class _ModelMethods:
 
         self._assert_confidence_head_loaded(
             params_dict=params_dict, loaded_params=loaded_params
+        )
+
+        self._maybe_prepack_bf16_main_proj()
+
+    def _maybe_prepack_bf16_main_proj(self) -> None:
+        if not (
+            _is_hcu
+            and envs.SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK.get()
+            and get_disagg().disaggregation_mode == "prefill"
+        ):
+            return
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        main_proj = self.stages[0].main_proj
+        weight = main_proj.weight
+        if not (
+            isinstance(main_proj.quant_method, UnquantizedLinearMethod)
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and weight.is_contiguous()
+        ):
+            return
+        # Keep the logical [out, in] parameter and loader attributes, replacing
+        # its storage once before KV allocation. F.linear then uses an NN GEMM
+        # without a per-forward transpose or a second persistent weight copy.
+        weight.data = weight.data.t().contiguous().t()
+        logger.info(
+            "DSV4.1 BF16 main_proj prepacked: shape=%s stride=%s bytes=%d",
+            tuple(weight.shape), tuple(weight.stride()),
+            weight.numel() * weight.element_size(),
         )
 
     def _remap_dspark_weight_name(self, name: str) -> Optional[str]:
@@ -1135,6 +1201,7 @@ class _WorkerMethods:
         self.page_size = get_schedule().page_size
         self.device = target_worker.device
         self._draft_worker = None
+        self._deferred_draft_kv = None
         self.enable_dp_spec_prefill_coordination = (
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
@@ -1341,6 +1408,8 @@ class _WorkerMethods:
             greedy_draft=self._greedy_draft,
             dp_moe_sync=self._draft_is_moe and get_parallel().attn_dp_enabled,
         )
+        self._sharded_accept = getattr(self._proposer, "_sharded_accept", False)
+        self._acceptance_estimator = getattr(self._proposer, "_acceptance_estimator", None)
         self._verify_epilogue = None
         target_is_dsv41 = (
             getattr(
@@ -1371,8 +1440,8 @@ class _WorkerMethods:
                 device=self.device,
                 tp_sync=self._tp_sync,
                 fused_argmax=target_is_dsv41,
-                simulated_correct_len=self._simulated_correct_len,
-                simulate_fold=_is_hip and envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
+                simulated_num_correct_drafts=self._simulated_correct_len,
+                simulate_fold=(_is_hip or _is_hcu) and envs.SGLANG_DSPARK_SIMULATE_FOLD.get() and "simulate_fold" in inspect.signature(DsparkVerifyEpilogue).parameters,
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
@@ -1388,7 +1457,7 @@ class _WorkerMethods:
             )
 
         self._simulate_acc_greedy = (
-            _is_hip
+            (_is_hip or _is_hcu)
             and self._simulate_acc_len > 0
             and envs.SGLANG_SIMULATE_ACC_GREEDY.get()
         )
@@ -1419,7 +1488,7 @@ class _WorkerMethods:
             tp_sync=self._tp_sync,
             verify_epilogue=self._verify_epilogue,
             simulate_acc_len=self._simulate_acc_len,
-            simulated_correct_len=self._simulated_correct_len,
+            simulated_num_correct_drafts=self._simulated_correct_len,
             block_verification=get_spec().speculative_use_block_verification,
         )
 
@@ -1442,6 +1511,15 @@ class _WorkerMethods:
                 self.draft_model.prune_to_ctx_kv_injection()
             if _is_hcu and self._draft_is_moe:
                 self._init_pp_context_feature_indices()
+
+        if getattr(self.model_runner.hisparse_coordinator, "is_dsv41", False) or (
+            _is_hcu
+            and self._draft_is_moe
+            and disaggregation_mode == "decode"
+            and envs.SGLANG_HCU_DEEPEP_DSPARK_SHARED_LAYOUT.get()
+        ):
+            from hcu_sglang.layers.moe.deepep_current import DeepEPBuffer
+            DeepEPBuffer.prepare_for_models(self.target_worker.model_runner.model, self.draft_model)
 
     def _init_lifecycle_only_prefill(self) -> None:
         self._verify_planner = None
@@ -1549,8 +1627,7 @@ class _WorkerMethods:
         with ExitStack() as stack:
             if self._draft_dp_context_enabled:
                 stack.enter_context(draft_tp_context(True))
-            stack.enter_context(speculative_moe_backend_context())
-            stack.enter_context(speculative_moe_a2a_backend_context())
+            stack.enter_context(draft_model_scope())
             yield
 
     def alloc_memory_pool(
@@ -1789,6 +1866,29 @@ class _WorkerMethods:
     def _forward_prefill(
         self, batch: ScheduleBatch, on_publish, pp_proxy_tensors=None
     ) -> GenerationBatchResult:
+        target = self.model_runner.model
+        if (
+            self._is_pd_prefill
+            and self._draft_is_moe
+            and self.ps.pp_size == 1
+            and getattr(getattr(target, "config", None), "model_type", None) == "deepseek_v41"
+            and pp_proxy_tensors is None
+            and batch.forward_mode.is_extend_without_speculative()
+            and torch.device(self.device) == torch.device(self._kv_injector.model_runner.device)
+        ):
+            model = target.model
+            previous = getattr(model, "_dspark_aux_workspace_scope", None)
+            with ExitStack() as scope:
+                model._dspark_aux_workspace_scope = scope
+                try:
+                    return self._forward_prefill_impl(batch, on_publish, pp_proxy_tensors)
+                finally:
+                    model._dspark_aux_workspace_scope = previous
+        return self._forward_prefill_impl(batch, on_publish, pp_proxy_tensors)
+
+    def _forward_prefill_impl(
+        self, batch: ScheduleBatch, on_publish, pp_proxy_tensors=None
+    ) -> GenerationBatchResult:
         if batch.forward_mode.is_idle():
             return self._forward_idle_prefill(
                 batch=batch,
@@ -1903,6 +2003,42 @@ class _WorkerMethods:
             if state_slot is not None:
                 state_slot = state_slot[token_indices]
                 final_pos = final_pos[token_indices]
+        elif (
+            has_local_target_hidden
+            and self.ps.pp_size <= 1
+            and output_pp_proxy_tensors is None
+            and target_hidden.shape[0] == positions.shape[0]
+            and positions.shape[0] == sum(batch.extend_lens)
+            and getattr(draft_pool, "sliding_window", None)
+            and any(ext > draft_pool.sliding_window for ext in batch.extend_lens)
+        ):
+            win = int(draft_pool.sliding_window)
+            if len(batch.extend_lens) == 1:
+                start = batch.extend_lens[0] - win
+                target_hidden = target_hidden[start:]
+                cache_loc = cache_loc[start:]
+                positions = positions[start:]
+                if state_slot is not None:
+                    state_slot = state_slot[start:]
+                    final_pos = final_pos[start:]
+            else:
+                keep = []
+                offset = 0
+                for ext in batch.extend_lens:
+                    if ext > win:
+                        keep.extend(range(offset + ext - win, offset + ext))
+                    else:
+                        keep.extend(range(offset, offset + ext))
+                    offset += ext
+                keep_idx = torch.tensor(
+                    keep, dtype=torch.int64, pin_memory=pin_memory
+                ).to(device, non_blocking=True)
+                target_hidden = target_hidden.index_select(0, keep_idx)
+                cache_loc = cache_loc.index_select(0, keep_idx)
+                positions = positions.index_select(0, keep_idx)
+                if state_slot is not None:
+                    state_slot = state_slot.index_select(0, keep_idx)
+                    final_pos = final_pos.index_select(0, keep_idx)
 
         hcu_pp_context = (
             _is_hcu
@@ -2143,19 +2279,23 @@ class _WorkerMethods:
             ),
         )
 
+        hisparse = self.model_runner.hisparse_coordinator
+        if getattr(hisparse, "is_dsv41", False):
+            hisparse.prepare_spec_verify(batch.req_pool_indices, prefix_lens, verify_window.verify_cache_loc)
+
         sampling_info = batch.sampling_info
+        facts = sampling_info.facts
         # Simulated acceptance overrides correct_len, so only the bonus token needs the
         # request's temperature: draft + accept run greedy, the bonus is still sampled.
+        # v1.0.1 replaced `is_all_greedy` / `need_top_*_sampling` /
+        # `verify_logits_adjustments_are_noop` with the batch's SamplingFacts.
         simulate_bonus_sampling_info = None
         if (
             self._simulate_acc_greedy
-            and sampling_info is not None
-            and not sampling_info.is_all_greedy
+            and not facts.all_greedy
             and not batch.has_grammar
-            and verify_logits_adjustments_are_noop(sampling_info)
-            and not sampling_info.need_top_p_sampling
-            and not sampling_info.need_top_k_sampling
-            and not sampling_info.need_min_p_sampling
+            and not facts.edits_logits
+            and not facts.truncates
         ):
             simulate_bonus_sampling_info = sampling_info
             sampling_info = None
@@ -2199,28 +2339,34 @@ class _WorkerMethods:
             [draft_block_ids[:, :1], draft_tokens], dim=1
         ).contiguous()
 
-        # Must stay ahead of the target verify launch below.
-        grammar_tree = (
-            GrammarTree.from_linear_chain(verify_ids_2d) if batch.has_grammar else None
+        # Must stay ahead of the target verify launch below. v1.0.1 replaced the
+        # GrammarTree + build_grammar_vocab_mask pair with HostVerifyTree and
+        # `build_verify_grammar_mask` (sglang.srt.sampling.grammar_mask), and the
+        # host tree is needed for grammar masks and custom logit processors.
+        host_tree = (
+            HostVerifyTree.from_block(verify_ids_2d)
+            if (facts.grammar or facts.custom_logit_processor)
+            else None
         )
 
-        # A live grammar forces the eager path: the folded epilogue accepts inside
-        # the cuda graph off its own buffers, where the mask below never lands.
+        # A live grammar (or any logits-editing stage) forces the eager path: the
+        # folded epilogue accepts inside the cuda graph off its own buffers, where
+        # no mask ever lands.
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
             and proposal.folded
             # The epilogue's in-graph accept is greedy (AcceptGreedy);
             # sampling batches must take the eager accept path even when the
-            # draft proposal itself folded.
-            and (sampling_info is None or sampling_info.is_all_greedy)
-            and verify_logits_adjustments_are_noop(sampling_info)
+            # draft proposal itself folded. A simulated greedy step counts as
+            # greedy (sampling_info is None then).
+            and (sampling_info is None or facts.all_greedy)
+            and not facts.edits_logits
             # The graph accept is greedy: a sampled simulated bonus stays in the graph
             # only when the epilogue draws it there (SGLANG_DSPARK_SIMULATE_FOLD).
             and (
                 simulate_bonus_sampling_info is None
                 or getattr(self._verify_executor.verify_epilogue, "simulate_fold", False)
             )
-            and not batch.has_grammar
         )
         self._verify_executor.begin_simulated_step()
         if fold_eligible and getattr(self._verify_executor.verify_epilogue, "simulate_fold", False):
@@ -2242,7 +2388,6 @@ class _WorkerMethods:
                     draft_tokens=draft_tokens,
                     bs=bs,
                     device=device,
-                    sampling_info=sampling_info,
                     verify_window=verify_window,
                     inject_gate=fold_eligible,
                 )
@@ -2257,23 +2402,34 @@ class _WorkerMethods:
                     draft_input=draft_input,
                     verify_ids_2d=verify_ids_2d,
                     verify_window=verify_window,
-                    sampling_info=sampling_info,
                 )
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
-        if batch.has_grammar:
+        if host_tree is not None:
             # run_compact scatters its rows back to (bs * chain_len), so the mask
-            # lines up with the logits on both verify paths.
-            grammar_mask = build_grammar_vocab_mask(
-                reqs=batch.reqs,
-                tree=grammar_tree,
-                sampling_info=sampling_info,
-                device=logits_output.next_token_logits.device,
-                barrier=grammar_barrier,
+            # lines up with the logits on both verify paths. Under overlap the
+            # barrier first advances the grammar FSM over the queued results
+            # (v1.0.1 moved that out of the mask builder into the caller).
+            barrier = (
+                grammar_barrier
+                if grammar_barrier is not None
+                else getattr(self.target_worker, "sampling_barrier", None)
             )
-            if grammar_mask is not None:
-                grammar_mask.apply(logits_output.next_token_logits)
+            if barrier is not None:
+                # Advances the grammar FSMs over the queued results; the custom
+                # logit processor stage that consumes its pending-output ids is
+                # upstream-only and is not part of this copy yet.
+                barrier()
+            if facts.grammar:
+                grammar_mask = build_verify_grammar_mask(
+                    grammars=batch.sampling_info.grammars,
+                    tree=host_tree,
+                    vocab_size=batch.sampling_info.vocab_size,
+                    device=logits_output.next_token_logits.device,
+                )
+                if grammar_mask is not None:
+                    grammar_mask.apply(logits_output.next_token_logits)
 
         epilogue = self._verify_executor.verify_epilogue
         folded_accept = (
@@ -2294,30 +2450,47 @@ class _WorkerMethods:
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
         )
+        if batch.sampling_info.penalties is not None:
+            # This copy bypasses upstream's VerifyStep.commit (v1.0.1 commits the
+            # accept into the per-request penalty state there), so commit here.
+            batch.sampling_info.penalties.commit(
+                accept.accept_tokens(), accept_mask=accept.accept_mask()
+            )
+        if getattr(hisparse, "is_dsv41", False):
+            hisparse.commit_spec_verify(
+                batch.req_pool_indices, prefix_lens, verify_window.verify_cache_loc, accept.accept_lens,
+            )
         self.model_runner.ngram_embedding_manager.update_after_verify(
             verify_ids_2d=verify_ids_2d,
             req_pool_indices=batch.req_pool_indices,
-            commit_lens=accept.commit_lens,
+            accept_lens=accept.accept_lens,
         )
-        sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
-            sampling_info,
-            next_token_logits=logits_output.next_token_logits,
-            draft_input=draft_input,
-            draft_token_num=self.verify_num_draft_tokens,
-            bs=bs,
-            greedy_mask=draft_block.greedy_mask,
+        sampling_mask_capture = (
+            None
+            if sampling_info is None
+            else SpeculativeSamplingMaskCapture.from_logits(
+                sampling_info,
+                next_token_logits=logits_output.next_token_logits,
+                draft_input=draft_input,
+                draft_token_num=self.verify_num_draft_tokens,
+                bs=bs,
+                greedy_mask=draft_block.greedy_mask,
+            )
         )
         if sampling_mask_capture is not None:
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(
-                out_tokens=accept.out_tokens,
-                commit_lens=accept.commit_lens,
+                accept_tokens=accept.tokens,
+                accept_lens=accept.accept_lens,
             )
         if batch.return_logprob:
+            # v1.0.1 signature: gathered_logits [bs * width, vocab] hold each
+            # accept token's row; width is the verify width.
             compute_spec_logprobs(
                 batch,
                 logits_output,
-                accept.out_tokens.reshape(-1),
-                chain_stride=self.verify_num_draft_tokens,
+                logits_output.next_token_logits,
+                accept.tokens.reshape(-1),
+                self.verify_num_draft_tokens,
             )
 
         if on_publish is not None:
@@ -2330,7 +2503,7 @@ class _WorkerMethods:
             batch=batch,
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
-            commit_lens=accept.commit_lens,
+            accept_lens=accept.accept_lens,
         )
 
         folded_commit = folded_accept and epilogue.folds_commit
@@ -2343,7 +2516,7 @@ class _WorkerMethods:
                 hidden_strided=hidden_strided,
                 verify_window=verify_window,
                 logits_output=logits_output,
-                commit_lens=accept.commit_lens,
+                commit_lens=accept.accept_lens,
                 bs=bs,
                 run_compact=run_compact,
             )
@@ -2363,10 +2536,11 @@ class _WorkerMethods:
             draft_tokens=draft_tokens,
             draft_block=draft_block,
             sampling_info=sampling_info,
-            correct_len=accept.correct_len,
+            facts=facts,
+            num_correct_drafts=accept.num_correct_drafts,
             cap_trim_lens=accept.cap_trim_lens,
-            bonus=accept.bonus,
-            commit_lens=accept.commit_lens,
+            bonus_tokens=accept.bonus_tokens,
+            accept_lens=accept.accept_lens,
             verify_token_budget=verify_token_budget,
             req_pool_indices=batch.req_pool_indices,
             verify_tier_num_tokens=int(batch.spec_verify_tier_num_tokens),
@@ -2374,15 +2548,15 @@ class _WorkerMethods:
         )
 
         next_draft_input = make_next_draft_input(
-            bonus_tokens=accept.bonus,
+            bonus_tokens=accept.bonus_tokens,
             new_seq_lens=accept.new_seq_lens,
         )
         return build_verify_generation_result(
             target_verify,
             logits_output=logits_output,
-            next_token_ids=accept.out_tokens.reshape(-1),
-            accept_lens=accept.commit_lens,
-            block_accept_lens=accept.commit_lens + accept.cap_trim_lens,
+            next_token_ids=accept.tokens.reshape(-1),
+            accept_lens=accept.accept_lens,
+            block_accept_lens=accept.accept_lens + accept.cap_trim_lens,
             cap_lens=(
                 layout.verify_lens.to(torch.int32) if layout is not None else None
             ),
@@ -2432,26 +2606,205 @@ def _bind(raw, module, owner, name, decorators):
     return fn
 
 
+class _TargetVerifyResult(msgspec.Struct, frozen=True):
+    logits_output: object
+    can_run_cuda_graph: bool
+    expert_distribution_metrics: object = None
+
+
+class _VerifyExecutorMethods:
+    def run_idle_participation(
+        self,
+        *,
+        batch,
+        idle_layout,
+    ):
+        device = self.model_runner.device
+        if self.verify_epilogue is not None:
+            self.verify_epilogue.begin_step(None, armed=False)
+        num_dummy_tokens = (
+            idle_layout.graph_num_tokens if idle_layout is not None else 0
+        )
+        verify_input = DFlashVerifyInput(
+            draft_token=torch.zeros(
+                (num_dummy_tokens,), dtype=torch.int64, device=device
+            ),
+            positions=torch.zeros(
+                (num_dummy_tokens,), dtype=torch.int64, device=device
+            ),
+            draft_token_num=self.verify_num_draft_tokens,
+            custom_mask=None,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+            ragged_verify_layout=idle_layout,
+        )
+        batch.out_cache_loc = torch.zeros(
+            (num_dummy_tokens,), dtype=torch.int64, device=device
+        )
+        if idle_layout is not None:
+            num_dummy_slots = int(idle_layout.verify_lens.numel())
+            batch.seq_lens = torch.ones(
+                (num_dummy_slots,), dtype=torch.int64, device=device
+            )
+            batch.req_pool_indices = torch.zeros(
+                (num_dummy_slots,), dtype=torch.int64, device=device
+            )
+            batch.seq_lens_cpu = torch.ones((num_dummy_slots,), dtype=torch.int64)
+            batch.seq_lens_sum = num_dummy_slots
+            batch.forward_mode = ForwardMode.TARGET_VERIFY
+        verify_input.live_seq_lens_cpu = batch.seq_lens_cpu
+        verify_forward_batch, _ = verify_input.prepare_for_verify(
+            batch, self.target_worker
+        )
+        return self.target_worker.forward_batch_generation(
+            batch=None,
+            forward_batch=verify_forward_batch,
+            is_verify=True,
+            skip_attn_backend_init=True if not _is_npu else None,
+        )
+
+    def _forward_prepared_verify(
+        self,
+        *,
+        batch,
+        verify_input,
+        seq_lens_cpu_backup,
+        seq_lens_sum_backup,
+    ):
+        if verify_input.live_seq_lens_cpu is None and self._target_is_dsv41:
+            verify_input.candidate_max_seq_len_upper_bound = (
+                candidate_request_length_bound(batch.reqs, self.verify_num_draft_tokens)
+            )
+        verify_forward_batch, _ = verify_input.prepare_for_verify(
+            batch, self.target_worker
+        )
+        batch.seq_lens_cpu = seq_lens_cpu_backup
+        batch.seq_lens_sum = seq_lens_sum_backup
+
+        target_out = self.target_worker.forward_batch_generation(
+            batch=None,
+            forward_batch=verify_forward_batch,
+            is_verify=True,
+            skip_attn_backend_init=True if not _is_npu else None,
+        )
+        return TargetVerifyResult(
+            logits_output=target_out.logits_output,
+            can_run_cuda_graph=target_out.can_run_cuda_graph,
+            expert_distribution_metrics=target_out.expert_distribution_metrics,
+        )
+
+
+def around_accept_and_finalize(original, self, *args, **kwargs):
+    if not _is_hcu or kwargs.get('folded_accept', False):
+        return original(self, *args, **kwargs)
+    simulated = getattr(
+        self,
+        "_simulated_num_correct_drafts",
+        getattr(self, "_simulated_correct_len", None),
+    )
+    if simulated is None:
+        return original(self, *args, **kwargs)
+    info = kwargs.get('sampling_info')
+    # v1.0.1's accept reads `sampling_info.facts`, so the eager simulated-greedy
+    # accept passes a greedy stand-in instead of the None upstream used to take.
+    if info is not None and not info.facts.all_greedy:
+        kwargs = dict(kwargs)
+        kwargs['sampling_info'] = SamplingBatchInfo.greedy(
+            int(kwargs.get('bs', len(info.temperatures))),
+            vocab_size=info.vocab_size,
+            device=info.device,
+        )
+    return original(self, *args, **kwargs)
+
+
 def register_hooks():
     global _REGISTERED
-    if _REGISTERED or not is_hcu():
+    if not is_hcu():
         return
+    from hcu_sglang.hook_guard import register_around_once
+
+    register_around_once(
+        'sglang.srt.speculative.dspark_components.dspark_verify.TargetVerifyExecutor.accept_and_finalize',
+        around_accept_and_finalize,
+    )
+    if _REGISTERED:
+        return
+    V.TargetVerifyResult = _TargetVerifyResult
+    for name, decorators in [('run_idle_participation', []), ('_forward_prepared_verify', [])]:
+        raw = vars(_VerifyExecutorMethods)[name]
+        setattr(V.TargetVerifyExecutor, name, _bind(raw, V, V.TargetVerifyExecutor, name, decorators))
     C.resolve_single_owner_pp_rank = resolve_single_owner_pp_rank
     C.use_empty_draft_model_for_pp_prefill = use_empty_draft_model_for_pp_prefill
     M._is_hcu = is_hcu()
     M.Fp8LinearMethod = Fp8LinearMethod
+    # Bound method bodies call this helper by global name. sglang v0.5.22
+    # imported it at the top of deepseek_v4_dspark; v0.5.23+/v1.0.0 moved it to
+    # layers.moe.utils, so the globals().update above no longer carries it and
+    # _bind would report it missing. Resolve it here; _bind forwards it.
+    if "is_shared_experts_fusion_disabled" not in globals():
+        try:
+            from sglang.srt.layers.moe.utils import is_shared_experts_fusion_disabled as _fusion_disabled
+        except ImportError:
+            from sglang.srt.models.deepseek_v4 import is_shared_experts_fusion_disabled as _fusion_disabled
+        globals()["is_shared_experts_fusion_disabled"] = _fusion_disabled
+    # Same story for three more names the bound bodies resolve as globals:
+    #   _is_hip -- dspark_worker_v2 dropped its module constant in v0.5.23+.
+    #   prepare_mamba_track_for_verify -- still in spec_utils, no longer
+    #     re-exported by dspark_worker_v2 in v1.0.0.
+    #   draft_is_deepseek_v4 -- removed in v1.0.0, where upstream's own
+    #     __init__ derives _draft_is_moe from draft_uses_compressed_kv_attention
+    #     instead; follow the same-version upstream predicate.
+    if "_is_hip" not in globals():
+        from sglang.srt.utils import is_hip as _is_hip_fn
+
+        globals()["_is_hip"] = _is_hip_fn()
+    if "prepare_mamba_track_for_verify" not in globals():
+        from sglang.srt.speculative.spec_utils import prepare_mamba_track_for_verify as _prepare_mamba
+
+        globals()["prepare_mamba_track_for_verify"] = _prepare_mamba
+    if "draft_is_deepseek_v4" not in globals():
+        from sglang.srt.speculative.dspark_components import dspark_config as _dc
+
+        if hasattr(_dc, "draft_is_deepseek_v4"):
+            globals()["draft_is_deepseek_v4"] = _dc.draft_is_deepseek_v4
+        else:
+            globals()["draft_is_deepseek_v4"] = _dc.draft_uses_compressed_kv_attention
+    # And two more names the v1.0.1-shaped _forward_decode copy resolves as
+    # globals: upstream's grammar-mask builder moved into the sampling package
+    # (HostVerifyTree itself is still imported by v1.0.1's dspark_worker_v2, so
+    # the globals().update above carries it), and compute_spec_logprobs changed
+    # signature but kept its home in layers.logprob_processor.
+    if "build_verify_grammar_mask" not in globals():
+        from sglang.srt.sampling.grammar_mask import (
+            build_verify_grammar_mask as _build_verify_grammar_mask,
+        )
+
+        globals()["build_verify_grammar_mask"] = _build_verify_grammar_mask
+    if "compute_spec_logprobs" not in globals():
+        from sglang.srt.layers.logprob_processor import (
+            compute_spec_logprobs as _compute_spec_logprobs,
+        )
+
+        globals()["compute_spec_logprobs"] = _compute_spec_logprobs
     for name in ("inverse_transform_scale_ue8m0", "transform_scale_ue8m0", "_BlockFp8LinearSlice", "DSparkV4StageMixin", "DSparkV4PlatformStage", "DSparkV4Stage", "NonCudaDSparkMixin", "DeepseekV4PlatformDecoderLayer", "DSparkAttention", "use_empty_draft_model_for_pp_prefill"):
         setattr(M, name, globals()[name])
     W._is_hcu = is_hcu()
     W.resolve_single_owner_pp_rank = resolve_single_owner_pp_rank
     W._is_context_only_pp_prefill_rank = _is_context_only_pp_prefill_rank
-    for name, decorators in [('__init__', []), ('prune_to_ctx_projection', []), ('project_target_hidden', []), ('prepare_target_hidden_partial', []), ('project_target_hidden_partial', []), ('write_target_hidden_kv', []), ('write_projected_context_kv', []), ('_write_context_hidden_kv', []), ('forward', []), ('_forward_impl', []), ('load_weights', []), ('_remap_dspark_weight_name', [])]:
+    for name, decorators in [('__init__', []), ('prune_to_ctx_projection', []), ('project_target_hidden', []), ('prepare_target_hidden_partial', []), ('project_target_hidden_partial', []), ('write_target_hidden_kv', []), ('write_projected_context_kv', []), ('_write_context_hidden_kv', []), ('forward', []), ('_forward_impl', []), ('load_weights', []), ('_maybe_prepack_bf16_main_proj', []), ('_remap_dspark_weight_name', [])]:
         raw = vars(_ModelMethods)[name]
         setattr(M.DeepseekV4ForCausalLMDSpark, name, _bind(raw, M, M.DeepseekV4ForCausalLMDSpark, name, decorators))
     for name, decorators in [('swa_ring_size', ['property']), ('inject_target_hidden', []), ('_record_cuda_event', ['staticmethod']), ('inject_projected_context', []), ('_inject_mla', []), ('_ring_inject_loc', []), ('inject_ragged', [])]:
+        if sglang_has_kv_storage() and name not in ('_record_cuda_event', 'inject_projected_context'):
+            continue
         raw = vars(_InjectorMethods)[name]
         setattr(I.TargetHiddenKvInjector, name, _bind(raw, I, I.TargetHiddenKvInjector, name, decorators))
     for name, decorators in [('weight_update_runners', []), ('__init__', []), ('_init_lifecycle_only_prefill', []), ('_attach_shared_modules', []), ('_init_pp_context_feature_indices', []), ('carries_confidence', ['property']), ('is_lifecycle_only_pp_prefill_rank', ['property']), ('_draft_model_runners', []), ('spec_v2_attn_backends', ['property']), ('_draft_context', ['contextmanager']), ('alloc_memory_pool', []), ('init_attention_backends', []), ('init_cuda_graphs', []), ('_refresh_partial_projection', []), ('update_weights_from_disk', []), ('update_weights_from_ipc', []), ('set_dspark_forced_budget_frac', []), ('dump_info_records', []), ('clear_info_records', []), ('block_accept_estimate_log_suffix', []), ('note_request_finished', []), ('set_pp_proxy_tensors_for_next_forward', []), ('forward_batch_generation', []), ('_forward_lifecycle_only_prefill', []), ('_forward_prefill', []), ('_forward_idle_prefill', []), ('inject_pd_hidden_chunk', []), ('_decode_idle_result', []), ('_forward_decode', []), ('get_confidence_budget_prepare', [])]:
+        if name == '_forward_prefill' and sglang_has_kv_storage():
+            continue
         raw = vars(_WorkerMethods)[name]
         setattr(W.DSparkWorkerV2, name, _bind(raw, W, W.DSparkWorkerV2, name, decorators))
+    raw = _WorkerMethods._forward_prefill_impl
+    W.DSparkWorkerV2._forward_prefill_impl = _bind(
+        raw, W, W.DSparkWorkerV2, "_forward_prefill_impl", []
+    )
     _REGISTERED = True

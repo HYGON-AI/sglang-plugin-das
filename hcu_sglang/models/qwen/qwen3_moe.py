@@ -55,4 +55,6 @@ def replacement_apply_qk_norm_rope(self, qkv, positions, forward_batch):
         self.k_norm,
     )
     self._used_fused_qk_norm_rope_last_call = False
-    return q, k, v
+    # sglang v1.0.1 apply_qk_norm_rope returns (q, k, v, rope_positions); the
+    # fused kernel already applied RoPE, so nothing is left for the caller.
+    return q, k, v, None

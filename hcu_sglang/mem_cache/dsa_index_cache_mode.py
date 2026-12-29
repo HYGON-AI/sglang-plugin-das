@@ -42,15 +42,18 @@ except ModuleNotFoundError as exc:
         INT8_SCALED = "int8_scaled"
 
 
-def is_hcu_gfx936() -> bool:
-    """Return whether the active HCU device is the validated INT8 target."""
+def _is_hcu_arch(arch: str) -> bool:
     if not is_hcu():
         return False
     try:
         gcn_arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
-        return "gfx936" in gcn_arch
+        return gcn_arch.split(":")[0] == arch
     except Exception:
         return False
+
+
+def is_hcu_gfx936() -> bool:
+    return _is_hcu_arch("gfx936")
 
 
 def resolve_index_k_cache_mode(
@@ -62,9 +65,10 @@ def resolve_index_k_cache_mode(
     int8_enabled: Optional[bool] = None,
     hcu_device: Optional[bool] = None,
     gfx936_device: Optional[bool] = None,
+    hy4_flash: bool = False,
     native_fp8_supported: Optional[bool] = None,
 ) -> IndexKCacheMode:
-    """Resolve the index-K format and reject non-gfx936 INT8 opt-ins."""
+    """Resolve the index-K format for the selected model and architecture."""
     if int8_enabled is None:
         int8_enabled = get_bool_env_var("SGLANG_DSA_HCU_INT8_INDEX_K_CACHE")
     if force_fp8:
@@ -77,10 +81,10 @@ def resolve_index_k_cache_mode(
         gfx936_device = is_hcu_gfx936()
 
     if int8_enabled:
-        if not hcu_device or not gfx936_device:
+        if not hcu_device or not (gfx936_device or (hy4_flash and _is_hcu_arch("gfx928"))):
             raise ValueError(
                 "SGLANG_DSA_HCU_INT8_INDEX_K_CACHE=1 is only supported on "
-                "HCU gfx936; gfx938 continues to use the native FP8 index-K cache."
+                "HCU gfx936 or HY4 Flash on gfx928; gfx938 continues to use the native FP8 index-K cache."
             )
         if page_size != INDEX_K_PAGE_SIZE or index_head_dim != INDEX_K_HEAD_DIM:
             raise ValueError(
@@ -99,16 +103,73 @@ def resolve_index_k_cache_mode(
     return IndexKCacheMode.BF16
 
 
+def get_dsa_index_page_size(
+    pool_page_size: int,
+    index_kpool: int,
+    *,
+    hcu_device: bool,
+    dcp_size: int,
+    dcp_replicated: bool,
+) -> int:
+    if hcu_device:
+        from hcu_sglang.layers.attention.dsa_page import physical_page_size
+
+        if dcp_replicated and dcp_size > 1:
+            if pool_page_size % dcp_size:
+                raise ValueError("DCP replicated page size must be divisible by dcp_size")
+            pool_page_size //= dcp_size
+        return physical_page_size(pool_page_size, index_kpool)
+    index_page_size = pool_page_size // index_kpool
+    return index_page_size // dcp_size if dcp_replicated else index_page_size
+
+
+def resolve_dsa_index_k_cache_mode(
+    dtype: torch.dtype,
+    pool_page_size: int,
+    index_page_size: int,
+    index_head_dim: int,
+    *,
+    index_kpool: int,
+    index_kpool_compress: bool,
+    hy4_flash: Optional[bool] = None,
+) -> IndexKCacheMode:
+    if hy4_flash is None and get_bool_env_var("SGLANG_DSA_HCU_INT8_INDEX_K_CACHE") and _is_hcu_arch("gfx928"):
+        from sglang.srt.runtime_context import process_model_config
+
+        hy4_flash = getattr(process_model_config().hf_config, "model_type", None) == "hy_v4_flash"
+    use_kpool_int8 = (
+        index_kpool > 1
+        and index_kpool_compress
+        and pool_page_size == index_kpool * index_page_size
+        and index_page_size == INDEX_K_PAGE_SIZE
+        and is_hcu_gfx936()
+    )
+    return resolve_index_k_cache_mode(
+        dtype,
+        index_page_size,
+        index_head_dim,
+        hy4_flash=bool(hy4_flash),
+        int8_enabled=True if use_kpool_int8 else None,
+        force_fp8=index_kpool > 1 and index_kpool_compress and not use_kpool_int8,
+    )
+
+
 def index_k_cache_bytes_per_token(mode: IndexKCacheMode) -> int:
     if mode is IndexKCacheMode.BF16:
         return INDEX_K_HEAD_DIM * torch.bfloat16.itemsize
     return INDEX_K_BYTES_PER_TOKEN
 
 
-def index_k_workspace_bytes_per_token(mode: IndexKCacheMode) -> float:
+def index_k_workspace_bytes_per_token(
+    mode: IndexKCacheMode, *, pool_page_size: int = INDEX_K_PAGE_SIZE
+) -> float:
     """Return the shared workspace and page-claim reservation for INT8."""
     if mode is IndexKCacheMode.INT8_SCALED:
-        return INDEX_K_HEAD_DIM * torch.bfloat16.itemsize + 4 / INDEX_K_PAGE_SIZE
+        page_bytes = (
+            INDEX_K_PAGE_SIZE * INDEX_K_HEAD_DIM * torch.bfloat16.itemsize
+            + torch.int32.itemsize
+        )
+        return page_bytes / pool_page_size
     return 0.0
 
 

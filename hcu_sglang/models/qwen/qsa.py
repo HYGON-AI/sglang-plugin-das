@@ -6,6 +6,7 @@ from sglang.srt.layers.attention.qsa import qsa_indexer as N
 globals().update({name: value for name, value in vars(N).items() if not name.startswith("__")})
 
 from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.models.qwen import qsa_mtp_ring
 
 
 def around_pending_ring_slots(
@@ -17,6 +18,7 @@ def around_pending_ring_slots(
     logical_positions,
     compress_ratio,
     is_extend,
+    ring_size=None,
 ):
     if req_pool_indices is None and is_hcu():
         if logical_positions.numel() == 0:
@@ -25,7 +27,7 @@ def around_pending_ring_slots(
             "QSA req_pool_indices is None for a non-empty batch "
             f"(tokens={logical_positions.numel()})"
         )
-    return original(
+    params = dict(
         token_to_batch_idx=token_to_batch_idx,
         req_pool_indices=req_pool_indices,
         sequence_lengths=sequence_lengths,
@@ -33,6 +35,9 @@ def around_pending_ring_slots(
         compress_ratio=compress_ratio,
         is_extend=is_extend,
     )
+    if ring_size is not None:
+        return original(**params, ring_size=ring_size)
+    return qsa_mtp_ring.pending_slots_provider(original, **params)
 
 
 class PrefillPlan(msgspec.Struct, frozen=True):
@@ -41,8 +46,15 @@ class PrefillPlan(msgspec.Struct, frozen=True):
     row_ends: object
 
 
+class CompletePrefillPlan(msgspec.Struct, frozen=True):
+    row_starts: object
+    row_ends: object
+
+
 class IndexerMetadata(M.QSAIndexerMetadata):
     hcu_prefill: object = None
+    hcu_paged_selection: object = None
+    hcu_complete_prefill: object = None
 
 
 def after_metadata(result, backend, forward_batch):
@@ -57,12 +69,27 @@ def after_metadata(result, backend, forward_batch):
     meta = result.indexer_metadata
     ratio = meta.compress_ratio
     lengths = tuple(int(n) for n in forward_batch.seq_lens_cpu)
-    parts = [meta.token_slot_table[i, :length // ratio * ratio:ratio].long() // ratio
-             for i, length in enumerate(lengths) if length >= ratio]
-    locs = torch.cat(parts) if parts else meta.token_slot_table.new_empty((0,), dtype=torch.long)
     positions = forward_batch.positions
     if positions.ndim == 2:
         positions = positions[0]
+    if (lengths and not meta.is_cuda_graph
+            and max(lengths) // ratio <= meta.block_topk):
+        starts, ends, _ = M.build_qsa_row_ranges(meta.sequence_lengths,
+            positions[:meta.token_to_batch_idx.numel()], meta.token_to_batch_idx, ratio)
+        fields = msgspec.structs.asdict(meta)
+        fields["prefill_sequence_lengths_cpu"] = lengths
+        fields["hcu_complete_prefill"] = CompletePrefillPlan(starts, ends)
+        return msgspec.structs.replace(result, indexer_metadata=IndexerMetadata(**fields))
+    from hcu_sglang.models.qwen import qsa_select
+    paged = qsa_select.prefill_plan(meta, result, positions, lengths)
+    if paged is not None:
+        fields = msgspec.structs.asdict(meta)
+        fields['prefill_sequence_lengths_cpu'] = lengths
+        fields['hcu_paged_selection'] = paged
+        return msgspec.structs.replace(result, indexer_metadata=IndexerMetadata(**fields))
+    parts = [meta.token_slot_table[i, :length // ratio * ratio:ratio].long() // ratio
+             for i, length in enumerate(lengths) if length >= ratio]
+    locs = torch.cat(parts) if parts else meta.token_slot_table.new_empty((0,), dtype=torch.long)
     starts, ends, _ = M.build_qsa_row_ranges(meta.sequence_lengths,
         positions[:meta.token_to_batch_idx.numel()], meta.token_to_batch_idx, ratio)
     fields = msgspec.structs.asdict(meta)
@@ -72,6 +99,18 @@ def after_metadata(result, backend, forward_batch):
 
 
 def around_prefill_inputs(original, meta, layer_id, positions, query_sequence_ids=None):
+    complete = getattr(meta, "hcu_complete_prefill", None)
+    if complete is not None and query_sequence_ids is None:
+        from hcu_sglang.models.qwen.qsa_tp_rows import CompletePrefillInputs
+
+        inputs = CompletePrefillInputs(complete, meta, layer_id, positions, original)
+        return inputs, complete.row_starts, complete.row_ends, meta.sequence_lengths
+    paged = getattr(meta, 'hcu_paged_selection', None)
+    if paged is not None and query_sequence_ids is None:
+        from hcu_sglang.models.qwen.qsa_select import PagedPrefillInputs
+
+        inputs = PagedPrefillInputs(paged, meta, layer_id, positions, original)
+        return inputs, None, None, paged.sequence_lengths
     plan = getattr(meta, "hcu_prefill", None)
     if plan is None or query_sequence_ids is not None:
         return original(meta, layer_id, positions, query_sequence_ids)
@@ -79,20 +118,71 @@ def around_prefill_inputs(original, meta, layer_id, positions, query_sequence_id
     return (buffer.index_select(0, plan.compressed_locs), plan.row_starts,
             plan.row_ends, meta.sequence_lengths)
 
-def project_qk(self, hidden_states: torch.Tensor, positions: torch.Tensor, pool=None, cache_loc: torch.Tensor | None=None, q_heads_padded: int | None=None) -> Tuple[torch.Tensor, torch.Tensor, bool]:
-    (qk, _) = self.index_qk_proj(hidden_states)
-    token_k = qk[:, self.index_n_heads * self.index_head_dim:].reshape(-1, self.index_kv_heads, self.index_head_dim)
-    if pool is not None and cache_loc is not None and (qk.shape[0] > 0) and self._use_fused_prep(qk):
-        from sglang.kernels.ops.attention.qsa_indexer import qsa_index_q_norm_rope_store
-        key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
-        q = qsa_index_q_norm_rope_store(qk, positions.long(), self.rotary_emb.cos_sin_cache, self._rope_axis_map(qk.device), self.q_layernorm.weight.data, cache_loc[:qk.shape[0]].long(), key_state_buffer.view(key_state_buffer.shape[0], -1), pool.qsa_rope_position_buffer, self.index_n_heads, self.rotary_emb.rotary_dim, self.q_layernorm.variance_epsilon, self.rotary_emb.is_neox_style, q_heads_padded=q_heads_padded, out_dtype=pool.qsa_compressed_dtype)
-        return (q, token_k, True)
-    q_raw = qk[:, :self.index_n_heads * self.index_head_dim]
-    q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(-1, self.index_n_heads, self.index_head_dim)
+def project_qk(
+    self,
+    hidden_states: torch.Tensor,
+    positions: torch.Tensor,
+    pool=None,
+    cache_loc: torch.Tensor | None = None,
+    q_heads_padded: int | None = None,
+    query_slice: slice | None = None,
+) -> Tuple[torch.Tensor, torch.Tensor, bool]:
+    q_width = self.index_n_heads * self.index_head_dim
+    if query_slice is not None and isinstance(
+        self.index_qk_proj.quant_method, UnquantizedLinearMethod
+    ):
+        k_width = self.index_kv_heads * self.index_head_dim
+        q_weight, k_weight = self.index_qk_proj.weight.split(
+            (q_width, k_width), dim=0
+        )
+        q_raw = F.linear(hidden_states[query_slice], q_weight)
+        token_k = F.linear(hidden_states, k_weight).reshape(
+            -1, self.index_kv_heads, self.index_head_dim
+        )
+        positions = positions[..., query_slice]
+        query_slice = None  # Q is already local.
+    else:
+        qk, _ = self.index_qk_proj(hidden_states)
+        token_k = qk[:, q_width:].reshape(
+            -1, self.index_kv_heads, self.index_head_dim
+        )
+        if (
+            pool is not None
+            and cache_loc is not None
+            and qk.shape[0] > 0
+            and self._use_fused_prep(qk)
+        ):
+            from sglang.kernels.ops.attention.qsa_indexer import (
+                qsa_index_q_norm_rope_store,
+            )
+
+            key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
+            q = qsa_index_q_norm_rope_store(
+                qk,
+                positions.long(),
+                self.rotary_emb.cos_sin_cache,
+                self._rope_axis_map(qk.device),
+                self.q_layernorm.weight.data,
+                cache_loc[: qk.shape[0]].long(),
+                key_state_buffer.view(key_state_buffer.shape[0], -1),
+                pool.qsa_rope_position_buffer,
+                self.index_n_heads,
+                self.rotary_emb.rotary_dim,
+                self.q_layernorm.variance_epsilon,
+                self.rotary_emb.is_neox_style,
+                q_heads_padded=q_heads_padded,
+                out_dtype=pool.qsa_compressed_dtype,
+            )
+            return q, token_k, True
+        q_raw = qk[:, :q_width]
+
+    q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
+        -1, self.index_n_heads, self.index_head_dim
+    )
     q = self.apply_rope(positions, q)
     if pool is not None:
         q = q.to(pool.qsa_compressed_dtype)
-    return (q, token_k, False)
+    return q if query_slice is None else q[query_slice], token_k, False
 
 def apply_rope(self, positions: torch.Tensor, tensor: torch.Tensor) -> torch.Tensor:
     if tensor.numel() == 0:

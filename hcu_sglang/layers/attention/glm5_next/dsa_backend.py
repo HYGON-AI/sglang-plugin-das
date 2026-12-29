@@ -9,14 +9,22 @@ from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple, TypeAlia
 
 import torch
 
-from sglang.kernels.ops.attention.dsa_kpool_metadata.decode import (
-    fused_dsa_decode_metadata,
-)
+try:
+    from sglang.kernels.ops.attention.dsa.kpool_metadata.decode import (
+        fused_dsa_decode_metadata_kpool as fused_dsa_decode_metadata,
+    )
+except ImportError:
+    from sglang.kernels.ops.attention.dsa_kpool_metadata.decode import (
+        fused_dsa_decode_metadata,
+    )
 from sglang.kernels.ops.attention.utils import (
     concat_mla_absorb_q_general,
     mla_quantize_and_rope_for_fp8,
-    seqlens_expand_triton,
 )
+try:
+    from sglang.kernels.ops.attention.pad import seqlens_expand_triton
+except ImportError:
+    from sglang.kernels.ops.attention.utils import seqlens_expand_triton
 from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
     get_dsa_index_topk,
@@ -85,7 +93,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMo
 from sglang.srt.runtime_context import get_parallel
 from hcu_sglang.utils.detection import is_hcu
 from sglang.srt.utils import is_cuda, is_hip
-from sglang.srt.utils.common import print_warning_once
+from sglang.srt.utils import print_warning_once
 
 logger = logging.getLogger(__name__)
 
@@ -442,7 +450,11 @@ class NativeSparseAttnBackend(
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.device = model_runner.device
         assert isinstance(model_runner.page_size, int)
-        self.real_page_size = model_runner.page_size
+        from hcu_sglang.layers.attention.dsa_page import physical_page_size
+
+        config = model_runner.model_config.hf_config
+        self.dsa_index_kpool = get_dsa_index_kpool(getattr(config, "text_config", None) or config)
+        self.real_page_size = physical_page_size(model_runner.page_size, self.dsa_index_kpool)
         self.num_splits = (
             1 if get_global_server_args().enable_deterministic_inference else 0
         )
@@ -452,7 +464,6 @@ class NativeSparseAttnBackend(
             model_runner.token_to_kv_pool.dsa_kv_cache_store_fp8
         )
         self.dsa_index_topk = get_dsa_index_topk(model_runner.model_config.hf_config)
-        self.dsa_index_kpool = get_dsa_index_kpool(model_runner.model_config.hf_config)
         self.max_context_len = model_runner.model_config.context_len
         self.num_q_heads = (
             model_runner.model_config.num_attention_heads // get_parallel().attn_tp_size
@@ -1807,9 +1818,14 @@ class NativeSparseAttnBackend(
         # Use fused CUDA kernel for all copy operations
         if _USE_FUSED_METADATA_COPY:
             try:
-                from sglang.kernels.ops.attention.fused_metadata_copy import (
-                    fused_metadata_copy_cuda,
-                )
+                try:
+                    from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
+                        fused_metadata_copy_cuda,
+                    )
+                except ImportError:
+                    from sglang.kernels.ops.attention.fused_metadata_copy import (
+                        fused_metadata_copy_cuda,
+                    )
 
                 # Map forward_mode to integer enum
                 if forward_mode.is_decode_or_idle():
@@ -3539,12 +3555,8 @@ class NativeSparseAttnBackend(
             # disable for MTP
             self.dsa_kv_cache_store_fp8
             and self.dsa_prefill_impl == "flashmla_sparse"
-            and forward_mode
-            in (
-                ForwardMode.EXTEND,
-                ForwardMode.MIXED,
-                ForwardMode.SPLIT_PREFILL,
-            )
+            # SGLang 1.0 has no SPLIT_PREFILL: a prefill batch is EXTEND or MIXED.
+            and forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         ):
             topk_transform_method = TopkTransformMethod.RAGGED
         else:
@@ -3695,9 +3707,14 @@ class NativeSparseAttnMultiStepBackend:
             # This is 3x faster than calling the single-backend copy 3 times
             if self.speculative_num_steps > 3 and not _disable_dsa_multi_replay_opt():
                 try:
-                    from sglang.kernels.ops.attention.fused_metadata_copy import (
-                        fused_metadata_copy_multi_cuda,
-                    )
+                    try:
+                        from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
+                            fused_metadata_copy_multi_cuda,
+                        )
+                    except ImportError:
+                        from sglang.kernels.ops.attention.fused_metadata_copy import (
+                            fused_metadata_copy_multi_cuda,
+                        )
 
                     metadata0 = self.attn_backends[0].decode_cuda_graph_metadata[bs]
                     metadata1 = self.attn_backends[1].decode_cuda_graph_metadata[bs]

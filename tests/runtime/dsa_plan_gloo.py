@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import socket
+import unittest
 from types import SimpleNamespace as S
 from unittest.mock import patch
 import torch
@@ -34,7 +35,8 @@ def worker(rank,port):
         reqs.req_to_token[1,:64]=torch.arange(128,192)
         batch=Batch();batch.forward_mode=S(is_extend_without_speculative=lambda:True);batch.can_run_tbo=False;batch.tbo_parent_token_range=None
         batch.extend_prefix_lens_cpu=[64];batch.out_cache_loc=torch.tensor([64,65]);batch.req_pool_indices=torch.tensor([1]);batch.dsa_layer_split_main_kv_page_plan=None
-        with patch.object(U.U,'get_token_to_kv_pool',return_value=pool),patch.object(U,'dsa_use_prefill_cp',return_value=True),patch.object(F,'get_req_to_token_pool',return_value=reqs):
+        # Non-GLM model config, so the GLM gate resolves compact_index_k=False without server args.
+        with patch.object(U.U,'process_model_config',return_value=S(hf_config=S(architectures=['DeepseekV3ForCausalLM']))),patch.object(U.U,'get_token_to_kv_pool',return_value=pool),patch.object(U,'dsa_use_prefill_cp',return_value=True),patch.object(F,'get_req_to_token_pool',return_value=reqs):
             U.U.maybe_configure_main_kv_page_plan(batch)
         values=torch.arange(192*4,dtype=torch.float32).view(192,1,4).to(torch.bfloat16)
         if rank==0:pool.kv_buffer[0].copy_(values)
@@ -56,7 +58,11 @@ def worker(rank,port):
     dist.barrier();dist.destroy_process_group()
 
 
+class DsaPlanGlooTests(unittest.TestCase):
+    def test_two_real_gloo_ranks_plan_producer_pool_and_mirrored_writes(self):
+        with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+        mp.spawn(worker,args=(port,),nprocs=2,join=True)
+
+
 if __name__=='__main__':
-    with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
-    mp.spawn(worker,args=(port,),nprocs=2,join=True)
-    print('PASS: two real Gloo ranks, public batch-plan producer -> Source owned pool -> compact history payload -> current mirrored writes -> translated public MLA reader; only GPU scatter/gather math is a CPU fixture')
+    unittest.main()

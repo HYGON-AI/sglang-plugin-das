@@ -24,7 +24,11 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.models.glm4v import Glm4vRMSNorm, Glm4vVisionPatchEmbed
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import add_prefix, is_npu
+from sglang.srt.utils import is_npu
+try:
+    from sglang.srt.layers.utils import add_prefix
+except ImportError:
+    from sglang.srt.utils import add_prefix
 
 
 @torch.compile
@@ -353,6 +357,11 @@ class Glm5NextVisionModel(nn.Module):
         # Use pre-computed cos_sin_cache from RotaryEmbedding
         cos, sin = self.rotary_pos_emb.get_cos_sin(max_grid_size)
 
+        from sglang.srt.environ import envs
+
+        if not envs.SGLANG_ROPE_CACHE_FP32.get():
+            cos = cos.to(dtype=self.rotary_pos_emb.dtype)
+            sin = sin.to(dtype=self.rotary_pos_emb.dtype)
         cos_combined = cos[pos_ids].flatten(1)
         sin_combined = sin[pos_ids].flatten(1)
         return cos_combined, sin_combined, pos_ids
