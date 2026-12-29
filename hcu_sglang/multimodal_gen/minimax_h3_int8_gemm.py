@@ -2,6 +2,7 @@
 
 import inspect
 import logging
+import os
 from functools import lru_cache
 
 import torch
@@ -47,7 +48,6 @@ def _eligible_weight(qw):
         return False
     lib = _humming()
     return lib is not None and lib.can_pack_w8a8_n32(qw)
-
 
 
 def _eligible(qw):
@@ -119,11 +119,34 @@ def try_int8_gemm(qx, qw, sx, sw, bias=None):
     return _run(qx, qw, sx, sw, "raw")
 
 
+_GFX936_80CU_SCHEDULES = {
+    (4784, 28672, 5376): 35,
+    (4784, 21504, 5376): 14,
+    (4784, 5376, 14336): 22,
+    (4784, 5376, 7168): 22,
+    (38272, 28672, 5376): 33,
+    (38272, 21504, 5376): 33,
+    (38272, 5376, 14336): 22,
+    (38272, 5376, 7168): 22,
+}
+
+
+def _schedule_id(device, m, n, k):
+    schedule = _GFX936_80CU_SCHEDULES.get((m, n, k))
+    if not schedule or os.getenv("HUMMING_TUNE_CONFIG"):
+        return 0
+    props = torch.cuda.get_device_properties(device)
+    if props.gcnArchName.partition(":")[0] != "gfx936" or props.multi_processor_count != 80:
+        return 0
+    return schedule
+
+
 def _run(qx, qw, sx, sw, weight_format):
+    schedule = _schedule_id(qx.device, qx.shape[0], sw.numel(), qx.shape[1])
     output = _humming().hip_w8a8_gemm(
         qx, qw, sx.reshape(-1), sw.reshape(-1),
         gemm_type="dense", weight_format=weight_format, weight_dtype=torch.int8,
-        output_dtype=torch.bfloat16, input_scale_first=True,
+        output_dtype=torch.bfloat16, input_scale_first=True, schedule_id=schedule,
     )
     if (
         not isinstance(output, torch.Tensor)
