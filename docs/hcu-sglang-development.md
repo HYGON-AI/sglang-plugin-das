@@ -8519,3 +8519,11 @@ DTK 可以把多条普通逻辑流映射到同一硬件队列。只设置 `prior
 SGLang 1.0.0 测试镜像上，同输入对照中原 FA 输出含 NaN，修复后最大绝对误差约 0.00746，双机预热通过。尚未在当前分支重建镜像复测，未覆盖 gfx938 实机及性能回归。
 
 保持 Radix Cache 开启，发送有相同前缀的请求并确认日志中缓存命中量大于零。HCUMLABackend 需保留模型运行器的 runner_ids，供分块预填充读取缓存索引。在上述镜像上，仅修复精度时命中缓存后读取 reads_are_translated 失败。补齐初始化后，GPQA-Diamond 和 HumanEval 共 362 个请求完成，3 个 GPQA 回答重复至长度上限。该结果仅用于验证请求覆盖，未确认精度与基线持平。
+
+## 2026-12-29 DeepSeek-V4.1 CP 预填充调度兼容 SGLang 1.0.0
+
+在 HCU 上开启预填充 CP 和重叠调度时，最后一步只需生成一个 token 的请求可以提前让出运行槽位。SGLang 1.0.0 的 `Req` 没有 `inflight_middle_chunks`，直接读该字段会中断调度。现在 `hcu_sglang/batch_overlap.py` 从结果队列中已提交的批次快照读取 `chunked_req`，保留仍在分块的请求。旧版计数为正时也继续保留。结果提交和 KV 释放仍由原路径负责。设 `SGLANG_DSV41_CP_PRUNE_FINISHING_PREFILL=0` 可关闭提前回收。
+
+- 在 `release/sglang_v1.0.0` 的 `e82bb97` 上运行 `tests/runtime/test_dsv41_prefill_admission.py` 新增用例。真实 `Req` 与 `ScheduleBatch.copy()` 触发原版的 `AttributeError`。修改后 4 个用例通过，覆盖分块请求、结果快照、已完成请求和关闭开关的路径。
+- 8 张 BW1101，SGLang 1.0.0，DeepSeek-V4.1-Flash-1214 Channel FP8，TP8、EP8、CP8，分块 32768，最多 32 个运行请求，关闭前缀缓存，提前回收保持默认开启。对 32767、32768、32769、65537 token 输入分别请求 1 个和 2 至 5 个输出 token，4 对首 token 一致。再同时发送 40 条短请求，重复两轮。88 条流式请求均按指定长度结束，4 次算术或数字复述检查通过，压测后健康检查通过。
+- 验证使用独立的 gfx938 FlashMLA 兼容副本，5 组参考算例通过。该副本未随插件提交。本轮未覆盖多机、推测解码和整模精度评测。

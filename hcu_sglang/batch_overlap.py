@@ -71,10 +71,14 @@ def around_dsv41_prefill_admission(original, self, running_batch):
             and envs.SGLANG_DSV41_CP_PRUNE_FINISHING_PREFILL.get()
         ):
             pending = []
-            if self.result_queue and self.result_queue[0][0].forward_mode.is_extend():
+            inflight = self.result_queue[0][0] if self.result_queue else None
+            if inflight is not None and inflight.forward_mode.is_extend():
+                chunked_req = getattr(inflight, "chunked_req", None)
                 pending = [
-                    req for req in self._reqs_finishing_inflight(running_batch)
-                    if req.inflight_middle_chunks <= 0
+                    req
+                    for req in self._reqs_finishing_inflight(running_batch)
+                    if req is not chunked_req
+                    and getattr(req, "inflight_middle_chunks", 0) <= 0
                 ]
             if pending or any(req.finished() for req in running_batch.reqs):
                 # The result queue owns a separate batch snapshot and releases KV
