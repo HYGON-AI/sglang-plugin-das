@@ -238,6 +238,12 @@ def probe(plugin, mode):
         (MINIMAX, "options"): 2,
     }
     check.assertEqual(len(pairs), expected[plugin, mode], pairs)
+    target = "sglang.srt.models.qwen4_exp.Qwen4ExpAttentionDecoderLayer.self_attention"
+    check.assertEqual(
+        [(kind, fn.__module__) for kind, fn, _ in hooks.get(target, ())],
+        [(registry.HookType.AROUND, "hcu_sglang.models.qwen.qwen38_verify")]
+        if plugin == HCU and mode != "day0" else [],
+    )
     if plugin == HCU and mode != "day0":
         # Where the host's MambaComponent carries the checkpoint state itself (v1.0.0 does), the plugin's
         # copies of it stay off and the host's methods run alone.

@@ -9583,3 +9583,22 @@ EvalScope 1.16.0 通过 OpenAI 兼容接口流式评测。每套跑一轮，使�
 SGLang 1.0.0 测试镜像上，同输入对照中原 FA 输出含 NaN，修复后最大绝对误差约 0.00746，双机预热通过。尚未在当前分支重建镜像复测，未覆盖 gfx938 实机及性能回归。
 
 保持 Radix Cache 开启，发送有相同前缀的请求并确认日志中缓存命中量大于零。HCUMLABackend 需保留模型运行器的 runner_ids，供分块预填充读取缓存索引。在上述镜像上，仅修复精度时命中缓存后读取 reads_are_translated 失败。补齐初始化后，GPQA-Diamond 和 HumanEval 共 362 个请求完成，3 个 GPQA 回答重复至长度上限。该结果仅用于验证请求覆盖，未确认精度与基线持平。
+
+## 2026-12-29 Qwen3.8-Flash 零行 TARGET_VERIFY
+
+在 `release/sglang_v1.0.0` 的 `3a214a76` 上，跨 DP 协调会把填充方式改为 `SUM_LEN`。混合 GDN 模型的空闲 Rank 参与目标验证时可能保留零行。此时 HIP 门控投影对空张量调用 `view(0, -1)` 会报错。
+
+`hcu_sglang/models/qwen/qwen38_verify.py` 通过 `qwen4_exp.register_hooks` 在 HCU 上包装 `Qwen4ExpAttentionDecoderLayer.self_attention`。在 Qwen3.8-Flash-Next 上用 `--json-model-override-args '{"text_config":{"qwen38_flash_empty_verify":true}}'` 显式启用。移除该字段或设为 JSON 布尔值 `false` 即回退到已有实现。
+
+仅处理无 `source_model_type` 的 `qwen4_exp_text`、512 专家、QSA、有输出门、形状为 `[0, 2560]` 的目标验证。要求注意力 DP 大于 1，注意力 TP、CP、DCP 均为 1，未开启序列并行且输入未切分。只返回本地空张量，调用方继续执行注意力边界和 FFN。其他输入交给原方法。
+
+```bash
+python3 -m unittest discover -s tests -p test_qwen38_verify.py -v
+python3 -m unittest discover -s tests -p test_around_hook_pairs.py -v
+PYTHONPATH=. HIP_VISIBLE_DEVICES=0 python3 tests/runtime/qwen38_empty_verify.py
+PYTHONPATH=. NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME=lo GLOO_SOCKET_IFNAME=lo torchrun --standalone --nproc-per-node=8 tests/runtime/qwen38_empty_verify.py
+```
+
+实测使用 BW1101（gfx938）、Python 3.10、海光 SGLang 1.0.0 和 BF16。固定初始 `MAX_LEN`，在实际批次准备方法进入填充前读取末组的行数和请求数。输入各组行数为 `[32,4,4,4,4,4,4,0]`。关协调时为 `(32,8)`，开协调时为 `(0,0)`。原始路径和默认关闭均复现异常。启用后空组完成边界和 FFN 调用，1、4、32 行对照输出逐位相同，八组均完成一次真实 all-reduce。
+
+测试固定混合模型标志和并行上下文，独立安装本次 hook，实际调用 HIP 门控和解码层。QKV 投影使用切片，稀疏选块、注意力计算、边界与 FFN 使用测试替身。完整模型调度、图回放、端到端精度与吞吐、配套 adapter 全量加载未验证。
