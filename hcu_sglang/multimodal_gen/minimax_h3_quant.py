@@ -537,9 +537,8 @@ def linear(x, qw, sw, bias=None, *, mode="both", chunk=4096, input_affine=None):
     if (
         mode == "both"
         and bias is None
-        and envs.SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM_WHOLE
         and _row_quant_block_size(x, "int8") is not None
-        and minimax_h3_int8_gemm.int8_gemm_enabled(qw)
+        and minimax_h3_int8_gemm.whole_int8_gemm_enabled(qw)
     ):
         qx, sx = (
             quant_rows(x) if input_affine is None else quant_affine_rows(x, *input_affine)

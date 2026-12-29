@@ -27,7 +27,19 @@ def test_backend(monkeypatch):
         load.assert_not_called()
     monkeypatch.setenv(BACKEND, "typo")
     with pytest.raises(ValueError, match=BACKEND):
-        gemm.int8_gemm_enabled(None)
+        gemm.whole_int8_gemm_enabled(None)
+
+
+@pytest.mark.parametrize("backend", ["legacy", "humming"])
+def test_legacy_whole_gate(monkeypatch, backend):
+    monkeypatch.setenv(BACKEND, backend)
+    with patch.object(gemm, "_eligible", return_value=False), patch.object(
+        gemm.legacy, "lightop_gemm_enabled", return_value=True
+    ):
+        monkeypatch.delenv(WHOLE, raising=False)
+        assert not gemm.whole_int8_gemm_enabled(None)
+        monkeypatch.setenv(WHOLE, "1")
+        assert gemm.whole_int8_gemm_enabled(None)
 
 
 @requires_humming
@@ -47,7 +59,7 @@ def test_linear(monkeypatch, rows, whole):
     lib = gemm._humming()
     with torch.inference_mode(), patch.object(lib, "hip_w8a8_gemm", wraps=lib.hip_w8a8_gemm) as op:
         actual = quant.linear(x, w, sw)
-        assert op.call_count == (2 if rows > 4096 and whole == "0" else 1)
+        assert op.call_count == 1
         q, sx = quant.quant_rows(x)
         acc = torch._int_mm(q, w.T)
         assert all(call.kwargs["input_scale_first"] is True for call in op.call_args_list)
@@ -81,8 +93,7 @@ def test_fallback_and_failure(monkeypatch):
 def test_old_humming_falls_back_before_prepack(monkeypatch):
     ops = pytest.importorskip("humming.ops")
     monkeypatch.setenv(BACKEND, "humming")
-    monkeypatch.setenv(WHOLE, "1")
-    monkeypatch.setenv("SGLANG_MINIMAX_H3_HUMMING_PREPACK", "1")
+    monkeypatch.delenv(WHOLE, raising=False)
     w = torch.ones((256, 128), device="cuda", dtype=torch.int8)
     layer = SimpleNamespace(weight=w, bias=None)
     old = SimpleNamespace(hip_w8a8_gemm=lambda q, w, sx, sw: None)
