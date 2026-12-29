@@ -200,6 +200,7 @@ class HCUMLABackend(AttentionBackend):
         kv_last_page_len_buf: Optional[torch.Tensor] = None,
     ):
         super().__init__()
+        self.runner_ids = model_runner.runner_ids
 
         # SGLang 1.0 keeps server_args.page_size as given (None unless the launch
         # names it) and resolves the effective page size on the runner.
