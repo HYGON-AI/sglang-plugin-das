@@ -58,3 +58,7 @@ V1 已建立方法、Skill、审计/回溯工具和 CPU 测试；V2 重整架构
 ID：hcu-single-stream-kv-gdn；负责人：本次提交作者；状态：in-progress（提交评审，未合入）。用户本轮明确授权推送并创建 PR；第 5 节“不推送”仅适用于其历史迁移任务。
 
 行为与接受条件：保留 HCU KV 布局、有效 original 链和数学实现；KV 写入与 Qwen3.5 GDN 投影使用当前流；验证构造签名、非 HCU 回退、数值/变输入 Graph、TP2 真实输出及 MTP 预热 A/B。基线、依赖、分支及未覆盖范围见 [本次开发记录](hcu-sglang-development.md#2026-11-04-kv-与-gdn-单流提交验证)，实际复验见 [交付记录](delivery-validation.md#2026-11-04-hcu-kv-与-gdn-单流策略)。后续：评审后按仓库 squash-only 策略合入；本轮只创建 PR。
+
+## 7. Qwen3.8-Flash 小批量 HC mix 固定顺序归约（2026-12-29）
+
+`qwen38-ordered-hc` 由本次提交作者跟进，状态为 in-progress。为 Qwen3.8-Flash 增加可按模型启用的 HC 下投影固定顺序归约。保留现有分拆开关的优先级。单卡专项测试已完成，等待评审。复现步骤见[开发记录](hcu-sglang-development.md)，覆盖范围见[交付记录](delivery-validation.md)。

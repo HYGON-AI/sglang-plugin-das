@@ -15,6 +15,7 @@ from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutputChecker
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from hcu_sglang.models.qwen.prefill_policy import compact_prefill_counts, pure_prefill_modes
+from hcu_sglang.models.qwen.qwen38_hc import scope_ordered_hc
 from hcu_sglang.utils.detection import is_hcu
 
 logger = logging.getLogger(__name__)
@@ -234,6 +235,7 @@ def around_mtp_load_weights(original, model, weights, *args, **kwargs):
     return around_load_weights(lambda m, w: original(m, w, *args, **kwargs), model, weights, mtp=True)
 
 
+@scope_ordered_hc
 def around_model_forward(original, model, input_ids, positions, forward_batch, *args, **kwargs):
     if not (is_hcu() and model.pp_group.is_last_rank
             and not forward_batch.forward_mode.is_idle()):
