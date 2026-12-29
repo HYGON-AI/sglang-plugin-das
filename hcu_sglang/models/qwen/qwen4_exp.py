@@ -376,6 +376,8 @@ def register_hooks():
     register("sglang.srt.layers.attention.qsa.metadata.build_pending_ring_slots", qsa.around_pending_ring_slots)
     register("sglang.srt.layers.attention.qsa.qsa_indexer._qsa_prefill_row_chunk_size", qsa_tuning.around_row_chunk_size)
     register("sglang.srt.layers.attention.qsa.qsa_indexer.qsa_mqa_prefill", qsa_tuning.around_mqa_prefill)
+    from hcu_sglang.models.qwen import qwen38_qsa
+    qwen38_qsa.register_hooks()
     register("sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_prefill_tokens", qsa_tp_rows.around_select_prefill_tokens)
     register("sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_decode_tokens", qsa_select.around_select_decode_tokens)
     from hcu_sglang.models.qwen.qsa_order import around_expand_blocks

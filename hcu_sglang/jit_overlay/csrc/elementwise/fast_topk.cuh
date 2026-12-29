@@ -37,11 +37,12 @@ SGL_DEVICE auto convert_to_uint32(float x) -> uint32_t {
   return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
+template <bool kLowIndex>
 SGL_DEVICE auto selection_key(float x, uint32_t index) -> uint64_t {
-  return (static_cast<uint64_t>(convert_to_uint32(x)) << 32) | index;
+  return (static_cast<uint64_t>(convert_to_uint32(x)) << 32) | (kLowIndex ? ~index : index);
 }
 
-template <int kTopK>
+template <int kTopK, bool kLowIndex>
 SGL_DEVICE void streaming_topk(const float* input, int* index, int row_start, int length) {
   alignas(128) __shared__ int histogram[2][256 + 128];
   __shared__ int threshold;
@@ -55,7 +56,7 @@ SGL_DEVICE void streaming_topk(const float* input, int* index, int row_start, in
     __syncthreads();
     const int shift = 56 - 8 * round;
     for (int idx = tx; idx < length; idx += kThreadsPerBlock) {
-      const auto key = selection_key(input[row_start + idx], idx);
+      const auto key = selection_key<kLowIndex>(input[row_start + idx], idx);
       if ((key & mask) == prefix) {
         ::atomicAdd(&histogram[0][(key >> shift) & 0xff], 1);
       }
@@ -83,7 +84,7 @@ SGL_DEVICE void streaming_topk(const float* input, int* index, int row_start, in
   if (tx == 0) counter = 0;
   __syncthreads();
   for (int idx = tx; idx < length; idx += kThreadsPerBlock) {
-    if (selection_key(input[row_start + idx], idx) > cutoff) {
+    if (selection_key<kLowIndex>(input[row_start + idx], idx) > cutoff) {
       index[::atomicAdd(&counter, 1)] = idx;
     }
   }
@@ -100,7 +101,7 @@ SGL_DEVICE void naive_topk(int32_t* __restrict__ indice, int32_t length) {
 }
 
 // Radix-select top-k. Assumes length > kTopK (checked by the caller).
-template <int kTopK>
+template <int kTopK, bool kLowIndex>
 SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restrict__ index, int row_start, int length) {
   int topk = kTopK;
   constexpr auto BLOCK_SIZE = kThreadsPerBlock;
@@ -184,7 +185,7 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
         // fuse the histogram computation here
         if (pos < int(SMEM_INPUT_SIZE)) {
           s_input_idx[0][pos] = idx;
-          const auto bin = selection_key(raw_input, idx);
+          const auto bin = selection_key<kLowIndex>(raw_input, idx);
           const auto sub_bin = (bin >> 56) & 0xFF;
           ::atomicAdd(&s_histogram[sub_bin], 1);
         }
@@ -194,7 +195,7 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
   }
 
   if (s_num_input[0] > int(SMEM_INPUT_SIZE)) {
-    streaming_topk<kTopK>(input, index, row_start, length);
+    streaming_topk<kTopK, kLowIndex>(input, index, row_start, length);
     return;
   }
 
@@ -223,7 +224,7 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
       for (int i = tx; i < num_input; i += BLOCK_SIZE) {
         const auto idx = s_input_idx[r_idx][i];
         const auto offset = 56 - round * 8;
-        const auto bin = (selection_key(input[idx + row_start], idx) >> offset) & 0xFF;
+        const auto bin = (selection_key<kLowIndex>(input[idx + row_start], idx) >> offset) & 0xFF;
         if (bin > threshold_bin) {
           const auto pos = ::atomicAdd(&s_counter, 1);
           index[pos] = idx;
@@ -241,7 +242,7 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
         const auto idx = s_input_idx[r_idx][i];
         const auto raw_input = input[idx + row_start];
         const auto offset = 56 - round * 8;
-        const auto bin = (selection_key(raw_input, idx) >> offset) & 0xFF;
+        const auto bin = (selection_key<kLowIndex>(raw_input, idx) >> offset) & 0xFF;
         if (bin > threshold_bin) {
           const auto pos = ::atomicAdd(&s_counter, 1);
           index[pos] = idx;
@@ -256,7 +257,7 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
             if (pos < int(SMEM_INPUT_SIZE)) {
               // fuse the histogram computation here
               s_input_idx[r_idx ^ 1][pos] = idx;
-              const auto bin = selection_key(raw_input, idx);
+              const auto bin = selection_key<kLowIndex>(raw_input, idx);
               const auto sub_bin = (bin >> (offset - 8)) & 0xFF;
               ::atomicAdd(&s_histogram[sub_bin], 1);
             }
@@ -268,7 +269,7 @@ SGL_DEVICE void radix_select_topk(const float* __restrict__ input, int* __restri
   }
 }
 
-template <int kTopK, bool kUsePDL>
+template <int kTopK, bool kUsePDL, bool kLowIndex = false>
 __global__ __launch_bounds__(fast_topk_detail::kThreadsPerBlock) void fast_topk_kernel(
     const fast_topk_detail::FastTopKParams __grid_constant__ params) {
   using namespace fast_topk_detail;
@@ -282,7 +283,7 @@ __global__ __launch_bounds__(fast_topk_detail::kThreadsPerBlock) void fast_topk_
   if (length <= kTopK) {
     naive_topk<kTopK>(indice, length);
   } else {
-    radix_select_topk<kTopK>(score, indice, row_start, length);
+    radix_select_topk<kTopK, kLowIndex>(score, indice, row_start, length);
   }
 
   device::PDLTriggerSecondary<kUsePDL>();
@@ -298,9 +299,9 @@ __global__ __launch_bounds__(fast_topk_detail::kThreadsPerBlock) void fast_topk_
  * indices (relative to row_starts[b]) into indices[b]. Unfilled slots are
  * -1 when lengths[b] < kTopK. Without row_starts, every row starts at 0.
  */
-template <int kTopK, bool kUsePDL>
+template <int kTopK, bool kUsePDL, bool kLowIndex = false>
 struct FastTopKKernel {
-  static constexpr auto kernel = fast_topk_detail::fast_topk_kernel<kTopK, kUsePDL>;
+  static constexpr auto kernel = fast_topk_detail::fast_topk_kernel<kTopK, kUsePDL, kLowIndex>;
 
   static void
   run(const tvm::ffi::TensorView score,

@@ -8527,3 +8527,32 @@ SGLang 1.0.0 测试镜像上，同输入对照中原 FA 输出含 NaN，修复�
 - 在 `release/sglang_v1.0.0` 的 `e82bb97` 上运行 `tests/runtime/test_dsv41_prefill_admission.py` 新增用例。真实 `Req` 与 `ScheduleBatch.copy()` 触发原版的 `AttributeError`。修改后 4 个用例通过，覆盖分块请求、结果快照、已完成请求和关闭开关的路径。
 - 8 张 BW1101，SGLang 1.0.0，DeepSeek-V4.1-Flash-1214 Channel FP8，TP8、EP8、CP8，分块 32768，最多 32 个运行请求，关闭前缀缓存，提前回收保持默认开启。对 32767、32768、32769、65537 token 输入分别请求 1 个和 2 至 5 个输出 token，4 对首 token 一致。再同时发送 40 条短请求，重复两轮。88 条流式请求均按指定长度结束，4 次算术或数字复述检查通过，压测后健康检查通过。
 - 验证使用独立的 gfx938 FlashMLA 兼容副本，5 组参考算例通过。该副本未随插件提交。本轮未覆盖多机、推测解码和整模精度评测。
+
+## 2026-12-29 Qwen3.8-Flash 的 QSA Top512 同分选择
+
+基于海光插件 `release/sglang_v1.0.0` 的 `3a214a76`，分支 `fix/qwen38-qsa`。使用 `hcu-plugin-dev` 核对插件注册、开关与回退。
+
+海光 1.0.0 插件的 TopK 已能在候选桶溢出时重扫整行，但同分时优先选择较大的请求内块号。需要与优先小块号的部署对齐时，差异发生在第 512 名的分数相同、候选又多于空位的行上。例如 8192 个块全同分，原规则选择 7680 到 8191，新选项选择 0 到 511。两种规则均保留严格更高分的候选。
+
+在 QSAIndexer 构造后，仅对显式启用并匹配 Qwen3.8-Flash 结构的实例做标记。匹配条件包括原生 `qwen4_exp_text`、512 个专家、隐藏宽度 2560、4 个索引头、单 KV 头、头宽 128、压缩比 4 和块预算 512。预填充和解码在调用期间选择专用 JIT 实例，退出和异常时恢复上下文。专用实例保留 FP32 分数作为高位，只对低位的相对块号取反。普通细分和溢出重扫使用相同的键。原模板参数默认关闭，未指定的模型、Top2048 与非 GPU 调用沿用原方法。
+
+```bash
+--json-model-override-args '{"text_config":{"qwen38_flash_low_index_ties":true}}'
+```
+
+移除该字段或设为布尔值 false 后重新启动即可回退。启用后绕开无法指定同分规则的分页融合选择器，按原始 QSA 路径取分，可能增加端到端延迟和工作区占用。TopK 的输出槽位顺序仍无约定。
+
+复现命令如下。
+
+```bash
+python3 -m unittest discover -s tests -p test_qwen38_qsa.py -v
+python3 -m unittest discover -s tests -p test_qsa_fused_select.py -v
+python3 -m unittest discover -s tests -p test_around_hook_pairs.py -v
+PYTHONPATH=. HCU_PLUGIN_RUN_GPU_TESTS=1 HIP_VISIBLE_DEVICES=0 python3 tests/runtime/qsa_topk_ties_gpu.py -v
+PYTHONPATH=. HCU_PLUGIN_RUN_GPU_TESTS=1 HIP_VISIBLE_DEVICES=0 python3 tests/runtime/qwen38_qsa_ties.py -v
+python3 tools/build_guide.py --check
+python3 ci/l0_gate.py
+python3 -m unittest discover -s tests -v
+```
+
+BW1101 单卡 gfx938，Python 3.10、PyTorch 2.11.0+dtk2604、Triton 3.6.0、海光 SGLang 1.0.0。测试从独立目录加载该分支的插件代码。实例与回退 3/3、分页选择 18/18、注册检查 4/4 通过。CPU 全仓测试使用 Python 3.12，基线 977 项，本分支 980 项。两者均出现 4 个失败、37 个错误、148 个跳过，失败和错误的用例名单相同。该 CPU 环境缺少 sglang、aiter 和 compressed_tensors 等依赖，完整测试未全绿。未测整模精度、服务吞吐或完整 adapter 组合。具体结果见[交付记录](delivery-validation.md)。
