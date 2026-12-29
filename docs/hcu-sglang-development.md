@@ -4,6 +4,8 @@
 
 ## 时间索引
 
+- [2026-12-29 HY4-Flash IndexPool 页表读取](#2026-12-29-hy4-flash-indexpool-页表读取)
+
 - [2026-12-28 GLM-5.4 TopK-2048](#2026-12-28-glm-54-topk-2048)
 
 - [2026-12-22 Qwen4 LM Head TP4 分片](#2026-12-22-qwen4-lm-head-tp4-分片)
@@ -9092,3 +9094,9 @@ python3 tools/bench_v33_topk.py --rows 6 --widths 131072 \
 ```
 
 本次执行 CPU TopK 契约测试、构建产物检查与 L0。当前移植的 HIP 编译、Graph replay 和整模型回归待在目标环境复验。交接版的 gfx938 profiler 记录覆盖分段 TopK 实际发射，证据对应交接锁定五仓。
+
+## 2026-12-29 HY4-Flash IndexPool 页表读取
+
+基于 Plugin main `1d27508` 与 SGLang `1.0.1`。仅移植 `JaneEyreliu/adapter-das@578a4cb` 中按 4-token 组复用同一个 64-token 页表项的做法，在 Plugin 的现行 `indexpool_expand` 生效。Decode 和 Prefill 继续使用各自的 TopK 选择。保持组顺序、因果尾组、-1 padding、paged 物理 slot、ragged offset 和回退语义。此改动沿用现有 Adapter 接口及宿主接口。
+
+结构、语法与导览检查通过。Triton CPU interpreter 逐项比对通过。新增索引展开用例覆盖非连续页号、带行 padding 的页表、跨页边界、历史组上限、空行和可选分数屏蔽。设备 HIP 编译、Graph 和真实模型性能留待 HCU 验证。

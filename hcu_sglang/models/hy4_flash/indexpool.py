@@ -1022,32 +1022,41 @@ def _expand_kernel(
         valid = valid & (val > -float("inf"))
     dst = tl.cumsum(valid.to(tl.int32), axis=0) - 1
     n_hist = tl.sum(valid.to(tl.int32), axis=0)
-    for o in tl.static_range(RATIO):
-        tok = group * RATIO + o
-        if RAGGED:
-            v = off + tok
-        else:
-            page = tl.load(
-                pages_ptr + b * pages_stride + tl.minimum(tok // 64, num_pages - 1),
-                mask=valid,
-                other=0,
-            ).to(tl.int64)
-            v = page * 64 + tok % 64
-        tl.store(out_ptr + r * TOPK + dst * RATIO + o, v.to(tl.int32), mask=valid)
-    # Tail: the query's own group up to the query.
-    t = tl.arange(0, RATIO)
-    tok = upper * RATIO + t
-    live = (pos >= 0) & (tok <= pos)
+    tl.static_assert(64 % RATIO == 0)
+    group_start = group * RATIO
     if RAGGED:
-        v = off + tok
+        group_slot = off + group_start
     else:
         page = tl.load(
-            pages_ptr + b * pages_stride + tl.minimum(tok // 64, num_pages - 1),
-            mask=live,
+            pages_ptr + b * pages_stride + tl.minimum(group_start // 64, num_pages - 1),
+            mask=valid,
             other=0,
         ).to(tl.int64)
-        v = page * 64 + tok % 64
-    tl.store(out_ptr + r * TOPK + n_hist * RATIO + t, v.to(tl.int32), mask=live)
+        group_slot = page * 64 + group_start % 64
+    for o in tl.static_range(RATIO):
+        tl.store(
+            out_ptr + r * TOPK + dst * RATIO + o,
+            (group_slot + o).to(tl.int32),
+            mask=valid,
+        )
+    # Tail: the query's own group up to the query.
+    t = tl.arange(0, RATIO)
+    tail_start = upper * RATIO
+    live = (pos >= 0) & (tail_start + t <= pos)
+    if RAGGED:
+        tail_slot = off + tail_start
+    else:
+        page = tl.load(
+            pages_ptr + b * pages_stride + tl.minimum(tail_start // 64, num_pages - 1),
+            mask=pos >= 0,
+            other=0,
+        ).to(tl.int64)
+        tail_slot = page * 64 + tail_start % 64
+    tl.store(
+        out_ptr + r * TOPK + n_hist * RATIO + t,
+        (tail_slot + t).to(tl.int32),
+        mask=live,
+    )
 
 
 def indexpool_expand(
