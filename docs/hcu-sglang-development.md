@@ -8644,3 +8644,11 @@ BW1101 单卡 gfx938，Python 3.10、PyTorch 2.11.0+dtk2604、Triton 3.6.0、海
 - 在 snapshot 前将权重按 N32 预打包，FP16 bias 转 FP32。M=1797、K=2048，N=6144/16384 分别指定 bias_group_m=8/15，FP32 累加后先加 bias 再转 FP16。其他行数解包后走原生 linear；w2、to_out、音频和 DiT 不改动。通过日志 H3 VAE Humming packed 和 hit 区分加载与实际调用。
 - 同一 1227 派生镜像 fcf8f2d4eb8a、gfx936，设置 HCU_ADAPTER_HOST=sglang、GPU_ARCHS=gfx936、HCU_PLUGIN_RUN_GPU_TESTS=1，运行 `python3 -m pytest -q tests/test_minimax_h3_{vae_humming,vae_ownership,humming_gemm,lightop_gemm,quant_fusions}.py`，54 项通过。T2VA、TeaCache、SpargeAttn 0.7、seed 0，单卡预热一次正式一次，72 层打包、两个目标均命中，Decode 15.472 → 14.136 秒，总耗时 119.798 → 118.662 秒，与同卡数原 VAE 基线 MP4 SHA256 一致。八卡同样各一次，8 个 rank 均命中两组投影，Decode 3.506 → 2.975 秒，总耗时 20.731 → 19.991 秒，请求、TeaCache 跳步及 MP4 哈希与八卡基线一致。两次服务日志的 OOM 分配警告计数为 14 与 0，单次耗时差异不能全部归因于内核。未验证其他模型和图捕获。
 - 合并后复核：Humming main 71babfb 上重跑上述五份测试，54 项通过。可选 VAELoader 钩子单独列入合同，不改变默认注册集合。L0 与离线导览快照检查通过。上述端到端数据来自合并前 2fe26bf，未在合并后重跑。
+
+## 2026-12-29 MiniMax-H3 DiT 内置 Humming 调优结果
+
+本节取代 12 月 26 日外置调优文件的启动要求。在 gfx936 80 CU 上设置 `SGLANG_MINIMAX_H3_INT8_GEMM_BACKEND=humming` 和 `SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM_WHOLE=1`，可加 `SGLANG_MINIMAX_H3_HUMMING_PREPACK=1` 复用打包权重。无需设置 `HUMMING_TUNE_CONFIG` 或 `HUMMING_TUNE_STRICT`，无需运行 autotune；如主动指定非空 `HUMMING_TUNE_CONFIG`，交由 Humming 处理。默认 legacy 不变。
+
+- `minimax_h3_int8_gemm.py` 将原 full 配置 48749341 的 8 条 BF16 输出策略映射到 Humming W8A8 schedule_id。按 (N,K) 为 (28672,5376)、(21504,5376)、(5376,14336)、(5376,7168) 的顺序，M=4784 使用 35/14/22/22，M=38272 使用 33/33/22/22。未命中的 Humming 调用保持 AUTO，不改进程全局配置。
+- 基于 release 4f49109、Humming 71babfb、镜像 fdc92e380731，清除两个调优变量，按 12 月 28 日 seed 17 同输入对照复测。raw 与 mmac_n32 共 16/16 次调用的 schedule_id 与原配置一致，BF16 输出与 LightOP 逐位一致。未重跑端到端性能或图捕获。
+- 同一环境重跑 humming_gemm、lightop_gemm、quant_fusions 三份 MiniMax-H3 测试，48 项通过，覆盖异构设备、非目标形状和外部配置优先级的模拟分发；L0 和导览快照检查通过。

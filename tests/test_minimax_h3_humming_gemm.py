@@ -104,3 +104,22 @@ def test_n32_only_width_skips_humming(monkeypatch):
     with torch.inference_mode(), patch.object(gemm, "_humming") as load:
         assert not gemm._eligible_weight(w)
         load.assert_not_called()
+
+
+def test_builtin_schedules(monkeypatch):
+    monkeypatch.delenv("HUMMING_TUNE_CONFIG", raising=False)
+    props = SimpleNamespace(gcnArchName="gfx936:sramecc+", multi_processor_count=80)
+    with patch.object(torch.cuda, "get_device_properties", return_value=props):
+        for m, expected in ((4784, (35, 14, 22, 22)), (38272, (33, 33, 22, 22))):
+            shapes = ((28672, 5376), (21504, 5376), (5376, 14336), (5376, 7168))
+            assert tuple(gemm._schedule_id(0, m, n, k) for n, k in shapes) == expected
+        assert gemm._schedule_id(0, 4096, 21504, 5376) == 0
+        assert gemm._schedule_id(0, 4784, 21504, 128) == 0
+        props.multi_processor_count = 72
+        assert gemm._schedule_id(0, 4784, 21504, 5376) == 0
+        props.multi_processor_count = 80
+        props.gcnArchName = "gfx938"
+        assert gemm._schedule_id(0, 4784, 21504, 5376) == 0
+        props.gcnArchName = "gfx936"
+        monkeypatch.setenv("HUMMING_TUNE_CONFIG", "custom.json")
+        assert gemm._schedule_id(0, 4784, 21504, 5376) == 0
