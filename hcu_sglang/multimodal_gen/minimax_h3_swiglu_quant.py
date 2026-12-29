@@ -8,9 +8,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from hcu_sglang.multimodal_gen import minimax_h3_quant_env as envs
 from hcu_sglang.multimodal_gen.minimax_h3_int8_gemm import (
-    int8_gemm_enabled,
+    whole_int8_gemm_enabled,
     is_packed,
     try_int8_gemm,
 )
@@ -140,7 +139,6 @@ def _eligible_fc2(layer, x):
         or not x.is_cuda
         or x.ndim != 2
         or x.dtype != torch.bfloat16
-        or not envs.SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM_WHOLE
     ):
         return None
 
@@ -156,7 +154,7 @@ def _eligible_fc2(layer, x):
         or type(fc2.quant_method) is not MiniMaxH3Int8LinearMethod
         or not fc2.quant_method.fused
         or fc2.weight.device != x.device
-        or not int8_gemm_enabled(fc2.weight)
+        or not whole_int8_gemm_enabled(fc2.weight)
     ):
         return None
     return fc2

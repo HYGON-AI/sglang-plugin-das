@@ -287,7 +287,8 @@ def test_humming_dit_affine_and_swiglu(monkeypatch, block_inputs):
     from hcu_sglang.multimodal_gen import minimax_h3_swiglu_quant as swiglu
 
     block, x, kwargs = block_inputs
-    for flag in (FLAG, WHOLE_FLAG, SWIGLU_FLAG):
+    monkeypatch.delenv(WHOLE_FLAG, raising=False)
+    for flag in (FLAG, SWIGLU_FLAG):
         monkeypatch.setenv(flag, "1")
     monkeypatch.setenv("SGLANG_MINIMAX_H3_INT8_GEMM_BACKEND", "humming")
     monkeypatch.setenv(GEMM_FLAG, "0")
@@ -319,10 +320,10 @@ def test_humming_prepacked_block(monkeypatch, block_inputs):
     from hcu_sglang.multimodal_gen.minimax_h3_quant import MiniMaxH3Int8LinearMethod
 
     block, x, kwargs = block_inputs
-    for flag in (FLAG, WHOLE_FLAG, SWIGLU_FLAG):
+    monkeypatch.delenv(WHOLE_FLAG, raising=False)
+    for flag in (FLAG, SWIGLU_FLAG):
         monkeypatch.setenv(flag, "1")
     monkeypatch.setenv("SGLANG_MINIMAX_H3_INT8_GEMM_BACKEND", "humming")
-    monkeypatch.setenv("SGLANG_MINIMAX_H3_HUMMING_PREPACK", "1")
     layers = [
         layer for layer in block.modules()
         if isinstance(getattr(layer, "quant_method", None), MiniMaxH3Int8LinearMethod)

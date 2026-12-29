@@ -61,8 +61,6 @@ def is_packed(qw):
 def prepack_layer(layer):
     if (
         envs.int8_gemm_backend() != "humming"
-        or not envs.SGLANG_MINIMAX_H3_HUMMING_PREPACK
-        or not envs.SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM_WHOLE
         or layer.bias is not None
         or not _eligible_weight(layer.weight)
     ):
@@ -82,12 +80,12 @@ def packed_gemm(qx, qw, sx, sw):
     return _run(qx, qw, sx, sw, "mmac_n32")
 
 
-def int8_gemm_enabled(qw):
+def whole_int8_gemm_enabled(qw):
     if is_packed(qw):
         return True
     if envs.int8_gemm_backend() == "humming" and _eligible(qw):
         return True
-    return legacy.lightop_gemm_enabled(qw)
+    return envs.SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM_WHOLE and legacy.lightop_gemm_enabled(qw)
 
 
 @lru_cache(maxsize=128)
