@@ -123,6 +123,7 @@ UNCONDITIONAL_TARGETS = {
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_gate',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_rmsnorm_scale_shift',
     'sglang.multimodal_gen.runtime.models.dits.minimax_h3._modulate_scale_shift',
+    H3_RMSNORM_TARGET,
     'sglang.multimodal_gen.runtime.models.dits.qwen_image21.QwenImage21Attention.__init__',
     'sglang.multimodal_gen.runtime.models.dits.wanvideo.WanTransformer3DModel.__init__',
     'sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae.AutoencoderKL.setup_forward',
@@ -197,6 +198,10 @@ class DiffusionPluginRegistrationTests(unittest.TestCase):
         self.assertCountEqual((call[0] for call in self.diffusion_calls), UNCONDITIONAL_TARGETS)
         self.assertTrue(all(callable(call[1]) for call in self.diffusion_calls))
 
+        self.assertIn(
+            (H3_RMSNORM_TARGET, minimax_h3.around_aten_head_rmsnorm, self.srt.HookType.AROUND),
+            self.diffusion_calls,
+        )
         self.assertIn(
             (
                 "sglang.multimodal_gen.runtime.models.dits.minimax_h3."
