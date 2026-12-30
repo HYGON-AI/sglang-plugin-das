@@ -9749,3 +9749,8 @@ CPU 契约单测 `tests/test_fix_core.py` 覆盖 `gfx92a` / `gfx946` 检测矩�
 Plugin 现在从内部池读取缓存模式。访问索引时先等待原始层就绪，再将模型层号映射到全注意力层号。带缩放的写入、位置转换和提交使用同一个内部池。保留上游已有接口，不改变 KV 数据类型校验。`tests/test_dsa_hicache.py` 覆盖非连续层号、跨页读写及无效层号。
 
 四机 32 卡 gfx936 在 SGLang 1.0.0 上使用调试副本验证 K3.1 Pro INT4：TP32、EP8、PP1，DSA 预填充和解码均为 `flashmla_kv`，Torch TopK，关闭 TopK V2 和融合 TopK，DSpark 块长 7。三次单轮、三轮连续对话和 2184 token 记忆测试通过，健康检查返回 200。仍使用加载超时和 FlashMLA 兼容副本。未验证 gfx938、PD 分离、完整数据集精度及 INT8 索引实机路径。
+## 2026-12-30 DeepSeek V4 大批次 Prefill 的 mHC 显存峰值
+
+- 范围：在 HCU 非融合、非 CP 的 BF16 eager Prefill 中，仅对形状为 `[N, 4, 7168]` 且 `N >= 4096` 的输入延后 FFN 的 `hc_post`，排除 DSpark 捕获、梯度和图捕获等场景。
+- 实现：`platform_stage.py` 在 Attention 后释放 `x_quant` 引用；`core.py` 在层返回并替换旧输入后再调用原来的 `hc_post`，随后释放中间状态。不改算子公式，不引入显存探针。
+- 验证：在 `9ca4d96b` 基线上检查 Python 编译、mHC 生命周期 CPU 测试和 L0 门禁。此前 `b7d2ac1c` 基线的带探针副本完成了 TP8 PP2 的 9 轮 GPQA Diamond，BS64 仍有显存分配告警；本次更新后未重跑多机精度和显存测试。
