@@ -64,7 +64,7 @@ class Qwen3MoeGateQuantTests(unittest.TestCase):
                     "sglang.srt.layers.linear": SimpleNamespace(
                         ReplicatedLinear=linear_cls
                     ),
-                    "sglang.srt.utils": SimpleNamespace(add_prefix=add_prefix),
+                    "sglang.srt.layers.utils.common": SimpleNamespace(add_prefix=add_prefix),
                 },
             ),
         ):
@@ -107,7 +107,7 @@ class Qwen3MoeGateQuantTests(unittest.TestCase):
                             "sglang.srt.layers.linear": SimpleNamespace(
                                 ReplicatedLinear=linear_cls
                             ),
-                            "sglang.srt.utils": SimpleNamespace(add_prefix=Mock()),
+                            "sglang.srt.layers.utils.common": SimpleNamespace(add_prefix=Mock()),
                         },
                     ),
                 ):

@@ -58,7 +58,7 @@ def around_sparse_moe_block_init(
         return result
 
     from sglang.srt.layers.linear import ReplicatedLinear
-    from sglang.srt.utils import add_prefix
+    from sglang.srt.layers.utils.common import add_prefix
 
     self.gate = ReplicatedLinear(
         config.hidden_size,
