@@ -41,6 +41,24 @@ set +a
 
 ## 2. 运行时配置所有权
 
+### MiniMax M3.1 Flash 的 Humming W8A8 和 EP8 MegaMoE
+
+使用 `hcu_minimax_m31` 和 SlimQuant 主模型。安装包含 `humming_gemm_dtk`、
+`humming_megamoe_dtk` 的 adapter 和带 `humming.ops.hip_megamoe` 的 Humming
+`feat/minimax-m3.1-flash`（核对版本 `c1972839`）。各 rank 在启动前设置相同的本端选项。
+保留 `--moe-a2a-backend deepep`、`--disable-shared-experts-fusion` 和复制共享专家。
+
+- 基础配置使用 `HCU_PLUGIN_MINIMAX_M31_DEEPEP=1`、`W8A8_SUPPORT_METHODS=3`、
+  `SGLANG_W4A8_TPMOE_BACKEND=lightop`、`SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE=0`。
+- 线性层设置 `HCU_PLUGIN_MINIMAX_M31_HUMMING=w8a8`。符合布局条件的 N32 权重仅打包一次。
+  未设置或设为 `off` 时沿用原路径。加载日志含 `W8A8` 和 `packed for HIP N32`。
+- 主模型第 3–59 层路由专家另设 `SGLANG_ENABLE_HUMMING_MOE=1` 和
+  `SGLANG_MOE_BACKEND=humming_native`。EP8 使用 128 个专家和 Top4，草稿模型保持原路径。
+  CP8 预填充另设 `X3_P_HUMMING_MEGAMOE=1`、`SGLANG_HCU_W4A8_SHARED_OVERLAP=1`。
+  DP8 解码将后两项置 0。检查第 3、59 层的 `Humming Native MegaMoE` 和角色日志。
+- 恢复原配置后重启所有 worker。也可以在重启前用
+  `HCU_DISABLE_OPS=humming_gemm,humming_megamoe` 关闭两个实现。打包后不支持进程内切换。
+
 ### MiniMax M3.1 Flash 请求策略与校验错误
 
 `HCU_PLUGIN_MINIMAX_M31_REQUEST_POLICY` 由plugin所有，通过 `hcu` 或

@@ -91,6 +91,13 @@ def register() -> None:
         minimax_m31_mori.register_hooks()
         deepep_graph.register_minimax_hooks()
         minimax_m31_shared_overlap.register_hooks()
+        if (
+            os.getenv("SGLANG_MOE_BACKEND") == "humming_native"
+            and os.getenv("SGLANG_ENABLE_HUMMING_MOE") == "1"
+        ):
+            from hcu_sglang.layers.moe import minimax_m31_megamoe
+
+            minimax_m31_megamoe.register_hooks()
 
     if os.getenv("M31_DIAG_DECODE") == "1":
         from hcu_sglang.models import minimax_m31_decode_diagnostics
