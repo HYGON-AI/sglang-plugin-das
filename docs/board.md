@@ -66,3 +66,7 @@ ID：hcu-single-stream-kv-gdn；负责人：本次提交作者；状态：in-pro
 ## 8. Qwen3.8-Flash 的 QSA Top512 同分选择（2026-12-29）
 
 `qwen38-qsa-ties` 由本次提交作者跟进，状态为 in-progress。为需要按相对块号从小到大打破平局的 Qwen3.8-Flash 部署增加显式选项。原有 Top512 的默认同分选择及溢出重扫继续保留。单卡专项测试已完成，等待评审。复现步骤见[开发记录](hcu-sglang-development.md)，覆盖范围见[交付记录](delivery-validation.md)。
+
+## 9. Qwen3.8-Flash 小批量 HC mix 固定顺序归约（2026-12-29）
+
+`qwen38-ordered-hc` 由本次提交作者跟进，状态为 in-progress。为 Qwen3.8-Flash 增加可按模型启用的 HC 下投影固定顺序归约。保留现有分拆开关的优先级。单卡专项测试已完成，等待评审。复现步骤见[开发记录](hcu-sglang-development.md)，覆盖范围见[交付记录](delivery-validation.md)。

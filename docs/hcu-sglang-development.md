@@ -8585,3 +8585,30 @@ python3 -m unittest discover -s tests -v
 ```
 
 BW1101 单卡 gfx938，Python 3.10、PyTorch 2.11.0+dtk2604、Triton 3.6.0、海光 SGLang 1.0.0。测试从独立目录加载该分支的插件代码。实例与回退 3/3、分页选择 18/18、注册检查 4/4 通过。CPU 全仓测试使用 Python 3.12，基线 977 项，本分支 980 项。两者均出现 4 个失败、37 个错误、148 个跳过，失败和错误的用例名单相同。该 CPU 环境缺少 sglang、aiter 和 compressed_tensors 等依赖，完整测试未全绿。未测整模精度、服务吞吐或完整 adapter 组合。具体结果见[交付记录](delivery-validation.md)。
+
+## 2026-12-29 Qwen3.8-Flash 小批量 HC mix 固定顺序归约
+
+基于海光插件 `release/sglang_v1.0.0` 的 `3a214a76`，分支 `fix/qwen38-hc`。使用 `hcu-plugin-dev` 核对插件注册、开关与回退。
+
+小行数 HC mix 的原始持久化内核用原子加累积下投影，重复执行的舍入顺序可能不同。插件已有的 32 路分拆在本次测试中也能稳定复现。此处提供按模型启用的另一条路径，保留 256 元素一段的点积和逐段 FP32 累加顺序。
+
+在 Qwen4ExpModel.forward 中限定本次调用的生效范围，嵌套调用和异常退出恢复原状态。只对显式启用且结构匹配的 Qwen3.8-Flash 生效，要求原生 `qwen4_exp_text`、512 个专家、隐藏宽度 2560、4 个 HC 分支、秩 320。复用原有 gfx936/gfx938 形状、设备、连续性和 BF16 检查，仅处理 1 到 16 行。若 `SGLANG_QWEN4_SPLIT_HC_MIX=1`，已有分拆路径优先。未命中原有融合入口的调用保持原行为。
+
+```bash
+--json-model-override-args '{"text_config":{"qwen38_flash_ordered_hc":true}}'
+```
+
+移除该字段或设为布尔值 false 后重启可回退。复用 `_down_partial` 并行计算 40 份部分积，在 `_ordered_silu` 中按块号递增逐次相加，然后复用 `_up_gate`。按 16 行预留的 FP32 部分积缓冲为 800 KiB，现有 32 路分拆为 640 KiB，两者另有相同的 10 KiB BF16 中间张量。
+
+复现命令如下。
+
+```bash
+python3 -m unittest discover -s tests -p test_qwen38_hc.py -v
+python3 -m unittest discover -s tests -p test_around_hook_pairs.py -v
+PYTHONPATH=. HCU_PLUGIN_RUN_GPU_TESTS=1 HIP_VISIBLE_DEVICES=0 python3 tests/runtime/qwen38_ordered_hc.py -v
+python3 tools/build_guide.py --check
+python3 ci/l0_gate.py
+python3 -m unittest discover -s tests -v
+```
+
+BW1101 单卡 gfx938，Python 3.10、PyTorch 2.11.0+dtk2604、Triton 3.6.0、海光 SGLang 1.0.0。测试从独立目录加载该分支的插件代码。模型条件和嵌套作用域 2/2、注册检查 4/4 通过。CPU 全仓测试使用 Python 3.12，基线 977 项，本分支 979 项。两者均出现 4 个失败、37 个错误、148 个跳过，失败和错误的用例名单相同。该 CPU 环境缺少 sglang、aiter 和 compressed_tensors 等依赖，完整测试未全绿。未测整模精度、服务吞吐或完整 adapter 组合。具体结果见[交付记录](delivery-validation.md)。
