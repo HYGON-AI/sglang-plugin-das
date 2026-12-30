@@ -28,6 +28,7 @@ class Qwen3MoeGateQuantTests(unittest.TestCase):
             use_fused_rms_rotary=Mock(return_value=False),
         )
         fake_patch = SimpleNamespace(get_original_attr=Mock())
+        package = sys.modules.get("hcu_sglang.models.qwen")
         with patch.dict(
             sys.modules,
             {
@@ -38,8 +39,17 @@ class Qwen3MoeGateQuantTests(unittest.TestCase):
             },
         ):
             sys.modules.pop("hcu_sglang.models.qwen.qwen3_moe", None)
+            # `from hcu_sglang.models.qwen import qwen3_moe` hands back whatever the package
+            # already carries: when an earlier test imported the package, the module a
+            # previous test bound to its own fakes would come back instead of a fresh import.
+            stale = package.__dict__.pop("qwen3_moe", None) if package is not None else None
             from hcu_sglang.models.qwen import qwen3_moe
 
+            if package is not None:
+                if stale is None:
+                    package.__dict__.pop("qwen3_moe", None)
+                else:
+                    package.qwen3_moe = stale
             return qwen3_moe, fake_hook_registry
 
     def test_rebuilds_gate_with_quant_config_for_compressed_tensors_on_hcu(self):
