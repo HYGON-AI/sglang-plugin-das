@@ -14,7 +14,8 @@ from hcu_sglang.models.deepseek.current_v4.hcu_backend import (
     fp4_indexer,
     fp4_indexer_rope_hip,
 )
-from sglang.kernels.ops.attention.deepseek_v4_rope import precompute_freqs_cis
+# sglang v1.0.1 moved deepseek_v4_rope.py under the dsv4 package
+from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
 
 _RUN_GPU = os.environ.get("HCU_PLUGIN_RUN_GPU_TESTS") == "1" and torch.cuda.is_available()
 _CODES = (
