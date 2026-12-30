@@ -62,3 +62,7 @@ ID：hcu-single-stream-kv-gdn；负责人：本次提交作者；状态：in-pro
 ## 7. Qwen3.8-Flash 空 Verify 保护（2026-12-29）
 
 `qwen38-empty-verify` 由本次提交作者跟进，状态为 in-progress。基于 `release/sglang_v1.0.0` 的 `3a214a76`，只在模型显式启用时跳过空分片的本地注意力。单卡及八卡层级回归已验证，完整调度与 adapter 组合测试待补。复现步骤见[开发记录](hcu-sglang-development.md)，覆盖范围见[交付记录](delivery-validation.md)。
+
+## 8. Qwen3.8-Flash 的 QSA Top512 同分选择（2026-12-29）
+
+`qwen38-qsa-ties` 由本次提交作者跟进，状态为 in-progress。为需要按相对块号从小到大打破平局的 Qwen3.8-Flash 部署增加显式选项。原有 Top512 的默认同分选择及溢出重扫继续保留。单卡专项测试已完成，等待评审。复现步骤见[开发记录](hcu-sglang-development.md)，覆盖范围见[交付记录](delivery-validation.md)。
