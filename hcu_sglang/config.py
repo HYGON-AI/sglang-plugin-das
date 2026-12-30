@@ -34,6 +34,13 @@ def configure_minimax_opt(value):
         os.environ[MINIMAX_OPT_ENV] = "1" if value else "0"
 
 
+MINIMAX_H3_VAE_NORM_FUSION_ENV = "SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_VAE_NORM_FUSION"
+
+
+def minimax_h3_vae_norm_fusion_enabled():
+    return os.environ.get(MINIMAX_H3_VAE_NORM_FUSION_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 MINIMAX_CP_PACK_PREFILL_SEGMENTS_ENV = "SGLANG_MINIMAX_CP_PACK_PREFILL_SEGMENTS"
 
 
