@@ -9718,6 +9718,15 @@ export SGLANG_MINIMAX_H3_VAE_HUMMING=1
 - 同一环境重跑 humming_gemm、lightop_gemm、quant_fusions 三份 MiniMax-H3 测试，48 项通过，覆盖异构设备、非目标形状和外部配置优先级的模拟分发；L0 和导览快照检查通过。
 - 简化开关后，在同一基础镜像移除独立预打包与 WHOLE 环境变量，重跑上述 16 组对照均通过；执行 `python3 -m pytest -q tests/test_minimax_h3_{humming_gemm,lightop_gemm,quant_fusions,vae_humming,vae_ownership}.py`，59 项通过，覆盖自动打包复用、跨 4096 行整矩阵调用及 legacy 回退。未重跑 E2E。
 
+
+### MiniMax H3 VAE Decoder Norm 融合（可选实验）
+
+开发基线 `64a29c5`，合入 #461 后变基到 release/sglang_v1.0.0 `1ec1be6`。按 `hcu-plugin-dev` 在 `VAELoader.load_customized` 的 AFTER 阶段仅包装 video_vae decoder 的 TransformerBlock。设置 `SGLANG_MINIMAX_H3_VAE_NORM_FUSION=1` 后在 gfx936 用 hipcc 构建两个 HIP kernel，默认关闭，不要求 Humming。无 hipcc、训练、图捕获、上游 fused_norm、非目标布局或非 FP16 autocast 时保留原路径。HIP 构建和执行错误向上抛出。
+
+- Block：`[1,1797,2048]` FP32 残差与 FP32 权重，复现 RMSNorm 的 FP32 归约及乘权顺序，仅将送入 QKV、w1 的结果转 FP16，残差不降精度。
+- QK：`[1,1797,32,192]` FP16 头内交织，跳过两次 contiguous，分别计算无权重 RMSNorm（两类 eps 均为 1e-5）。先舍入 FP16，再按 int64 positions 读取 `[1797,48]` FP16 cos/sin 表，NeoX 旋转前 48 维，后半使用 `v_fma_mixlo_f16` 对齐当前 Triton；尾 16 维只归一化。V 保持原视图，沿用原 attention 分发。
+- 验证：在 `26ed60854728` 镜像运行 `HCU_PLUGIN_RUN_GPU_TESTS=1 python3 -m pytest -q tests/test_minimax_h3_vae_{norm,humming,ownership}.py`，12 passed、1 skipped。原型额外使用随机输入与 36 层真实权重对比 ATen 和 sgl_kernel，72 次 Block 与 36 对 Q/K 输出 FP16 位模式一致。JIT 库 SHA256 `fa6bdcc65f0d5cea03f3ddf9a2f119a4c7957a6fa1c578a9d0ebdcb660d1167a`，基线 rotary.py SHA256 `e93cb5db86e74b1582245486d093f8fa1e6d6671db82f9aae55d1d5d88be9ab7`。更换编译器、Triton 或 ATen 后需重验。尚未验证真实服务、Humming 组合、图和多卡 E2E。
+
 ## 2026-12-28 MiniMax-H3 在 gfx92a 上的 QK Norm 与 RoPE 融合
 
 在 `minimax_h3.py` 和 `qknorm_rope.py` 的架构判断中加入 `gfx92a`，沿用 `gfx936` 的分发逻辑。短序列的 BF16 Q/K 归一化仍检查上游内核能力。Q/K 归一化与 RoPE 联合探测仅在 MiniMax-H3 Attention 构造期间有效。上游探测失败时保留原有回退路径，四头内核的适用范围不变。

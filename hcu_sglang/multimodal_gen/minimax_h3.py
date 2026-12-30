@@ -196,6 +196,15 @@ def register_hooks(registry=None) -> None:
             HookType.AFTER,
         )
 
+    if os.getenv("SGLANG_MINIMAX_H3_VAE_NORM_FUSION") == "1":
+        from hcu_sglang.multimodal_gen.minimax_h3_vae_norm import after_vae_load as after_norm_load
+
+        HookRegistry.register(
+            "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader.VAELoader.load_customized",
+            after_norm_load,
+            HookType.AFTER,
+        )
+
     HookRegistry.register(
         "sglang.multimodal_gen.runtime.layers.linear.UnquantizedLinearMethod.apply",
         around_unquantized_linear_apply,
