@@ -117,7 +117,7 @@ def _apply_fallback_scaled_mm(
         TORCH_DEVICE_IDENTITY = torch.ones(1, dtype=torch.float32, device=weight.device)
 
     # hipBLASLt does not provide solutions for every channel-FP8 matrix shape
-    # on BW1100 (for example MiniMax-M3 TP8 decode: M=17, K=6144, N=768).
+    # on gfx938 (for example MiniMax-M3 TP8 decode: M=17, K=6144, N=768).
     # Probe each runtime shape once, then keep it on the numerically equivalent
     # Triton rowwise/channelwise scaled GEMM instead of crashing every rank.
     # The probe is for eager calls only: inside a graph capture the hipBLASLt
