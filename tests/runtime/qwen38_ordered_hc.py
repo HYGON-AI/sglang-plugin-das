@@ -49,7 +49,10 @@ def check(layer, inputs, ref, mode):
     batch = SimpleNamespace(forward_mode=qwen4_exp.ForwardMode.DECODE)
 
     def forward(model, x, positions, forward_batch):
-        return layer.mix(x, normalized_input=x)[0]
+        # sglang v1.0.1 renamed mix()'s pre-normalized input slot to
+        # prepared_norm; the fused sum-of-squares form only arrives on the
+        # gfx950 fused path, which this test never takes.
+        return layer.mix(x, prepared_norm=x)[0]
 
     for rows in (1, 2, 3, 4, 8, 12, 16):
         x = inputs[0, :rows].clone()

@@ -404,6 +404,9 @@ class DeepEPW4A8Tests(unittest.TestCase):
         normal.async_finish = False
         # Constructor state since #312: None keeps whatever runner backend the model runs with.
         normal.runner_backend = None
+        # _dispatch_core records the DeepEP communication signature with the
+        # hidden size; the stand-in carries that constructor state too.
+        normal.hidden_size = 8
         normal.set_deepep_dispatcher_dtype = Mock()
         dispatcher._normal_dispatcher = normal
         layer = SimpleNamespace(
