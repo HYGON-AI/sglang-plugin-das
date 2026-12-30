@@ -9,8 +9,20 @@ import torch
 from hcu_sglang.multimodal_gen import minimax_h3_vae_norm as fusion
 
 
+def test_norm_fusion_switch(monkeypatch):
+    key = "SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_VAE_NORM_FUSION"
+    monkeypatch.delenv(key, raising=False)
+    assert not fusion.minimax_h3_vae_norm_fusion_enabled()
+    for value in ("1", "true", "YES", "on"):
+        monkeypatch.setenv(key, value)
+        assert fusion.minimax_h3_vae_norm_fusion_enabled()
+    for value in ("0", "false", "off"):
+        monkeypatch.setenv(key, value)
+        assert not fusion.minimax_h3_vae_norm_fusion_enabled()
+
+
 def test_other_vae(monkeypatch):
-    monkeypatch.setenv('SGLANG_MINIMAX_H3_VAE_NORM_FUSION', '1')
+    monkeypatch.setenv('SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_VAE_NORM_FUSION', '1')
     vae = object()
     assert fusion.after_vae_load(vae, None, None, None, 'audio_vae') is vae
 

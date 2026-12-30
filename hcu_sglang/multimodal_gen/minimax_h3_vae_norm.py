@@ -11,6 +11,7 @@ import subprocess
 import torch
 from torch import nn
 
+from hcu_sglang.config import minimax_h3_vae_norm_fusion_enabled
 from hcu_sglang.utils.detection import get_gcn_arch, is_hcu
 
 logger = logging.getLogger(__name__)
@@ -139,7 +140,7 @@ def _forward(block, original, lib, hidden_states, rotary_pos_emb=None, *, fused_
 
 
 def after_vae_load(vae, loader, component_model_path, server_args, component_name, cpu_offload_flag=False):
-    if (component_name != 'video_vae' or os.getenv('SGLANG_MINIMAX_H3_VAE_NORM_FUSION') != '1'
+    if (component_name != 'video_vae' or not minimax_h3_vae_norm_fusion_enabled()
             or not is_hcu() or get_gcn_arch().partition(':')[0] != 'gfx936'):
         return vae
     from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import MiniMaxH3VideoVAE
