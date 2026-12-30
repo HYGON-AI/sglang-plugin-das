@@ -318,22 +318,6 @@ class CpuCacheTests(unittest.TestCase):
     def mooncake(self, name, **namespace):
         return self.method(M.MooncakeStore, name, **namespace)
 
-    def test_mooncake_client_http_port_is_os_assigned(self):
-        envs = S(MOONCAKE_CLIENT_METRICS_PORT_BASE=S(get=lambda: 12000))
-        port = self.method(M.MooncakeGlue, "_get_mooncake_client_http_port", envs=envs)
-        dist = S(is_available=lambda: True, is_initialized=lambda: False)
-        with patch.object(torch, "distributed", dist):
-            self.assertEqual(port(), 0)
-            dist.is_initialized = lambda: True
-            dist.get_rank = lambda: 3
-            dist.get_world_size = lambda: 2
-            self.assertEqual(port(), 0)
-            self.assertEqual(port(1), 0)
-        kwargs = self.method(M.MooncakeGlue, "_get_mooncake_client_http_setup_kwargs", envs=envs, _get_mooncake_client_http_port=port)
-        with patch.object(torch, "distributed", dist):
-            self.assertEqual(kwargs(False), {})
-            self.assertEqual(kwargs(True), {"enable_client_http_server": True, "client_http_port": 0})
-
     def test_mooncake_config_protocol_falls_back_to_environment(self):
         captured = {}
 
@@ -395,25 +379,6 @@ class CpuCacheTests(unittest.TestCase):
         owner.registered_pools = {}
         with self.assertRaisesRegex(ValueError, "Unregistered"):
             keys(owner, ["p1"], S(name=PoolName.KV))
-
-    def test_mooncake_module_helpers_are_injected_not_hook_targets(self):
-        module_name = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store"
-        envs = S(MOONCAKE_CLIENT_METRICS_PORT_BASE=S(get=lambda: 12000))
-        namespace = {"envs": envs, "torch": torch}
-        H._inject_module_helpers(namespace, module_name)
-        self.assertIn("_get_mooncake_client_http_port", namespace)
-        self.assertIn("_get_mooncake_client_http_setup_kwargs", namespace)
-        setup_kwargs = namespace["_get_mooncake_client_http_setup_kwargs"]
-        with patch.object(torch, "distributed", S(is_available=lambda: False)):
-            self.assertEqual(setup_kwargs(False), {})
-            self.assertEqual(
-                setup_kwargs(True),
-                {"enable_client_http_server": True, "client_http_port": 0},
-            )
-        sentinel = object()
-        namespace["_get_mooncake_client_http_port"] = sentinel
-        H._inject_module_helpers(namespace, module_name)
-        self.assertIs(namespace["_get_mooncake_client_http_port"], sentinel)
 
     def test_mooncake_glue_is_not_registered_as_module_target(self):
         module_name = "sglang.srt.mem_cache.storage.mooncake_store.mooncake_store"

@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 import torch
 
+from hcu_sglang.layers import glm53_das
 from hcu_sglang.layers.glm53_decode import absorb_bmm_scope, phase_enabled
 from sglang.srt.environ import envs
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
@@ -55,7 +56,11 @@ def report(attn, state, **details):
 def prepare_lightop_mla(attn, batch, latent, positions):
     """Return a plan before skipping KV RMSNorm; no tensors are mutated here."""
     _lightop_mla_qcat, _lightop_mla_q_head_strides = mla_provider()
-    if _lightop_mla_qcat is None or not phase_enabled(attn, batch):
+    legacy = glm53_das.operation("MLA_KV_FUSED", "rope_qout_kv_store")
+    supported = glm53_das.operation("MLA_KV_FUSED", "kv_fused_supported")
+    if not (legacy and supported):
+        legacy = None
+    if legacy is None and (_lightop_mla_qcat is None or not phase_enabled(attn, batch)):
         return None
     from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import (
         effective_forward_mode,
@@ -96,9 +101,11 @@ def prepare_lightop_mla(attn, batch, latent, positions):
         or pool.layer_transfer_counter is not None
         or (attn.kv_lora_rank, attn.qk_nope_head_dim, attn.qk_rope_head_dim)
         not in ((512, 128, 64), (512, 192, 64))
-        or attn.qk_nope_head_dim + attn.qk_rope_head_dim
-        not in _lightop_mla_q_head_strides
+        or (legacy is None and attn.qk_nope_head_dim + attn.qk_rope_head_dim
+            not in _lightop_mla_q_head_strides)
         or type(rope) not in (RotaryEmbedding, DeepseekScalingRotaryEmbedding)
+        or (legacy is not None and
+            (type(rope) is not RotaryEmbedding or not getattr(rope, "use_fallback_kernel", False)))
         or rope.rotary_dim != 64
         or norm.cast_x_before_out_mul
         or norm.variance_size_override is not None
@@ -160,7 +167,7 @@ def prepare_lightop_mla(attn, batch, latent, positions):
             slots=(tuple(slots.shape), str(slots.dtype)),
         )
         return None
-    return _lightop_mla_qcat, cache, cos_sin
+    return _lightop_mla_qcat, cache, cos_sin, legacy, supported
 
 
 def run_lightop_mla(attn, plan, batch, positions, q_pe, k_pe, k_raw, q_nope):
@@ -169,9 +176,12 @@ def run_lightop_mla(attn, plan, batch, positions, q_pe, k_pe, k_raw, q_nope):
     tokens = k_raw.shape[0]
     heads = attn.num_local_heads
     q_head_stride = attn.qk_nope_head_dim + attn.qk_rope_head_dim
+    fn, cache, cos_sin, legacy, supported = plan
+    if q_nope is None:
+        return None
     if (
         q_pe.shape != (tokens, heads, 64)
-        or q_head_stride not in _lightop_mla_q_head_strides
+        or (legacy is None and q_head_stride not in _lightop_mla_q_head_strides)
         or q_pe.stride() != (heads * q_head_stride, q_head_stride, 1)
         or q_nope.shape != (tokens, heads, 512)
         or q_nope.stride(2) != 1
@@ -191,10 +201,21 @@ def run_lightop_mla(attn, plan, batch, positions, q_pe, k_pe, k_raw, q_nope):
             k_pe=(tuple(k_pe.shape), k_pe.stride()),
         )
         return None
-    report(attn, "selected", tokens=tokens, heads=heads)
-    fn, cache, cos_sin = plan
-    k_normed = torch.empty((tokens, 512), device=k_raw.device, dtype=k_raw.dtype)
     q_cat = torch.empty((tokens, heads, 576), device=q_pe.device, dtype=q_pe.dtype)
+    if legacy is not None:
+        q_out = q_cat[..., 512:]
+        k_normed = k_raw.unsqueeze(1)
+        norm = attn.kv_a_layernorm
+        slots = batch.out_cache_loc
+        if not supported(positions, q_pe, q_out, k_normed, norm.weight, k_pe,
+                         cos_sin, cache, slots):
+            return None
+        q_cat[..., :512].copy_(q_nope)
+        legacy(positions, q_pe, q_out, k_normed, norm.weight, norm.variance_epsilon,
+               k_pe, cos_sin, attn.rotary_emb.is_neox_style, cache, slots)
+        return q_cat, k_normed
+    report(attn, "selected", tokens=tokens, heads=heads)
+    k_normed = torch.empty((tokens, 512), device=k_raw.device, dtype=k_raw.dtype)
     # Runtime failures are not swallowed: the op mutates RoPE and KV buffers,
     # so retrying the unfused path after a failed launch could rotate twice.
     fn(
@@ -217,6 +238,35 @@ def run_lightop_mla(attn, plan, batch, positions, q_pe, k_pe, k_raw, q_nope):
         kv_quant_epsilon=1e-6,
     )
     return q_cat, k_normed.unsqueeze(1)
+
+
+def try_adjacent_rope(attn, batch, positions, q_nope, q_pe, k_pe):
+    rope_qout = glm53_das.operation("MLA_QCAT", "rope_qout")
+    if rope_qout is None or q_nope is None or attn.dcp_size > 1 or not attn.use_dsa:
+        return None
+    from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import effective_forward_mode
+    from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    rope = attn.rotary_emb
+    mode = effective_forward_mode(batch)
+    if (
+        type(rope) is not RotaryEmbedding or not getattr(rope, "use_fallback_kernel", False)
+        or rope.head_size != rope.rotary_dim or q_pe.dtype != torch.bfloat16
+        or q_pe.ndim != 3 or q_pe.shape[-1] != rope.head_size or not positions.numel()
+        or not (mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2())
+        or getattr(get_attn_backend(), "dsa_decode_impl", None) != "flashmla_kv"
+    ):
+        return None
+    q_cat = q_pe.new_empty((*q_pe.shape[:2], q_nope.shape[-1] + rope.head_size))
+    q_out = q_cat[..., q_nope.shape[-1]:]
+    q_nope_out = q_cat[..., :q_nope.shape[-1]]
+    q_nope_out.copy_(q_nope)
+    if rope.cos_sin_cache.dtype != q_pe.dtype or rope.cos_sin_cache.device != q_pe.device:
+        rope.cos_sin_cache = rope.cos_sin_cache.to(q_pe.device, dtype=q_pe.dtype)
+    rope_qout(positions, q_pe, q_out, k_pe, rope.head_size,
+              rope.cos_sin_cache, rope.is_neox_style)
+    return q_nope_out, q_out
 
 
 def forward_absorb_rocm_prepare(
@@ -529,7 +579,13 @@ def forward_absorb_rocm_prepare(
             )
         )
     ):
-        q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+        packed_query = try_adjacent_rope(
+            self, forward_batch, positions, q_nope_out, q_pe, k_pe
+        )
+        if packed_query is None:
+            q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+        else:
+            q_nope_out, q_pe = packed_query
 
     # all_gather q_pe, q_nope_out,take tp8 as an example， q_pe [B, H, ROPE_DIM], q_nope_out [B, H, NOPE_DIM] gathered to [B, H * dcp_world_size, ROPE_DIM] [B, H * dcp_world_size, NOPE_DIM] for decode batch, and all gather k_pe, k_nope for extend batch.
     if self.dcp_size > 1:
@@ -577,6 +633,10 @@ def forward_absorb_rocm_prepare(
 def around_rocm_prepare(original, attn, *args, **kwargs):
     batch = kwargs.get("forward_batch", args[2] if len(args) > 2 else None)
     with absorb_bmm_scope(batch):
-        if not phase_enabled(attn, batch):
+        if not (
+            phase_enabled(attn, batch)
+            or glm53_das.operation("MLA_QCAT", "rope_qout")
+            or glm53_das.operation("MLA_KV_FUSED", "rope_qout_kv_store")
+        ):
             return original(attn, *args, **kwargs)
         return forward_absorb_rocm_prepare(attn, *args, **kwargs)

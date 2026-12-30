@@ -287,6 +287,11 @@ def match_kv_cache(
     if token_ids is None:
         token_ids = req.origin_input_ids + req.output_ids
 
+    boundary = getattr(req, "external_cache_hit_length", None)
+    if boundary is not None and getattr(tree_cache, "linker", None) is not None:
+        if getattr(tree_cache, "pp_size", 1) > 1:
+            max_prefix_len = boundary if max_prefix_len is None else min(max_prefix_len, boundary)
+
     match_result = tree_cache.match_prefix(
         _match_prefix_params(
             key=_req_radix_key(tree_cache, req, token_ids, max_prefix_len),

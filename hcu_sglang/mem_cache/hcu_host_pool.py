@@ -44,11 +44,17 @@ class MHATokenToKVPoolHostHCU(_host_base()):
             raise ValueError(
                 "layout_hcu HiCache does not support layer-sharded KV pools"
             )
-        if mtp_draft_device_pools:
-            raise ValueError(
-                "layout_hcu HiCache does not support packed MTP draft KV pools"
-            )
-        self.mtp_draft_device_pools = ()
+        self.mtp_draft_device_pools = tuple(mtp_draft_device_pools)
+        for draft_pool in self.mtp_draft_device_pools:
+            if draft_pool.layer_num != 1 or draft_pool.layer_shard_enabled:
+                raise ValueError(
+                    "layout_hcu packed MTP requires one unsharded KV layer per draft pool"
+                )
+            for name in ("head_num", "head_dim", "v_head_dim", "page_size", "store_dtype", "device"):
+                if getattr(draft_pool, name) != getattr(device_pool, name):
+                    raise ValueError(f"layout_hcu packed MTP requires matching target/draft {name}")
+            if draft_pool.size < device_pool.size:
+                raise ValueError("layout_hcu packed MTP draft capacity must cover target KV indices")
         self.target_layer_num = device_pool.layer_num
         super().__init__(
             device_pool,
@@ -75,11 +81,17 @@ class MHATokenToKVPoolHostHCU(_host_base()):
             dtype=torch.uint64,
             device=self.device_pool.device,
         )
+        if self.mtp_draft_device_pools:
+            pools = (self.device_pool, *self.mtp_draft_device_pools)
+            self.packed_device_k_data_ptrs = torch.cat([pool.k_data_ptrs for pool in pools])
+            self.packed_device_v_data_ptrs = torch.cat([pool.v_data_ptrs for pool in pools])
+            self.packed_device_k_buffers = [buffer for pool in pools for buffer in pool.k_buffer]
+            self.packed_device_v_buffers = [buffer for pool in pools for buffer in pool.v_buffer]
 
     def get_size_per_token(self) -> int:
         self.head_num = self.device_pool.head_num
         self.head_dim = self.device_pool.head_dim
-        self.layer_num = self.device_pool.layer_num
+        self.layer_num = self.target_layer_num + len(self.mtp_draft_device_pools)
         return self.head_dim * self.head_num * self.layer_num * self.dtype.itemsize * 2
 
     def get_ksize_per_token(self) -> int:
@@ -132,8 +144,10 @@ class MHATokenToKVPoolHostHCU(_host_base()):
         *,
         is_draft: bool = False,
     ):
-        if is_draft:
-            raise ValueError("layout_hcu HiCache does not support draft KV pools")
+        if not is_draft and not self._is_device_layer_owned(device_pool, layer_id):
+            return
+        host_layer = layer_id if is_draft else self._host_layer_index(layer_id)
+        device_layer = 0 if is_draft else layer_id
         if io_backend == "kernel":
             from sgl_kernel.kvcacheio import (
                 transfer_kv_per_layer_kernel_pf_lf_H2D_hcu,
@@ -141,28 +155,28 @@ class MHATokenToKVPoolHostHCU(_host_base()):
 
             transfer_kv_per_layer_kernel_pf_lf_H2D_hcu(
                 src_k=self.k_buffer,
-                dst_k=device_pool.k_buffer[layer_id],
+                dst_k=device_pool.k_buffer[device_layer],
                 src_v=self.v_buffer,
-                dst_v=device_pool.v_buffer[layer_id],
+                dst_v=device_pool.v_buffer[device_layer],
                 src_indices=host_indices,
                 dst_indices=device_indices,
                 item_size=self.token_stride_size,
                 src_layout_dim=self.token_stride_size * self.layer_num,
                 page_size=self.page_size,
-                layer_id=layer_id,
+                layer_id=host_layer,
             )
             return
         if io_backend == "direct":
             from sgl_kernel.kvcacheio import transfer_kv_all_direct_pf_lf_H2D_hcu
 
             transfer_kv_all_direct_pf_lf_H2D_hcu(
-                src_ptrs_k=self.k_buffer,
-                src_ptrs_v=self.v_buffer,
-                dst_ptrs_k=device_pool.k_buffer,
-                dst_ptrs_v=device_pool.v_buffer,
+                src_ptrs_k=self.k_buffer[:, host_layer : host_layer + 1],
+                src_ptrs_v=self.v_buffer[:, host_layer : host_layer + 1],
+                dst_ptrs_k=[device_pool.k_buffer[device_layer]],
+                dst_ptrs_v=[device_pool.v_buffer[device_layer]],
                 src_indices=host_indices,
                 dst_indices=device_indices,
-                start_layer_id=layer_id,
+                start_layer_id=0,
                 page_size=self.page_size,
             )
             return
@@ -175,13 +189,19 @@ class MHATokenToKVPoolHostHCU(_host_base()):
         device_indices,
         io_backend,
     ):
+        if self.mtp_draft_device_pools:
+            k_ptrs, v_ptrs = self.packed_device_k_data_ptrs, self.packed_device_v_data_ptrs
+            k_buffers, v_buffers = self.packed_device_k_buffers, self.packed_device_v_buffers
+        else:
+            k_ptrs, v_ptrs = device_pool.k_data_ptrs, device_pool.v_data_ptrs
+            k_buffers, v_buffers = device_pool.k_buffer, device_pool.v_buffer
         if io_backend == "kernel":
             from sgl_kernel.kvcacheio import transfer_kv_all_kernel_lf_pf_D2H_hcu
 
             transfer_kv_all_kernel_lf_pf_D2H_hcu(
-                src_k=device_pool.k_data_ptrs,
+                src_k=k_ptrs,
                 dst_k=self.k_buffer,
-                src_v=device_pool.v_data_ptrs,
+                src_v=v_ptrs,
                 dst_v=self.v_buffer,
                 src_indices=device_indices,
                 dst_indices=host_indices,
@@ -196,8 +216,8 @@ class MHATokenToKVPoolHostHCU(_host_base()):
             from sgl_kernel.kvcacheio import transfer_kv_all_direct_lf_pf_D2H_hcu
 
             transfer_kv_all_direct_lf_pf_D2H_hcu(
-                src_ptrs_k=device_pool.k_buffer,
-                src_ptrs_v=device_pool.v_buffer,
+                src_ptrs_k=k_buffers,
+                src_ptrs_v=v_buffers,
                 dst_ptrs_k=self.k_buffer,
                 dst_ptrs_v=self.v_buffer,
                 src_indices=device_indices,

@@ -2231,6 +2231,13 @@ class DeepseekSparseAttnBackend(
         self.forward_metadata = metadata
 
     def _concat_mla_q(self, q_nope, q_rope, layer, forward_batch):
+        from hcu_sglang.layers.glm53_das import operation
+
+        adjacent_q = operation("MLA_QCAT", "adjacent_q_all")
+        if adjacent_q is not None and q_rope is not None:
+            output = adjacent_q(q_nope, q_rope)
+            if output is not None:
+                return output
         if self._use_hcu_draft_concat and layer.layer_id == 0:
             mode = effective_forward_mode(forward_batch)
             if mode in (ForwardMode.DECODE, ForwardMode.DRAFT_EXTEND_V2):

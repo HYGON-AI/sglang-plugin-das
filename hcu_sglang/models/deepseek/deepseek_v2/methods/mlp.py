@@ -221,6 +221,20 @@ def forward(
             x = gate_up.new_empty((M, N // 2))
             N0.silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
     else:
+        from hcu_sglang.layers.glm53_das import operation
+        from hcu_sglang.layers.glm53_decode import supports_input_quant
+
+        fused = operation("SILU_QUANT", "silu_mul_quant")
+        supported = operation("SILU_QUANT", "silu_mul_quant_supported")
+        if (
+            fused is not None and supported is not None
+            and self.down_proj.input_is_parallel
+            and supports_input_quant(self.down_proj)
+            and not N0.torch.compiler.is_compiling()
+            and supported(gate_up)
+        ):
+            x, _ = self.down_proj(fused(gate_up))
+            return x
         x = self.act_fn(gate_up)
     x, _ = self.down_proj(x)
     return x

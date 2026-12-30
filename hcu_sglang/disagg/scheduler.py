@@ -93,16 +93,15 @@ def init_disaggregation(self):
                 timeout_s,
             )
 
-    self._init_waiting_queue_prefetch_runtime()
+    wrapper = getattr(self.tree_cache, "linker", None)
+    self.enable_waiting_queue_dfs_prefetch = bool(
+        getattr(wrapper, "_waiting_queue_prefetch_enabled", False)
+    )
 
-    # The external-KV abort/cleanup bookkeeping is initialised by the Hygon
+    # The external-KV abort bookkeeping is initialised by the Hygon
     # internal fork's Scheduler.__init__; official v0.5.22 has no such state.
-    # This module's prefill hooks add, discard and test these two sets
-    # unconditionally, so establish them here for every mode.
     if not hasattr(self, "_external_kv_abort_rids"):
         self._external_kv_abort_rids = set()
-    if not hasattr(self, "_external_kv_cleanup_rids"):
-        self._external_kv_cleanup_rids = set()
 
     # In rust-server mode the KV bootstrap registry is already serving on
     # the rust api listener (maybe_init_rust_server runs before this
@@ -276,24 +275,92 @@ def init_disaggregation(self):
 
 
 
+def around_is_fully_idle(original, self, *args, **kwargs):
+    if kwargs.get("for_health_check", False) and self.attn_dp_enabled:
+        return True
+    return original(self, *args, **kwargs)
+
+
+def around_abort_request(original, self, recv_req):
+    from sglang.srt.managers import scheduler as native
+
+    result = original(self, recv_req)
+    if self.disaggregation_mode != native.DisaggregationMode.PREFILL:
+        return result
+
+    def matches(req):
+        return recv_req.abort_all or req.rid.startswith(recv_req.rid)
+
+    chunked = self.chunked_req
+    if chunked is not None and matches(chunked):
+        self.chunked_req = None
+        if self._pending_chunked_abort_req is chunked:
+            self._pending_chunked_abort_req = None
+        chunked.external_kv_abort_response_via_chunked = False
+    else:
+        chunked = None
+
+    handled = set()
+    for req in self.disagg_prefill_inflight_queue:
+        if not matches(req) or id(req) in handled:
+            continue
+        handled.add(id(req))
+        if callable(getattr(req.disagg_kv_sender, "abort", None)):
+            req.external_kv_sender_abort_requested = True
+        self.abort_disagg_prefill_request(req)
+    for req in self.collect_inflight_reqs():
+        if id(req) not in handled and matches(req) and not req.finished():
+            handled.add(id(req))
+            self.abort_disagg_prefill_request(req)
+    if chunked is not None:
+        if id(chunked) not in handled:
+            self.abort_disagg_prefill_request(chunked)
+        if chunked not in self.disagg_prefill_inflight_queue:
+            self.disagg_prefill_inflight_queue.append(chunked)
+    return result
+
+
+def process_pending_chunked_abort(self) -> None:
+    from sglang.srt.managers import scheduler as native
+
+    req = self._pending_chunked_abort_req
+    if req is None:
+        return
+    if self.chunked_req is not req:
+        self._pending_chunked_abort_req = None
+        if not req.finished() and req.kv.holds_kv:
+            self.abort_request(native.AbortReq(rid=req.rid))
+        return
+
+    reason = req.discard_output_reason or native.FINISH_ABORT("Aborted")
+    native.prepare_abort(req, reason.message, reason.status_code)
+    req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
+    req.to_finish = None
+    if self.disaggregation_mode == native.DisaggregationMode.PREFILL:
+        self.clear_pending_chunk_send(req)
+        req.disagg_kv_sender.abort()
+        native.maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
+        req.pending_bootstrap = False
+    self._release_aborted_request(req)
+    if not req.external_kv_cache_released:
+        native.release_kv_cache(req, self.tree_cache, checkpoint=False)
+        req.external_kv_cache_released = True
+
+    self.chunked_req = None
+    self._pending_chunked_abort_req = None
+    finished_reason = req.discard_output_reason and reason.to_json()
+    self.ipc_channels.send_to_tokenizer.send_output(
+        native._make_abort_req(req, finished_reason=finished_reason), req
+    )
+    native.logger.debug(f"Abort chunked prefill request. {req.rid=}")
+
+
 def register_hooks():
     from hcu_sglang.utils.detection import is_hcu
     if not is_hcu():
         return
     from sglang.srt.managers import scheduler as native
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    def _waiting_queue_prefetch_runtime_default(self):
-        import logging
-
-        logging.getLogger(__name__).warning(
-            "Scheduler._init_waiting_queue_prefetch_runtime is not provided"
-            " by this sglang build; waiting-queue prefetch stays disabled"
-        )
-
-    if not hasattr(native.Scheduler, "_init_waiting_queue_prefetch_runtime"):
-        native.Scheduler._init_waiting_queue_prefetch_runtime = (
-            _waiting_queue_prefetch_runtime_default
-        )
 
     # get_next_disagg_prefill_batch_to_run calls _begin_scheduler_iteration before
     # any mode check. That hook exists only in the Hygon-internal fork, where it
@@ -313,5 +380,20 @@ def register_hooks():
     HookRegistry.register(
         "sglang.srt.managers.scheduler.Scheduler.init_disaggregation",
         init_disaggregation,
+        HookType.REPLACE,
+    )
+    HookRegistry.register(
+        "sglang.srt.managers.scheduler.Scheduler.is_fully_idle",
+        around_is_fully_idle,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.managers.scheduler.Scheduler.abort_request",
+        around_abort_request,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.managers.scheduler.Scheduler.process_pending_chunked_abort",
+        process_pending_chunked_abort,
         HookType.REPLACE,
     )

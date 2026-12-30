@@ -588,10 +588,18 @@ def forward_groupgemm_w8a8_fp8_masked(
         expected_m,
     )
 
-    q_a2_all, q_a2_scale = fuse_silu_mul_fp8_quant_ep(
-        input=gateup_output, fp8type=0, tokens_per_expert=masked_m,
-        limit=self.moe_runner_config.swiglu_limit,
-    )
+    from hcu_sglang.layers.glm53_das import operation
+
+    fused = operation("FUSED_ACT", "try_silu_mul_fp8_quant_masked")
+    activation = None
+    if fused is not None and self.moe_runner_config.swiglu_limit is None:
+        activation = fused(gateup_output, masked_m)
+    if activation is None:
+        activation = fuse_silu_mul_fp8_quant_ep(
+            input=gateup_output, fp8type=0, tokens_per_expert=masked_m,
+            limit=self.moe_runner_config.swiglu_limit,
+        )
+    q_a2_all, q_a2_scale = activation
     # The first-stage BF16 activation is no longer needed after quantization.
     # Releasing it here lowers peak memory during low-latency graph capture.
     del gateup_output

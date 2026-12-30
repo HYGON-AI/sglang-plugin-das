@@ -20,7 +20,7 @@ _FEATURE_METHODS = {
         "dfs_prefetch_arena_available",
         "disable_dfs_prefetch",
     ),
-    "read_plan": ("create_read_plan",),
+    "dfs_h2d_warmup": ("warmup_dfs_h2d",),
     "read_layout": ("batch_get_into_layouts",),
     "service_metrics": ("set_service_endpoint",),
 }
@@ -42,8 +42,11 @@ def _declared_capabilities(store):
 
 def supports_feature(store, feature: str) -> bool:
     """Use explicit declarations when available, then check callable APIs."""
-    declared = _declared_capabilities(store).get("features", {})
+    capabilities = _declared_capabilities(store)
+    declared = capabilities.get("features", {})
     if isinstance(declared, dict) and declared.get(feature) is False:
+        return False
+    if feature == "dfs_h2d_warmup" and capabilities.get("client_mode") == "standalone":
         return False
     if not all(
         callable(getattr(store, name, None)) for name in _FEATURE_METHODS[feature]
@@ -151,6 +154,15 @@ def setup_store(store, args, kwargs):
     Unrelated TypeErrors propagate without retrying a partially executed setup.
     """
     kwargs = dict(kwargs)
+    if kwargs.get("enable_dfs_prefetch") is True:
+        if not _has_prefetch_api(store):
+            kwargs["enable_dfs_prefetch"] = False
+        elif not callable(getattr(store, "disable_dfs_prefetch", None)):
+            raise RuntimeError(
+                "Waiting-queue DFS prefetch requires Mooncake with "
+                "disable_dfs_prefetch to release its arena if startup agreement "
+                "disables prefetch."
+            )
     disable_after_setup = False
     if (
         kwargs.get("enable_client_http_server")
@@ -172,8 +184,8 @@ def setup_store(store, args, kwargs):
     def omit(unsupported):
         nonlocal disable_after_setup
         for name in sorted(unsupported):
-            if name == "enable_dfs_prefetch" and kwargs[name] is False:
-                if _has_prefetch_api(store):
+            if name == "enable_dfs_prefetch":
+                if kwargs[name] is False and _has_prefetch_api(store):
                     if not callable(getattr(store, "disable_dfs_prefetch", None)):
                         raise RuntimeError(
                             "The installed Mooncake package cannot disable DFS "
@@ -214,13 +226,3 @@ def setup_store(store, args, kwargs):
     if not result and disable_after_setup:
         disable_dfs_prefetch(store)
     return result
-
-
-def resolve_read_plan_options(store, enabled: bool, reuse: bool) -> tuple[bool, bool]:
-    if enabled and not supports_feature(store, "read_plan"):
-        logger.warning(
-            "Mooncake package lacks ReadPlan support; using compatible session reads "
-            "and disabling ReadPlan address reuse."
-        )
-        return False, False
-    return enabled, reuse

@@ -23,12 +23,19 @@ _UPSTREAM_GUARD = ast.parse(
 
 
 def validate_pipeline(view):
-    if view.enable_dsa_cache_layer_split and view.hicache_storage_backend is not None:
+    if not view.enable_dsa_cache_layer_split:
+        return
+    if view.hicache_storage_backend is not None:
         raise NotImplementedError(
-            "HCU --enable-dsa-cache-layer-split currently supports "
-            "HiCache L1/L2 only. --hicache-storage-backend (L3) is "
-            "not layer-shard-aware yet."
+            "HCU DSA LayerSplit requires the Mooncake direct external linker "
+            "for L3 storage. Use --enable-unified-cache-external-linker "
+            "--unified-cache-external-linker-backend mooncake."
         )
+    if getattr(view, "enable_unified_cache_external_linker", False):
+        if view.unified_cache_external_linker_backend != "mooncake":
+            raise ValueError("DSA LayerSplit requires Mooncake for the direct linker.")
+        if view.pp_size != 1:
+            raise ValueError("DSA LayerSplit Mooncake direct linker requires pp_size=1.")
 
 
 @lru_cache(maxsize=None)

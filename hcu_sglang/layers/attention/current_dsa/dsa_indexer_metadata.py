@@ -229,6 +229,12 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
                 "Sparse Page-MQA metadata rows must match its paired paged TopK"
             )
 
+        from hcu_sglang.layers.glm53_das import operation
+
+        fused = operation("FAST_MASK_TOPK", "sparse_mask_topk_transform", True)
+        if fused is not None:
+            return fused(logits, nonzero_mask, lengths, page_table_size_1, cu_seqlens_q, topk)
+
         from lightop.attention import fast_topk_transform_sparse_mask_fused
 
         return fast_topk_transform_sparse_mask_fused(

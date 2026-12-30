@@ -1572,6 +1572,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 paged_block_tables = block_tables
                 paged_schedule_metadata = schedule_metadata
             active_q = paged_q.unsqueeze(1)
+            import os
+            from hcu_sglang.layers.glm53_das import enabled, operation
+
             use_mask_topk = envs.SGLANG_DSA_HCU_LIGHTOP_MASK_TOPK.get()
             sparse_route = select_lightop_sparse_mqa_route(
                 enabled=(
@@ -1612,6 +1615,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     else metadata.get_dsa_extend_len_cpu()
                 ),
             )
+            sparse_mqa = operation("MQA_LOGITS", "mqa_logits")
+            supports_mqa = operation("MQA_LOGITS", "mqa_logits_supported")
+            persistent_ctas = int(os.environ.get("SGLANG_HCU_MQA_PCTAS", "0"))
+            launch_options = {"persistent_ctas": persistent_ctas} if persistent_ctas else {}
             if sparse_route is None:
                 logits = _hcu_paged_mqa_logits(
                     paged_q,
@@ -1621,6 +1628,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     paged_block_tables,
                     paged_schedule_metadata,
                     max_seq_len,
+                )
+            elif sparse_mqa is not None and supports_mqa is not None and supports_mqa(
+                active_q, kv_cache, active_weights, sparse_route.group_size,
+                seqlens_32, block_tables, max_seq_len,
+            ):
+                hist_lens = None
+                if enabled("MQA_HIST") and operation("FAST_MASK_TOPK", "sparse_mask_topk_transform", True):
+                    hist_lens = metadata.get_seqlens_expanded()
+                logits, sparse_mask = sparse_mqa(
+                    active_q, kv_cache, active_weights, seqlens_32, block_tables,
+                    max_seq_len, sparse_route.group_size, hist_lens=hist_lens,
                 )
             elif sparse_route.group_size == 1:
                 from lightop.gemmopt import page_mqa_logits_sparse_mask
@@ -1635,6 +1653,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     max_seq_len,
                     clean_logits=True,
                     num_warps=4,
+                    **launch_options,
                 )
             else:
                 from lightop.gemmopt import page_mqa_logits_sparse_mask_grouped
@@ -1650,6 +1669,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     clean_logits=True,
                     num_warps=4,
                     group_size=sparse_route.group_size,
+                    **launch_options,
                 )
             if use_int8_index_cache and not hasattr(
                 self, "_hcu_int8_indexer_path_logged"
