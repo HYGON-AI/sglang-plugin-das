@@ -72,3 +72,43 @@ def test_empty_rank_lp_participation(algorithm, skip, expected):
     if expected:
         moe.topk.empty_topk_output.assert_called_once_with(x.device, layer_id=7)
     assert run.call_args.args[2:4] == (None, None)
+
+
+@pytest.mark.parametrize("enabled,decode,runtime,valid,skip", [
+    (True, True, "deep_gemm", 1, True),
+    (True, True, "deep_gemm", 3, False),
+    (True, True, "deep_gemm", None, False),
+    (False, True, "deep_gemm", 1, False),
+    (True, False, "deep_gemm", 1, False),
+    (True, True, "megamoe", 1, False),
+])
+def test_cp8_decode_skips_only_padded_routes(enabled, decode, runtime, valid, skip):
+    register_envs()
+    moe, batch = moe_and_batch()
+    moe.is_hash = True
+    moe.config.model_type = "deepseek_v41"
+    moe.config.num_experts_per_tok = 2
+    moe.experts._mega_moe_hcu_w8a8_weights = True
+    moe.experts._mega_moe_hcu_runtime = runtime
+    batch.forward_mode.is_decode.return_value = decode
+    batch.moe_num_token_non_padded.return_value = None if valid is None else torch.tensor(valid)
+    ids = torch.tensor([[0, 7], [0, 0], [0, 0]], dtype=torch.int32)
+    weights = torch.tensor([[0.4, 0.6], [0.0, 0.0], [0.0, 0.0]])
+    moe.topk.return_value = SimpleNamespace(topk_ids=ids.clone(), topk_weights=weights.clone())
+    parallel = SimpleNamespace(
+        enable_prefill_cp=True, attn_cp_size=8, tp_size=8, moe_ep_size=8, attn_dp_size=1
+    )
+    flag = mega_moe.envs.SGLANG_HCU_DSV41_CP8_SKIP_MEGA_MOE_DECODE_PADDING
+    with (
+        patch.object(flag, "get", return_value=enabled),
+        patch.object(mega_moe, "_is_hcu", True),
+        patch.object(mega_moe, "get_parallel", return_value=parallel),
+        patch.object(mega_moe, "get_exec", return_value=SimpleNamespace(moe=SimpleNamespace(enable_eplb=False))),
+        patch.object(mega_moe.ExpertLocationDispatchInfo, "init_new"),
+        patch.object(mega_moe, "run_mega_routed_experts") as run,
+    ):
+        mega_moe._run_mega_routed(moe, torch.empty(3, 4), batch, torch.arange(3), 3)
+    if skip:
+        ids[valid:] = -1
+    assert torch.equal(run.call_args.args[2], ids)
+    assert torch.equal(run.call_args.args[3], weights)
