@@ -50,6 +50,14 @@ def around_registered_device_ptr(original_fn, host_ptr):
     return device_ptr.value
 
 
+def _keep_checkpoint_cache():
+    """Leave checkpoint eviction to the OS for repeated debugging on shared storage."""
+    import logging
+
+    logging.getLogger(__name__).info("Engram: keep checkpoint page cache (debug override)")
+    return 0, 0
+
+
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -64,6 +72,17 @@ def register_hooks():
         from sglang.srt.layers import engram
 
         if hasattr(engram, "resolve_engram_config"):
+            from sglang.srt.environ import envs
+
+            if (
+                hasattr(engram, "drop_checkpoint_page_cache")
+                and envs.SGLANG_HCU_DSV41_KEEP_CHECKPOINT_CACHE.get()
+            ):
+                HookRegistry.register(
+                    "sglang.srt.layers.engram.drop_checkpoint_page_cache",
+                    _keep_checkpoint_cache,
+                    HookType.REPLACE,
+                )
             HookRegistry.register(
                 "sglang.srt.layers.engram._sorted_host_reads", lambda device: False, HookType.REPLACE
             )

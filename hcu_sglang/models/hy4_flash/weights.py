@@ -88,17 +88,27 @@ def around_buffered(
     prefetch=False,
     prefetch_num_threads=4,
     drop_cache_after_load=False,
+    max_inflight_bytes=None,
+    **kwargs,
 ):
     experts = _allowed_experts.get()
-    if experts is None or disable_mmap:
-        return original(
-            hf_weights_files,
-            max_workers,
+    # The bounded-window path only honours the arguments it was written for.
+    # sglang v1.0.1 added max_inflight_bytes to the upstream loader, and any
+    # later keyword has the same problem: the hook used to raise TypeError on
+    # the whole model load. Those calls now go to the upstream loader instead
+    # of silently dropping the bound.
+    if experts is None or disable_mmap or max_inflight_bytes is not None or kwargs:
+        passthrough = dict(
             disable_mmap=disable_mmap,
             prefetch=prefetch,
             prefetch_num_threads=prefetch_num_threads,
             drop_cache_after_load=drop_cache_after_load,
+            **kwargs,
         )
+        if max_inflight_bytes is not None:
+            # Only forwarded when set: older trees reject the keyword outright.
+            passthrough["max_inflight_bytes"] = max_inflight_bytes
+        return original(hf_weights_files, max_workers, **passthrough)
     return _buffered(
         hf_weights_files,
         experts,

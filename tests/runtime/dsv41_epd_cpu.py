@@ -569,11 +569,11 @@ class EpdCpuTests(unittest.TestCase):
         proxy = types.ModuleType("epd_causal_methods")
         hook_names = ("__init__", "pad_input_ids", "set_dspark_layers_to_capture", "prepare_language_model_inputs", "forward", "post_load_weights", "_prewarm_mhc_kernels", "load_weights", "get_image_feature", "_prepare_mm_embeddings", "get_input_embeddings", "wants_prefill_autotune", "autotune_prefill_kernels", "precompile_kernels_after_loading")
         for node in cls.body:
-            if getattr(node, "name", None) in (*hook_names, "preprocess_mm_for_encoder", "logits_from_body_output", "post_ipc_weight_load"):
+            if getattr(node, "name", None) in (*hook_names, "preprocess_mm_for_encoder", "logits_from_body_output", "post_ipc_weight_load", "remap_weight_name_to_dpsk_hf_format"):
                 code.body = [code.body[0], node]
                 exec(compile(code, "actual-hook-methods", "exec"), namespace)
                 setattr(proxy, node.name, namespace[node.name])
-        implementation = type("Implementation", (), {name: getattr(proxy, name) for name in (*hook_names, "preprocess_mm_for_encoder", "logits_from_body_output", "post_ipc_weight_load")})
+        implementation = type("Implementation", (), {name: getattr(proxy, name) for name in (*hook_names, "preprocess_mm_for_encoder", "logits_from_body_output", "post_ipc_weight_load", "remap_weight_name_to_dpsk_hf_format")})
         host_module = module("sglang.srt.models.deepseek_v4")
         host_module.DeepseekV4ForCausalLM = Host
 

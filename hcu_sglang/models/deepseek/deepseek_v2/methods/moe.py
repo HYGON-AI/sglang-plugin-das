@@ -57,6 +57,8 @@ def __init__(
     reduce_results: bool = True,
 ):
     super(N0.DeepseekV2MoE, self).__init__()
+    self.moe_a2a_backend = N0.get_moe_a2a_backend()
+    self.moe_runner_backend = N0.get_moe_runner_backend()
     # False when a stage boundary completes this output's sum.
     self.reduce_results = reduce_results
     self.tp_size = N0.get_parallel().tp_size
