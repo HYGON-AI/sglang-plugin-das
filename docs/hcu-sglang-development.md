@@ -2894,3 +2894,15 @@ HTTP usage 和生成预算不变；停用、其他模型和未越界路径继续
 
 新增 CPU 契约覆盖成功、失败返回值、异常、恢复和模型准入。该验证不替代真实 Mooncake、
 完整 MR/PD 链路、精度或性能评测。
+
+## 2026-12-30 MiniMax M3.1 Flash 的 Humming 双机 PD 接入
+
+接入 W8A8 N32 线性层和原生 EP8 W4A8 路由专家。
+从 SlimQuant 原始权重完成打包。保留 SGLang 的 Top4、路由倍率和共享专家计算。
+在图捕获前构建 IPC 工作区，销毁 EP 组前统一释放。启动和恢复见[配置说明](configuration.md)。
+
+`tests/test_minimax_m31_humming.py` 与 `tests/test_minimax_m31_megamoe.py`
+使用 CPU 张量与模拟接口，覆盖启用、回退、加载、空 rank、分轮和工作区释放。
+在 296 RPM、解码并发上限 72 的双机对照中，同时启用两项后，P50 TTFT 从 2.827 秒降至
+1.553 秒，P50 TPS 从 60.04 升至 73.91。把解码并发上限调至 80、负载提高到 344 RPM 后，
+P50 TTFT 为 3.032 秒，未满足 3 秒门槛。这些是部署版本的结果，更新上游后未重跑硬件测试。

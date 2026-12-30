@@ -1228,6 +1228,13 @@ class SlimQuantW4A8Int8MarlinMoEMethod:
             return
         if not _use_lightop_w4a8_marlin_moe:
             if self.use_deepep or getattr(getattr(layer, "dispatcher", None), "hcu_mori_hipc", False):
+                if self.use_deepep:
+                    from hcu_sglang.layers.quantization.minimax_m31_humming import (
+                        prepare_experts,
+                    )
+
+                    if prepare_experts(layer):
+                        return
                 from deepgemm import pack_w4a8_moe_hipc_weight
 
                 layer.w13_weight = Parameter(

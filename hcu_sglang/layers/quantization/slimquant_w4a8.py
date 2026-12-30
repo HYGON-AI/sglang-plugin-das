@@ -266,6 +266,14 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
         n = layer.weight.shape[0]
         k = layer.weight.shape[1]
 
+        if self.w8a8_strategy == 3:
+            from hcu_sglang.layers.quantization.minimax_m31_humming import (
+                prepare_linear,
+            )
+
+            if prepare_linear(layer):
+                return
+
         if self.w8a8_strategy == 1:
             if {n, k} not in self.tritonsingleton.weight_shapes:
                 self.tritonsingleton.weight_shapes.append({n, k})
@@ -411,6 +419,10 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 bias=bias,
             )
         elif self.w8a8_strategy == 3:
+            if getattr(layer, "_minimax_humming_w8a8", False):
+                from hcu_adapter.kernels.humming_gemm_dtk import dense_w8a8
+
+                return dense_w8a8(x_q, layer.weight, x_scale, layer.weight_scale, x.dtype)
             return quant_ops.blaslt_scaled_mm(
                 x_q,
                 layer.weight,
