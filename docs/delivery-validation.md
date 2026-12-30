@@ -442,6 +442,10 @@ python3 tools/build_guide.py --check → Guide is up to date
 
 交付范围为 zigzag FlashMLA 合批和共享专家 early。新增 CPU 契约测试覆盖其参数传递、回退及流等待顺序。真实 HCU 算子、两节点 RSC 和 CPU/GPU trace 为分支整理前的原实验结果。合批关闭时使用原分段，完整推荐服务配方使用 split。硬件复验边界、开关与历史结果见[开发记录](hcu-sglang-development.md#2026-11-21-minimax-w4a8-两节点-cp8ep8-prefill-试验)。
 
+## 2026-12-29 Qwen3.8-Flash 空 Verify 层级回归
+
+在 BW1101 上用 SGLang 1.0.0 的批次准备方法、解码层与 HIP 门控路径验证了 `qwen38_flash_empty_verify`。合成混合批次的八个进程都完成了同一轮集合通信。完整模型、实际调度与 adapter 组合仍待验证。测试入口为 `tests/runtime/qwen38_empty_verify.py`，配置和数据见[开发记录](hcu-sglang-development.md)。
+
 ## 2026-12-29 Qwen3.8-Flash 小批量 HC mix 固定顺序归约
 
 基于海光插件 `release/sglang_v1.0.0` 的 `3a214a76`，分支 `fix/qwen38-hc`。BW1101 单卡 gfx938，Python 3.10、PyTorch 2.11.0+dtk2604、Triton 3.6.0、海光 SGLang 1.0.0。测试从独立目录加载该分支的插件代码。
