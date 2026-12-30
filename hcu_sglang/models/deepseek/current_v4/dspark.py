@@ -101,7 +101,8 @@ class DSparkAttention(MqaAttentionBase):
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
-        _, q_for_wqb = self._normalize_q_lora(q)
+        # Draft attention inherits MqaAttentionBase, without the target indexer.
+        q_for_wqb = self.q_norm(q)
         q, _ = self.wq_b(q_for_wqb)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         # The no-head-norm path indexes complex RoPE frequencies, unsupported on arch22.
