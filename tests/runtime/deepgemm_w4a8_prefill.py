@@ -8,7 +8,7 @@ import torch
 
 root=pathlib.Path(__file__).resolve().parent
 source=(root.parents[1]/'hcu_sglang/layers/moe/mega_moe.py').read_bytes()
-names={'run_mega_routed_experts','build_hcu_w4a8_mega_moe_experts_weights','_run_deep_gemm_hcu_w4a8_mega_moe'}
+names={'_experts_buffer','run_mega_routed_experts','build_hcu_w4a8_mega_moe_experts_weights','_run_deep_gemm_hcu_w4a8_mega_moe'}
 nodes=[n for n in ast.parse(source).body if isinstance(n,ast.FunctionDef) and n.name in names]
 assert {n.name for n in nodes}==names
 events=[]

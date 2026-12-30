@@ -29,6 +29,10 @@ def register_hooks():
         return 0
     from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
     from hcu_sglang.models.deepseek.current_v4.execution import core
+    if not hasattr(DeepseekV4ForCausalLM, "remap_weight_name_to_dpsk_hf_format"):
+        DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format = staticmethod(
+            core.DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format
+        )
     if not hasattr(DeepseekV4ForCausalLM, "logits_from_body_output"):
         DeepseekV4ForCausalLM.logits_from_body_output = core.DeepseekV4ForCausalLM.logits_from_body_output
     DeepseekV4ForCausalLM.preprocess_mm_for_encoder = core.DeepseekV4ForCausalLM.preprocess_mm_for_encoder

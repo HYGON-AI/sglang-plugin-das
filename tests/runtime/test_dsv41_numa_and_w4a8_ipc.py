@@ -199,3 +199,46 @@ class TestDsv41W4a8IpcAndMegaMoeAndNuma(unittest.TestCase):
         ):
             self.assertTrue(envs.SGLANG_HCU_AUTO_NUMA_BIND.get())
             self.assertEqual(numa_utils.around_query_numa_node_for_gpu(lambda d: [9], 0), [1])
+
+
+def test_sglang_101_preallocation_shares_forward_buffer():
+    from hcu_sglang.layers.moe import mega_moe as m
+    from sglang.srt.layers.moe import mega_moe as host
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+    group = SimpleNamespace(rank=lambda: 1)
+    parallel = SimpleNamespace(moe_ep_group=SimpleNamespace(device_group=group))
+    factory = mock.Mock(side_effect=lambda *a, **kw: SimpleNamespace(buffer=SimpleNamespace(nbytes=128)))
+    dg = types.ModuleType("deepgemm")
+    dg.mega = types.ModuleType("deepgemm.mega")
+    dg.mega.get_symm_buffer_for_mega_moe = factory
+    config = SimpleNamespace(num_experts_per_tok=8, hidden_size=5120, moe_intermediate_size=2048)
+    experts = SimpleNamespace(num_experts=384, _mega_moe_weights_built=True)
+    layer = SimpleNamespace(config=config, experts=experts, num_fused_shared_experts=0)
+    layer.mega_moe_buffer = lambda: DeepseekV2MoE.mega_moe_buffer(layer)
+    model = SimpleNamespace(modules=lambda: [layer], config=config)
+    backend = mock.Mock()
+    backend.is_megamoe.return_value = True
+    with (
+        mock.patch.dict(sys.modules, {"deepgemm": dg, "deepgemm.mega": dg.mega}),
+        mock.patch.dict(os.environ, {"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK": "256"}),
+        mock.patch.object(m, "get_parallel", return_value=parallel),
+        mock.patch.object(m, "_MEGA_MOE_SYMM_BUFFER", {}),
+        mock.patch.object(m, "_is_hcu", True),
+        mock.patch.object(m, "get_hcu_mega_moe_runtime", return_value="deep_gemm"),
+        mock.patch.object(host, "_mega_moe_buffer", m._mega_moe_buffer),
+        mock.patch.object(host, "get_moe_a2a_backend", return_value=backend),
+        mock.patch.object(host, "_use_amd_flydsl_mega_moe", return_value=False),
+        mock.patch.object(host, "is_mega_moe_experts_ready", m.is_mega_moe_experts_ready),
+    ):
+        for i, w4a8 in enumerate((False, True), 1):
+            experts._mega_moe_hcu_w4a8_weights = w4a8
+            host.allocate_mega_moe_buffers(model)
+            buf = m._experts_buffer(experts, 256, 8, 5120, 2048, 0, "fp8xfp4", "deep_gemm")
+            assert layer.mega_moe_buffer() is buf
+            assert factory.call_count == i
+            assert factory.call_args.args == (group, 384, 256, 8, 5120, 2048)
+            expected = dict(use_fp8_dispatch=True, activation="swiglu")
+            if w4a8:
+                expected["quant_mode"] = "w4a8"
+            assert factory.call_args.kwargs == expected

@@ -21,7 +21,7 @@ CAP = 6144
 _ALIGNMENT = 128
 _DIAG = os.environ.get("SGLANG_HCU_PREFILL_COUNTS", "0") == "1"
 _TRACE = os.environ.get("RSI_TRACE_TOPK") == "1"
-_SAMPLE_MODE = int(os.environ.get("SGLANG_HCU_TOPK_SAMPLE_MODE", "0"))
+_SAMPLE_MODE = int(os.environ.get("SGLANG_HCU_TOPK_SAMPLE_MODE", "2"))
 if _SAMPLE_MODE not in (0, 1, 2):
     raise ValueError("SGLANG_HCU_TOPK_SAMPLE_MODE must be 0, 1 or 2")
 _FILTER_PIVOT = os.environ.get("SGLANG_HCU_TOPK_FILTER_PIVOT", "0") == "1"
@@ -70,6 +70,15 @@ def _entry():
     p, i, stride = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
     args = [p] * 10 + [ctypes.c_size_t, i, i, stride, i, i, stride, i, i, p]
     fn.argtypes = args + [i, i, i] if extended else args
+    return fn
+
+
+@lru_cache(maxsize=1)
+def _map_exact():
+    fn = ctypes.CDLL(str(Path(__file__).parent / "lib/indexer_topk_v3.so")).map_exact_topk
+    p, i = ctypes.c_void_p, ctypes.c_int
+    fn.argtypes = [p, p, p, i, i, i, ctypes.c_int64, i, p]
+    fn.restype = i
     return fn
 
 
@@ -320,6 +329,30 @@ def glm_top2048(
     with torch.cuda.device(scores.device):
         plan = plan_top2048(rows, width)
         capturing = torch.cuda.is_current_stream_capturing()
+        if (
+            os.environ.get("SGLANG_HCU_GLM54_PREFILL_REPAIR") == "1"
+            and not capturing and not trace and starts is not None
+            and raw is None and record is None and out is None
+            and width >= 4096 and scores.stride(0) % 4 == 0 and scores.data_ptr() % 16 == 0
+            and (pages is not None or offsets is not None)
+        ):
+            from sglang.kernels.ops.attention.dsv4.topk import topk_transform_ragged_hcu
+
+            ids = topk_transform_ragged_hcu(
+                scores, lengths.contiguous(), row_starts=starts.contiguous(),
+                out_offsets=offsets.contiguous() if offsets is not None else torch.zeros_like(lengths.contiguous()),
+            )
+            if pages is not None:
+                requests = requests.contiguous() if requests is not None else None
+                fn = _map_exact()
+                status = fn(
+                    ids.data_ptr(), requests.data_ptr() if requests is not None else None,
+                    pages.data_ptr(), rows, *pages.shape, pages.stride(0), page_size,
+                    torch.cuda.current_stream().cuda_stream,
+                )
+                if status:
+                    raise RuntimeError(f"GLM exact TopK page mapping failed with code {status}")
+            return ids
         if capturing and (
             workspace is None or not _entry.cache_info().currsize
         ):

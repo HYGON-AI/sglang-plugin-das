@@ -760,6 +760,43 @@ def _run_mega_routed(
     )
 
 
+def _experts_buffer(
+    experts, capacity, top_k, hidden_size, intermediate_size,
+    num_shared_experts, mma_type, runtime, cuda_graph_max_tokens_per_rank=None,
+):
+    """Use one cache key and quantization convention for allocation and forward."""
+    return _get_mega_moe_symm_buffer(
+        get_parallel().moe_ep_group.device_group,
+        num_experts=experts.num_experts,
+        num_max_tokens_per_rank=capacity,
+        num_topk=top_k,
+        hidden=hidden_size,
+        intermediate_hidden=intermediate_size,
+        num_shared_experts=num_shared_experts,
+        mma_type=mma_type,
+        runtime=runtime,
+        cuda_graph_max_tokens_per_rank=cuda_graph_max_tokens_per_rank,
+        quant_mode=(
+            "w4a8" if getattr(experts, "_mega_moe_hcu_w4a8_weights", False)
+            else getattr(experts, "_mega_moe_quant_mode", "fp8")
+        ),
+    )
+
+
+def _mega_moe_buffer(moe):
+    """SGLang 1.0.1 accounts for this allocation before sizing the KV pool."""
+    return _experts_buffer(
+        moe.experts,
+        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get(),
+        moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+        moe.config.hidden_size,
+        moe.config.moe_intermediate_size,
+        0 if getattr(moe, "mega_shared_l1_weights", None) is None else moe.n_shared_experts,
+        _mega_moe_mma_type(moe.experts),
+        get_hcu_mega_moe_runtime(),
+    )
+
+
 def run_mega_routed_experts(
     experts,
     hidden_states: torch.Tensor,
@@ -778,8 +815,6 @@ def run_mega_routed_experts(
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
 
-    ep_group = get_parallel().moe_ep_group.device_group
-    num_experts = experts.num_experts
     num_max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
@@ -820,20 +855,9 @@ def run_mega_routed_experts(
         cuda_graph_max_tokens_per_rank = None
 
     mma_type = _mega_moe_mma_type(experts)
-    buf = _get_mega_moe_symm_buffer(
-        ep_group,
-        num_experts=num_experts,
-        num_max_tokens_per_rank=num_max_tokens_per_rank,
-        num_topk=top_k,
-        hidden=hidden_size,
-        intermediate_hidden=intermediate_size,
-        num_shared_experts=num_shared_experts,
-        mma_type=mma_type,
-        runtime=runtime,
-        cuda_graph_max_tokens_per_rank=cuda_graph_max_tokens_per_rank,
-        quant_mode=(
-            "w4a8" if getattr(experts, "_mega_moe_hcu_w4a8_weights", False) else getattr(experts, "_mega_moe_quant_mode", "fp8")
-        ),
+    buf = _experts_buffer(
+        experts, num_max_tokens_per_rank, top_k, hidden_size, intermediate_size,
+        num_shared_experts, mma_type, runtime, cuda_graph_max_tokens_per_rank,
     )
 
     if _is_hcu:
@@ -1785,6 +1809,8 @@ def register_hooks() -> None:
         HookRegistry.register(f"{target}.{name}", hook, HookType.AROUND)
     if not is_hcu():
         return
+    if hasattr(upstream, "_mega_moe_buffer"):
+        upstream._mega_moe_buffer = _mega_moe_buffer
     for name in (
         "set_mega_moe_cuda_graph_num_tokens",
         "destroy_mega_moe_symm_buffers",
