@@ -579,6 +579,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         hadamard_scale = self.head_dim**-0.5
+        from hcu_sglang.mem_cache.glm5_index_cache import _index_pool_and_layer
+
+        pool, layer_id = _index_pool_and_layer(pool, layer_id)
         write_buffer = pool.get_index_k_with_scale_write_buffer(layer_id=layer_id)
         write_loc = self._get_index_k_write_loc(pool, layer_id, out_cache_loc)
         result = lightop_kvcache.fuse_qk_quant_and_store_index_k_cache(
@@ -2703,6 +2706,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
                 return
 
+            from hcu_sglang.mem_cache.glm5_index_cache import _index_pool_and_layer
+
+            pool, layer_id = _index_pool_and_layer(pool, layer_id)
             write_buffer = pool.get_index_k_with_scale_write_buffer(layer_id=layer_id)
             write_loc = self._get_index_k_write_loc(pool, layer_id, out_cache_loc)
             lightop_kvcache.fuse_act_quant_and_store_index_k_cache(

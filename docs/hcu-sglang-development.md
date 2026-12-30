@@ -9742,3 +9742,10 @@ CPU 契约单测 `tests/test_fix_core.py` 覆盖 `gfx92a` / `gfx946` 检测矩�
 ### 2026-12-29 在单机主线上同步 SHB #458
 
 从 8f4f87a 对照 910838a 提取增量，保留主线已合入的其他改动。相较 #205 补齐 GLM-5.3 的 MEGAMOE_HCU_PEER_MEMORY 和 1214 FP4 GPU 测试脚本。9 个代码及测试文件逐一与 SHB 对齐。上节的测试结果属于原提交，当前版本的 gfx946 真机、JIT 数值与 Graph 尚待验证。
+## 2026-12-30 Kimi-K3.1 混合注意力的 DSA 索引缓存
+
+在 gfx936 使用 `--attention-backend dsa` 时，主 KV 可以是 `fp8_e4m3`，但 Index K 默认使用 BF16。此前 `HybridLinearKVPool` 没有透传内部池的 Index K 模式，索引器误选带缩放的 FP8 写入路径，在图捕获时报缺少 `get_index_k_with_scale_write_buffer`，仅转发写入接口仍会触发 `Scaled index K cache is not enabled`。
+
+Plugin 现在从内部池读取缓存模式。访问索引时先等待原始层就绪，再将模型层号映射到全注意力层号。带缩放的写入、位置转换和提交使用同一个内部池。保留上游已有接口，不改变 KV 数据类型校验。`tests/test_dsa_hicache.py` 覆盖非连续层号、跨页读写及无效层号。
+
+四机 32 卡 gfx936 在 SGLang 1.0.0 上使用调试副本验证 K3.1 Pro INT4：TP32、EP8、PP1，DSA 预填充和解码均为 `flashmla_kv`，Torch TopK，关闭 TopK V2 和融合 TopK，DSpark 块长 7。三次单轮、三轮连续对话和 2184 token 记忆测试通过，健康检查返回 200。仍使用加载超时和 FlashMLA 兼容副本。未验证 gfx938、PD 分离、完整数据集精度及 INT8 索引实机路径。

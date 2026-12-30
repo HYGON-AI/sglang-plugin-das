@@ -59,8 +59,8 @@
           "source": "Indexer",
           "owned": "Indexer",
           "ast_sha256": "4a9a9d46e6f434961b531676a4fa72abcd4e435181aba238aee2db9272a2d0ce",
-          "owned_ast_sha256": "0cd77ed4979a56cb0d05b54d714d9ed7d2fc72f688395f5d2cabb20d62cf1d31",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Indexer.prepare_merged_k_gate compatibility (PR #307, 55c9f567). Disable CUDA-only use_dsa_indexer_fusion when _is_hcu is true so HCU forward paths retain separate wk and weights_proj. Bound HCU ragged MQA scratch and retry smaller Q slices after allocation failure."
+          "owned_ast_sha256": "f86edb7cd087e610a2933ea062bf5e236ea430dc0019633778290df6f6969e16",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM MQA prefill request grouping (PR #41, 610d9f4); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156).; Port #113: gate native paged MQA schedule via use_native_paged_mqa_schedule() sglang v1.0.0 compatibility: import the moved module first and fall back to the v0.5.22 path. Indexer.prepare_merged_k_gate compatibility (PR #307, 55c9f567). Disable CUDA-only use_dsa_indexer_fusion when _is_hcu is true so HCU forward paths retain separate wk and weights_proj. Bound HCU ragged MQA scratch and retry smaller Q slices after allocation failure. Map hybrid DSA index writes to full-attention layers for Kimi-K3.1."
         },
         {
           "source": "Indexer.__init__",
@@ -98,8 +98,8 @@
           "source": "Indexer._hcu_fused_qk_quant_and_store",
           "owned": "Indexer._hcu_fused_qk_quant_and_store",
           "ast_sha256": "0614043cedf1db3a1189ec463d0c2b5dc3b8e746a10ce0dffd84f62b0cacba22",
-          "owned_ast_sha256": "dd89b8864e4f1a4543a9ba404a73cb9816933579242abf3e2585daa19641083d",
-          "adaptation": "Owned definition moved on from source_head through GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156)."
+          "owned_ast_sha256": "18017b0c3abed9175fc46597c353a48e7c6a085e71fc0048c52ef23772edc98d",
+          "adaptation": "Owned definition moved on from source_head through GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156). Resolve the hybrid pool and full-attention layer before writing Kimi-K3.1 index keys."
         },
         {
           "source": "Indexer._weights_proj_bf16_in_fp32_out",
@@ -191,8 +191,8 @@
           "source": "Indexer._store_index_k_cache",
           "owned": "Indexer._store_index_k_cache",
           "ast_sha256": "768fde063fb37d6734225b9d755171a8ec8e510ee2bc9f1d5ee6a5f8004a5bd2",
-          "owned_ast_sha256": "ff429bc2b3a36e87b614a34a407f0da4346ae578778b8e0a5ffec22a99775034",
-          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156)."
+          "owned_ast_sha256": "5fb8fb6a2c3efd884beb68eef7b7332df480ae6a2740f2849fdd8b1ade7f92a1",
+          "adaptation": "Owned definition moved on from source_head through GLM DSA KV storage, P/D serving and MTP (PR #24, 6785c80); GLM-5.3 Channel FP8 runtime (d8fe17f); GLM-5.3 FP8 channel fixes (PR #102, 5831156). Resolve the hybrid pool and full-attention layer before writing Kimi-K3.1 index keys."
         },
         {
           "source": "Indexer.forward_cuda",
