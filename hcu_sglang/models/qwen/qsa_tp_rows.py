@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from functools import partial
 
 _route_logged = False
 
@@ -33,10 +34,16 @@ def around_select_prefill_tokens(original, indexer, q, compressed_keys, row_star
                                  row_ends, query_positions, sequence_lengths_for_rows,
                                  max_row_keys=None):
     if max_row_keys is not None:
-        from functools import partial
         original = partial(original, max_row_keys=max_row_keys)
+    from hcu_sglang.models.qwen import qwen38_qsa
     from hcu_sglang.models.qwen.qsa_select import PagedPrefillInputs, select_prefill
-    if isinstance(compressed_keys, PagedPrefillInputs):
+    if qwen38_qsa.prefer_low_index(indexer):
+        if isinstance(compressed_keys, PagedPrefillInputs):
+            inputs = compressed_keys
+            compressed_keys, row_starts, row_ends, _ = inputs.original(
+                inputs.metadata, inputs.layer_id, inputs.positions)
+        original = partial(qwen38_qsa.select, original)
+    elif isinstance(compressed_keys, PagedPrefillInputs):
         return select_prefill(original, indexer, q, compressed_keys, query_positions,
                               sequence_lengths_for_rows)
     from sglang.srt.environ import envs

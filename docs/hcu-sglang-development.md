@@ -8547,6 +8547,45 @@ PYTHONPATH=. NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME=lo GLOO_SOCKET_IFNAME=lo torch
 
 测试固定混合模型标志和并行上下文，独立安装本次 hook，实际调用 HIP 门控和解码层。QKV 投影使用切片，稀疏选块、注意力计算、边界与 FFN 使用测试替身。完整模型调度、图回放、端到端精度与吞吐、配套 adapter 全量加载未验证。
 
+## 2026-12-29 DeepSeek-V4.1 CP8 的 FP8 MegaMoE 解码填充
+
+单机 TP8、EP8、预填充 CP8、注意力 DP1 下，单请求解码回放 8 行。抽样的 7 个填充行每行有 6 个权重为零的专家 0 槽位。八卡每层一共 336 个槽位，DeepGEMM 仍按有效专家编号分发。
+
+设置 `SGLANG_HCU_DSV41_CP8_SKIP_MEGA_MOE_DECODE_PADDING=1` 可在 `mega_moe.py` 取得 Top-K 结果后，按设备上的有效行数将尾部专家编号写为 `-1`。有效行中的专家 0 和所有路由权重保持原值。仅对上述并行配置的 HCU DeepSeek-V4.1 FP8 W8A8、DeepGEMM、未启用 EPLB 的普通解码生效。缺少有效行数时沿用原路径。开关在 `environ.py` 注册，默认关闭。设为 `0` 并重新启动服务可恢复原图。
+
+- 以 `release/sglang_v1.0.0` 的 `3a214a7` 为基线。在 HCU 镜像加载插件并初始化 AITER 兼容层后，运行 `tests/runtime/test_dsv41_mega_routing.py`，15 项通过。新增测试覆盖有效专家 0、填充、满批、缺少有效行数、关闭开关、非解码和其他运行时。同步修正原测试模拟的 `contains_image_inputs()` 接口，未改动视觉路由实现。
+- 8 张 BW1101，SGLang 1.0.0，DeepSeek-V4.1-Flash-1214 Channel FP8，镜像内置 DeepGEMM `0bf1ba`，`DG_MEGA_CFG_ACTUAL=0`、`DG_MEGA_DISABLE_RING=1`。最多 32 个运行请求，分块 32768，关闭前缀缓存、推测解码和预填充提前回收。每档预热后，按相同三组输入测量首个请求发出至最后一条流结束的总输出吞吐，取中位数。单路 1024 入、128 出由 30.940 提高至 34.286 token/s（+10.81%）。8 路 16384 入、256 出由 214.212 变为 213.645（−0.26%），32 路 1024 入、128 出由 696.773 变为 697.183（+0.06%）。满批时仍有一次掩码调用，未测出稳定收益。
+- 使用相同的门控输出和隐藏状态，对原编号和屏蔽后的编号各运行一次专家计算。1 至 32 路各一组，另加 32 路中文输入，每组取最后四步。八卡 40 层检查的 860160 个填充槽位均改为 `-1`，6944 个有效专家 0 槽位全部保留。有效行的 BF16 输出逐元素一致。独立服务各通过 10 条检索和 4 次算术或复述检查，多路生成序列未逐条复现。两边共用独立的 gfx938 FlashMLA 兼容副本，未随插件提交。未覆盖整模精度评测、多机和推测解码。
+
+## 2026-12-29 Qwen3.8-Flash 的 QSA Top512 同分选择
+
+基于海光插件 `release/sglang_v1.0.0` 的 `3a214a76`，分支 `fix/qwen38-qsa`。使用 `hcu-plugin-dev` 核对插件注册、开关与回退。
+
+海光 1.0.0 插件的 TopK 已能在候选桶溢出时重扫整行，但同分时优先选择较大的请求内块号。需要与优先小块号的部署对齐时，差异发生在第 512 名的分数相同、候选又多于空位的行上。例如 8192 个块全同分，原规则选择 7680 到 8191，新选项选择 0 到 511。两种规则均保留严格更高分的候选。
+
+在 QSAIndexer 构造后，仅对显式启用并匹配 Qwen3.8-Flash 结构的实例做标记。匹配条件包括原生 `qwen4_exp_text`、512 个专家、隐藏宽度 2560、4 个索引头、单 KV 头、头宽 128、压缩比 4 和块预算 512。预填充和解码在调用期间选择专用 JIT 实例，退出和异常时恢复上下文。专用实例保留 FP32 分数作为高位，只对低位的相对块号取反。普通细分和溢出重扫使用相同的键。原模板参数默认关闭，未指定的模型、Top2048 与非 GPU 调用沿用原方法。
+
+```bash
+--json-model-override-args '{"text_config":{"qwen38_flash_low_index_ties":true}}'
+```
+
+移除该字段或设为布尔值 false 后重新启动即可回退。启用后绕开无法指定同分规则的分页融合选择器，按原始 QSA 路径取分，可能增加端到端延迟和工作区占用。TopK 的输出槽位顺序仍无约定。
+
+复现命令如下。
+
+```bash
+python3 -m unittest discover -s tests -p test_qwen38_qsa.py -v
+python3 -m unittest discover -s tests -p test_qsa_fused_select.py -v
+python3 -m unittest discover -s tests -p test_around_hook_pairs.py -v
+PYTHONPATH=. HCU_PLUGIN_RUN_GPU_TESTS=1 HIP_VISIBLE_DEVICES=0 python3 tests/runtime/qsa_topk_ties_gpu.py -v
+PYTHONPATH=. HCU_PLUGIN_RUN_GPU_TESTS=1 HIP_VISIBLE_DEVICES=0 python3 tests/runtime/qwen38_qsa_ties.py -v
+python3 tools/build_guide.py --check
+python3 ci/l0_gate.py
+python3 -m unittest discover -s tests -v
+```
+
+BW1101 单卡 gfx938，Python 3.10、PyTorch 2.11.0+dtk2604、Triton 3.6.0、海光 SGLang 1.0.0。测试从独立目录加载该分支的插件代码。实例与回退 3/3、分页选择 18/18、注册检查 4/4 通过。CPU 全仓测试使用 Python 3.12，基线 977 项，本分支 980 项。两者均出现 4 个失败、37 个错误、148 个跳过，失败和错误的用例名单相同。该 CPU 环境缺少 sglang、aiter 和 compressed_tensors 等依赖，完整测试未全绿。未测整模精度、服务吞吐或完整 adapter 组合。具体结果见[交付记录](delivery-validation.md)。
+
 ## 2026-12-29 Qwen3.8-Flash 小批量 HC mix 固定顺序归约
 
 基于海光插件 `release/sglang_v1.0.0` 的 `3a214a76`，分支 `fix/qwen38-hc`。使用 `hcu-plugin-dev` 核对插件注册、开关与回退。
