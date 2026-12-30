@@ -8,6 +8,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.environ import envs
+from hcu_sglang.models.qwen.qwen38_hc import ordered_hc
 from hcu_sglang.utils.detection import get_gcn_arch
 
 
@@ -84,6 +85,31 @@ def split_mix(x, down, up, hc, hs, splits=32, bn=32, bj=32):
 
 
 @triton.jit
+def _ordered_silu(P, T, R: tl.constexpr, HC: tl.constexpr, PARTS: tl.constexpr,
+                  B: tl.constexpr):
+    idx = tl.program_id(0) * B + tl.arange(0, B)
+    acc = tl.zeros((B,), tl.float32)
+    for block in tl.static_range(PARTS):
+        acc += tl.load(P + block * 16 * R + idx)
+    value = acc / HC
+    tl.store(T + idx, value * tl.sigmoid(value))
+
+
+def _ordered_mix(x, down, up, hc, hs):
+    m, k = x.shape
+    rank = down.shape[0]
+    parts = k // 256
+    partial = torch.empty((parts, 16, rank), device=x.device, dtype=torch.float32)
+    intermediate = x.new_empty((16, rank))
+    output = x.new_empty((m, hs))
+    _down_partial[(rank // 32, parts)](
+        x, down, partial, m, k, rank, parts, 32, 256, num_warps=4)
+    _ordered_silu[(16 * rank // 64,)](partial, intermediate, rank, hc, parts, 64, num_warps=1)
+    _up_gate[(hs // 32,)](
+        x, intermediate, up, output, m, rank, hc, hs, 32, 64, num_warps=4)
+    return output
+
+
 def _hc_div_silu_kernel(x_ptr, out_ptr, n_elems, inv_hc, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
@@ -166,7 +192,8 @@ def around_fused_hc_mix(original, hyper_input_normed, w_down, w_up, hc, hs):
         hyper_input_normed, w_down, w_up, hc, hs
     ):
         return blas_mix(hyper_input_normed, w_down, w_up)
-    if not envs.SGLANG_QWEN4_SPLIT_HC_MIX.get():
+    split = envs.SGLANG_QWEN4_SPLIT_HC_MIX.get()
+    if not split and not ordered_hc.get():
         return original(hyper_input_normed, w_down, w_up, hc, hs)
     x = hyper_input_normed
     if not (
@@ -179,6 +206,8 @@ def around_fused_hc_mix(original, hyper_input_normed, w_down, w_up, hc, hs):
         and x.is_contiguous() and w_down.is_contiguous() and w_up.is_contiguous()
     ):
         return original(hyper_input_normed, w_down, w_up, hc, hs)
+    if not split:
+        return _ordered_mix(x, w_down, w_up, hc, hs)
     global _logged
     output = split_mix(x, w_down, w_up, hc, hs)
     if not _logged:
