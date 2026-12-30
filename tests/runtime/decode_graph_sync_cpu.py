@@ -158,7 +158,6 @@ class Rank:
             disable_cuda_graph=False,
             require_mlp_tp_gather=self.target.require_mlp_tp_gather,
             draft_require_mlp_tp_gather=self.draft.require_mlp_tp_gather,
-            disable_overlap_schedule=False,
             offload_tags={"cpu"},
             shutdown_vote=vote,
             drain_column=drain,
