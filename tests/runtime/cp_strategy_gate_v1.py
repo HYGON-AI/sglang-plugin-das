@@ -43,13 +43,15 @@ def test_hcu_cp_batch_reaches_strategy_without_removed_opt_in(eligible, global_t
     strategy = SimpleNamespace(can_apply=Mock(return_value=eligible))
     batch = SimpleNamespace(forward_mode=SimpleNamespace(is_context_parallel_extend=lambda: True),
         input_ids=list(range(187)), global_cp_num_tokens_cpu=global_tokens)
+    # is_cp_active reads attn_cp_size; an unpublished parallel context raises.
     with patch("hcu_sglang.utils.detection.is_hcu", return_value=True), \
             patch("sglang.srt.utils.is_npu", return_value=False), \
             patch("sglang.srt.utils.is_musa", return_value=False), \
             patch.object(cp_token_counts, "is_glm_dsa_interleave", return_value=False), \
             patch.object(cp_token_counts, "is_hyv4_interleave", return_value=False), \
             patch.object(cp_token_counts, "is_minimax_m3_zigzag", return_value=True), \
-            patch.object(cp_runtime.C, "get_cp_strategy", return_value=strategy):
+            patch.object(cp_runtime.C, "get_cp_strategy", return_value=strategy), \
+            patch.object(cp_runtime.C, "get_parallel", return_value=SimpleNamespace(attn_cp_size=2)):
         assert cp_runtime.is_cp_active(batch) is expected
     if any(global_tokens):
         strategy.can_apply.assert_called_once_with(187, batch)

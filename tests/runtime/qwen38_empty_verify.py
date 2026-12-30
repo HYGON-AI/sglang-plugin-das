@@ -33,6 +33,8 @@ def verify_layout(coordinated):
         global_num_tokens_for_logprob_cpu=rows,
         can_run_dp_prefill_cuda_graph=False,
         dp_spec_prefill_coordination_applied=coordinated,
+        dp_spec_prefill_coordination_prefills=None,
+        spec_algorithm=None,
         spec_info=NS(is_draft_input=lambda: False, num_tokens_per_req=4),
         _pad_inputs_to_size=capture,
     )
@@ -65,6 +67,7 @@ class LocalLayer(model.Qwen4ExpAttentionDecoderLayer):
         self.config = NS(model_type="qwen4_exp_text", num_experts=512)
         self.attn_tp_size = 1
         self.is_qsa = self.attn_output_gate = True
+        self.kv_fp4_quant = False
         self.alt_stream = self.ple = None
         self.num_heads, self.head_dim = 2, 128
         self.q_size, self.kv_size = 256, 128
