@@ -142,6 +142,10 @@ def around_select_decode_tokens(
             sequence_lengths, defer_expansion=defer_expansion,
         )
 
+    from hcu_sglang.models.qwen import qwen38_qsa
+
+    if qwen38_qsa.prefer_low_index(indexer):
+        return qwen38_qsa.select(delegate)
     if not eligible(
         indexer, q, compressed_cache, compressed_page_table,
         compressed_lengths, query_positions, sequence_lengths, max_model_len,
