@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 import torch
 
+from hcu_sglang.config import minimax_h3_vae_norm_fusion_enabled
 from hcu_sglang.utils.detection import get_gcn_arch, is_hcu
 
 def around_apply_qk_norm(
@@ -157,6 +158,15 @@ def register_hooks(registry=None) -> None:
         HookRegistry.register(
             "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader.VAELoader.load_customized",
             after_vae_load,
+            HookType.AFTER,
+        )
+
+    if minimax_h3_vae_norm_fusion_enabled():
+        from hcu_sglang.multimodal_gen.minimax_h3_vae_norm import after_vae_load as after_norm_load
+
+        HookRegistry.register(
+            "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader.VAELoader.load_customized",
+            after_norm_load,
             HookType.AFTER,
         )
 
