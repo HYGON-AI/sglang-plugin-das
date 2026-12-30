@@ -274,7 +274,8 @@ class MQAOutOfMemoryTests(unittest.TestCase):
         )
         q = Rows(range(9), dtype, (1, 1))
         weights = Rows(range(20, 29), "bf16" if int8_cache else "fp32", (1, 1))
-        result = method(owner, False, batch, 0, q, weights, metadata, self.output)
+        # sglang v1.0.1 dropped the leading enable_dual_stream flag (handled upstream).
+        result = method(owner, batch, 0, q, weights, metadata, self.output)
         self.assertIs(result, self.output)
         self.assertEqual(result, [1, 2, 3, 4, 8, 9, 10, 11, -1])
         self.assertEqual(self.completed, list(range(8)))
