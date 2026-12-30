@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
+from hcu_sglang.sampling import is_all_greedy, needs_min_p, sampling_seeds
 from hcu_sglang.utils.detection import is_hcu
 
 if TYPE_CHECKING:
@@ -19,10 +20,10 @@ _sample_context = ContextVar("hcu_glm_ct_mtp_target_sampling", default=None)
 lightop_top_k_top_p_sampling_from_probs = None
 
 
-def _use_native_target_sampling(verify_input, batch, kwargs):
+def _use_native_target_sampling(verify_input, sampling_info, kwargs):
     if (
-        batch.forward_mode.is_idle()
-        or batch.sampling_info.is_all_greedy
+        is_all_greedy(sampling_info)
+        or kwargs.get("watermark", False)
         or verify_input.tree_topk != 1
         or kwargs.get("watermark_state") is not None
     ):
@@ -46,11 +47,17 @@ def _use_native_target_sampling(verify_input, batch, kwargs):
 
 
 def around_eagle_sample(original, verify_input, batch, logits_output, *args, **kwargs):
-    if _sample_context.get() is not None or not _use_native_target_sampling(
-        verify_input, batch, kwargs
-    ):
+    if _sample_context.get() is not None or batch.forward_mode.is_idle():
         return original(verify_input, batch, logits_output, *args, **kwargs)
-    token = _sample_context.set((verify_input, batch.sampling_info, logits_output))
+    sampling_info = kwargs.get("sampling_info")
+    if len(args) > 1 and hasattr(args[1], "facts"):
+        sampling_info = args[1]
+    logits = args[0] if args and sampling_info is not None else kwargs.get("logits")
+    if sampling_info is None:
+        sampling_info = batch.sampling_info
+    if not _use_native_target_sampling(verify_input, sampling_info, kwargs):
+        return original(verify_input, batch, logits_output, *args, **kwargs)
+    token = _sample_context.set((verify_input, sampling_info, logits_output, logits))
     try:
         return original(verify_input, batch, logits_output, *args, **kwargs)
     finally:
@@ -67,9 +74,9 @@ def around_verify_tree_greedy(original, *args, **kwargs):
     context = _sample_context.get()
     if context is None:
         return original(*args, **kwargs)
-    verify_input, sampling_info, logits_output = context
+    verify_input, sampling_info, logits_output, logits = context
     kwargs["target_predict"] = sample_mtp_target_ids(
-        logits_output.next_token_logits,
+        logits_output.next_token_logits if logits is None else logits,
         sampling_info,
         verify_input.draft_token_num,
         verify_input.positions,
@@ -112,27 +119,23 @@ def sample_mtp_target_ids(
 
     # LightOp implements the common top-k-first/top-p path. Keep the PyTorch
     # path for min-p and request-specific seeds.
-    if (
-        lightop_top_k_top_p_sampling_from_probs is None
-        or sampling_info.sampling_seed is not None
-        or sampling_info.need_min_p_sampling
-    ):
+    seeds = sampling_seeds(sampling_info)
+    need_min_p = needs_min_p(sampling_info)
+    if lightop_top_k_top_p_sampling_from_probs is None or seeds is not None or need_min_p:
         expanded_min_ps = torch.repeat_interleave(
             sampling_info.min_ps, draft_token_num, dim=0
         )
         expanded_sampling_seed = (
             None
-            if sampling_info.sampling_seed is None
-            else torch.repeat_interleave(
-                sampling_info.sampling_seed, draft_token_num, dim=0
-            )
+            if seeds is None
+            else torch.repeat_interleave(seeds, draft_token_num, dim=0)
         )
         return top_k_top_p_min_p_sampling_from_probs_torch(
             target_probs,
             expanded_top_ks,
             expanded_top_ps,
             expanded_min_ps,
-            sampling_info.need_min_p_sampling,
+            need_min_p,
             expanded_sampling_seed,
             positions,
         ).to(torch.long)
