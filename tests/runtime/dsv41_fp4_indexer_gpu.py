@@ -14,10 +14,15 @@ from hcu_sglang.models.deepseek.current_v4.hcu_backend import (
     fp4_indexer,
     fp4_indexer_rope_hip,
 )
+from hcu_sglang.utils import detection
 # sglang v1.0.1 moved deepseek_v4_rope.py under the dsv4 package
 from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
 
 _RUN_GPU = os.environ.get("HCU_PLUGIN_RUN_GPU_TESTS") == "1" and torch.cuda.is_available()
+# The FP4 index-k cache and its split JIT are the gfx946 (no native FP8)
+# route; the split kernel refuses to build its wave64 tiling elsewhere.
+_GFX946 = _RUN_GPU and detection.get_gcn_arch().split(":")[0] == "gfx946"
+_GFX946_ONLY = unittest.skipUnless(_GFX946, "gfx946-only probe")
 _CODES = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
@@ -33,6 +38,7 @@ def _dequantize_slot_fp4(payload: torch.Tensor, scales: torch.Tensor) -> torch.T
 
 @unittest.skipUnless(_RUN_GPU, "requires HCU_PLUGIN_RUN_GPU_TESTS=1 and an idle HCU GPU")
 class Dsv41Fp4PluginRuntimeGpuTests(unittest.TestCase):
+    @_GFX946_ONLY
     def test_quantize_store_gather_fp4_index_k_roundtrip_and_extremes(self):
         torch.manual_seed(20261203)
         page_size = 64
@@ -154,6 +160,7 @@ class Dsv41Fp4PluginRuntimeGpuTests(unittest.TestCase):
             fp4_indexer._lightop_fp4_op = saved_op
             fp4_indexer._lightop_fp4_op_resolved = saved_resolved
 
+    @_GFX946_ONLY
     def test_jit_overlay_index_k_split_compile_and_store_smoke(self):
         torch.manual_seed(20261205)
         tokens, head_dim, rope_dim, page_size = 8, 128, 64, 64

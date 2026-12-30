@@ -13,6 +13,10 @@ from hcu_sglang import kernel_compat
 from hcu_sglang.utils import detection
 
 _RUN_GPU = os.environ.get("HCU_PLUGIN_RUN_GPU_TESTS") == "1" and torch.cuda.is_available()
+# The FP4 index-k split kernel and the FNUZ macro are the gfx946 (no native
+# FP8) route; the split JIT refuses to build its wave64 tiling elsewhere.
+_GFX946 = _RUN_GPU and detection.get_gcn_arch().split(":")[0] == "gfx946"
+_GFX946_ONLY = unittest.skipUnless(_GFX946, "gfx946-only probe")
 
 
 def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -26,6 +30,7 @@ def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
 
 @unittest.skipUnless(_RUN_GPU, "requires HCU_PLUGIN_RUN_GPU_TESTS=1 and an idle HCU GPU")
 class Dsv411214Fp4PluginGpuTests(unittest.TestCase):
+    @_GFX946_ONLY
     def test_live_gfx946_detection_and_fnuz_jit_macro(self):
         props = torch.cuda.get_device_properties(0)
         arch = props.gcnArchName.split(":")[0]
@@ -143,6 +148,7 @@ class Dsv411214Fp4PluginGpuTests(unittest.TestCase):
             fp4_indexer._lightop_fp4_op = saved_op
             fp4_indexer._lightop_fp4_op_resolved = saved_resolved
 
+    @_GFX946_ONLY
     def test_flydsl_split_k_jit_compile_and_graph_safe_store(self):
         try:
             from hcu_sglang.models.deepseek.current_v4.hcu_backend import fp4_indexer_rope_hip
