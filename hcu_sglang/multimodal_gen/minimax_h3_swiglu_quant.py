@@ -8,10 +8,10 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from hcu_sglang.multimodal_gen import minimax_h3_quant_env as envs
-from hcu_sglang.multimodal_gen.minimax_h3_lightop_gemm import (
-    lightop_gemm_enabled,
-    try_lightop_gemm,
+from hcu_sglang.multimodal_gen.minimax_h3_int8_gemm import (
+    whole_int8_gemm_enabled,
+    is_packed,
+    try_int8_gemm,
 )
 from hcu_sglang.multimodal_gen.minimax_h3_quant import (
     MAX_ROW_QUANT_LINEAR_OFFSET,
@@ -139,7 +139,6 @@ def _eligible_fc2(layer, x):
         or not x.is_cuda
         or x.ndim != 2
         or x.dtype != torch.bfloat16
-        or not envs.SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_LIGHTOP_GEMM_WHOLE
     ):
         return None
 
@@ -155,7 +154,7 @@ def _eligible_fc2(layer, x):
         or type(fc2.quant_method) is not MiniMaxH3Int8LinearMethod
         or not fc2.quant_method.fused
         or fc2.weight.device != x.device
-        or not lightop_gemm_enabled(fc2.weight)
+        or not whole_int8_gemm_enabled(fc2.weight)
     ):
         return None
     return fc2
@@ -167,11 +166,12 @@ def around_mlp_forward(original, layer, x):
         return original(layer, x)
 
     hidden, _ = layer.fc1(x)
-    if hidden.ndim == 2 and hidden.shape[1] == 2 * fc2.weight.shape[1]:
+    k = fc2.weight.shape[0] * 64 if is_packed(fc2.weight) else fc2.weight.shape[1]
+    if hidden.ndim == 2 and hidden.shape[1] == 2 * k:
         quantized = quant_swiglu_rows(hidden)
         if quantized is not None:
             q, sx = quantized
-            result = try_lightop_gemm(q, fc2.weight, sx, fc2.weight_scale_inv)
+            result = try_int8_gemm(q, fc2.weight, sx, fc2.weight_scale_inv)
             if result is not None:
                 return result[: hidden.shape[0]]
 

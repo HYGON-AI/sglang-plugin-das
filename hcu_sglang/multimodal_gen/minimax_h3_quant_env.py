@@ -15,3 +15,14 @@ def __getattr__(name):
         raise AttributeError(name)
     from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
     return get_bool_env_var(name, _DEFAULTS[name])
+
+
+def int8_gemm_backend():
+    import os
+
+    backend = os.environ.get("SGLANG_MINIMAX_H3_INT8_GEMM_BACKEND", "legacy")
+    if backend not in ("legacy", "humming"):
+        raise ValueError(
+            f"Invalid SGLANG_MINIMAX_H3_INT8_GEMM_BACKEND={backend!r}, expected legacy or humming"
+        )
+    return backend
