@@ -45,6 +45,11 @@ def register_hooks():
     if not is_hcu():
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.sampling import penalties
+
+    # On HCU, the adapter can report CUDA capability even though the verify
+    # kernel requires PTX cp.async. Use the host's PyTorch block/tree path.
+    penalties._has_verify_kernel = False
 
     HookRegistry.register(
         "sglang.srt.layers.sampler.Sampler.forward", around_forward, HookType.AROUND

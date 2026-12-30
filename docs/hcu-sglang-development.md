@@ -9092,3 +9092,23 @@ python3 tools/bench_v33_topk.py --rows 6 --widths 131072 \
 ```
 
 本次执行 CPU TopK 契约测试、构建产物检查与 L0。当前移植的 HIP 编译、Graph replay 和整模型回归待在目标环境复验。交接版的 gfx938 profiler 记录覆盖分段 TopK 实际发射，证据对应交接锁定五仓。
+
+## 2026-12-29 DeepSeek V4.1 单机推理与 SGLang 1.0.1
+
+移植 release/sglang_v0.5.22 的两个优化，沿用 main 的 TopK v2、CP 索引排序和 LightOp 默认后端。单机 FP8 和 W4A8 的加载、路由和调度按宿主 1.0.1 接口接入。
+
+### 索引与选择
+
+- 候选块选择来自 5ea56b1 和 3b7026a。默认关闭。设置 `SGLANG_HCU_FAST_CANDIDATE_TOPK=1` 后按页长、块大小与元数据选择实现。保留通用 JIT 和 GLM 的现有路径。
+- BF16 DeepSelect 来自 814bf07。DeepGEMM 分页 FP4 MQA 支持 out_dtype 且 DeepSelect 可用时按条件启用。设置 `SGLANG_HCU_DSV41_BF16_DEEPSELECT=0` 可恢复 FP32。候选块发布还要求启用快速候选选择、TopK v2、块长 8 和 2048 个候选块。候选与完整索引器共享宿主的 TopKSelector。
+- 低压缩比索引器的短行、无效页和块边界用例见 `tests/runtime/test_dsv41_decode_deepselect.py` 和 `test_dsv41_indexer_factory.py`。
+
+### 加载与执行
+
+- 对齐主模型权重名映射、MoE 后端字段和偏置路由分派。MegaMoE 在 KV 预算前使用与 forward 相同的 HCU 缓冲区工厂和缓存键，覆盖 FP8 和 W4A8。调试重复加载时可选 `SGLANG_HCU_DSV41_KEEP_CHECKPOINT_CACHE=1` 保留系统文件页缓存，默认关闭。
+- DSpark 草稿 worker 共享采样参数池。按实际分配的 KV 行宽构造验证掩码，在草稿投影之间使用基类 q_norm，初始化 DP 验证和草稿并行状态。CP Prefill 按 inflight_steps 的批次快照识别分块请求，兼容旧队列入口。
+- 旧的 HCU 验收路径更新了惩罚历史，却漏掉了验收前的 logits 调整。现在将整块草稿交给宿主 VerifyStep，在 adjust 后验收，再由 commit 提交一次历史和 logprob。保留无调整时的模拟贪心分支。HCU 上使用宿主的 PyTorch 实现计算惩罚，避免分派到依赖 PTX cp.async 的 CUDA JIT。对应测试覆盖有、无 logits 调整、采样池共享和后端选择。
+
+### 验证范围
+
+在 gfx938 上使用 SGLang 1.0.1、adapter 92afc308、DeepGEMM 0bf1ba 和 DeepSelect g3c4506。七个运行时测试文件共 37 项通过。比较普通采样和 DSpark 时应显式对齐 repetition_penalty。非单位值会缩放曾生成过的 token 的 logits，在需要多次输出同一个数字的代码题上可能改变答案。此改动保留请求指定的惩罚参数。多机、PD 分离和 gfx946 真机未验证。
