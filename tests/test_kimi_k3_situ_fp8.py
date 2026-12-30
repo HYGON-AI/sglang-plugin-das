@@ -80,11 +80,16 @@ class SituDispatchTests(unittest.TestCase):
             mod, "_hcu_legacy_channel_fp8_deepep_enabled", return_value=True
         ):
             self.assertTrue(mod._use_hcu_legacy_channel_fp8_deepep(layer))
-            self.assertFalse(
+            # MiniMax-M3 SwiGLU-OAI experts ("silu" carrying the gemm1 betas)
+            # take the same kernels; SiTU without both betas stays off the path.
+            self.assertTrue(
                 mod._use_hcu_legacy_channel_fp8_deepep(self._layer("silu", 4.0, 25.0))
             )
             self.assertFalse(
                 mod._use_hcu_legacy_channel_fp8_deepep(self._layer("situ", None, None))
+            )
+            self.assertFalse(
+                mod._use_hcu_legacy_channel_fp8_deepep(self._layer("situ", 4.0, None))
             )
             self.assertEqual(mod._situ_beta_pair(layer), (4.0, 25.0))
 
