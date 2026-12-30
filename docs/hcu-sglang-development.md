@@ -7814,7 +7814,7 @@ gfx938 实机验证使用整理前的临时补丁，配置为 TP8/EP8、交错 C
 
 ## 2026-12-22 Kimi-K2.7-Code INT4 启动配置
 
-`hcu_sglang/recipes.py` 从本地权重配置识别 KimiK25 架构、文本 MoE 形状、BF16 与 compressed-tensors 对称分组 INT4（组长 32，无激活量化）。`launch_configs/kimi-k27-code-w4a16.yaml` 只在 gfx938、TP8、PP1、EP1 和自动 MoE runner 下启用。不依赖目录名；具有相同配置的权重也会匹配。沿用显式环境变量、配置文件、配方默认值的优先级，不修改 Adapter 或算子实现。
+`hcu_sglang/recipes.py` 从本地权重配置识别 KimiK25 架构、文本 MoE 形状、BF16 与 compressed-tensors 对称分组 INT4（组长 32，无激活量化）。内置配方 `kimi-k27-code-w4a16.yaml` 对应 gfx938 + PP1，`kimi-k27-code-w4a16-pp2.yaml` 对应 gfx936 + PP2；两者均要求 TP8、EP1 和自动 MoE runner。启动时需使用包含 `config.json` 的本地权重目录，单独传入远端模型 ID 不会触发上述自动匹配。不依赖目录名；具有相同配置的权重也会匹配。沿用显式环境变量、配置文件、配方默认值的优先级，不修改 Adapter 或算子实现。
 
 从启动脚本移除 `SGLANG_USE_LIGHTOP`、`SGLANG_USE_OPT_CAT`、`SGLANG_USE_MARLIN_W4A16_MOE` 和 `SGLANG_ROCM_USE_AITER_MOE` 后，启动日志确认四项由配方设为 1。`tests/test_recipe_apply_dryrun.py` 覆盖默认值、显式覆盖及不匹配路径。四个相关测试文件共 64 项及 21 个子测试通过。SGLang 1.0.0 与 Adapter 联合启动时，8 个 rank 均记录 Marlin GEMM1+2 图捕获（M=8192、1）；中文问候、多轮记忆与计算、代码生成、8728 token 分块检索均通过，与显式配置的最终文本一致。未逐一跟踪其他算子调用，未验证全量精度、性能或其他设备。
 
@@ -8527,6 +8527,25 @@ SGLang 1.0.0 测试镜像上，同输入对照中原 FA 输出含 NaN，修复�
 - 在 `release/sglang_v1.0.0` 的 `e82bb97` 上运行 `tests/runtime/test_dsv41_prefill_admission.py` 新增用例。真实 `Req` 与 `ScheduleBatch.copy()` 触发原版的 `AttributeError`。修改后 4 个用例通过，覆盖分块请求、结果快照、已完成请求和关闭开关的路径。
 - 8 张 BW1101，SGLang 1.0.0，DeepSeek-V4.1-Flash-1214 Channel FP8，TP8、EP8、CP8，分块 32768，最多 32 个运行请求，关闭前缀缓存，提前回收保持默认开启。对 32767、32768、32769、65537 token 输入分别请求 1 个和 2 至 5 个输出 token，4 对首 token 一致。再同时发送 40 条短请求，重复两轮。88 条流式请求均按指定长度结束，4 次算术或数字复述检查通过，压测后健康检查通过。
 - 验证使用独立的 gfx938 FlashMLA 兼容副本，5 组参考算例通过。该副本未随插件提交。本轮未覆盖多机、推测解码和整模精度评测。
+
+## 2026-12-29 Qwen3.8-Flash 零行 TARGET_VERIFY
+
+在 `release/sglang_v1.0.0` 的 `3a214a76` 上，跨 DP 协调会把填充方式改为 `SUM_LEN`。混合 GDN 模型的空闲 Rank 参与目标验证时可能保留零行。此时 HIP 门控投影对空张量调用 `view(0, -1)` 会报错。
+
+`hcu_sglang/models/qwen/qwen38_verify.py` 通过 `qwen4_exp.register_hooks` 在 HCU 上包装 `Qwen4ExpAttentionDecoderLayer.self_attention`。在 Qwen3.8-Flash-Next 上用 `--json-model-override-args '{"text_config":{"qwen38_flash_empty_verify":true}}'` 显式启用。移除该字段或设为 JSON 布尔值 `false` 即回退到已有实现。
+
+仅处理无 `source_model_type` 的 `qwen4_exp_text`、512 专家、QSA、有输出门、形状为 `[0, 2560]` 的目标验证。要求注意力 DP 大于 1，注意力 TP、CP、DCP 均为 1，未开启序列并行且输入未切分。只返回本地空张量，调用方继续执行注意力边界和 FFN。其他输入交给原方法。
+
+```bash
+python3 -m unittest discover -s tests -p test_qwen38_verify.py -v
+python3 -m unittest discover -s tests -p test_around_hook_pairs.py -v
+PYTHONPATH=. HIP_VISIBLE_DEVICES=0 python3 tests/runtime/qwen38_empty_verify.py
+PYTHONPATH=. NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME=lo GLOO_SOCKET_IFNAME=lo torchrun --standalone --nproc-per-node=8 tests/runtime/qwen38_empty_verify.py
+```
+
+实测使用 BW1101（gfx938）、Python 3.10、海光 SGLang 1.0.0 和 BF16。固定初始 `MAX_LEN`，在实际批次准备方法进入填充前读取末组的行数和请求数。输入各组行数为 `[32,4,4,4,4,4,4,0]`。关协调时为 `(32,8)`，开协调时为 `(0,0)`。原始路径和默认关闭均复现异常。启用后空组完成边界和 FFN 调用，1、4、32 行对照输出逐位相同，八组均完成一次真实 all-reduce。
+
+测试固定混合模型标志和并行上下文，独立安装本次 hook，实际调用 HIP 门控和解码层。QKV 投影使用切片，稀疏选块、注意力计算、边界与 FFN 使用测试替身。完整模型调度、图回放、端到端精度与吞吐、配套 adapter 全量加载未验证。
 
 ## 2026-12-29 DeepSeek-V4.1 CP8 的 FP8 MegaMoE 解码填充
 

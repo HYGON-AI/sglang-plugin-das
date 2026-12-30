@@ -64,11 +64,11 @@ class RecipeError(RuntimeError):
 # the cookbook scripts.  Keeping the small, stable operator selection here
 # makes the Plugin self-contained while preserving the same model matching,
 # precedence, and explicit-environment override behaviour.
-_BUILTIN_RECIPES = {
-    "kimi-k27-code-w4a16.yaml": {
+def _kimi_k27_recipe(name: str, arch: str, pp_size: str) -> dict:
+    return {
         "version": 1,
-        "name": "kimi-k27-code-w4a16",
-        "hcu_archs": ["gfx938"],
+        "name": name,
+        "hcu_archs": [arch],
         "match": {
             "architecture": "KimiK25ForConditionalGeneration",
             "model_type": "kimi_k25",
@@ -84,7 +84,7 @@ _BUILTIN_RECIPES = {
             "quantization": [None, "compressed-tensors"],
             "tp_size": "8",
             "ep_size": "1",
-            "pp_size": "1",
+            "pp_size": pp_size,
             "moe_runner_backend": "auto",
         },
         "env": {
@@ -93,7 +93,13 @@ _BUILTIN_RECIPES = {
             "SGLANG_USE_MARLIN_W4A16_MOE": "1",
             "SGLANG_ROCM_USE_AITER_MOE": "1",
         },
-    },
+    }
+
+
+# Keep architecture and PP paired: do not enable untested cross-products.
+_BUILTIN_RECIPES = {
+    "kimi-k27-code-w4a16.yaml": _kimi_k27_recipe("kimi-k27-code-w4a16", "gfx938", "1"),
+    "kimi-k27-code-w4a16-pp2.yaml": _kimi_k27_recipe("kimi-k27-code-w4a16-pp2", "gfx936", "2"),
     "kimi-k3-w4a8.yaml": {
         "version": 1,
         "name": "kimi-k3-w4a8",
