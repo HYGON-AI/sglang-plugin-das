@@ -7,8 +7,8 @@ from types import MethodType
 
 import torch
 from sglang.srt.layers.moe.utils import (
+    draft_own_moe_a2a_backend,
     get_moe_a2a_backend,
-    get_speculative_moe_a2a_backend,
 )
 from sglang.srt.managers.scheduler_components import dp_attn as dp
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_spec
@@ -35,10 +35,12 @@ def after_init(result, self):
 
 
 def _shared_deepep(num_dp_ranks):
-    return num_dp_ranks > 1 and (
-        get_moe_a2a_backend().is_deepep()
-        or get_speculative_moe_a2a_backend().is_deepep()
-    )
+    if num_dp_ranks <= 1:
+        return False
+    target = get_moe_a2a_backend()
+    # sglang v1.0.1 dropped get_speculative_moe_a2a_backend(): the draft's own
+    # all-to-all is now --speculative-moe-a2a-backend, else the target's.
+    return target.is_deepep() or draft_own_moe_a2a_backend(target).is_deepep()
 
 
 def around_skip(original, num_dp_ranks):
