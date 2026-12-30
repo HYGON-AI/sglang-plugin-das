@@ -144,6 +144,13 @@ SAFE_AROUND_PAIRS: dict[str, str] = {
     "sglang.srt.arg_groups.parallel_hook.handle_eplb_and_dispatch":
         "placement and integration each call original(server_args) first, then "
         "apply their own validation; neither can skip the other",
+    "sglang.srt.model_executor.runner_backend.full_cuda_graph_backend."
+    "FullCudaGraphBackend.capture_one":
+        "DeepEP graph capture records the dispatch events of the forward it wraps "
+        "and stores the record on the backend; Qwen4 target-verify scratch scopes "
+        "its capture context around the forward and attaches the buffers after "
+        "capture; each wraps only forward_fn and always calls original, so either "
+        "order keeps both",
 }
 
 # Target -> exception type name that made it unresolvable, in encounter order.
