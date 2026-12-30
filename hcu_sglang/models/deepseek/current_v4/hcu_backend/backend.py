@@ -5,6 +5,7 @@ from hcu_sglang.models.deepseek.current_v4.flat_kv_dequant import dequantize_spa
 from .candidate_carrier import aligned_candidate_scores
 import enum
 import functools
+import inspect
 import itertools
 import logging
 import os
@@ -17,6 +18,7 @@ import torch.nn.functional as F
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import can_use_swapab_attention
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.dequant_k_cache import cast_q_fp8_for_q8kv8_prefill, dequantize_k_cache_paged, fp8_dtype, gather_dequant_requant_fp8_paged, gather_upconvert_k_cache_paged, q8kv8_padded_num_heads
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.fp4_indexer import fp4_index_logits_decode
+from hcu_sglang.models.deepseek.current_v4.hcu_backend import decode_select
 from hcu_sglang.models.deepseek.current_v4.hcu_backend.lightop_indexer import (
     lightop_paged_indexer_available, lightop_paired_rows_available, mqa_logits_int8_chunk,
     paged_mqa_logits_int8, validate_int8_indexer,
@@ -911,6 +913,23 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             return SharedReadEnds.PRE_REPLAY
         return super().shared_read_ends(fm)
 
+    def _init_v41_indexers(self, cfg):
+        from sglang.srt.layers.attention.dsv4 import v41_indexer
+
+        common = dict(token_to_kv_pool=self.token_to_kv_pool, req_to_token=self.req_to_token)
+        # 1.0.1 shares one low-ratio selector across the candidate and full paths.
+        if hasattr(v41_indexer, "TopKSelector"):
+            common["selector"] = v41_indexer.TopKSelector(self.dsa_topk_backend, device=self.device)
+        self.prefill_candidates, self.decode_candidates = make_candidate_indexer(
+            page_size=self.page_size,
+            candidate_topk_blocks=getattr(cfg, "candidate_topk_blocks", 0),
+            candidate_block_size=getattr(cfg, "candidate_block_size", 0),
+            **common,
+        )
+        if sglang_has_kv_storage() or "selector" in common:
+            common.update(index_heads=int(cfg.index_n_heads), index_topk=self.index_topk)
+        self.full_topk_indexer = make_full_topk_indexer(**common)
+
     def __init__(self, model_runner: ModelRunner, skip_prefill: bool=False, speculative_step_id=0, topk=0, speculative_num_steps=0):
         super().__init__()
         self.model_runner = model_runner
@@ -952,12 +971,9 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
             .gcnArchName.split(":")[0]
             .startswith(("gfx936", "gfx938"))
         )
-        (self.prefill_candidates, self.decode_candidates) = make_candidate_indexer(token_to_kv_pool=self.token_to_kv_pool, req_to_token=self.req_to_token, page_size=self.page_size, candidate_topk_blocks=getattr(cfg, 'candidate_topk_blocks', 0), candidate_block_size=getattr(cfg, 'candidate_block_size', 0))
+        self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
         self.index_topk = getattr(cfg, 'index_topk', DEFAULT_INDEX_TOPK)
-        indexer_kwargs = {}
-        if sglang_has_kv_storage():
-            indexer_kwargs = dict(index_heads=int(cfg.index_n_heads), index_topk=self.index_topk)
-        self.full_topk_indexer = make_full_topk_indexer(token_to_kv_pool=self.token_to_kv_pool, req_to_token=self.req_to_token, **indexer_kwargs)
+        self._init_v41_indexers(cfg)
         candidate_topk_blocks = getattr(cfg, 'candidate_topk_blocks', 0)
         if _is_hcu and candidate_topk_blocks > 0:
             init_candidate_stream()
@@ -979,7 +995,6 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         self._source_proj_bufs: Dict[int, list] = {}
         self.skip_mid_chunk_decoder: bool = self.enable_decoder_swa_bounded_replay and envs.SGLANG_DSV41_SKIP_MID_CHUNK_DECODER.get()
         self.skip_late_layers: bool = False
-        self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
         self.dsv4_prefill_backend = getattr(kernel, 'dsv4_prefill_backend', 'auto')
         if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
             if not get_platform().is_sm90:
@@ -2023,7 +2038,17 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
         self.draft_extend_num_tokens_per_req = max_num_tokens // max_bs if max_bs > 0 else 1
         if self.is_draft_runner:
             self.cuda_graph_swa_out_cache_loc = torch.zeros(max_num_tokens, dtype=torch.int32, device=self.device)
-        self._verify_mask = maybe_create_verify_mask(is_draft_runner=self.is_draft_runner, skip_prefill=False, max_bs=max_bs, max_context_len=self.max_context_len, num_draft_tokens=self.speculative_num_draft_tokens, device=self.device, is_read=False)
+        # 1.0.1 sizes the mask from the allocated request table, which can
+        # include padding beyond the model context. Keep the legacy API intact.
+        if "max_kv_len" in inspect.signature(maybe_create_verify_mask).parameters:
+            length = {"max_kv_len": self.req_to_token_pool.row_width}
+        else:
+            length = {"max_context_len": self.max_context_len}
+        self._verify_mask = maybe_create_verify_mask(
+            is_draft_runner=self.is_draft_runner, skip_prefill=False, max_bs=max_bs,
+            num_draft_tokens=self.speculative_num_draft_tokens, device=self.device,
+            is_read=False, **length,
+        )
 
     @property
     def verify_mask(self) -> Optional[VerifyMask]:
@@ -3196,7 +3221,18 @@ class DeepseekV4AttnBackend(AttentionBackend, C4IndexerBackendMixin, CompressorB
                 metadata.max_compressed_seq_len, metadata.compressed_page_size,
             )
         else:
-            logits = deep_gemm_fp4_paged_mqa_logits((q_fp4, q_sf), k_cache, weights, metadata.compressed_seq_lens, metadata.page_table, metadata.deep_gemm_metadata, metadata.max_compressed_seq_len, table_block_size=metadata.compressed_page_size, rows_per_request=metadata.rows_per_request)
+            use_deep_select = decode_select.eligible(page_indices, raw_indices)
+            logits = deep_gemm_fp4_paged_mqa_logits(
+                (q_fp4, q_sf), k_cache, weights, metadata.compressed_seq_lens,
+                metadata.page_table, metadata.deep_gemm_metadata,
+                metadata.max_compressed_seq_len, table_block_size=metadata.compressed_page_size,
+                rows_per_request=metadata.rows_per_request, bf16=use_deep_select,
+            )
+            if use_deep_select:
+                return decode_select.transform(
+                    logits, metadata.compressed_seq_lens, metadata.page_table,
+                    page_indices, metadata.compressed_page_size,
+                )
         topk_transform_paged_from_metadata(logits, metadata, page_indices, raw_indices)
 
     def _low_ratio_index_topk_sm90_decode(self, layer, x, q_lora, req, pos) -> None:
