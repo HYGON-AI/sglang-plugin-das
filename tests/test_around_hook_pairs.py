@@ -240,9 +240,10 @@ def probe(plugin, mode):
     expected = {
         # RMSNorm.forward_cuda and CompressedTensorsLinearMethod.apply carry one
         # HCU-gated hook each on top of the unconditional one; both are audited in
-        # hook_guard.SAFE_AROUND_PAIRS.
-        (HCU, "default"): 12,
-        (HCU, "options"): 17,
+        # hook_guard.SAFE_AROUND_PAIRS. So is FullCudaGraphBackend.capture_one,
+        # where the DeepEP graph-capture hook meets qwen4_verify's scratch scope.
+        (HCU, "default"): 13,
+        (HCU, "options"): 18,
         (HCU, "day0"): 0,
         (MINIMAX, "default"): 0,
         (MINIMAX, "options"): 2,
