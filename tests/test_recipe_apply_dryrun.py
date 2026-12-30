@@ -61,6 +61,24 @@ def test_kimi_operator_defaults_and_overrides(kimi_checkpoint, monkeypatch):
     assert calls == [defaults, dict(defaults, SGLANG_USE_MARLIN_W4A16_MOE="0", SGLANG_USE_OPT_CAT="0")]
 
 
+def test_kimi_k27_gfx936_pp2_defaults(kimi_checkpoint, monkeypatch):
+    detection = sys.modules["hcu_sglang.utils.detection"]
+    monkeypatch.setattr(detection, "_detection_arch", lambda: "gfx936:sramecc+")
+    monkeypatch.setattr(recipes, "_operator_config", lambda: {})
+    argv = kimi_checkpoint + ["--pp-size", "2", "--nnodes", "2"]
+    defaults = dict.fromkeys(("SGLANG_USE_LIGHTOP", "SGLANG_USE_OPT_CAT",
+                              "SGLANG_USE_MARLIN_W4A16_MOE", "SGLANG_ROCM_USE_AITER_MOE"), "1")
+    for key in defaults:
+        monkeypatch.delenv(key, raising=False)
+    calls = _capture_kimi_options(monkeypatch, defaults)
+    for option in ("--ep=8", "--tp=4", "--moe-runner-backend=triton", "--quantization=fp8"):
+        assert recipes.apply(argv=argv + [option]) == {}
+    assert recipes.apply(argv=argv) == defaults
+    monkeypatch.setenv("SGLANG_USE_MARLIN_W4A16_MOE", "0")
+    recipes.apply(argv=argv)
+    assert calls == [defaults, dict(defaults, SGLANG_USE_MARLIN_W4A16_MOE="0")]
+
+
 @pytest.mark.parametrize("extra", [["--tp=4"], ["--pp", "2"], ["--ep-size=8"],
                                    ["--moe-runner-backend=triton"], ["--quantization=fp8"]])
 def test_kimi_other_launch_modes_are_untouched(kimi_checkpoint, extra):
