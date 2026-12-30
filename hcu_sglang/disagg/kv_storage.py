@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from . import glm_loop
+
 
 def _view(pool):
     return pool.layer_router.wrapped_view() or pool
@@ -26,6 +28,7 @@ def after_owner_region(region, token_to_kv_pool):
         return region
     ids = pool.get_kv_layer_ids()
     ids = _global_ids(token_to_kv_pool, pool, ids)
+    glm_loop.check_owned(token_to_kv_pool, "full", ids)
     return replace(region, layer_ids=_checked(ids, region.ptrs, "MLA"))
 
 
@@ -84,6 +87,9 @@ def after_static_entries(
     owner = result.owner_view
     if not hasattr(owner, "get_index_k_cache_transfer_abi"):
         return result
+    transfer = getattr(owner, "hcu_loop_transfer", None)
+    if transfer is not None and draft_token_to_kv_pool is not None:
+        glm_loop.check_draft(transfer, _view(draft_token_to_kv_pool), total_kv_layers)
     pools = [token_to_kv_pool]
     if draft_token_to_kv_pool is not None:
         draft = _view(draft_token_to_kv_pool)
@@ -106,7 +112,10 @@ def after_static_entries(
                 sub_pool=f"state{len(entries)}", part="", state_type=state_type
             )
             entries.append(entry)
-        regions[entry.sub_pool] = _index_region(pools, total_kv_layers, tail=tail)
+        region = _index_region(pools, total_kv_layers, tail=tail)
+        if transfer is not None and not tail:
+            region = glm_loop.index_region(token_to_kv_pool, region, has_draft=len(pools) > 1)
+        regions[entry.sub_pool] = region
     return replace(result, regions=regions, wire_entries=tuple(entries))
 
 
@@ -120,6 +129,12 @@ def build_kv_layer_ids(
     storage,
 ):
     region = storage.regions(storage.owner)
+    transfer = getattr(getattr(token_to_kv_pool, "full_kv_pool", None), "hcu_loop_transfer", None)
+    if transfer is not None:
+        draft = _view(draft_token_to_kv_pool) if draft_token_to_kv_pool is not None else None
+        glm_loop.check_draft(transfer, draft, num_hidden_layers)
+        if num_draft_entries != int(draft is not None):
+            raise ValueError("GLM Loop NextN requires exactly one KV entry per draft")
     if region.layer_ids:
         _checked(region.layer_ids, region.ptrs, "KV owner")
     if (
@@ -145,6 +160,10 @@ def build_kv_layer_ids(
         num_hidden_layers=num_hidden_layers,
         storage=storage,
     )
+    if transfer is not None:
+        expected = list(region.layer_ids) + [transfer.depth] * num_draft_entries
+        if ids != expected:
+            raise ValueError("GLM Loop target and NextN KV IDs must use separate bands")
     if ids and len(ids) != len(region.layer_ids) + num_draft_entries:
         raise ValueError("Missing target or draft layer IDs")
     return ids
@@ -163,6 +182,10 @@ def setup_state_kv_args(
     empty_corrector_context=False,
 ):
     owner = storage.view(storage.owner)
+    transfer = getattr(owner, "hcu_loop_transfer", None)
+    if transfer is not None:
+        kv_args.hcu_loop_transfer = transfer
+        kv_args.prefill_end_layer = transfer.end
     abi = getattr(owner, "get_index_k_cache_transfer_abi", None)
     if abi is not None:
         kv_args.hcu_glm_dsa = True
@@ -245,6 +268,8 @@ def around_send_kvcache(
 
 
 def register_hooks():
+    from importlib.util import find_spec
+
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     from . import pp_nextn, storage_queues
@@ -268,6 +293,35 @@ def register_hooks():
         around_send_kvcache,
         HookType.AROUND,
     )
+    if find_spec("sglang") and find_spec("sglang.srt.mem_cache.glm_loop_layer_split"):
+        from sglang.srt.disaggregation import prefill
+
+        if hasattr(prefill, "_set_stage_list_offsets"):
+            HookRegistry.register(
+                "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_hybrid_mla_swa_kv_pool",
+                glm_loop.after_build_pool,
+                HookType.AFTER,
+            )
+            HookRegistry.register(
+                "sglang.srt.disaggregation.prefill._set_stage_list_offsets",
+                glm_loop.stage_offsets,
+                HookType.AROUND,
+            )
+            HookRegistry.register(
+                "sglang.srt.disaggregation.common.conn.CommonKVManager._is_aux_writer",
+                glm_loop.aux_writer,
+                HookType.AROUND,
+            )
+            HookRegistry.register(
+                "sglang.srt.arg_groups.glm_loop_hook.validate_glm_loop_server_args",
+                pp_nextn.validate_glm_loop,
+                HookType.AROUND,
+            )
+            HookRegistry.register(
+                "sglang.srt.disaggregation.prefill.PrefillBootstrapQueue._init_kv_manager",
+                pp_nextn.before_prefill_manager,
+                HookType.BEFORE,
+            )
     storage_queues.register_hooks()
     pp_nextn.register_hooks()
 
@@ -299,6 +353,8 @@ def validate_peer(original, manager, registration_info):
     if not getattr(args, "hcu_glm_dsa", False):
         return original(manager, info)
     try:
+        if getattr(args, "hcu_loop_transfer", None) is not None:
+            glm_loop.validate_peer(args, info)
         for i, kind in enumerate(args.state_types):
             if kind not in (StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL):
                 continue
@@ -354,7 +410,25 @@ def send_extra(
     args, info = manager.kv_args, target_rank_registration_info
     if not getattr(args, "hcu_glm_dsa", False) or info is None:
         return original(manager, req, prefill_state_indices, executor, info)
-    indices = list(prefill_state_indices)
+    indices = list(prefill_state_indices) if prefill_state_indices is not None else []
+    if getattr(args, "hcu_loop_transfer", None) is not None:
+        from sglang.srt.disaggregation.utils import align_window_tails
+
+        dst = req.dst_state_indices if req.dst_state_indices is not None else []
+        indices = align_window_tails(args, indices, dst)
+        for i, kind in enumerate(args.state_types):
+            if kind not in (StateType.SWA, StateType.DSA) or not args.state_data_ptrs[i]:
+                continue
+            if (
+                i >= len(indices) or indices[i] is None
+                or i >= len(dst) or dst[i] is None
+                or len(indices[i]) != len(dst[i])
+            ):
+                manager.conclude_failure(
+                    bootstrap_room=req.room,
+                    failure_reason=f"GLM Loop {kind.value} state page count mismatch",
+                )
+                return -1
     for i, kind in enumerate(args.state_types):
         if i >= len(indices) or indices[i] is None:
             continue
