@@ -50,7 +50,6 @@ def around_select_prefill_tokens(original, indexer, q, compressed_keys, row_star
     if max_row_keys is not None:
         original = partial(original, max_row_keys=max_row_keys)
     if defer_expansion:
-        from functools import partial
         original = partial(original, defer_expansion=True)
     if isinstance(compressed_keys, CompletePrefillInputs):
         if (not defer_expansion and max_row_keys is None
