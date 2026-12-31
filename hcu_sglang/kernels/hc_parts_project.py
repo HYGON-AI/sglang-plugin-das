@@ -5,7 +5,7 @@
 ``lightop.hc_mix_stats_sinkhorn_bf16x3`` is the prefill path the V4.1 HCU
 dispatch picks for 4096 <= rows <= 65536. It cuts K into 80 compensated slices
 and pays a partial-buffer round trip per slice, about 1.0 ms for the live
-``[4096, 20480]`` chunk on BW1100 / gfx938.
+``[4096, 20480]`` chunk on gfx938 / gfx938.
 
 One K loop instead reads X once, accumulates the three bf16 weight parts in
 fp32 with three ``tl.dot``s over the same operand tile, and keeps the row sum

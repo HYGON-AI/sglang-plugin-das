@@ -4,6 +4,7 @@ from typing import Any, Callable
 
 import torch
 
+from hcu_sglang.sampling import needs_min_p, sampling_seeds
 from hcu_sglang.utils.detection import is_hcu
 
 
@@ -17,8 +18,8 @@ def _uses_hcu_mtp(max_top_k: Any, sampling_info: Any) -> bool:
         spec.speculative_algorithm in ("EAGLE", "NEXTN")
         and spec.speculative_eagle_topk == 1
         and not spec.speculative_use_rejection_sampling
-        and sampling_info.sampling_seed is None
-        and not sampling_info.need_min_p_sampling
+        and sampling_seeds(sampling_info) is None
+        and not needs_min_p(sampling_info)
     )
 
 
