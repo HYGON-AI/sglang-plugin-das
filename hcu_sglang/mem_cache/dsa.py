@@ -360,6 +360,31 @@ def _compat_index_scale_continuous(pool, layer_id, seq_len, page_indices):
     return scale
 
 
+def _hybrid_index_method(name: str):
+    from hcu_sglang.mem_cache.glm5_index_cache import _index_pool_and_layer
+
+    def forward(self, layer_id: int, *args, **kwargs):
+        pool, local_layer = _index_pool_and_layer(self, layer_id)
+        return getattr(pool, name)(local_layer, *args, **kwargs)
+
+    return forward
+
+
+def _install_hybrid_index_members(hybrid) -> None:
+    if not hasattr(hybrid, "index_k_cache_mode"):
+        hybrid.index_k_cache_mode = property(lambda self: self.full_kv_pool.index_k_cache_mode)
+    for name in (
+        "get_index_k_buffer",
+        "set_index_k_buffer",
+        "get_index_k_continuous",
+        "get_index_k_scale_continuous",
+        "set_index_k_int8_buffer",
+        "dequantize_index_k_int8_paged",
+    ):
+        if not hasattr(hybrid, name):
+            setattr(hybrid, name, _hybrid_index_method(name))
+
+
 def _install_compat_members() -> None:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
     from hcu_sglang.mem_cache import dsa_pool_methods as P
@@ -386,6 +411,9 @@ def register_hooks() -> None:
 
     glm53_index_k_host.register_hooks()
     _install_compat_members()
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+    _install_hybrid_index_members(HybridLinearKVPool)
     target = "sglang.srt.mem_cache.memory_pool.DSATokenToKVPool"
     hooks = {
         "get_device_pool_infos": around_get_device_pool_infos,
