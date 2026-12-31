@@ -151,9 +151,43 @@ class DSATopKBackend(Enum):
         row_starts: Optional[torch.Tensor] = None,
         batch_idx_list: Optional[List[int]] = None,
         force_unfused_topk: bool = False,
+        glm_top2048: bool = False,
+        glm_v3: bool = False,
+        paged_rows: Optional[slice] = None,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
+
+        if glm_top2048:
+            if glm_v3:
+                from hcu_sglang.glm54.topk import glm_top2048 as select
+            else:
+                from .glm_topk import glm_top2048 as select
+
+            if topk != 2048:
+                raise ValueError("GLM Loop V3 requires K=2048")
+            pages = requests = offsets = None
+            if topk_transform_method == TopkTransformMethod.PAGED:
+                pages = attn_metadata.real_page_table
+                if batch_idx_list is not None:
+                    requests = batch_idx_list
+                elif paged_rows is not None:
+                    pages = pages[paged_rows]
+                elif row_starts is not None or attn_metadata.token_to_batch_idx is not None:
+                    requests = attn_metadata.token_to_batch_idx
+                    if requests is None:
+                        raise ValueError("Missing packed GLM row-to-request mapping")
+            elif topk_transform_method == TopkTransformMethod.RAGGED:
+                offsets = topk_indices_offset
+                if offsets is None:
+                    raise ValueError("Missing ragged GLM TopK offsets")
+            else:
+                raise ValueError("Unsupported GLM TopK mapping")
+            return select(
+                logits, lengths, starts=row_starts, requests=requests,
+                pages=pages, page_size=attn_metadata.page_size, offsets=offsets,
+                workspace=attn_metadata.glm_workspace,
+            )
 
         # Decode-shaped PAGED top-k for the SGL backend (plain decode AND spec
         # verify / draft-extend, whose expanded rows match the same shape) routes

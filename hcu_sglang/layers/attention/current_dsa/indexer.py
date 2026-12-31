@@ -75,11 +75,7 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     is_graph_dsa_split_op_surface,
     is_in_breakable_cuda_graph,
     logger,
-    logits_head_gate_graph,
     maybe_capture_indexer_topk,
-    mqa_logits_budget_bytes,
-    mqa_logits_should_chunk,
-    mqa_logits_static_budget_bytes,
     pcg_dsa_indexer_prefill_split,
     pick_dsl_expand,
     prepare_aiter_rope_caches,
@@ -87,7 +83,6 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     resolve_fp8_mqa_logits_fn,
     resolve_fp8_paged_mqa_logits_fn,
     resolve_num_sms,
-    scale_head_gate_graph,
     torch,
 )
 from sglang.srt.utils import get_bool_env_var
@@ -96,13 +91,10 @@ from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged
 from hcu_sglang.layers.attention.current_dsa.paged_mqa_logits_backend import DSAPagedMQALogitsBackend, use_native_paged_mqa_schedule
 from hcu_sglang.layers.attention.current_dsa.mqa_schedule import resolve_paged_mqa_logits_metadata_fn
 from hcu_sglang.utils.detection import is_hcu, is_hcu_native_fp8_supported
-_is_hcu = is_hcu()
-_HCU_MQA_REQUEST_SPLIT_LOGGED = False
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip and not _is_hcu
-_use_aiter_preshuffle = not _is_hcu and aiter_can_use_preshuffle_paged_mqa()
-from hcu_sglang.layers.attention.current_dsa.rotation import rotate_activation, hadamard_transform_optimized
+from hcu_sglang.layers.attention.current_dsa.rotation import rotate_activation, hadamard_transform_optimized as hadamard_transform_optimized
 from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import effective_forward_mode
 from hcu_sglang.layers.attention.current_dsa.dsa_topk_backend import TopkTransformMethod
+from hcu_sglang.glm54.draft_prefill import tail_windows
 from hcu_sglang.layers.attention.current_dsa.mqa_request_split import iter_mqa_chunks
 from hcu_sglang.layers.attention.current_dsa.hcu_sparse_mqa import lightop_sparse_mask_api_available, select_lightop_sparse_mqa_route
 from hcu_sglang.layers.attention.current_dsa.gate_scale import fused_get_logits_head_gate_triton, prefill_gate_k1
@@ -115,9 +107,30 @@ from hcu_sglang.layers.attention.current_dsa.mqa_logits_utils import (
     MQA_LOGITS_TOTAL_MEM_FRACTION,
     mqa_logits_budget_bytes,
     mqa_logits_free_mem_bytes,
+    mqa_logits_free_mem_fraction,
     mqa_logits_should_chunk,
     mqa_logits_static_budget_bytes,
 )
+
+_is_hcu = is_hcu()
+_HCU_MQA_REQUEST_SPLIT_LOGGED = False
+_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip and not _is_hcu
+_use_aiter_preshuffle = not _is_hcu and aiter_can_use_preshuffle_paged_mqa()
+
+if _is_cuda or _is_hip:
+    from sglang.srt.layers.attention.dsa.dsa_indexer import (
+        logits_head_gate_graph,
+        scale_head_gate_graph,
+    )
+
+
+def _index_cache(pool, layer_id):
+    if _is_hcu and hasattr(pool, "WINDOW_SUB_POOL") and hasattr(pool, "layers_mapping"):
+        route = pool.layer_router.read(layer_id)
+        if route.view is not pool.full_kv_pool:
+            raise ValueError("Window layers must reuse the full layer's Top-K")
+        return route.view, route.view_layer_id
+    return pool, layer_id
 
 
 def _hcu_paged_mqa_logits(
@@ -150,6 +163,58 @@ def _lightop_ragged_mqa_key(k: torch.Tensor) -> torch.Tensor:
     return k
 
 
+_MQA_LIVE_BYTES = 256 << 20
+_MQA_K_TILE = 128
+
+
+def _mqa_window_rows(width, topk, budget=0, *, fused=False, bf16=False):
+    stride = (width + _MQA_K_TILE - 1) // _MQA_K_TILE * _MQA_K_TILE
+    live = min(budget or _MQA_LIVE_BYTES, _MQA_LIVE_BYTES)
+    scores = stride * MQA_LOGITS_BYTES_PER_ELEM
+    if fused:
+        from hcu_sglang.glm54.topk import plan_top2048
+
+        scratch = plan_top2048(1, stride).nbytes
+    else:
+        scratch = 12 * stride
+    row_bytes = scores + scratch + topk * 32
+    if row_bytes > _MQA_LIVE_BYTES:
+        raise RuntimeError("MQA minimum row window exceeds the live memory limit")
+    rows = max(1, live // max(1, row_bytes))
+    if bf16 and rows >= 128:
+        rows = rows // 128 * 128
+    return rows
+
+
+def _mqa_visible_ends(ke, rows, width):
+    if get_is_capture_mode() or (ke.is_cuda and torch.cuda.is_current_stream_capturing()):
+        return [width] * ((len(ke) + rows - 1) // rows)
+    if len(ke) <= rows:
+        return [int(ke.max().item())] if len(ke) else []
+    full = len(ke) // rows * rows
+    ends = ke[:full].reshape(-1, rows).amax(dim=1)
+    if full < len(ke):
+        ends = torch.cat((ends, ke[full:].amax().view(1)))
+    return ends.tolist()
+
+
+# Both planners run after full Index-K store and LayerSplit reads.
+iter_mqa_chunks = tail_windows(iter_mqa_chunks)
+
+
+@tail_windows
+def _bounded_mqa_chunks(slices, ke, topk, budget, *, fused, bf16):
+    for q_start, q_end, k_start, k_end in slices:
+        width = k_end - k_start
+        rows = _mqa_window_rows(width, topk, budget, fused=fused, bf16=bf16)
+        ends = ke[q_start:q_end]
+        if k_start:
+            ends = ends - k_start
+        visible = _mqa_visible_ends(ends, rows, width)
+        for start, limit in zip(range(q_start, q_end, rows), visible, strict=True):
+            yield start, min(start + rows, q_end), k_start, k_end, limit
+
+
 def _hcu_mqa_logits(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -159,7 +224,14 @@ def _hcu_mqa_logits(
     kv_scale: Optional[torch.Tensor],
     *,
     clean_logit: bool = True,
+    max_ke: int | None = None,
 ) -> torch.Tensor:
+    if max_ke is not None:
+        tiles = max(1, (max_ke + _MQA_K_TILE - 1) // _MQA_K_TILE)
+        end = min(kv.shape[0], tiles * _MQA_K_TILE)
+        kv = kv[:end]
+        if kv_scale is not None:
+            kv_scale = kv_scale[:end]
     return lightop_attention.mqa_logits(
         q,
         _lightop_ragged_mqa_key(kv),
@@ -174,6 +246,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+    tp_split_min_rows: Optional[int] = None
     _MQA_LOGITS_BYTES_PER_ELEM = MQA_LOGITS_BYTES_PER_ELEM
     _MQA_LOGITS_STATIC_SKIP_ELEMS = MQA_LOGITS_STATIC_SKIP_ELEMS
     _MQA_LOGITS_TOTAL_MEM_FRACTION = MQA_LOGITS_TOTAL_MEM_FRACTION
@@ -217,6 +290,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.head_dim = index_head_dim
         self.rope_head_dim = rope_head_dim
         self.index_topk = index_topk
+        text_config = getattr(config, "text_config", None) or config
+        self._hcu_glm_loop_indexer = (
+            _is_hcu and index_topk == 2048
+            and getattr(text_config, "model_type", None) in ("glm_loop", "glm_loop_text")
+        )
+        if self._hcu_glm_loop_indexer and get_parallel().attn_tp_size > 1:
+            self.tp_split_min_rows = getattr(text_config, "tp_split_min_rows", 1)
         self.q_lora_rank = q_lora_rank
         self.layer_id = layer_id
         self.is_neox_style = is_neox_style
@@ -231,8 +311,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         from sglang.srt.configs.model_config import is_glm_moe_dsa
 
         self.hcu_glm_dsa_bf16_head_gates = _is_hcu and is_glm_moe_dsa(config)
+        self.uses_mrope = bool(rope_scaling and "mrope_section" in rope_scaling)
         self.use_dsa_indexer_fusion = (
             not self.glm5_next_fp32_head_gates
+            and not self.uses_mrope
             and _is_cuda
             and not _is_hcu
             and not envs.SGLANG_DISABLE_DSA_INDEXER_FUSION.get()
@@ -249,6 +331,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         )
         self.use_aiter_fused_fp8_writer = (
             aiter_fused_fp8_requested
+            and not self.uses_mrope
             and not index_k_uses_rmsnorm
             and fused_fp8_writer_geometry_supported(
                 self.head_dim, self.rope_head_dim, self.block_size
@@ -1058,24 +1141,33 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             query, _ = self.wq_b(q_lora)
             query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
             key, _ = self.wk(x)
-            if key.ndim == 2:
-                key = key.view(key.shape[0], -1, self.head_dim)
+            if self.uses_mrope:
+                key = self.k_norm(key)
+                q_rot = query[..., : self.rope_head_dim]
+                k_rot = key[..., : self.rope_head_dim]
+                q_pe, k_pe = self.rotary_emb(positions, q_rot, k_rot)
+                self._update_rope_guarded(q_rot, q_pe)
+                self._update_rope_guarded(k_rot, k_pe)
+                key = key.view(key.shape[0], 1, self.head_dim)
+            else:
+                if key.ndim == 2:
+                    key = key.view(key.shape[0], -1, self.head_dim)
 
-            lightop_attention.fuse_layernorm_rotary_embedding(
-                positions,
-                query,
-                key,
-                self.head_dim,
-                self._indexer_cos_sin_cache,
-                False,
-                None,
-                None,
-                self.k_norm.weight,
-                getattr(self.k_norm, "bias", None),
-                None,
-                None,
-                self.k_norm.variance_epsilon,
-            )
+                lightop_attention.fuse_layernorm_rotary_embedding(
+                    positions,
+                    query,
+                    key,
+                    self.head_dim,
+                    self._indexer_cos_sin_cache,
+                    False,
+                    None,
+                    None,
+                    self.k_norm.weight,
+                    getattr(self.k_norm, "bias", None),
+                    None,
+                    None,
+                    self.k_norm.variance_epsilon,
+                )
             query = rotate_activation(query, apply_scale=apply_hadamard_scale)
             key = rotate_activation(key, apply_scale=apply_hadamard_scale)
 
@@ -1527,6 +1619,71 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             logits.scatter_(dim=1, index=local_idxs, value=float("inf"))
         return logits
 
+    def _indexer_tp_split(self, forward_batch, q_offset, metadata):
+        threshold = self.tp_split_min_rows
+        if (
+            threshold is None or q_offset < threshold
+            or not getattr(metadata, "glm_top2048", False)
+            or self.dsa_enable_prefill_cp or is_cp_active(forward_batch)
+            or getattr(metadata, "dcp_size", 1) > 1
+            or getattr(metadata.attn_metadata, "shard_q_bounds", None) is not None
+        ):
+            return None
+        parallel = get_parallel()
+        tp = parallel.attn_tp_size
+        if tp <= 1 or q_offset < tp:
+            return None
+        group = parallel.attn_tp_group
+        if group.world_size != tp:
+            raise RuntimeError("Inconsistent GLM attention TP group")
+        comm = getattr(group, "pynccl_comm", None)
+        if metadata.attn_metadata.glm_workspace is None and comm is not None and not comm.available:
+            return None
+        rank = group.rank_in_group
+        base, extra = divmod(q_offset, tp)
+        sizes = [base + (i < extra) for i in range(tp)]
+        lo = rank * base + min(rank, extra)
+        return native._IndexerTpSplit(group, lo, lo + sizes[rank], sizes)
+
+    @staticmethod
+    def _gather_topk(split, local, output, workspace, forward_batch):
+        sizes = split.rows_per_rank
+        rows = sum(sizes)
+        if (
+            local.dtype != torch.int32 or output.dtype != torch.int32
+            or local.shape != (split.row_hi - split.row_lo, 2048)
+            or output.shape[0] < rows or output.shape[1] != 2048
+            or local.device != output.device
+        ):
+            raise ValueError("Invalid GLM TopK gather buffers")
+        if workspace is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Missing static GLM TopK gather buffers during capture")
+            split.group.all_gatherv(local, sizes=sizes, output=output[:rows])
+        else:
+            width = max(sizes)
+            send, recv = workspace.gather_buffers(width, len(sizes), output)
+            send[:len(local)].copy_(local)
+            if len(local) < width:
+                send[len(local):].fill_(-1)
+            split.group.all_gather_into_tensor(recv, send)
+            if rows == len(recv):
+                output[:rows].copy_(recv)
+            else:
+                extra = rows % len(sizes)
+                head = extra * width
+                output[:head].copy_(recv[:head])
+                output[head:rows].view(-1, width - 1, 2048).copy_(
+                    recv[head:].view(-1, width, 2048)[:, :-1]
+                )
+        if len(output) > rows:
+            output[rows:].fill_(-1)
+        real = getattr(forward_batch, "global_num_token_non_padded", None)
+        if real is not None:
+            padding = torch.arange(rows, device=output.device) >= real
+            output[:rows].masked_fill_(padding[:, None], -1)
+        return output
+
     def _get_topk_paged(
         self,
         forward_batch: ForwardBatch,
@@ -1538,7 +1695,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
 
-        pool = get_token_to_kv_pool()
+        pool, layer_id = _index_cache(get_token_to_kv_pool(), layer_id)
         page_size = pool.index_page_size
         # NOTE(dark): blocksize = 64 is hardcoded in deep_gemm
         if _is_hip and not _is_hcu:
@@ -1629,6 +1786,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         assert len(weights.shape) == 3
         weights = weights.squeeze(2)
         sparse_mask: Optional[torch.Tensor] = None
+        tp_split = None
 
         if self.paged_mqa_logits_backend.is_lightop():
             use_int8_index_cache = self._use_hcu_int8_index_cache(pool)
@@ -1705,6 +1863,63 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 ),
             )
             if sparse_route is None:
+                if (
+                    self.tp_split_min_rows is not None
+                    and paged_seqlens.numel() == paged_block_tables.shape[0] == q_offset
+                    and metadata.get_seqlens_expanded().shape[0] == q_offset
+                ):
+                    tp_split = self._indexer_tp_split(forward_batch, q_offset, metadata)
+                if tp_split is not None:
+                    local_rows = slice(tp_split.row_lo, tp_split.row_hi)
+                    paged_q = paged_q[local_rows]
+                    active_weights = active_weights[local_rows]
+                    paged_seqlens = paged_seqlens[local_rows]
+                    paged_block_tables = paged_block_tables[local_rows]
+                    if paged_schedule_metadata is not None:
+                        paged_schedule_metadata = resolve_paged_mqa_logits_metadata_fn()(
+                            paged_seqlens, blocksize, self.sm_count
+                        )
+                if (
+                    getattr(metadata, "glm_v3", False)
+                    and paged_seqlens.numel() == paged_block_tables.shape[0] == len(paged_q)
+                    and (metadata.glm_top2048 or metadata.force_unfused_topk
+                         or not envs.SGLANG_DSA_FUSE_TOPK.get())
+                ):
+                    rows = _mqa_window_rows(
+                        max_seq_len, self.index_topk,
+                        fused=metadata.glm_top2048 and not metadata.force_unfused_topk
+                        and envs.SGLANG_DSA_FUSE_TOPK.get(),
+                    )
+                    if rows < len(paged_q):
+                        first = tp_split.row_lo if tp_split else 0
+                        result_rows = (
+                            len(paged_q) if tp_split or (_is_hip and not metadata.glm_top2048)
+                            else len(q_fp8)
+                        )
+                        result = paged_q.new_full((result_rows, self.index_topk), -1, dtype=torch.int32)
+                        for start in range(0, len(paged_q), rows):
+                            stop = min(start + rows, len(paged_q))
+                            window = slice(start, stop)
+                            lens = paged_seqlens[window]
+                            schedule = (
+                                resolve_paged_mqa_logits_metadata_fn()(lens, blocksize, self.sm_count)
+                                if paged_schedule_metadata is not None else None
+                            )
+                            scores = _hcu_paged_mqa_logits(
+                                paged_q[window], kv_cache, active_weights[window],
+                                lens, paged_block_tables[window], schedule, max_seq_len,
+                            )
+                            self._mask_init_and_local_tokens(scores, lens)
+                            result[window] = metadata.topk_transform(
+                                scores, self.index_topk, paged_rows=slice(first + start, first + stop),
+                            )
+                            del scores
+                        if tp_split:
+                            return self._gather_topk(
+                                tp_split, result, result.new_empty((len(q_fp8), self.index_topk)),
+                                metadata.attn_metadata.glm_workspace, forward_batch,
+                            )
+                        return result
                 logits = _hcu_paged_mqa_logits(
                     paged_q,
                     kv_cache,
@@ -1872,6 +2087,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q_offset=q_offset,
             )
 
+        if tp_split is not None:
+            self._mask_init_and_local_tokens(logits, paged_seqlens)
+            local = metadata.topk_transform(
+                logits, self.index_topk, paged_rows=local_rows,
+                ke_offset=metadata.get_seqlens_expanded()[local_rows],
+            )
+            return self._gather_topk(
+                tp_split, local, local.new_empty((len(q_fp8), self.index_topk)),
+                metadata.attn_metadata.glm_workspace, forward_batch,
+            )
         if sparse_mask is None:
             # NOTE(dark): logits should be cleaned in topk_transform.
             self._mask_init_and_local_tokens(logits, seqlens_32)
@@ -1881,7 +2106,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 logits, sparse_mask, self.index_topk
             )
         # Restore possible padding exist in the hidden states.
-        if not _is_hip and q_offset < q_fp8.shape[0]:
+        if (not _is_hip or getattr(metadata, "glm_top2048", False)) and q_offset < q_fp8.shape[0]:
             pad_len = q_fp8.shape[0] - q_offset
             padding = torch.full(
                 (pad_len, topk_result.shape[1]),
@@ -1899,7 +2124,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # Graph capture cannot sync the host; use the static guard and do not
         # cache it, so the first eager prefill still measures the real budget.
-        if get_is_capture_mode():
+        if get_is_capture_mode() or (_is_hcu and torch.cuda.is_current_stream_capturing()):
             return mqa_logits_static_budget_bytes(device_index=device_index)
 
         # Include reusable allocator cache that mem_get_info omits.
@@ -1932,6 +2157,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and logits_bytes <= configured_budget_bytes
         ):
             return False, configured_budget_bytes
+        if get_is_capture_mode() or (_is_hcu and torch.cuda.is_current_stream_capturing()):
+            budget = min(configured_budget_bytes, mqa_logits_static_budget_bytes(device_index=device_index))
+            return logits_bytes > budget, budget
         free_mem, total_mem = mqa_logits_free_mem_bytes(
             device_index, include_reusable_cache=True
         )
@@ -1962,7 +2190,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         assert effective_forward_mode(forward_batch).is_extend_without_speculative()
 
-        pool = get_token_to_kv_pool()
+        pool, layer_id = _index_cache(get_token_to_kv_pool(), layer_id)
         page_size = pool.index_page_size
         if _is_hip and not _is_hcu:
             if _use_aiter_preshuffle:
@@ -2059,14 +2287,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         seq_lens_expanded = metadata.get_seqlens_expanded()
         token_to_batch_idx = metadata.get_token_to_batch_idx()
         q_offset = ks.shape[0]
+        tp_split = (
+            self._indexer_tp_split(forward_batch, q_offset, metadata)
+            if self.tp_split_min_rows is not None else None
+        )
+        row_lo, row_hi = (tp_split.row_lo, tp_split.row_hi) if tp_split else (0, q_offset)
         legacy_decision = self._legacy_mqa_logits_chunk_decision(
-            q_offset, k_offset, device_index
+            row_hi - row_lo, k_offset, device_index
         )
         if legacy_decision is not None:
             need_chunk, logits_budget_bytes = legacy_decision
         else:
             need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
-                num_rows=q_offset,
+                num_rows=row_hi - row_lo,
                 num_cols=k_offset,
                 get_budget_bytes=lambda: self._get_mqa_logits_budget_bytes(
                     device_index
@@ -2074,14 +2307,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 rocm=_is_hip,
             )
 
+        glm_v3 = getattr(metadata, "glm_v3", False)
+        glm_topk = getattr(metadata, "glm_top2048", False) and self.index_topk == 2048
+        unfused = (
+            getattr(metadata, "force_unfused_topk", False)
+            or not envs.SGLANG_DSA_FUSE_TOPK.get()
+        )
+        bounded = _is_hcu and (glm_v3 or unfused)
         align_mqa_requests = (
             _is_hcu
-            and envs.SGLANG_DSA_MQA_SPLIT_BY_SEQ.get()
-            and self.hcu_glm_dsa_bf16_head_gates
+            and (
+                envs.SGLANG_DSA_MQA_SPLIT_BY_SEQ.get()
+                or (glm_v3 and not envs.SGLANG_DSA_MQA_SPLIT_BY_SEQ.is_set())
+            )
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and effective_forward_mode(forward_batch) == ForwardMode.EXTEND
+            and not getattr(forward_batch, "can_run_tbo", False)
+            and getattr(forward_batch, "tbo_parent_token_range", None) is None
+            and not getattr(forward_batch, "tbo_children", None)
             and (
                 (
-                    self._use_hcu_int8_index_cache(pool)
-                    and use_bf16_index_cache
+                    use_bf16_index_cache
                     and q_fp8.dtype == kv_bf16.dtype == torch.bfloat16
                 )
                 or (
@@ -2091,12 +2337,24 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     and q_fp8.dtype == k_fp8.dtype == torch.float8_e4m3fn
                 )
             )
-            and metadata.topk_transform_method == TopkTransformMethod.RAGGED
-            and metadata.topk_backend.is_sgl_kernel()
-            and not metadata.topk_backend.should_use_topk_v2()
-            and not metadata.force_unfused_topk
-            and envs.SGLANG_DSA_FUSE_TOPK.get()
-            and metadata.attn_metadata.topk_indices_offset is not None
+            and (
+                unfused
+                or (
+                    glm_topk
+                    and (
+                        metadata.topk_transform_method == TopkTransformMethod.PAGED
+                        or metadata.attn_metadata.topk_indices_offset is not None
+                    )
+                )
+                or (
+                    metadata.topk_transform_method == TopkTransformMethod.RAGGED
+                    and metadata.attn_metadata.topk_indices_offset is not None
+                    and self.hcu_glm_dsa_bf16_head_gates
+                    and (not use_bf16_index_cache or self._use_hcu_int8_index_cache(pool))
+                    and metadata.topk_backend.is_sgl_kernel()
+                    and not metadata.topk_backend.should_use_topk_v2()
+                )
+            )
             and self.num_init_tokens == self.num_local_tokens == 0
             and not get_is_capture_mode()
             and not torch.cuda.is_current_stream_capturing()
@@ -2104,8 +2362,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         group_slices = metadata.mqa_request_slices if align_mqa_requests else ()
         if group_slices:
             assert group_slices[-1][1] == q_offset
+            if tp_split is not None:
+                group_slices = tuple(
+                    (max(lo, row_lo), min(hi, row_hi), k_start, k_end)
+                    for lo, hi, k_start, k_end in group_slices
+                    if lo < row_hi and hi > row_lo
+                )
 
-        if not need_chunk and not group_slices:
+        if not bounded and not need_chunk and not group_slices and tp_split is None:
             assert q_fp8[:q_offset].shape[0] != 0
             with self._with_real_sm_count():
                 if use_bf16_index_cache:
@@ -2116,7 +2380,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         ks,
                         ke,
                         kv_scale=None,
-                        clean_logit=not align_mqa_requests,
+                        clean_logit=True,
                     )
                 elif _is_hcu:
                     kv, scale = kv_fp8
@@ -2127,7 +2391,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         ks,
                         ke,
                         kv_scale=scale,
-                        clean_logit=not align_mqa_requests,
+                        clean_logit=True,
                     )
                 elif _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
@@ -2177,7 +2441,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         global_topk_offset = metadata.attn_metadata.topk_indices_offset
         cu_seqlens_q_full = None
-        if global_topk_offset is None:
+        if global_topk_offset is None and not glm_topk and not unfused:
             cu_seqlens_q_full = torch.ones(q_offset, dtype=torch.int32, device=device)
 
         assert seq_lens_expanded.shape[0] == q_offset, (
@@ -2188,10 +2452,33 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 f"topk_indices_offset too short: {global_topk_offset.shape[0]} < {q_offset}"
             )
 
-        slices = group_slices or ((0, q_offset, 0, k_offset),)
-        for start, end, k_start, k_end in iter_mqa_chunks(
-            slices, logits_budget_bytes, MQA_LOGITS_BYTES_PER_ELEM
-        ):
+        dst = (
+            topk_result.new_empty((row_hi - row_lo, self.index_topk))
+            if tp_split else topk_result
+        )
+        slices = group_slices or ((row_lo, row_hi, 0, k_offset),)
+        fused = bounded and glm_topk and not unfused
+        # Eager GLM can use its logits budget directly. Keep K local to
+        # each group without reading per-window visibility back from the GPU.
+        use_budget = (
+            glm_v3
+            and logits_budget_bytes > 0
+            and not get_is_capture_mode()
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        if bounded and not use_budget:
+            chunks = _bounded_mqa_chunks(
+                slices, ke, self.index_topk, logits_budget_bytes,
+                fused=fused, bf16=use_bf16_index_cache,
+            )
+        else:
+            chunks = (
+                (*chunk, None) for chunk in iter_mqa_chunks(
+                    slices, logits_budget_bytes, MQA_LOGITS_BYTES_PER_ELEM
+                )
+            )
+        scale_span = None
+        for start, end, k_start, k_end, max_ke in chunks:
             chunk_ks = ks[start:end] - k_start if group_slices else ks[start:end]
             chunk_ke = ke[start:end] - k_start if group_slices else ke[start:end]
 
@@ -2204,15 +2491,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         chunk_ks,
                         chunk_ke,
                         kv_scale=None,
-                        clean_logit=not align_mqa_requests,
+                        clean_logit=True,
+                        max_ke=max_ke,
                     )
                 elif _is_hcu:
-                    kv, scale = kv_fp8
-                    if group_slices:
-                        kv = kv[k_start:k_end]
-                        scale = scale[k_start:k_end]
+                    if not group_slices:
+                        kv, scale = kv_fp8
+                    elif scale_span != (k_start, k_end):
+                        kv = k_fp8[k_start:k_end]
+                        scale = k_scale[k_start:k_end]
                         if scale.data_ptr() % 16:
                             scale = scale.clone()
+                        scale_span = (k_start, k_end)
                     logits_chunk = _hcu_mqa_logits(
                         q_fp8[start:end],
                         kv,
@@ -2220,7 +2510,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         chunk_ks,
                         chunk_ke,
                         kv_scale=scale,
-                        clean_logit=not align_mqa_requests,
+                        clean_logit=True,
+                        max_ke=max_ke,
                     )
                 elif _is_hip:
                     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
@@ -2258,11 +2549,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         clean_logits=False,
                     )
 
+            group_width = k_end - k_start
+            if max_ke is not None and not fused and logits_chunk.shape[1] < group_width:
+                logits_chunk = torch.nn.functional.pad(
+                    logits_chunk, (0, group_width - logits_chunk.shape[1]), value=float("-inf")
+                )
             lengths_chunk = seq_lens_expanded[start:end]
             self._mask_init_and_local_tokens(logits_chunk, lengths_chunk, chunk_ks)
 
             # RAGGED: use global offset; PAGED: construct local cu_seqlens_q per chunk
-            if global_topk_offset is not None:
+            if global_topk_offset is not None and metadata.topk_transform_method == TopkTransformMethod.RAGGED:
                 # RAGGED path
                 topk_offset_chunk = global_topk_offset[start:end]
                 cu_seqlens_q_chunk = None
@@ -2270,8 +2566,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             else:
                 # PAGED path: treat each token as a length-1 sequence
                 topk_offset_chunk = None
-                cu_seqlens_q_chunk = cu_seqlens_q_full[start:end]
-                batch_idx_chunk = token_to_batch_idx[start:end]
+                cu_seqlens_q_chunk = (
+                    cu_seqlens_q_full[start:end] if cu_seqlens_q_full is not None else None
+                )
+                batch_idx_chunk = (
+                    token_to_batch_idx[start:end] if token_to_batch_idx is not None else None
+                )
 
             raw_topk_chunk = metadata.topk_transform(
                 logits_chunk,
@@ -2281,14 +2581,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 ke_offset=lengths_chunk,
                 batch_idx_list=batch_idx_chunk,
                 topk_indices_offset_override=topk_offset_chunk,
+                paged_rows=slice(start, end),
             )
-            topk_result[start:end] = raw_topk_chunk
-            if align_mqa_requests:
-                del logits_chunk
+            dst[start - row_lo:end - row_lo] = raw_topk_chunk
+            del logits_chunk, raw_topk_chunk
+
+        if tp_split is not None:
+            return self._gather_topk(
+                tp_split, dst, topk_result, metadata.attn_metadata.glm_workspace, forward_batch
+            )
 
         if align_mqa_requests and group_slices and not _HCU_MQA_REQUEST_SPLIT_LOGGED:
             logger.info(
-                "HCU MQA request split active: q=%d k=%d groups=%d clean_logit=False",
+                "HCU MQA request split active: q=%d k=%d groups=%d clean_logit=True",
                 q_offset,
                 k_offset,
                 len(group_slices),
@@ -2411,7 +2716,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
 
-        pool = get_token_to_kv_pool()
+        pool, layer_id = _index_cache(get_token_to_kv_pool(), layer_id)
         page_size = pool.index_page_size
         assert page_size == 64, "only support page size 64"
         assert len(weights.shape) == 3
@@ -2639,7 +2944,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if out_cache_loc is None:
             out_cache_loc = forward_batch.out_cache_loc
 
-        pool = get_token_to_kv_pool()
+        pool, layer_id = _index_cache(get_token_to_kv_pool(), layer_id)
         hcu_layer_split = _is_hcu and getattr(pool, "layer_shard_enabled", False)
         if not hcu_layer_split:
             if hasattr(pool, "invalidate_index_buffer_for_layer"):
@@ -2895,7 +3200,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         )
 
         if _is_hcu:
-            pool = get_token_to_kv_pool()
+            pool, index_layer = _index_cache(get_token_to_kv_pool(), layer_id)
             x_for_gate = self._get_gate_input_tensor(x)
             if self._use_hcu_bf16_indexer_compute(pool):
                 q_fp8, key, _ = self._get_q_k_bf16(
@@ -2929,7 +3234,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     query,
                     key,
                     pool,
-                    layer_id,
+                    index_layer,
                     forward_batch.out_cache_loc,
                 )
                 q_fp8 = q_fp8_raw.view(fp8_dtype)
@@ -2943,7 +3248,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     else:
                         weights = self._get_logits_head_gate(x_for_gate, q_scale)
                 else:
-                    weights = self._get_logits_head_gate(x_for_gate, q_scale)
+                    weights = None
+                    if (
+                        _is_cuda
+                        and envs.SGLANG_HCU_FUSE_INDEXER_GATE_PROJ.get()
+                        and self._hcu_glm_loop_indexer
+                        and not forward_mode.is_extend_without_speculative()
+                    ):
+                        from hcu_sglang.glm54.indexer_gate import try_indexer_gate
+
+                        weights = try_indexer_gate(self, x_for_gate, q_scale)
+                    if weights is None:
+                        weights = self._get_logits_head_gate(x_for_gate, q_scale)
         elif (
             self._aiter_fused_fp8_active(forward_batch)
             and not in_piecewise_or_breakable_cuda_graph
