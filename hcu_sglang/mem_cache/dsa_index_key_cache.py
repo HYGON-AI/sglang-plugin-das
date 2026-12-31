@@ -28,7 +28,13 @@ def _page_stride(buf: torch.Tensor) -> int:
 
 def _set_linear_k_and_scale(buf, loc, index_k, index_k_scale):
     loc = loc.to(torch.int64)
-    _, buf_numel_per_page = buf.shape
+    num_pages, buf_numel_per_page = buf.shape
+    if not loc.numel():
+        return
+    torch._assert_async((loc < num_pages * 64).all(), "Index-K write outside pool")
+    # The fallback Triton writer has no padding mask. Negative padding
+    # writes can only touch the reserved dummy page.
+    loc = loc.clamp_min(0)
     (num_tokens_to_write,) = loc.shape
     num_index_k, index_head_dim = index_k.shape
     if index_k_scale.ndim == 1:
