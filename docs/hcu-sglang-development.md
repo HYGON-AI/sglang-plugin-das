@@ -4,6 +4,7 @@
 
 ## 时间索引
 
+- [2026-12-31 L4 HiCache 子系统移植台账摘录](#2026-12-31-l4-hicache-子系统移植台账摘录)
 - [2026-12-28 GLM-5.4 TopK-2048](#2026-12-28-glm-54-topk-2048)
 - [2026-12-28 MiniMax-H3 在 gfx92a 上的 QK Norm 与 RoPE 融合](#2026-12-28-minimax-h3-在-gfx92a-上的-qk-norm-与-rope-融合)
 
@@ -9754,3 +9755,392 @@ Plugin 现在从内部池读取缓存模式。访问索引时先等待原始层�
 - 范围：在 HCU 非融合、非 CP 的 BF16 eager Prefill 中，仅对形状为 `[N, 4, 7168]` 且 `N >= 4096` 的输入延后 FFN 的 `hc_post`，排除 DSpark 捕获、梯度和图捕获等场景。
 - 实现：`platform_stage.py` 在 Attention 后释放 `x_quant` 引用；`core.py` 在层返回并替换旧输入后再调用原来的 `hc_post`，随后释放中间状态。不改算子公式，不引入显存探针。
 - 验证：在 `9ca4d96b` 基线上检查 Python 编译、mHC 生命周期 CPU 测试和 L0 门禁。此前 `b7d2ac1c` 基线的带探针副本完成了 TP8 PP2 的 9 轮 GPQA Diamond，BS64 仍有显存分配告警；本次更新后未重跑多机精度和显存测试。
+
+## 2026-12-31 L4 HiCache 子系统移植台账摘录
+
+本节摘录 `proj/sglang_L4_hicache`（头 `bd705351`，自 0.5.22 线 `60a48eaa` 分叉）及其源头 0.5.22 线 #198（`cba94274`）在台账里新增的条目：按原分支顺序、原文照录，记录该子系统在原分支上的来源、取舍与验证。代码随同一组提交移植到 main（SGLang v1.0.1），main 侧的适配与处置见本节末尾。
+
+
+## 2026-12-07 移植 DAS 53c80cc 的 drained external-KV abort
+
+向 HCU Mooncake PD Hook 链移植 `53c80cc8a394bd94c64c5b4c46cba663e8456e4d`（`fix: propagate drained external KV aborts to decode`）的协议闭环：
+
+- Prefill sender 支持 `DRAINED_ABORT` 四帧状态消息，并在 abort 后等待 source transfer drain，再按 endpoint 去重通知 Decode；
+- Decode Mooncake manager 识别 `DRAINED_ABORT`，按 prefill rank 聚合，避免迟到 Success 重新打开失败 room；
+- `Failed` room 不允许被后续非 Failed 状态覆盖；公共连接清理时移除 room 的 drained-abort 状态；
+- 保留旧三帧状态消息处理路径，未改变普通 Failed/Success 协议；
+- 当前实现通过 `hcu_sglang` Hook 和 Mooncake transport replacement 接入，未直接修改官方 SGLang 源码。
+
+修改范围：`hcu_sglang/disagg/transport_mooncake.py`、`hcu_sglang/disagg/transport_common.py`、`hcu_sglang/disagg/prefill.py`、`hcu_sglang/disagg/drained_abort.py`。Python 编译、`git diff --check` 和 27 项 Mooncake 定向测试通过；真实多 rank P/D、staging、PD hidden state 和 native Mooncake 验证尚未执行。
+
+### 2026-12-16 补齐 drained external-KV abort
+
+对照 DAS `53c80cc` 修复插件提交 `6090f9f1` 的接入和状态处理。Mooncake 在统一的 Prefill 清理入口等 forward 和 source transfer 排空后发送通知，迟到的 bootstrap 目标由 Prefill 近期失败 room 记录覆盖。Decode 在同一路径汇总普通终态和 drained abort，普通与 staging 轮询均等待同组 Decode rank 到达终态，receiver 清理时释放 room 标记。
+
+验证覆盖 5 项 drained-abort CPU 用例、10 项 Prefill 共识用例和 49 项 Mooncake 用例（42 项通过，7 项跳过）。PD trace tuning 的 4 个子用例因夹具缺少 `envs` 报错，在 `6090f9f1` 的 Prefill 源码上复现。真实 HCU 多 rank P/D、staging、PD hidden state 和原生 Mooncake 尚未验证。
+
+## 2026-12-16 DAS Mooncake Session 与 DFS 预取同步
+
+插件起点为 `dc8e7f1596`，宿主基线为 SGLang `baa9befa`。来源为 DAS `optimize_main` 历史。
+
+- `d755056` 的提前登记 Session 清理在插件 `mooncake_reads.py` 已覆盖。补充 CPU 用例，验证两次部分失败后结束整个 Session 批次且未发布任何层完成信号。
+- `d47c6cf` 将插件的 Session 锁与预取任务状态锁分开。认领先取 Session 锁，再取任务状态锁，原子校验所有权和标记认领。现有 Mooncake 读取 CPU 用例通过。
+- `6bd22c0` 补充锁争用回归，验证认领等待 Session 锁时仍能提交另一项预取任务。Mooncake 读取 CPU 用例 6 项通过。
+- `99e51f6` 对照父提交 `a176d38621` 迁入 PR #26 的准入逻辑。等待队列启用时，load-back 在本地排队前准备 Session，再汇总各 rank 的准入结果。失败方回退为缓存未命中，已准备的一方释放 Session。ReadPlan 和 range/layout worker 只借用已准备的 Session。通过私有 Session 的最老 lease 时间决定是否跳过刷新，共享、分组或无可靠时间戳的 Session 继续刷新。使用插件队列承担官方基线缺少的 Session 接口，保留关闭等待队列时的宿主 load-back 路径。Mooncake L4 CPU 用例 15 项通过、7 项跳过。
+- `f64fdac` 对照父提交 `60de3979dd` 迁入 PR #28 的启动门禁和 arena 释放。Store 仅在 Mooncake direct linker、FCFS、PP1 与允许的角色上申请 arena，初始化以 rank MIN 结果同步 linker、wrapper 和调度器状态；初始化否决时释放已申请的本地 arena，显式启用且缺少释放 API 时提前报错。关闭预取时沿普通范围读取路径，在 load-back 准入时对键存在性做 fail-closed 校验；构造、Session 准备或键校验及排队共用一次 rank 判定。Mooncake 定向用例 52 项通过、7 项跳过，CPU 来源合同 4 项及 L0 通过。Windows 全量测试存在缺依赖、平台差异和既有失败。真实 HCU 多 rank、原生 Mooncake arena 和性能未验证。
+
+## 2026-12-16 DAS PD 与外部缓存共识迁移
+
+起点为插件 `f0fd2ceefd`，宿主基线为 SGLang `baa9befa`。五个来源都在本地 DAS `optimize_main` 对应的远端跟踪历史中。
+
+- `9931f76` 相对第一父提交 `53c80cc` 合入 PR #28，主要逻辑已由插件 `f0fd2ceefd` 接入。补齐本 rank 否决时释放 Store 已申请的 arena，覆盖本地开关关闭但 Store 已申请的情况。
+- `bb502fd` 与 `9931f76` 的源文件树相同。相对主线父提交 `f64fdac` 合入的 ReadPlan 失败通知已由插件 `6090f9f1` 和 `dc8e7f1596` 实现。保留现有 drain 和 Decode 归约实现，补充迟到的 drained abort 保留成功结果、普通失败立即收敛的 CPU 协议测试。
+- `0aaa508` 相对父提交 `bb502fd` 的有效差异是 LOAD 构造共识。Mooncake 先汇总各 rank 的组件分配结果，再开始 Session 准备、键重验或排队。构造失败时回滚本 rank 已分配的组件，保留本地原始异常。关闭预取时也执行同一判定。
+- `dddbd1a` 与 `0aaa508` 的源文件树相同。将 PR #27 的 LOAD 构造共识覆盖到统一 linker 入口的其他后端，保留各后端自己的排队与错误语义。官方宿主已有前缀交集、异步 LOAD 结果判定和 offload 完成结果的 MIN 归约，继续复用这些路径。
+- `d753ff8` 的 Prefill 退出判定已在插件实现：按原队列顺序先做 attention TP MIN，再做 CP MIN，同时保留已重排请求的退出语义。补充实际调度方法的 CPU 回归，覆盖普通失败、external-KV abort 和 PP 共识路径，验证首次完成本地清理的 rank 仍保留队列项且不会重复清理或回复。
+
+本轮 Mooncake 定向用例 58 项通过、7 项跳过，PD drain 和 Prefill 退出共识 17 项通过，CPU 来源合同 4 项及 L0 通过。CPU 用例模拟远端归约结果，真实 Gloo/HCU 多 rank、原生 Mooncake 和性能尚未验证。
+
+## 2026-12-17 DAS Bootstrap、发行版修复与 GLM 外部缓存
+
+- DAS `ca5b95b` 的 GLM 解码优化复用插件的 FP8、DSA 和草稿词表并行入口。可选 `hcu_ops` 内核按原环境变量启用，操作不可用或输入不满足条件时沿用现有实现。草稿词表的可变行数仅用于关闭 attention DP 的图捕获。
+- DAS `d4c8aa6` 为 DSA LayerSplit 的 Mooncake direct linker 注册当前 CP rank 持有的 KV 和 Index-K 缓冲区，并按缓存布局区分存储键。该组合要求 `pp_size=1`。L3 使用 `--enable-unified-cache-external-linker --unified-cache-external-linker-backend mooncake`。
+
+- `77267ea` 插件已有 bootstrap 失败后无条件进入 inflight 队列的行为。补测本地已清理和重复回调，继续由各 rank 共同出队。
+- `b30db1a` 保留 PR #42 及两个源父提交。合入源树与 `77267ea` 一致。
+- `6369e8c` 保留六项发行版修复及各源 SHA。将 DP health probe 保留在生成路径，跳过 SlimQuant 已能推导的压缩专家形状元数据，并接入 MiniMax-H3 旧 channel-wise INT8/FP8 权重格式和 FP32 调制。沿用已有的 DSV4 paged MQA 分块、Kimi K3 packed FP8 Q 和非整除逻辑 token 的 CP 对齐路径。CPU 用例覆盖配置传递和分支选择，HCU 权重与数值待验证。
+
+## 2026-12-17 DAS 监控冲突与 PD 终态回收
+
+- `cef86a8` 保留 Mooncake 集中指标注册失败后的继续启动行为，告警包含服务地址和错误码。CPU 用例覆盖共享 daemon 的非零返回，原生 Mooncake 待验证。
+- `8bdd0f6` 已排空的取消房间回收传输状态、前缀与失败元数据，只保留带 TTL 的终态记录，上限 4096 条。保留插件已有的 Prefill 各 rank 共同入队和出队行为。CPU 用例覆盖限量、过期、晚握手和本地清理完成时差，真实多 rank 待验证。
+- `8d5d2fd` 保留 PR #40 及源父提交。合入源树与 `cef86a8` 一致。
+- `5094258` 晚握手在注册锁内判断失败状态，确认源端排空后在锁外发通知。排空清理保存通知目标供失败重试。CPU 回归覆盖阻塞发送、发送失败和源端仍在传输的情况，真实套接字待验证。
+- `64d971e` 在 Prefill manager 初始化 Decode 等待超时。终态记录保留时间取 300 秒、bootstrap 超时和 Decode 等待超时中的最大值。CPU 用例覆盖三种取值。
+
+- `ee7824d` 保留 PR #38 及两个源父提交。与第二父提交 `5094258` 比较，合入树额外包含本轮已移植的监控告警，PD 取消通知由前序提交覆盖。
+
+- `bdbde61` 保留 PR #41 及两个源父提交。相对第一父提交的源码变化仅为 `64d971e` 的 Prefill 等待超时初始化。
+
+## 2026-12-17 DAS 服务监控与 Prefill 取消
+
+- `63d6763` Mooncake 按 SGLang 服务 IP 和业务端口注册聚合指标。通配监听在单机识别本地 IP，在多机采用共享 leader 地址。Client 指标端口默认由操作系统分配，显式设置基准端口时按 rank 偏移。原生监控注册失败沿用插件的告警与降级。CPU 用例覆盖地址选择、端口及注册入口，原生 Mooncake 待验证。
+- `d0ef226` 保留 PR #36 及两个源父提交。合入后的源树与 `63d6763` 一致。
+- `933f4f2` 官方 0.5.22 的 TokenizerManager 已先验证全部 RID、再构建并一次发布状态。新增宿主回归覆盖批次后段撞 ID、批内重复和 trace 初始化异常。当前环境缺少官方运行包，测试待运行。
+- `d41ef9d` 保留 PR #37 及两个源父提交。合入后的源树与 `933f4f2` 一致。
+- `48f0ae8` Prefill 客户端取消立即关闭发送，由已有清理路径等待前向和源端传输排空后通知 Decode。等待队列复用宿主已发送的取消响应，分块请求转交 inflight 队列以停止后续 chunk。CPU 回归覆盖等待、运行中、传输中和分块、单请求与批量取消，真实 PD 传输待验证。
+- `ff66540` 仍在 bootstrap 队列的取消由宿主先标记 sender 失败，再由 bootstrap 失败入口移交清理。若晚握手在清理窗口重新登记为等待状态，排空通知发布时将其恢复为失败，后续握手直接收到终态。CPU 回归覆盖 bootstrap 所有权及两次晚握手，原生传输待验证。
+
+## 2026-12-17 DAS PP 失败传递与合入记录
+
+- `2bff1a0` 非 PD 的 PP 外部 KV 加载失败随原有 proxy 向下游累积，由尾 stage 通过输出环回传。处理结果前统一设置 503 与缓存写入限制；纯 chunk 仅传递失败元数据。首个 chunk 等待回传后才允许继续调度，避免在失败结果返回前 checkpoint。CPU 模拟覆盖 PP2/PP3、异步深度 0/1、首尾 stage 失败、纯 chunk 与健康请求继续执行，真实 PP 运行待验证。
+- `0644a89` 沿用 SGLang 0.5.22 在 `run_batch` 中等待已启动的 layer-wise load 并设置失败状态的接口。PP 只在本地 launch 返回后采集和传递失败。增加延迟发布用例，验证较晚到达的本地失败与上游失败在发送前合并，原生后端待验证。
+
+- `f9ca97d` 保留 PR #30 合入记录。其运行时差异已随 `d755056` 覆盖，批量 Session 部分成功时会回收该批已启动的 Session，沿用 Mooncake 读取失败回归。
+
+- `fdb46ee` 保留 PR #31 合入记录。其锁顺序修复已随 `6bd22c0` 覆盖，认领等待 Session 锁期间预取 worker 仍可更新队列。
+
+- `f1f29f2` 保留 PR #32 合入记录。Prefill TP/CP 共同出队已在插件实现，终态清理和失败只上报一次已随 `9844e7a` 覆盖。
+
+- `5cbc609` 保留 PR #33 合入记录。合入后的 PP 失败传递和完成顺序由 `2bff1a0`、`0644a89` 覆盖。普通部署的请求清理由现有非 PD 路径处理，分块请求在待确认的首个结果处理后进入标准 pending abort。
+
+- `8dc57a4` 保留 PR #34 合入记录。插件已随 `f7d8b68` 使用请求对象上的 KV 释放标记，同一请求重试只释放一次，复用 RID 的新请求仍独立释放。
+
+## 2026-12-17 DAS DFS 健康与请求失败同步
+
+- `347eaa2` 按各探测的完成时间判断超时，覆盖先等待读探测期间写探测已迟到返回的情况。DFS health 单测覆盖已完成的按期和超时结果，原生 Mooncake 待验证。
+- `62caf35` 沿用插件调度器已有的 attention TP/CP 和 PP 保守归约。新增 DirectLinker 与 HiCache 两个归属路径的检查，覆盖归约后才应用读写策略。真实多 rank 运行待验证。
+
+- `4350ca9` 源日志为合入说明，Git 对象仅有一个父提交，且源树与 `62caf35` 相同。记录原提交并沿用前两项验证。
+- `365bf04` 沿用 DirectLinker 与 HiCache 共用的 Mooncake Store warmup 和配置解析。入口测试覆盖显式后端配置、插件 CLI、环境变量、内置默认值的优先顺序，保留插件已有的 5 秒间隔、2 次阈值和 25 秒超时。实际安装与原生 Mooncake 待验证。
+
+- `fc5ca7d` 保留合入信息和两个源父提交 SHA。源树与第二父提交 `365bf04` 一致，DFS 行为由本节前三项覆盖，原有 PP 外部缓存命中边界及启动共识由插件之前的移植覆盖。
+- `9844e7a` 本地清理完成后直接等待共同出队，响应仍由原有路径发送。失败清理可重试，日志、Trace 和计数在每个请求上只记录一次。Prefill 单测覆盖响应待发送时的终态与清理重试，真实 PD 传输待验证。
+- `78ad2ed` 非 PD 的 PP 调度沿用 0.5.22 的本地 KV load 完成与释放接口。在当前 microbatch 的 proxy 发出后，各 stage 合并失败 RID，再处理输出并进入下一轮调度。沿用外部 KV 加载失败的 503 响应和禁止写入 radix cache 的标记，远端失败也会停止后续 chunk。双 stage 模拟覆盖两侧失败、异步深度 0/1 和下一请求继续处理，真实 Gloo/NCCL、HCU 和 Mooncake 待验证。
+
+## 2026-12-16 DAS 清理边界、PP 命中和 DFS 启动迁移
+
+插件起点为 `76b7ec955b`，宿主基线为 SGLang `baa9befa`。
+
+- `bdf9de0` 在共享 external-KV 清理入口按 PD 角色处理待发送 chunk 和 metadata。普通部署会释放请求自身的 KV，跳过 PD 专用字段。
+- `f7d8b68` 将 chunked abort 的 KV 释放状态限定为请求对象上的 `external_kv_cache_released`。接入官方调度器现有的 pending chunked abort 入口；官方的异步 linker 结果已按调度批内请求对象标记，未引入旧 fork 的失败 RID 检查路径。
+- `3f70c97` 让 Mooncake direct linker 的每个 PP stage 根据现有分片键检查所有 stage 的缓存对象，保留全前缀与 trailing window 的命中策略。首次探测后，请求准入及缓存感知调度沿用已确定的边界。PP1 和其他后端仍走宿主查找路径。
+- `0d72ff5` 只迁测试。按插件实际入口补齐 bootstrap failure、关闭预取的 wrapper 和 Prefill overlap 夹具，覆盖未完成清理保留队列、有效预取状态传递及结果只消费一次。
+- `38f16f2` 传递分布式 DFS 共享路径，由原生 Mooncake 处理挂载与内存降级。插件在 warmup 前保持 DFS 关闭，启动后分别按读和写的健康结果恢复，继续沿用各 rank 策略同步及已有 25 秒默认探测预算。本地 SSD 仍使用 rank 私有目录。原生包必须支持 DFS 启动降级和健康 API，Python 保留原生 setup 的连接、配置等失败。
+
+本轮 Mooncake 定向用例 61 项通过、7 项跳过，PD 用例 27 项及 CPU 来源合同 5 项通过，L0 和 diff 检查通过。真实 PP/HCU 多 rank、原生 Mooncake 挂载故障降级和性能尚未验证。
+
+## 2026-12-07 移植 DAS ec3a793 的 Mooncake Session 刷新
+
+从远端 `das` 仓库 `ec3a793560dbe89974fb19caa9725f621792be23`（`[Cache] Refresh reused Mooncake sessions before load admission`）移植 Mooncake 外部缓存 load admission 的 session refresh 行为。插件通过 `hcu_sglang/mem_cache/mooncake_session_refresh.py` 注册 Hook，避免直接修改官方 `sglang` 源码：
+
+- 对 direct linker 的 `revalidate_load` 异常采用 fail-closed，避免异常状态继续进入 load admission；
+- 对已经准备的 load session，在复用已有 session 时执行 `batch_get_session_refresh`，刷新失败则终止 prepared load；
+- 保留当前插件的 HCU Hook、普通 Mooncake fallback 和 DFS prefetch 兼容路径；
+- 来源提交中的官方源码单元测试未原样复制，当前验证使用插件已有 Mooncake 定向测试。
+
+实际修改范围：`hcu_sglang/mem_cache/mooncake_session_refresh.py`、`hcu_sglang/__init__.py` 和开发迁移记录。Python 编译、`git diff --check` 通过；Mooncake 定向测试 27 项通过。HCU/原生 Mooncake 运行时和完整 PD 服务尚未执行。
+
+## 2026-12-07 移植 DAS bc9c5b3 的 Mooncake DFS 预取隔离
+
+从远端 `das` 仓库 `bc9c5b37a888b31c0b9a8d053ee56f65c0d1162f`（`fix(mooncake): isolate DFS prefetch execution paths`）向当前插件分支移植与插件架构等价的行为：
+
+- DFS 等待队列预取开关关闭时，跳过预取专用调度迭代、后台会话和预取 load-back 路径，保留普通 Mooncake session/read 路径；
+- final-chunk bounded poll 仅在超时开关启用时创建 condition、通知等待者并执行补充轮询；
+- 记录 prefetch 状态的插件 linker 读取路径按已解析开关区分普通 session cleanup 与预取 session；
+- 通过 HCU Hook 接入点实现，不直接修改社区 `sglang` 源码；远端提交中仅属于官方源码的 22 个文件变更未原样复制到插件仓；
+- 远端提交移除的 estimated prefetch byte budget 不在插件层复现，当前插件本身没有该字段。
+
+实际修改范围：`hcu_sglang/disagg/prefill.py`、`hcu_sglang/disagg/scheduler.py`、`hcu_sglang/disagg/transport_mooncake.py`、`hcu_sglang/disagg/worker.py`、`hcu_sglang/mem_cache/cpu_cache_methods.py`、`hcu_sglang/mem_cache/mooncake_load_back.py`、`hcu_sglang/mem_cache/mooncake_reads.py`。Python 编译、`git diff --check` 通过；Mooncake 定向测试 27 项通过。HCU/原生 Mooncake 运行时和完整 PD 服务尚未执行。
+
+## 2026-12-03 · DAS !27 的 Mooncake load-back 与提前发送
+
+来源为 DAS MR !27 合入点 `00d6c63895`。目标基线为 official v0.5.22
+`baa9befa3815`、adapter `1573258`、plugin `e77c086`。
+`mooncake_load_back.py` 复用目标宿主的请求私有槽位与完成裁决。
+构造每个组件和提交队列后同步各 rank 的结论，失败时取消已入队任务并
+回滚分配。PD 提前发送检查 request-private 外部加载状态，保留 staging
+第一次记录的前缀边界。现有 P/D drain、ACK 和退队生命周期继续负责回收。
+
+Windows Python 3.13 上通过 4 项目标行为测试和 9 项现有 PD 退队契约检查。
+真实 Hook apply、HCU collective、Mooncake 原生传输与生成路径需在目标镜像验证。
+
+### DAS !27 的 DFS 健康门控
+
+从 `00d6c63895` 保留独立的读写探测、超时和有效策略状态机。接入现有
+Mooncake 构造与 warmup，并通过 UnifiedRadixCache 和 Decode offload 的现有
+轮询边界同步策略。仅在实际配置 distributed DFS 时启用探测。
+显式嵌套配置先于 CLI 和环境变量。SGLang 的原生 BatchGet/BatchPut 超时码可
+立即收紧策略。本步骤保留 !27 单次探测 5 秒的配置，以便 !39 独立迁移。
+来源的 15 个 CPU 状态机用例已适配导入并通过。
+
+### DAS !27 的设备读取和等待队列 DFS 预取
+
+支持可选的按页聚合与原生 ReadPlan，并沿用官方设备读取线程和 layer-ready
+counter。目标宿主的 range metadata 继续负责目标指针，部分会话启动失败会
+执行清理，最后一层完成标志延至普通读会话释放后。兼容协商和逐层 ReadLayout
+采用 DAS !45 的公开接口，留旧包的 range 回退。
+
+等待队列通过 `Scheduler._get_new_batch_prefill_raw` 接入。调度线程形成共同
+RID 顺序并裁决准入，后台线程提前读取 DFS。预取会话用引用计数和正式读共享，
+取消的任务在底层调用结束后才释放。此实现覆盖等待队列阶段，DAS 将模型
+forward 移到线程后并发接收请求的 ingress 优化未接入。
+
+4 项 CPU 回归验证整页 I/O 元数据、部分会话启动清理、预取的会话复用和取消
+时序。HCU/DFS、ReadPlan 原生执行、各 attention rank 消息序和 GPU 数据正确性
+需在部署镜像内验证。
+
+### DAS !39 的 DFS 单次探测预算
+
+来源 `6d68ce969a`。把 plugin 配置解析的单次探测默认值提高到 25 秒。
+轮间等待、读写状态阈值、显式配置优先级和实际数据 I/O 超时保持原语义。
+同一套 DFS 健康检查 15 项通过。
+
+### DAS !45 的 Mooncake 包协商
+
+来源 `6c193ad8ef`。统一使用已迁入的 `setup_store()` 协商旧包参数和
+原生预取开关。诊断 HTTP 使用系统分配端口，旧包可关闭可选端点；
+tenant 和 SSD 放置参数缺失时明确失败。历史抽取哈希保留，适配后的
+定义另记哈希。18 项纯 CPU 包协商用例通过，真实 wheel 与 Master RPC
+仍需在部署环境验证。
+
+### DAS !45 的预取、加载与客户端指标
+
+等待队列记录入队、提交、跳过、任务结果和 ready-to-claim 延迟。Direct
+Linker 记录逻辑恢复 token 与加载耗时。SGLang HTTP 和 gRPC sidecar 暴露
+内嵌 client 推送的累计快照。接收流程继承官方 API key，保留序列去重、原子
+写入、过期摘除与失败日志。Master 统计通过原生服务端点注册接入，真实
+物理读和消费指标依赖配套原生 RPC。
+
+7 项 CPU 测试覆盖序列、非法内容、过期、TLS 参数、日志、HTTP 和 gRPC
+sidecar 认证。HTTP/gRPC 用例使用官方 v0.5.22 的真实轻量 auth 模块。
+官方 v0.5.22 的健康请求使用单请求和响应时间戳，保留其现有 heartbeat 语义。
+当前没有 forward-ingress 路径，故无此来源的 `forward_received` 样本。
+
+### DAS !45 的独立 Router 源码补丁
+
+以官方 v0.5.22 的 `baa9befa381511cd4d56f83980951e5a45fffc6d` 为基线，
+重放 `6c193ad8ef` 相对第一父提交的 7 个 `sgl-model-gateway` 文件。
+PD 选择与结果收敛采用 !45 的一次双派发，保留官方派发阶段的
+WorkerLoadGuard。SSE outcome、worker 归因与日志限流随 Router 原生包交付。
+
+在官方 SGLang 源码仓按以下步骤应用并测试。补丁文件为
+`patches/sglang-v0.5.22-router-mr45.patch`（0.5.22 线的 Router 补丁，未随本次移植进 main）。
+
+```bash
+test "$(git rev-parse HEAD)" = baa9befa381511cd4d56f83980951e5a45fffc6d
+git apply --check "$ROUTER_PATCH"
+git apply "$ROUTER_PATCH"
+cargo test --manifest-path sgl-model-gateway/Cargo.toml routers::http::pd_router
+cargo test --manifest-path sgl-model-gateway/Cargo.toml routers::streaming_utils
+```
+
+本轮在原样官方文件上执行了 `git apply --check`，并解析了 6 个 Rust 文件。
+当前机器缺 Cargo，未执行编译、Rust 测试及 Router wheel 构建。实际交付时
+从同一源码构建和安装独立 Router wheel，再跑单侧失败及正常流。只更新
+Python Engine wheel 的部署继续使用当前 Router 的行为。
+
+## 2026-12-05 Mooncake L4 合入 dev4.1
+
+目标分支为 `sglang_v0.5.22_dev4.1`，合入前基线为 `fca5b3e`。
+按原顺序逐条迁入 `L4_hi_cache` 上的 `d839038`、`a712e5c`、`ff367b9`、
+`1fd5633`、`7a441dc`、`298abb7`、`fd2485c` 和 `4c9d834`。
+每笔目标提交保留来源 SHA。已有 DeepSeek V4.1 的 PD 退队、SWA 请求窗口和量化改动随目标基线保留。
+
+目标分支的运行入口未注册旧 CPU Cache Hook 组。迁入 Store 参数协商时，
+在现有 Mooncake DFS 集成入口注册官方 `MooncakeStore.__init__` 的 AROUND Hook。
+它复用缓存配置的装饰逻辑，接通初始化参数协商及诊断端口配置。
+其余 CPU Cache Hook 沿用目标分支的启用状态。
+
+在 Windows 上对本次整合执行了 49 项 Mooncake 测试、3 项 Store 源码及注册入口测试、
+10 项 PD 退队测试和 6 项离线导览测试，全部通过。L0 门禁通过。
+同一环境中的全量测试由基线的 271 项增至候选分支的 323 项，
+两次运行的 3 项失败、53 项错误和 37 项跳过均对应同一批测试。
+Router 补丁在官方 v0.5.22 文件上通过应用检查与实际应用，涉及的 6 个 Rust 文件通过语法解析。
+
+真实 HCU 多卡、Mooncake DFS 读写与缓存命中、Rust Cargo 编译和独立 Router wheel 的运行仍待验证。
+参数、回退与分层部署说明见 [Mooncake L4 与 PD Router 迁移说明](mooncake-l4-migration.md)。
+
+`sglang_v0.5.22_L4_hicache` 在 release 的 `7d11ad2` 上重放 `fca5b3e` 之后的八笔 L4 提交。
+release 已压缩合入旧分支的 DeepSeek V4.1 历史，同时带有 HCU SBO 启动修复和部署示例更新。
+重放时合并两份开发记录和时间索引，按 release 的文档和测试重新生成离线导览。
+本地 L0 和 68 项 L4、PD 与导览定向用例通过。相同 Windows 环境中，
+全量测试的失败、错误和跳过项与 release 基线逐项一致。SBO 专项运行测试需要 PyTorch，本次环境缺少该依赖。
+
+## 2026-12-06 Mooncake Store 本地缓冲区接线
+
+PR #198 的代码质量检查发现构造器对 `DEFAULT_LOCAL_BUFFER_SIZE` 的隐式引用。
+构造时从宿主 SGLang 的 Mooncake Store 模块显式读取该值，并传给常规和
+standalone 两种初始化入口。两条路径继续使用宿主解析的缓冲区大小。
+CPU 回归先复现缺少隐式全局变量时的错误，再确认两个入口均收到宿主设置的值。
+
+## 2026-12-17 DAS Mooncake 预取监控与包兼容
+
+- `ade1f30` 对齐已有的调度与任务指标，补齐取消耗时和指标记录失败时的任务清理。当前插件从批次准入发起预取，DAS forward ingress 的 `forward_received` 没有对应生产者。本机 22 项读取与 load-back 测试通过。
+- `6ba5c1d` 在部署文档中记录 SGLang 任务指标、Master 消费指标和覆盖率计算。
+- `934e23e` 沿用已有的包能力协商，补齐没有预取 arena 的包在请求预取时的启动回退，以及缺少 DFS 健康接口时的原生 warmup 路径。
+- `f696e23` 复用已有的自动端口能力判断，并在旧包降级告警中说明固定端口基址的配置方式。
+- `ff3d60c` 沿用逐层 ReadLayout 读取，优先使用池提供的层布局描述，兼容固定官方基线的池元数据。换包测试覆盖 ReadPlan 不可用时关闭地址复用，以及启用原生布局读后的会话释放和层完成通知。
+- `9b3bbfc` 的树与第二父节点 `d4c8aa6` 相同。GLM、发行版修复与 LayerSplit 复用前一批已提交的插件实现。本次补齐 MiniMax-H3 视频 VAE 的 HCU RoPE 入口，并将 DAS 的 NeoX 算子从 AOT 注册适配为插件随包提供的 HIP 扩展。DiT 与 VAE 优先使用宿主已有的专用算子，缺少时由插件在首次调用编译。扩展需要目标环境的 PyTorch HIP 构建工具链。HCU 数值、真实 Mooncake wheel 换包和多 rank DFS I/O 仍待验证。
+
+本机验证合计 107 项定向测试，100 项通过，7 项因依赖缺失跳过。覆盖 Mooncake、LayerSplit、PD Bootstrap、缓存来源合同和 MiniMax-H3 入口。L0 及 Git 差异检查通过。本机无 PyTorch 或 hipcc，未编译 HIP 扩展。
+
+## 2026-12-17 DAS Router 与 Mooncake 合并提交核对
+
+- `605f358` 修改 Rust Gateway 的普通 HTTP 和 PD 流式请求结果指标，以及 Python 绑定文档。按本轮范围仅保留源提交记录。
+- `99f6de8` 合入 `ade1f30` 和 `6ba5c1d` 的 DFS 预取监控，复用插件提交 `05a5c69870` 和 `1e681398d5`。补充「就绪后未领取」和「内存命中无需 DFS」两类结果的回归覆盖。当前批次准入路径没有 DAS forward ingress 的 `forward_received` 样本。
+- `bc3f29c` 修改 Gateway 的 SSE 扫描器，使错误前缀可在收到换行前识别。按本轮范围仅保留源提交记录。
+- `ed4ca3b` 将 `605f358` 和 `bc3f29c` 的 Gateway 改动合入 DAS。相对第一父节点的差异均位于 `sgl-model-gateway/`，本轮仅保留源提交及源父节点记录。
+- `76ed070` 合入 Community、HYGON L3 和 L4 换包支持，复用插件提交 `168e1f1eb8`、`0e0859297a` 和 `02b113ef6c`。补充旧包缺少 ReadLayout 描述符时的逐层 range 读，以及 ReadLayout 可用时仍按需聚合整页读的验证。
+
+本轮插件基线为 `b0c582c0e4`。84 项 Mooncake 与 LayerSplit 定向测试中 77 项通过、7 项跳过，L0 和 Git 差异检查通过。换包测试使用模拟 Store 接口，实际 wheel 和多 rank DFS I/O 尚待部署环境验证。
+
+## 2026-12-17 DAS Mooncake 加载与内嵌客户端指标
+
+- `c9d62e9` 按请求记录从成功排队到直接存储加载完成的耗时与逻辑 token 数，成功批次只向原生 Store 汇总一次。优先使用宿主的存储指标收集器。
+- `dd7849e` 与第二父节点 `c9d62e9` 的源码树一致，复用已移植的加载指标实现。
+- `0298583` 复用现有 HTTP 与 gRPC sidecar 的跨机快照出口。多机 worker 统一使用主节点地址，客户端诊断 HTTP 端口交给系统分配，上报线程随 Store 关闭。
+- `014af97` 以宿主的排队取消结果管理指标记录，成功取消时丢弃记录，已经派发的请求由加载完成路径记录成功或失败。补充两种完成结果的定向回归。
+- `6a876ca` 与第二父节点 `014af97` 的源码树一致，沿用已移植的内嵌客户端快照与在途加载指标。五条源提交相对第一父节点均无 Router 文件改动。
+
+插件基线为 `51d16a8a36`。91 项 Mooncake、LayerSplit 和缓存源码合同测试中 84 项通过、7 项跳过，L0 和 Git 差异检查通过。原生 Mooncake 多机上报及多 rank DFS 加载仍待实际部署环境验证。
+
+## 2026-12-17 DAS packed MTP、Kimi-K3 与 Mooncake 上报
+
+- `7d06c66` 复用插件已有的 unified cache 构造接口，将每个单层 draft 的 K/V 追加到 `layout_hcu` 宿主页，并将恢复的宿主尾层映射到 draft 本地第 0 层。kernel 与 direct 路径共用打包顺序。
+- `38dd738` 为 Kimi-K3 的 MLA 与 Mamba 设备池接入 Mooncake direct linker。支持一个非 packed 的 MHA draft sidecar，分别注册 K/V；Mamba 状态按 TP 分片，复用当前宿主的请求私有恢复语义。
+- `32221ea` 的 2 秒连接、5 秒响应读取超时已由现有快照上报器实现。本次补充 POST 调用回归。
+- `af87f1b` 修改 Rust Gateway 的 PD 请求对失败收敛与回归测试。按本轮范围仅保留源提交记录。
+- `e9b740b` 将上述 PD Router 改动合入 DAS。相对第一父节点的差异均位于 `sgl-model-gateway/`，本轮仅保留源提交及源父节点记录。
+- `d3203b9` 默认静默 Mooncake 内嵌客户端快照的 204 访问日志。Uvicorn 自定义路径过滤仍由宿主处理，快照上报失败继续记录。
+- `db17438` 与第二父节点 `d3203b9` 的源码树一致，沿用上述日志过滤实现。
+
+插件基线为 `1781eb6d56`。90 项 Mooncake 和缓存定向测试中 83 项通过、7 项跳过。L0 和 Git 差异检查通过。现有 Qwen direct linker 测试因本机没有 PyTorch，无法导入；packed MTP 的设备拷贝和 Kimi-K3 的真实 Mooncake 多 rank 恢复尚待 HCU 验证。
+
+## 2026-12-17 DAS Mooncake 接收端就绪与 Router 提交核对
+
+- `5922343` 修改 PD Gateway 的错误收敛、流式结果指标和有界错误日志。相对第一父节点的差异均位于 `sgl-model-gateway/`，本轮仅保留源提交记录。
+- `2cc50c0` 复用插件已有的 HTTP 与 gRPC sidecar 就绪探测。补充首次采集前等待 HTTP 204、等待中关闭、启动宽限期及认证与 TLS 错误告警的回归。
+- `26a2aac` 修正 PD Decode 错误的收敛及流式结果分类。仅保留 Router 源提交记录。
+- `06f6af3` 为 Router 流式错误和 PD 失败日志增加限流。仅保留 Router 源提交记录。
+- `0d1adff` 合入上述三条 Gateway 改动。相对第一父节点的差异均在 `sgl-model-gateway/`，本轮仅保留源提交和源父节点记录。
+- `61321c0` 合入 `2cc50c0` 的接收端就绪探测。Python 源码和测试与第二父节点一致，复用本轮验证。
+
+插件基线为 `c80793680a`。92 项 Mooncake 和缓存来源合同测试中 85 项通过、7 项跳过，L0 与 Git 差异检查通过。就绪探测回归使用模拟连接、认证与 TLS 错误；尚未验证真实多机上报。
+
+## 2026-12-17 DAS DFS 健康、预取批处理与 Qwen 直连
+
+- `a3be1c8` 移植串行后台 DFS 策略、关闭时等待原生操作结束、业务超时后的新探测门槛、attention/PP 能力协商，以及 DFS 禁读时的 ReadPlan 内存副本重选。保留插件对探测完成时刻的独立超时检查和已有 CLI 配置优先级。
+- `5df09c2` 接入可选的原生队列批预取。启用环境变量且 Store 提供批接口时，worker 合并当时已经排队的请求，逐请求保留完成状态和会话引用。
+- `dd50072` 保留默认逐请求 worker，并将批处理所需的会话来源跟踪限制在启用批接口时。补充开关关闭与旧包缺少接口的测试。
+- `50e4bf9` 在原生批 I/O 前过滤已经准备好会话但随后取消的请求，并释放对应会话引用。
+- `be531e4` 与第二父节点 `50e4bf9` 的源码树一致，保留预取批处理合并记录并补充部署开关说明。
+- `07e961f` 复用现有 GQA/GDN packed draft 及末层完成计数，补齐标准 HCU FA 和 HND 的页面布局校验、ReplaySSM 检查，以及按目标和 draft 的物理布局生成存储命名空间。
+- `78e5d08` 接入 Flash-Next 的 QSA 索引页和 PLE checkpoint，在读取 QSA/DSA 索引或 n-gram 状态前等待恢复完成。Flash-Next 使用独立的存储命名空间。
+
+插件基线为 `b85fae272f`。本批七条源提交均无 Router 代码改动。101 项定向测试中 94 项通过、7 项跳过，L0 和 Git 差异检查通过。现有 Qwen direct linker 字节回环测试因缺少 PyTorch 无法导入。真实 Mooncake 原生批 I/O、多 rank DFS 策略协商和 Flash-Next 缓存恢复仍待部署环境验证。
+
+## 2026-12-17 DAS Mooncake 会话读取与 DFS-only 写入
+
+- `1acf765` 移除插件 ReadPlan 读取和地址复用，恢复会话 ReadLayout/range 读取。以会话来源选择整页读取。对旧宿主仅在 Mooncake direct linker 模块内屏蔽已移除的 ReadPlan 环境变量。
+- `66affaf` 为整页读取增加单次原生 ReadLayout 批调用，按物理对象聚合所有层的范围，覆盖分离的 K/V 对象。
+- `3607735` 对启动失败的会话 key 重试一次，清理已取得的会话，并在最终失败时更新宿主失败缓存。
+- `a8188fb` 在成功读取后立即发布层就绪，再清理会话。读取失败的层不会提前发布。
+- `50d57be` 会话来源检查异常按未知来源继续读取，已确认全部内存命中时保持逐层读取。
+- `47de845` Report native Mooncake layout read timeouts once per batch and validate the returned byte counts.
+- `cd16355` Validate malformed native layout results and exercise compatibility with retired page-wise threshold values on the pinned host.
+- `6115f0e` Port DFS-only Mooncake replica placement, isolated startup warmup, and dedicated external linker configuration for Mooncake and UMBP.
+
+## 2026-12-24 GLM5Next Encoder 图像预处理兼容
+
+插件基线为 `06191388a6`。复用 `61e6930c48` 中的缩放参数兼容逻辑，在 Encoder 和通用多模态处理器加载后适配仍要求 `interpolation` 的 GLM5Next 快速处理器。将 Transformers 传入的 `resample` 转为处理器所需的插值枚举，并在新版 `resize` 接口中转回 `resample`。Encoder HTTP 和 gRPC 的 TP 子进程及 HTTP 的 DP 子进程在执行原启动函数前加载插件。
+
+本地三项定向测试和 L0 门禁通过。定向测试复现了缺少 `interpolation` 的异常，验证了默认和显式缩放方式、已有新版处理器的行为以及 Encoder 子进程入口的序列化和插件加载顺序。使用本地 SGLang 源码的 HookRegistry 和替身调用方验证了五个新增 Hook 的注册和调用。部署容器中的真实图像编码、多 rank 和 `/health` 仍待验证。
+
+Windows 全量单测在源码审计和文档测试中出现失败，限时重跑在迁移计划测试的 Git 子进程处超时。
+
+## 2026-12-24 PD Prefill 普通循环兼容
+
+插件基线为 `ebecbc838d`。DAS 本地远端跟踪引用 `origin/feature/optimize_main` 指向 `6115f0e913`。DAS 的普通 Prefill 循环在接收新请求前调用 Scheduler 的 `_process_deferred_reqs`，该方法消费由 DAS forward ingress 写入的队列。本次远端只读查询没有返回该分支引用，源码对照使用本地保留的提交。
+
+插件普通 Prefill 循环根据宿主是否提供该方法决定是否执行回放，并保留已有的 forward ingress 开关和回放顺序。社区宿主继续使用 `ingest_requests()`。CPU 回归在修复前复现了 `AttributeError`，修复后覆盖社区宿主及 DAS 回放启用、关闭两种情况。3 组定向单测共 23 项通过。真实 HCU 多 rank PD 服务和请求传输待部署后复验。
+
+## 2026-12-26 Mooncake DFS 统一缓冲区早分配与 H2D 提交线程预热（方案 A）
+
+插件基线为 `6d45742`（目标宿主：官方 SGLang v0.5.22 + DeepSeek-V4.1 L4 插件部署）。为适配 Mooncake / `mooncake-private-ext` 主线方案 A（匿名内存 `hipHostRegister` 统一 DFS 缓冲区与按线程/流预热 AHE H2D 路径），在插件侧补齐两项启动机制并保持对旧版 Mooncake wheel 的向后兼容：
+
+- 在 `hcu_sglang/mem_cache/mooncake_dfs_integration.py` 注册 `HookType.BEFORE` 于 `sglang.srt.managers.scheduler.Scheduler.init_model_worker`，在模型权重加载前、大页尚未碎片化时对启用 Mooncake 外部直连、Mooncake HiCache 或 Decode 独立 offload（且非 standalone、非零缓冲区）的 `"cuda"` 进程 best-effort 调用 `mooncake.store.prepare_dfs_unified_buffer(gpu_id)`。standalone 与服务端地址判断按官方 `MooncakeStore._load_config` 与 `EnvBool` 语义对齐：仅当 extra config 含 `master_server_address`/`client_server_address` 时优先采纳（辅助解析支持内联 JSON、`@*.json`/`@*.toml`/`@*.yaml`/`@*.yml` 及内部 dict 输入，解析失败日志不输出内联原文），否则依次检查 `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH` JSON 文件与纯环境变量（要求 `MOONCAKE_MASTER`/`MOONCAKE_CLIENT` 至少设置其一，且优先调用 `envs.MOONCAKE_STANDALONE_STORAGE.get()`、无宿主时按 `true`/`1`/`yes`/`y` 兜底）；配置不可读、空路径或缺少服务端地址时保守跳过早分配。设备号按 `get_device().gpu_id` → `scheduler.ps.gpu_id` → `scheduler.gpu_id` 解析，多卡/多 rank 缺显式卡号时跳过并告警；旧包缺少接口或调用失败仅告警并回退晚分配，不阻断启动；返回 `0` 仅表示准备请求返回成功（实际分配与 THP 覆盖率以 Mooncake/AHE 运行日志为准）。
+- 在 `hcu_sglang/mem_cache/mooncake_compat.py` 增加 `dfs_h2d_warmup`（`warmup_dfs_h2d`）能力协商，并对声明 `client_mode == "standalone"` 的旧版 standalone 客户端兜底返回不支持；在 `hcu_sglang/mem_cache/mooncake_reads.py` 注册 `HookType.BEFORE` 于 `MooncakeDirectLinker.load_thread_func`，并在 `around_init` 通过单点能力探测与锁保护的 `entered`/`proceed`/`abandoned`/`ready` 两段握手协议协调：`load_thread` 进入 Hook 后须待 `original()` 成功完成且收到 `proceed` 许可方可执行 `warmup_dfs_h2d`；若 `original()` 任意阶段抛异常（含方案 B `MooncakeStore.setup()` fail-closed 或写回线程启动失败）或构造侧能力探测失败，则原子置 `abandoned=True` 并唤醒 `proceed` 跳过预热；正常许可后若 `load_thread` 30s 内未进入 Hook 则原子放弃防未监督预热，已进入则等待 `ready`（原生调用真阻塞超过 300s 抛 `RuntimeError` 快速失败，普通非零或 Python 异常仍告警降级）；HIP 设备号优先取 `runtime_context.get_device().gpu_id` 并校验 `torch.cuda.current_device()`，无 `runtime_context` 时回退 `current_device()`；若存在 `load_io_executor` 线程池，通过仅门控线程创建、不门控预热执行的 `threading.Barrier`（含 `submit` 异常 `barrier.abort()`、统一 `monotonic` deadline、`max_workers` 校对，以及通过 `future.done()` 与异常对象身份区分 worker 自身抛 `TimeoutError` 与总 deadline 到期）促使全部 worker 线程创建并各自执行 `warmup_dfs_h2d`；`dfs_h2d_warmup` 与 `read_layout` 两个可选能力探测异常均走 best-effort 告警降级，不中断 `around_init`。
+- 在 `hcu_sglang/mem_cache/dsa_layer_split_linker.py` 中 `apply_storage_layout` 跳过空字符串 `storage_layout_tag`，避免拼接尾随下划线；在 `tests/contracts/hcu_source_alignment_targets.json` 补齐两个新增 Hook 目标。
+
+方案 A 收口（`c91dec9`）本机验证 15 组共 154 项（147 通过、7 跳过）；以下为统一分支叠加方案 B 与构造后段异常握手保护后的当前验证结果。
+
+## 2026-12-26 Mooncake DFS 方案 B（`io_uring` `FOLL_PIN` 与 fail-closed）插件兼容核验
+
+在同分支之上核对 `mooncake`（`feat/v0.3.14-l4-dfs-userptr-prewarm`）与 `mooncake-private-ext`（`feat/main-dfs-userptr-prewarm`，默认 `MC_STORE_DFS_PIN_MODE=auto`）方案 B 的兼容行为：
+
+- 方案 B 保持 C ABI 与 Python `prepare_dfs_unified_buffer` / `warmup_dfs_h2d` 接口不变；插件不拦截或改写 `MC_STORE_DFS_PIN_MODE`，由底层 AHE provider 决定 `auto`/`mlock`/`required` 策略。
+- 当早分配 `prepare_dfs_unified_buffer` 返回非 `0` 时，`before_init_model_worker` 仅告警并交由 `MooncakeStore.setup()` 执行晚分配；若 provider 触发 fail-closed（`FileStorage` 抛异常 -> `setup()` 返回 `DFS_SERVICE_UNAVAILABLE=-1601`），`mooncake_compat.setup_store` 不重试、`mooncake_reads.around_init` 通过 `abandoned=True` + `proceed.set()` 原样向外传播异常，即使 `original()` 在 `load_thread` 启动后才失败也绝不执行 H2D 预热。
+
+本机（macOS Python 3.14，无 PyTorch/HIP/SGLang）验证通过：`python3 ci/l0_gate.py` 通过（948 个 Python 文件，0 错误）；15 组定向单测（`test_mooncake_dfs_prewarm`、`test_mooncake_dfs_health`、`test_mooncake_l4_load_back`、`test_mooncake_l4_metrics`、`test_mooncake_l4_reads`、`test_mooncake_package_compatibility`、`test_mooncake_pp_boundary`、`test_mooncake_queued_prefetch_batch`、`test_cpu_cache_sources`、`test_dsa_layer_split_linker`、`test_mla_mamba_direct_linker`、`test_pp_linker_failure_consensus`、`test_hook_guard`、`test_plugin_layout`、`test_generated_source_comments`）共 157 项（含 `tests/test_mooncake_dfs_prewarm.py` 31 项，覆盖 `DFS_SERVICE_UNAVAILABLE=-1601` fail-closed 传播、`MC_STORE_DFS_PIN_MODE` 透传、构造后段异常零预热、单点能力探测异常降级消费、迟入 Hook `abandoned` 及常规阻塞快速失败），150 项通过、7 项因缺少可选依赖跳过。真实 HCU 设备上的 `io_uring` `VmPin` 计数、`auto` 回退、`required` fail-closed、THP 覆盖率、O_DIRECT 读取与多 rank 启动尚待部署容器实测。
+
+## 2026-12-28 Mooncake 加载线程预热门控异常处理
+
+基线 `d1870e916d`。将加载线程预热许可前的构造、布局设置和能力检查纳入同一个 `finally` 清理范围。退出该范围时如果尚未发出预热许可，在锁内标记 `abandoned` 并唤醒等待线程。初始化异常继续原样传播。
+
+修复前，布局设置抛出异常和能力检查被中断均可复现加载线程仍在等待。修复后，两种情况下加载线程都及时结束等待，原生 H2D 预热未被调用。DFS 预热和 L4 读取共 54 项定向测试通过。真实 HCU 环境未复验。
+
+## 2026-12-28 Mooncake DFS 预热接受最后一次健康探测结果
+
+基线 `a7f871f9ad`。DFS 预热的重试期限控制何时发起探测以及每次重试前的等待时间。期限内发起的探测返回读写均健康后直接进入预热。原生探测仍按各自的超时判定，预热退出时恢复禁止读写。
+
+使用受控时钟复现原先读写均为 `available` 仍抛出异常的情况。修复后，健康结果越过重试期限仍可进入预热，读失败仍终止预热，两个场景均只发起一次探测。DFS 健康、预热和 L4 读取共 75 项定向测试通过。真实 HCU 环境未复验。
+### 移植处置（main，2026-12-31）
+
+- **范围**：HiCache / Mooncake 侧 43 个文件（新增 24、修改 19），来源提交以 `Co-authored-by` 与各提交正文保留原作者。
+- **PD 侧 14 个文件未移植**，留给 owner 择一：`hcu_sglang/disagg/{decode,external_kv_state,pp,prefill,scheduler,transport_mooncake,utils}.py`、`hcu_sglang/disagg/drained_abort.py`、`hcu_sglang/prefill_request.py`，以及 `tests/test_pd_drained_abort.py`、`tests/test_pp_linker_failure_consensus.py`、`tests/test_pd_prefill_inflight_consensus.py`、`tests/test_pd_trace_tuning.py`、`tests/runtime/fix_pd_official_host.py`。原因：main 上已有一套按 v1.0.1 结构写的 drained-abort / inflight 共识（`_maybe_ack_drained_abort`、`prefill_abort_forward_drained`、`is_abort_release_safe`），与本分支按 0.5.22 结构写的 `drained_abort.py` / `_all_reduce_decode_polls` / `around_abort_request` 是同一关注点的两份实现（AGENT.md §1：由 owner 择一）。连带未带的还有 L4 的 PD 路径等待队列 DFS 预取开关（`enable_waiting_queue_dfs_prefetch`，`disagg/scheduler.py` 与 `disagg/prefill.py` 两处）。
+- **0.5.22 线上的无关漂移 22 个文件未带**（DeepSeek 权重加载、`deepep_fp8.py`、`current_dsa/*`、MiniMax-H3 生成、GLM-5.3 decode、`rotary.py`、`pyproject.toml`、router 补丁等），另有 `mori_fusemoe.py`（DeepSeek EP 的 FuseMoE，非 L4）。
+- **对 v1.0.1 的适配**：`ReqKvInfo` 改从 `sglang.srt.managers.req` 导入（1.0 把它从 `schedule_batch` 挪出）；`tests/test_cpu_cache_sources.py` 的入口可达性用例按 main 的 `register()` → `_register()` 结构改；`tests/test_mooncake_l4_load_back.py` 去掉一条绑定 PD prefill 的用例（`maybe_send_cached_prefix_chunk` 等待私有加载边界，属上面未移植的 PD 侧）。
+- **保留 main 的几处**：插件入口 `qwen_direct_linker.register_hooks(register_mamba=False)`（Mamba 直连目标在 main 上是关的，本次不改）；`hcu_sglang/__init__.py` 按 L4 顺序加 `mooncake_dfs_integration` / `mooncake_load_back` / `mooncake_reads` / `mooncake_prefetch` / `mooncake_metrics` 五个 `register_hooks()`；`docs/README.md` 两行历史链接仍指向已拆档文件，只新增 Mooncake L4 一行；`layer_split_pipeline.validate_pipeline` 取 L4 版（DSA LayerSplit + L3 从“不支持”放开为“只经 Mooncake 直连外部链接器”）；`hcu_source_alignment_targets.json` 取并集（main 1031 + 22 = 1053，只收移植进来的 22 个 `hcu_sglang` 源文件点名的目标）。
+- **验证**：本机 12 个 L4 测试文件通过（`test_mooncake_l4_reads.py` 在 Windows 上段错误，转服务器）；服务器 nmz22 的 v1.0.1 容器内 L4 测试集 175 passed / 1 failed，唯一红项 `tests/runtime/cpu_cache_cpu.py::test_gpu_was_not_initialized` 与 main 同红（L1.6 既有）；`register()` 运行期注册的 hook 目标与同步头一致（875 = 875）；pyflakes 对 main 无新未定义名，L0 通过。未做：Mooncake L4 的 L2（真实 DFS、多机恢复）。
+- **台账**：正文不动；本节之前的条目是 #198 与 L4 分支新增条目的原文摘录。
