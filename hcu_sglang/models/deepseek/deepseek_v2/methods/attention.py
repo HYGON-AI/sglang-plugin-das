@@ -21,7 +21,9 @@
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 
+from hcu_sglang.glm54 import draft_prefill
 from hcu_sglang.models.deepseek.deepseek_v2 import constants as C
 from sglang.srt import utils as U
 import sglang.srt.models.deepseek_v2 as N0
@@ -246,6 +248,18 @@ def __init__(
         bias=False,
         quant_config=quant_config,
         reduce_results=reduce_results,
+        use_dp_attention_reduce=(
+            N0.get_parallel().attn_dp_size > 1
+            and getattr(config, "model_type", None)
+            in (
+                "glm_loop",
+                "glm_loop_text",
+                "glm5_next",
+                "glm5v_next",
+                "glm5next_text",
+                "glm5_next_text",
+            )
+        ),
         prefix=N0.add_prefix("o_proj", prefix),
         parallel_group="attn_tp",
     )
@@ -421,6 +435,20 @@ def prepare_qkv_latent(
     return self.fused_qkv_a_proj_with_mqa(hidden_states)[0]
 
 
+def _born_fp8_active(attn, batch, scaling):
+    from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import (
+        effective_forward_mode,
+    )
+    from sglang.srt.model_executor.runner import get_is_capture_mode
+
+    return (
+        effective_forward_mode(batch).name == "EXTEND"
+        and not get_is_capture_mode()
+        and not N1.torch.cuda.is_current_stream_capturing()
+        and attn._q8kv8_born_fp8_q_backend(batch, scaling) is not None
+    )
+
+
 def forward_absorb_prepare(
     self: N0.DeepseekV2AttentionMLA,
     positions: N1.torch.Tensor,
@@ -466,13 +494,10 @@ def forward_absorb_prepare(
     kv_fusion = False
     fusion_plan: N1.Optional[N1.MlaBmmFusionPlan] = None
     if self.q_lora_rank is not None:
-        q, latent_cache = (
-            N1.get_attn_tp_context()
-            .fetch_qkv_latent()
-            .split(
-                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                dim=-1,
-            )
+        packed = N1.get_attn_tp_context().fetch_qkv_latent()
+        q, latent_cache = packed.split(
+            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+            dim=-1,
         )
         k_nope = latent_cache[..., : self.kv_lora_rank]
         if (
@@ -489,65 +514,101 @@ def forward_absorb_prepare(
 
             kv_fusion = use_fused_kv_producer(self, forward_batch, positions, latent_cache)
 
-        # overlap qk norm
-        if self.alt_stream is not None and get_is_capture_mode():
-            current_stream = N1.torch.cuda.current_stream()
-            self.alt_stream.wait_stream(current_stream)
-            q = self.q_a_layernorm(q)
-            if not kv_fusion:
-                with N1.torch.cuda.stream(self.alt_stream):
-                    k_nope = self.kv_a_layernorm(k_nope)
-            current_stream.wait_stream(self.alt_stream)
-        else:
-            q = self.q_a_layernorm(q)
-            if not kv_fusion:
-                k_nope = self.kv_a_layernorm(k_nope)
+        scope = nullcontext()
+        if (
+            self.use_dsa and self.q_lora_rank == 2048
+            and not (q_replicate_active or fuse_bmm_attention or kv_fusion)
+            and N0.envs.SGLANG_HCU_FUSE_QLORA_RMS_INT8.get()
+            and not (
+                N1._ENABLE_DSA_Q8KV8_BORN_FP8_Q
+                and _born_fp8_active(self, forward_batch, llama_4_scaling)
+            )
+        ):
+            from hcu_sglang.layers.quantization.glm_loop_humming_w8a8 import qlora_scope
 
-        # q_lora needed by indexer
-        if self.use_dsa:
-            if q_lora is None:
+            scope = qlora_scope(self, forward_batch, q)
+        with scope as q_state:
+            co_launch = False
+            if (
+                q_state is not None
+                and getattr(getattr(self, "attn_mqa", None), "loop_force_mla", False)
+                and self.kv_lora_rank == 512 and self.qk_rope_head_dim == 64
+                and N0.envs.SGLANG_HCU_GLM54_QKV_RMS.get()
+            ):
+                from hcu_sglang.layers.quantization.glm_loop_humming_w8a8 import (
+                    prepare_qkv_norm,
+                )
+
+                co_launch = prepare_qkv_norm(q_state, packed, self.kv_a_layernorm, k_nope)
+            del packed
+            # overlap qk norm
+            if not co_launch and self.alt_stream is not None and get_is_capture_mode():
+                current_stream = N1.torch.cuda.current_stream()
+                self.alt_stream.wait_stream(current_stream)
+                try:
+                    q = self.q_a_layernorm(q)
+                    if not kv_fusion:
+                        with N1.torch.cuda.stream(self.alt_stream):
+                            k_nope = self.kv_a_layernorm(k_nope)
+                finally:
+                    current_stream.wait_stream(self.alt_stream)
+            else:
+                q = self.q_a_layernorm(q)
+                if not kv_fusion:
+                    k_nope = self.kv_a_layernorm(k_nope)
+
+            # q_lora needed by indexer
+            if self.use_dsa and q_lora is None:
                 q_lora = q
 
-        # overlap q_b_proj and indexer during decode
-        if (
-            self.alt_stream is not None
-            and get_is_capture_mode()
-            and forward_batch.forward_mode.is_decode_or_idle()
-            and q_lora is not None
-            and not q_replicate_active
-        ):
-            current_stream = N1.torch.cuda.current_stream()
-            self.alt_stream.wait_stream(current_stream)
-            with N1.torch.cuda.stream(self.alt_stream):
+            # overlap q_b_proj and indexer during decode
+            overlap_qb = (
+                self.alt_stream is not None
+                and get_is_capture_mode()
+                and forward_batch.forward_mode.is_decode_or_idle()
+                and q_lora is not None
+                and not q_replicate_active
+            )
+            if overlap_qb:
+                current_stream = N1.torch.cuda.current_stream()
+                self.alt_stream.wait_stream(current_stream)
+                try:
+                    if q_state is not None and q_state.outputs is not None:
+                        _, q_int8, scales = q_state.outputs
+                        q_int8.record_stream(self.alt_stream)
+                        scales.record_stream(self.alt_stream)
+                    with N1.torch.cuda.stream(self.alt_stream):
+                        k_nope = k_nope.unsqueeze(1)
+                        q = self.q_b_proj_forward(q)
+                    if self.should_run_indexer(prev_topk_indices):
+                        topk_indices = self.indexer(
+                            x=hidden_states,
+                            q_lora=q_lora,
+                            positions=positions,
+                            forward_batch=forward_batch,
+                            layer_id=self.layer_id,
+                        )
+                    else:
+                        # skip_topk reuses prev layer's indices; mirror into this
+                        # layer's slot so the captured buffer matches what's used.
+                        topk_indices = N1.maybe_capture_indexer_topk(
+                            self.layer_id, prev_topk_indices
+                        )
+                finally:
+                    current_stream.wait_stream(self.alt_stream)
+            else:
                 k_nope = k_nope.unsqueeze(1)
-                q = self.q_b_proj_forward(q)
-            if self.should_run_indexer(prev_topk_indices):
-                topk_indices = self.indexer(
-                    x=hidden_states,
-                    q_lora=q_lora,
-                    positions=positions,
-                    forward_batch=forward_batch,
-                    layer_id=self.layer_id,
-                )
-            else:
-                # skip_topk reuses prev layer's indices; mirror into this
-                # layer's slot so the captured buffer matches what's used.
-                topk_indices = N1.maybe_capture_indexer_topk(
-                    self.layer_id, prev_topk_indices
-                )
-            current_stream.wait_stream(self.alt_stream)
-        else:
-            k_nope = k_nope.unsqueeze(1)
-            if q_replicate_active:
-                # full-head Q from the gathered weight (skips Q all-gather)
-                q = N1.torch.nn.functional.linear(q, self.q_b_proj_qrep_weight).view(
-                    -1,
-                    self.num_local_heads * self.dcp_size,
-                    self.qk_head_dim,
-                )
-            else:
-                q = self.q_b_proj_forward(q)
+                if q_replicate_active:
+                    # full-head Q from the gathered weight (skips Q all-gather)
+                    q = N1.torch.nn.functional.linear(q, self.q_b_proj_qrep_weight).view(
+                        -1,
+                        self.num_local_heads * self.dcp_size,
+                        self.qk_head_dim,
+                    )
+                else:
+                    q = self.q_b_proj_forward(q)
 
+        if not overlap_qb:
             # Hoist these above the DSA indexer split op so the indexer
             # and the composite bmm+attention split op are adjacent in FX.
             if fuse_bmm_attention:
@@ -629,6 +690,8 @@ def forward_absorb_prepare(
         q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
 
     _kvb_q = None
+    joined = None
+    cp_rotated = False
     born_q_backend = None
     if (
         N1._ENABLE_DSA_Q8KV8_BORN_FP8_Q
@@ -719,7 +782,73 @@ def forward_absorb_prepare(
                     N1.torch.bfloat16,
                 )
         else:
-            q_nope_out = N1.torch.bmm(q_nope.transpose(0, 1), self.w_kc)
+            absorbed = None
+            if (
+                getattr(self.attn_mqa, "loop_force_mla", False)
+                and forward_batch.attn_cp_metadata is not None
+                and forward_batch.forward_mode.is_context_parallel_extend()
+                and self.dcp_size == 1 and not kv_fusion
+                and getattr(N1.get_attn_backend(), "_glm54_g128", False)
+                and not self._q8kv8_qprep_overlap_pending
+                and not self._fuse_rope_for_trtllm_mla(forward_batch)
+                and not get_is_capture_mode() and not N1.torch.cuda.is_current_stream_capturing()
+            ):
+                from hcu_sglang.glm54.ops import cp_absorb, use_uk_overlap
+
+                overlap_uk = False
+                if use_uk_overlap():
+                    from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import (
+                        effective_forward_mode,
+                    )
+                    from sglang.srt.layers.attention.dsa_backend import dsa_use_prefill_cp
+                    from sglang.srt.layers.cp.interleave import is_interleave_extend
+                    from sglang.srt.layers.cp.utils import is_cp_active
+                    from sglang.srt.model_executor.runner_utils.prefill_graph import (
+                        is_in_prefill_graph_scope,
+                    )
+
+                    # LoRA corrections and joined-Q backends consume UK before R1.
+                    overlap_uk = (
+                        self.save_kv_cache
+                        and self.current_attention_backend == "dsa"
+                        and "dsa" in N1.FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
+                        and not N1.get_attn_backend().use_mha
+                        and not N1._SGLANG_EXPERIMENTAL_LORA_OPTI
+                        and not N1.is_kv_b_lora_active(self)
+                        and effective_forward_mode(forward_batch).is_context_parallel_extend()
+                        and is_interleave_extend(forward_batch)
+                        and dsa_use_prefill_cp(forward_batch)
+                        and is_cp_active(forward_batch)
+                        and not is_in_prefill_graph_scope()
+                        and not is_in_breakable_cuda_graph()
+                    )
+
+                absorbed = cp_absorb(
+                    self.rotary_emb, positions, q_nope, self.w_kc, q_pe, k_pe,
+                    self.alt_stream, overlap_uk=overlap_uk,
+                )
+            if absorbed is None:
+                if (
+                    getattr(self.attn_mqa, "loop_force_mla", False)
+                    and N0.envs.SGLANG_HCU_GLM54_JOINED_UK.get()
+                    and not kv_fusion and not self._q8kv8_qprep_overlap_pending
+                    and self.dcp_size == 1 and forward_batch.attn_cp_metadata is None
+                    and not N1._SGLANG_EXPERIMENTAL_LORA_OPTI
+                    and not N1.is_kv_b_lora_active(self)
+                    and not self._fuse_rope_for_trtllm_mla(forward_batch)
+                    and getattr(N1.get_attn_backend(), "_glm54_g128", False)
+                ):
+                    from hcu_sglang.glm54.attention import joined_uk
+
+                    joined = joined_uk(forward_batch, q_nope, self.w_kc, q_pe, k_pe)
+                if joined is None:
+                    q_nope_out = N1.torch.bmm(q_nope.transpose(0, 1), self.w_kc)
+                else:
+                    q_nope_out = joined[..., :512].transpose(0, 1)
+            else:
+                q_nope_out, q_pe, k_pe = absorbed
+                cp_rotated = True
+                del absorbed
 
         q_nope_out = q_nope_out.transpose(0, 1)
         if N1._SGLANG_EXPERIMENTAL_LORA_OPTI:
@@ -742,12 +871,26 @@ def forward_absorb_prepare(
     fuse_rope_for_trtllm_mla = self._fuse_rope_for_trtllm_mla(forward_batch)
     if (
         not kv_fusion
+        and not cp_rotated
         and self.rotary_emb is not None
         and not fuse_rope_for_trtllm_mla
         # Already applied at the q-prep/indexer overlap fork.
         and not self._q8kv8_qprep_overlap_pending
     ):
-        q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+
+        fused_q = None
+        if born_q_backend is None and getattr(self.attn_mqa, "loop_force_mla", False):
+            from hcu_sglang.glm54.attention import rotate_store
+
+            fused_q = rotate_store(
+                self, forward_batch, positions, q_nope_out, q_pe, k_nope, k_pe, joined=joined
+            )
+        if fused_q is None:
+            q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+        else:
+            q_nope_out = fused_q
+            q_pe = k_pe = k_nope = None
+            kv_fusion = True
 
     if born_q_backend is not None:
         # Born-fp8 q (SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q): one fused
@@ -849,6 +992,7 @@ def forward_absorb_prepare(
     )
 
 
+@draft_prefill.restore_before_ep
 def forward_absorb_core(
     self: N0.DeepseekV2AttentionMLA,
     q_pe,
@@ -867,9 +1011,12 @@ def forward_absorb_core(
     from hcu_sglang.layers.attention.current_dsa.glm53_fp8_kv_producer import PrefillQWithStoredKV
 
     if isinstance(q_nope_out, PrefillQWithStoredKV):
-        query = q_nope_out.query
-        q_nope_out = query[..., : self.kv_lora_rank]
-        q_pe = query[..., self.kv_lora_rank :]
+        query, rotated = q_nope_out
+        if rotated is None:
+            q_nope_out = query[..., : self.kv_lora_rank]
+            q_pe = query[..., self.kv_lora_rank :]
+        else:
+            q_nope_out, q_pe = query, rotated
         save_kv_cache = False
 
     if self.current_attention_backend in N1.FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:

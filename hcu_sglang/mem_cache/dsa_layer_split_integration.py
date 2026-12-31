@@ -5,6 +5,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+import torch
+
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator as NativeKVCacheConfigurator
 from sglang.srt.runtime_context import get_parallel
 
@@ -23,6 +25,9 @@ def before_draft_alloc(self, *args, **kwargs):
     from hcu_sglang.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
 
     target_pool = self.target_worker.model_runner.token_to_kv_pool
+    # GlmLoop wraps two banks. Draft uses Full slot IDs, never SWA slots.
+    if getattr(target_pool, "layer_split_slots", None) is not None:
+        target_pool = target_pool.full_kv_pool
     self.draft_runner.dsa_layer_split_scratch_source = None
     if (
         self.server_args.disaggregation_mode == DisaggregationMode.PREFILL.value
@@ -44,6 +49,78 @@ def around_init_configurator(original, self, *args, **kwargs):
         return original(self, *args, **kwargs)
     finally:
         _scratch_source.reset(token)
+
+
+class GlmLoopPoolBudget:
+    def __init__(self, split, kvc, cache_mode, draft_layers):
+        from hcu_sglang.mem_cache.dsa import resolve_configured_dsa_index_k_cache_mode
+        from hcu_sglang.mem_cache.dsa_index_cache_mode import (
+            index_k_cache_bytes_per_token,
+            index_k_workspace_bytes_per_token,
+        )
+
+        self.split = split
+        self.full_row_bytes = split.full_row_bytes
+        self.index_delta = index_k_cache_bytes_per_token(cache_mode) - split.index_row_bytes
+        self.draft_index_bytes = None
+        self.draft_workspace = 0
+        self.workspace = index_k_workspace_bytes_per_token(
+            cache_mode, pool_page_size=split.page_size
+        )
+        self.is_last_stage = getattr(split, "is_last_stage", True)
+        self.has_swa = bool(kvc.layer_info.swa_attention_layer_ids)
+        if draft_layers and self.is_last_stage:
+            from sglang.srt.model_executor.pool_configurator import _eagle_draft_kv_cache_dtype
+
+            draft_mode = resolve_configured_dsa_index_k_cache_mode(
+                kvc, _eagle_draft_kv_cache_dtype(kvc)
+            )
+            self.draft_index_bytes = index_k_cache_bytes_per_token(draft_mode)
+            self.draft_workspace = index_k_workspace_bytes_per_token(
+                draft_mode, pool_page_size=split.page_size
+            )
+
+    def rank_bytes(
+        self, full_tokens, swa_tokens, *, draft_layers=0, draft_row_bytes=None,
+        draft_index_k_bytes_per_token=None,
+    ):
+        split = self.split
+        if not self.is_last_stage:
+            draft_layers = 0
+        options = {}
+        if draft_index_k_bytes_per_token is not None:
+            options["draft_index_k_bytes_per_token"] = draft_index_k_bytes_per_token
+        else:
+            draft_index_k_bytes_per_token = split.index_row_bytes
+        costs = split.rank_bytes(
+            full_tokens, swa_tokens,
+            draft_layers=draft_layers, draft_row_bytes=draft_row_bytes,
+            **options,
+        )
+        sharded = split.cp_size > 1
+        index_counts = [int(sharded)] * split.cp_size
+        if self.index_delta:
+            for slot in split.slots(full_tokens, swa_tokens):
+                if slot.has_index_k:
+                    index_counts[slot.cp_owner] += 1
+        page = split.page_size
+        index_rows = (full_tokens + page + 1) // page * page
+        extra = math.ceil(index_rows * self.workspace)
+        if draft_layers:
+            extra += math.ceil(index_rows * self.draft_workspace)
+            if self.draft_index_bytes is not None:
+                extra += index_rows * draft_layers * (
+                    self.draft_index_bytes - draft_index_k_bytes_per_token
+                )
+        if sharded:
+            pages = full_tokens // page + 1
+            if self.has_swa:
+                pages += swa_tokens // page + 1
+            extra += pages * torch.int32.itemsize
+        return tuple(
+            cost + extra + index_rows * count * self.index_delta
+            for cost, count in zip(costs, index_counts, strict=True)
+        )
 
 
 def after_default_pool_init(result, configurator, kvc):
@@ -186,7 +263,7 @@ class HCUKVCacheConfigurator(NativeKVCacheConfigurator):
         from hcu_sglang.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
         from hcu_sglang.layers.glm53_decode import model_matches
 
-        if model_matches(self.model_config.hf_config):
+        if model_matches(self.model_config.hf_config) or source.layer_owners is not None:
             rank, size = source.layer_shard_rank, source.layer_shard_size
         else:
             rank, size = get_glm_dsa_cp_layer_shard_info(self)

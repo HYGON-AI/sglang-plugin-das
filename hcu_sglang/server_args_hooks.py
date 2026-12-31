@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import logging
 import os
-from sglang.srt.arg_groups.arg_utils import is_record
+from collections.abc import Callable
 from copy import deepcopy
-from hcu_sglang.config import (configure_minimax_opt, minimax_opt_enabled,
-    configure_cp_cache_layer_split, cp_cache_layer_split_enabled,
-    configure_custom_all_reduce_backend, CUSTOM_ALL_REDUCE_BACKENDS)
-from typing import Any, Callable
+from typing import Any
 
+from sglang.srt.arg_groups.arg_utils import is_record
+
+from hcu_sglang.config import (
+    CUSTOM_ALL_REDUCE_BACKENDS,
+    configure_cp_cache_layer_split,
+    configure_custom_all_reduce_backend,
+    configure_hy3_sp,
+    configure_minimax_opt,
+    cp_cache_layer_split_enabled,
+    hy3_sp_enabled,
+    minimax_opt_enabled,
+)
 from hcu_sglang.utils.detection import is_hcu
-from hcu_sglang.config import hy3_sp_enabled, configure_hy3_sp
 
 logger = logging.getLogger(__name__)
 
@@ -47,8 +55,9 @@ def _uses_bfloat16(view):
 
 
 def around_qwen4_fa3_fp8_fallback(original, view):
-    from hcu_sglang.utils.detection import get_gcn_arch
     from sglang.srt.environ import envs
+
+    from hcu_sglang.utils.detection import get_gcn_arch
 
     if (is_hcu() and view.attention_backend == "fa3"
             and view.kv_cache_dtype == "fp8_e5m2"
@@ -268,7 +277,10 @@ def after_add_cli_args(result: Any, parser: Any) -> Any:
     for alias, canonical in (("--nsa-prefill-backend", "--dsa-prefill-backend"), ("--nsa-decode-backend", "--dsa-decode-backend")):
         if alias not in existing and canonical in existing:
             import argparse
-            from sglang.srt.arg_groups.argparse_actions import DeprecatedAliasStoreAction
+
+            from sglang.srt.arg_groups.argparse_actions import (
+                DeprecatedAliasStoreAction,
+            )
             parser.add_argument(
                 alias, dest=existing[canonical].dest, action=DeprecatedAliasStoreAction,
                 new_flag=canonical, default=argparse.SUPPRESS, type=str,
@@ -304,6 +316,7 @@ def after_add_cli_args(result: Any, parser: Any) -> Any:
 
 def before_add_cli_args(*args, **kwargs):
     from sglang.srt import server_args
+
     from hcu_sglang.server_args import ensure_choices
 
     ensure_choices(server_args)
@@ -364,7 +377,9 @@ def _hcu_post_process(view):
     from hcu_sglang.speculative_vp.config import validate as validate_draft_vp
     validate_draft_vp(view)
     if cp_cache_layer_split_enabled():
-        from hcu_sglang.mem_cache.cp_cache_layer_split.validation import validate_cp_cache_layer_split
+        from hcu_sglang.mem_cache.cp_cache_layer_split.validation import (
+            validate_cp_cache_layer_split,
+        )
         validate_cp_cache_layer_split(view, model_config_of(view).hf_config)
     if is_deepseek_dsa(model_config_of(view).hf_config):
         changes.update(after_dsa_split_backend_resolution({}, view))
@@ -374,6 +389,17 @@ def _hcu_post_process(view):
 
 def _model_resolution(server_args, previous):
     cfg = _resolving_view(server_args)
+    if is_hcu() and _model_arch(server_args) == "GlmLoopForConditionalGeneration":
+        steps = os.getenv("SGLANG_HCU_GLM_MTP_STEPS")
+        if steps is not None and cfg.enable_prefill_cp and cfg.speculative_algorithm == "EAGLE":
+            if steps not in ("3", "5"):
+                raise ValueError("SGLANG_HCU_GLM_MTP_STEPS must be 3 or 5")
+            _declare_values(
+                server_args,
+                "hcu_sglang:glm_loop",
+                speculative_num_steps=int(steps),
+                speculative_num_draft_tokens=int(steps) + 1,
+            )
     if (
         is_hcu()
         and cfg.speculative_algorithm == "DSPARK"
@@ -392,6 +418,29 @@ def _model_resolution(server_args, previous):
             previous, server_args, model_arch=_model_arch(server_args)
         )
     return handle_model_specific_adjustments(previous, server_args)
+
+
+def _context_parallelism(server_args, previous):
+    cfg = _resolving_view(server_args)
+    if is_hcu() and _model_arch(server_args) == "GlmLoopForConditionalGeneration":
+        decode_v3 = (
+            getattr(cfg, "disaggregation_mode", None) == "decode"
+            and cfg.kv_cache_dtype == "fp8_e4m3"
+            and cfg.dsa_decode_backend == "flashmla_kv"
+            and cfg.dsa_topk_backend == "sgl-kernel"
+            and getattr(cfg, "dcp_size", 1) == 1
+        )
+        # Respect both explicit spellings, including an explicit opt-out.
+        os.environ.setdefault(
+            "SGLANG_DSA_FUSE_TOPK",
+            os.environ.get("SGLANG_NSA_FUSE_TOPK", "1" if cfg.enable_prefill_cp or decode_v3 else "0"),
+        )
+        if not cfg.enable_prefill_cp:
+            return previous(server_args)
+        from hcu_sglang.disaggregation_glm5 import adapt_loop_cp
+
+        previous = adapt_loop_cp(previous)
+    return previous(server_args)
 
 
 def _attention_resolution(server_args, previous):
@@ -419,7 +468,42 @@ def _load_balance_resolution(server_args, previous):
 
 
 def _moe_resolution(server_args, previous):
+    view = _resolving_view(server_args)
+    if (
+        is_hcu() and view.moe_a2a_backend == "megamoe"
+        and view.quantization == "compressed-tensors"
+        and _model_arch(server_args) == "GlmLoopForConditionalGeneration"
+    ):
+        if not (view.enable_prefill_cp and view.nnodes == 1
+                and view.attn_cp_size == view.tp_size == view.ep_size
+                and view.disaggregation_mode in ("null", "prefill")):
+            raise ValueError("GLM Loop MegaMoE requires single-node TP=CP=EP prefill")
+        # Keep the raw backend selection. DeepEPMoE owns the layer and
+        # the GLM scheme runs its IPC forward before dispatcher.dispatch.
+        _declare_values(server_args, "hcu_sglang:glm_loop_ipc", moe_a2a_backend="deepep")
     result = previous(server_args)
+    if is_hcu():
+        from sglang.srt.environ import envs
+
+        from hcu_sglang.eplb import glm54
+
+        path = envs.SGLANG_HCU_GLM54_EPLB_MAP.get()
+        dump = glm54.dump_directory()
+        if path or dump:
+            from sglang.srt.arg_groups.model_override_base import model_config_of
+            from sglang.srt.configs.glm_loop import resolve_glm_loop_layout
+
+            if _model_arch(server_args) != "GlmLoopForConditionalGeneration":
+                raise ValueError("GLM-5.4 EPLB requires the GLM Loop model")
+            if dump and (server_args.moe_a2a_backend != "megamoe" or view.quantization != "compressed-tensors"):
+                raise ValueError("GLM-5.4 EPLB dump requires CT W4A8 Humming MegaMoE")
+            config = model_config_of(server_args).hf_config
+            overrides = glm54.resolve(
+                _resolving_view(server_args), config, resolve_glm_loop_layout(config), path, dump
+            )
+            if overrides:
+                _declare_values(server_args, "hcu_sglang:glm54_eplb", **overrides)
+                logger.info("GLM-5.4 static expert placement loaded from %s", path)
     return handle_a2a_moe(result, server_args)
 
 
@@ -440,8 +524,10 @@ def _load_format_resolution(server_args, previous):
         raise
 
 
-def around_check_mega_moe_compat(original, server_args):
+# This bundle replaces the earlier generic compatibility hook before registration.
+def around_check_mega_moe_compat(original, server_args):  # noqa: F811
     from importlib.util import find_spec
+
     from sglang.srt.environ import envs
 
     if not is_hcu():
@@ -486,11 +572,16 @@ def around_check_mega_moe_compat(original, server_args):
 def register() -> None:
     """Use official named resolution seams instead of removed ServerArgs methods."""
     global _RESOLUTION_REGISTERED
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    from hcu_sglang.disagg.decode_routing import register_hooks as register_decode_routing
-    from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
-    from sglang.srt.arg_groups.model_override_base import register_model_override_predicate
+    from sglang.srt.arg_groups.model_override_base import (
+        register_model_override_predicate,
+    )
     from sglang.srt.arg_groups.overrides import register_post_process
+    from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    from hcu_sglang.disagg.decode_routing import (
+        register_hooks as register_decode_routing,
+    )
 
     for target, hook, kind in (
         ("add_cli_args", before_add_cli_args, HookType.BEFORE),
@@ -517,6 +608,7 @@ def register() -> None:
             ("handle_hicache_ratio_default", _cache_resolution),
             ("handle_cache_compatibility", _cache_resolution),
             ("handle_model_specific_adjustments", _model_resolution),
+            ("handle_context_parallelism", _context_parallelism),
             ("handle_attention_backend_compatibility", _attention_resolution),
             ("handle_a2a_moe", _moe_resolution),
             ("handle_load_balance_method", _load_balance_resolution),

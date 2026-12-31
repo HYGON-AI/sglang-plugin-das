@@ -27,9 +27,9 @@ def around_init_lm_head(original, self):
     return result
 
 
-def around_draft_forward(original, self, forward_batch):
+def around_draft_forward(original, self, forward_batch, **kwargs):
     if getattr(self, "draft_lm_head_vp", None) is None:
-        return original(self, forward_batch)
+        return original(self, forward_batch, **kwargs)
     from hcu_sglang.speculative_vp.worker import draft_forward
 
     return draft_forward(self, forward_batch)

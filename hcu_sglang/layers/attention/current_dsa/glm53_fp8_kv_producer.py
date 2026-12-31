@@ -12,6 +12,7 @@ from sglang.srt.environ import envs
 
 class PrefillQWithStoredKV(NamedTuple):
     query: torch.Tensor
+    rotary: torch.Tensor | None = None
 
 
 def _canonical_metadata(strategy, batch, latent):
