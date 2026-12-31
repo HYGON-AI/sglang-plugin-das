@@ -74,10 +74,56 @@ def _hcu_deepep_dispatcher(layer):
         isinstance(inner, deepep_current.DeepEPDispatcher) for inner in inners
     ):
         raise RuntimeError(
-            "SlimQuant W4A8 HIPC requires the HCU DeepEP dispatcher, got "
+            "W4A8 HIPC requires the HCU DeepEP dispatcher, got "
             f"{type(dispatcher).__name__}"
         )
     return inners[0]
+
+
+def configure_glm_loop_ep(layer, *, humming=False):
+    from sglang.srt.layers.moe.utils import DispatcherOutputDtype
+    from hcu_sglang.layers.moe import deepep_current
+
+    dispatcher = layer.dispatcher
+    if getattr(dispatcher, "hcu_mori_hipc", False):
+        if humming and dispatcher.engine.normal and not dispatcher.decode:
+            raise ValueError("GLM Loop Humming MoRI requires LL")
+        contiguous = dispatcher.engine.normal and not dispatcher.decode
+        masked = not contiguous
+    else:
+        inner = _hcu_deepep_dispatcher(layer)
+        contiguous = inner.deepep_mode.enable_normal()
+        masked = inner.deepep_mode.enable_low_latency()
+        if humming and not (inner.deepep_mode.is_normal() or inner.deepep_mode.is_low_latency()):
+            raise ValueError("GLM Loop W4A8 Humming requires DeepEP normal")
+        if not deepep_current.use_groupgemm:
+            raise RuntimeError("GLM Loop W4A8 DeepEP requires SGLANG_GROUPGEMM")
+        if masked and not deepep_current._DEEPEP_LL_DISPATCH_USES_QUANT_TYPE:
+            raise RuntimeError("GLM Loop W4A8 DeepEP low latency requires INT8 quant_type dispatch")
+        dispatcher.set_quant_config({
+            **(inner.quant_config or {}),
+            "normal_dispatcher_output_dtype": "int8",
+            "low_latency_dispatcher_output_dtype": "int8",
+            "normal_expert_alignment": 256,
+            "hcu_w4a8_int8_dispatch": True,
+            "hcu_w4a8_deepep_ll_producer_event": masked,
+        })
+        for mode in ("normal", "low_latency"):
+            impl = getattr(inner, f"_{mode}_dispatcher", None)
+            if impl is not None and impl.deepep_output_dtype != DispatcherOutputDtype.INT8:
+                raise ValueError("GLM Loop W4A8 requires --deepep-dispatcher-output-dtype auto or int8")
+    if humming:
+        return None
+    import deepgemm
+
+    for required, name in (
+        (True, "pack_w4a8_moe_hipc_weight"),
+        (contiguous, "m_grouped_w4a8_gemm_nt_contiguous_hipc"),
+        (masked, "m_grouped_w4a8_gemm_nt_masked_hipc"),
+    ):
+        if required and not callable(getattr(deepgemm, name, None)):
+            raise RuntimeError(f"GLM Loop W4A8 EP requires deepgemm.{name}")
+    return deepgemm.pack_w4a8_moe_hipc_weight
 
 
 def configure_hipc(layer, *, masked, contiguous):
@@ -158,7 +204,7 @@ def run_masked_moe_core(layer, dispatch):
     from hcu_sglang.layers.moe.deepep_current import record_combine_input_ready_event
     from hcu_sglang.layers.moe.dsv41_prefill_graph import reusable_masked_gate_workspace
 
-    x, scales, topk_ids, topk_weights, masked_m, expected_m = dispatch
+    x, scales, topk_ids, topk_weights, masked_m, expected_m = dispatch[:6]
     if x.dtype != torch.int8 or scales is None or scales.dtype != torch.float32:
         raise RuntimeError("SlimQuant W4A8 masked HIPC requires INT8 activations and FP32 scales")
     if layer.moe_runner_config.activation != "silu":
@@ -244,7 +290,8 @@ def run_masked_moe_core(layer, dispatch):
     )
     if widths is not None:
         output = output[..., : widths[1]].contiguous()
-    record_combine_input_ready_event(layer.dispatcher, dispatch)
+    if not getattr(layer.dispatcher, "hcu_mori_hipc", False):
+        record_combine_input_ready_event(layer.dispatcher, dispatch)
     return DeepEPLLCombineInput(output, topk_ids, topk_weights)
 
 
@@ -271,7 +318,15 @@ def _quantize_contiguous_gateup(layer, gateup, quant_buffers=None):
         _fuse_silu_mul_clamp_quant(gateup, config.swiglu_limit, output=q, scales=scales)
         quantized = q, scales
     elif config.swiglu_limit is None:
-        quantized = fuse_silu_mul_quant(gateup)
+        if (
+            getattr(layer.quant_method, "hcu_glm_loop_w4a8_ep", False)
+            and gateup.is_cuda and gateup.size(0) <= 128
+        ):
+            from hcu_sglang.glm54.ops import swiglu
+
+            quantized = swiglu(gateup)
+        else:
+            quantized = fuse_silu_mul_quant(gateup)
     else:
         quantized = _fuse_silu_mul_clamp_quant(gateup, config.swiglu_limit)
     return _pad_intermediate(
@@ -296,13 +351,12 @@ def _contiguous_expert_gemms(layer, grouped_x, grouped_scales, gateup, down, m_i
     return down if widths is None else down[:, : widths[1]].contiguous()
 
 
-def run_contiguous_moe_core(layer, dispatch):
+def run_contiguous_moe_core(layer, dispatch, *, humming_gemm=None):
     context = getattr(layer, "_dsv41_fixed_graph", None)
-    if context is not None:
+    if context is not None and humming_gemm is None:
         return DeepEPNormalCombineInput(
             context.experts(layer), dispatch.topk_ids, dispatch.topk_weights
         )
-    from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
     from hcu_sglang.layers.moe.dsv41_prefill_graph import (
         replay_contiguous_gemms,
         reusable_contiguous_workspace,
@@ -317,10 +371,12 @@ def run_contiguous_moe_core(layer, dispatch):
     x, scales, topk_ids, topk_weights, counts = dispatch
     if counts and any(count < 0 or count % 256 for count in counts):
         raise RuntimeError(
-            f"SlimQuant W4A8 contiguous HIPC requires 256-aligned DeepEP expert counts, got {counts}"
+            f"W4A8 contiguous requires 256-aligned DeepEP expert counts, got {counts}"
         )
     total_rows = sum(counts) if counts else 0
     if total_rows == 0:
+        if getattr(getattr(layer, "quant_method", None), "hcu_glm_loop_w4a8_ep", False):
+            return DeepEPNormalCombineInput(torch.zeros_like(x, dtype=torch.bfloat16), topk_ids, topk_weights)
         return DeepEPNormalCombineInput(x.bfloat16(), topk_ids, topk_weights)
     if x.dtype != torch.int8 or scales is None or scales.dtype != torch.float32:
         raise RuntimeError("SlimQuant W4A8 contiguous HIPC requires INT8 activations and FP32 scales")
@@ -341,6 +397,11 @@ def run_contiguous_moe_core(layer, dispatch):
             grouped_scales = scales.new_empty((total_rows, 1))
         else:
             grouped_x, grouped_scales, gateup, down = workspace
+        if humming_gemm is not None:
+            offsets = counts_device.new_zeros(len(counts) + 1)
+            torch.cumsum(counts_device, dim=0, dtype=torch.int32, out=offsets[1:])
+            grouped_x.zero_()
+            grouped_scales.zero_()
         m_indices, output_index = _ep_scatter_with_optional_lightop(
             x, scales, topk_ids, counts_device, grouped_x, grouped_scales, total_rows,
             counts_are_aligned=True,
@@ -349,7 +410,21 @@ def run_contiguous_moe_core(layer, dispatch):
             gateup = x.new_empty((total_rows, gate_width), dtype=torch.bfloat16)
         arena = getattr(layer, "_dsv41_compute_graph", None)
         replayed = False
-        if (
+        if humming_gemm is not None:
+            humming_gemm(
+                grouped_x, layer.w13_weight, grouped_scales, layer.w13_weight_scale,
+                expert_layout=offsets, gemm_type="grouped_contiguous", outputs=gateup,
+            )
+            del grouped_x, grouped_scales
+            q, scales = _quantize_contiguous_gateup(layer, gateup)
+            del gateup
+            down = humming_gemm(
+                q, layer.w2_weight, scales, layer.w2_weight_scale,
+                expert_layout=offsets, gemm_type="grouped_contiguous",
+                outputs=down if workspace is not None else None,
+            )
+            del q
+        elif (
             workspace is not None
             and arena is not None
             and layer.moe_runner_config.activation == "silu"
@@ -364,7 +439,9 @@ def run_contiguous_moe_core(layer, dispatch):
                 )
 
             replayed = replay_contiguous_gemms(layer, m_indices, run, down)
-        if not replayed:
+        if humming_gemm is None and not replayed:
+            from deepgemm import m_grouped_w4a8_gemm_nt_contiguous_hipc
+
             m_grouped_w4a8_gemm_nt_contiguous_hipc(
                 (grouped_x, grouped_scales),
                 (layer.w13_weight, layer.w13_weight_scale),
@@ -386,3 +463,45 @@ def run_contiguous_moe_core(layer, dispatch):
         result = x.new_empty(x.shape, dtype=torch.bfloat16)
         _ep_gather_with_optional_lightop(down, topk_ids, topk_weights, output_index, result)
     return DeepEPNormalCombineInput(result, topk_ids, topk_weights)
+
+
+def run_glm_humming_ll(layer, dispatch, gemm):
+    from hcu_sglang.layers.moe.deepep_current import record_combine_input_ready_event
+    from hcu_sglang.glm54.ops import swiglu
+
+    x, scales, ids, weights, counts, expected = dispatch[:6]
+    if scales.shape == x.shape[:-1]:
+        scales = scales.unsqueeze(-1)
+    if (
+        scales.dtype != torch.float32 or scales.shape != (*x.shape[:-1], 1)
+        or counts.shape != (x.size(0),)
+        or counts.dtype != torch.int32
+        or not all(t.is_contiguous() and t.device == x.device for t in (x, scales, counts))
+    ):
+        raise ValueError("Humming LL requires contiguous per-expert counts and FP32 row scales")
+    if layer.moe_runner_config.swiglu_limit is not None:
+        raise ValueError("GLM Loop N32 LL requires unclamped SwiGLU")
+    # Use local TopK assignments as a balanced-load estimate, never as row bounds.
+    # The device counts remain authoritative for skew, padding and empty experts.
+    # MoRI normal returns received IDs, not the source assignments.
+    mori = getattr(layer.dispatcher, "hcu_mori_hipc", False)
+    hint = 0 if mori and layer.dispatcher.engine.normal else ids.numel()
+    gate = gemm(
+        x, layer.w13_weight, scales, layer.w13_weight_scale,
+        expert_layout=counts, gemm_type="grouped_masked", valid_shape_m=hint,
+    )
+    if expected <= 128:
+        q, qs = swiglu(gate, counts)
+    else:
+        from lightop.activation import fuse_silu_mul_quant_ep
+
+        q, qs = fuse_silu_mul_quant_ep(
+            gate, tokens_per_expert=counts, expect_m=min(expected, x.size(1))
+        )
+    out = gemm(
+        q, layer.w2_weight, qs, layer.w2_weight_scale,
+        expert_layout=counts, gemm_type="grouped_masked", valid_shape_m=hint,
+    )
+    if not getattr(layer.dispatcher, "hcu_mori_hipc", False):
+        record_combine_input_ready_event(layer.dispatcher, dispatch)
+    return DeepEPLLCombineInput(out, ids, weights)
