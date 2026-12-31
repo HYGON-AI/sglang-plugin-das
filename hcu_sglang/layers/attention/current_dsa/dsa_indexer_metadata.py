@@ -113,6 +113,8 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
     paged_mqa_schedule_metadata: Optional[torch.Tensor] = None
     paged_mqa_ctx_lens_2d: Optional[torch.Tensor] = None
     force_unfused_topk: bool = False
+    glm_top2048: bool = False
+    glm_v3: bool = False
 
     @cached_property
     def mqa_request_slices(self):
@@ -162,8 +164,28 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
         ke_offset: Optional[torch.Tensor] = None,
         batch_idx_list: Optional[List[int]] = None,
         topk_indices_offset_override: Optional[torch.Tensor] = None,
+        paged_rows: Optional[slice] = None,
     ) -> torch.Tensor:
-        if topk_indices_offset_override is not None:
+        if self.glm_top2048 and self.glm_v3 and isinstance(batch_idx_list, list):
+            if cu_seqlens_q is not None and self.topk_transform_method == TopkTransformMethod.PAGED:
+                batch_idx_list = torch.repeat_interleave(
+                    torch.as_tensor(batch_idx_list, dtype=torch.int32, device=logits.device),
+                    cu_seqlens_q, output_size=logits.shape[0],
+                )
+        use_glm = self.glm_top2048 and topk == 2048 and not isinstance(batch_idx_list, list)
+        seq_lens_topk = ke_offset if ke_offset is not None else self.get_seqlens_expanded()
+        if paged_rows is not None and ke_offset is None:
+            seq_lens_topk = seq_lens_topk[paged_rows]
+        if paged_rows is not None and seq_lens_topk.numel() != logits.shape[0]:
+            raise ValueError("MQA row window and TopK lengths disagree")
+        if use_glm and self.topk_transform_method == TopkTransformMethod.PAGED:
+            cu_topk_indices_offset = cu_seqlens_q_topk = None
+            padding = getattr(self.attn_metadata, "glm_padding", None)
+            if padding is not None:
+                if paged_rows is not None:
+                    padding = padding[paged_rows]
+                seq_lens_topk = seq_lens_topk.masked_fill(padding, 0)
+        elif topk_indices_offset_override is not None:
             cu_topk_indices_offset = topk_indices_offset_override
             cu_seqlens_q_topk = None
         elif cu_seqlens_q is not None:
@@ -178,10 +200,6 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
         else:
             cu_seqlens_q_topk = self.attn_metadata.cu_seqlens_q
             cu_topk_indices_offset = self.attn_metadata.topk_indices_offset
-        if ke_offset is not None:
-            seq_lens_topk = ke_offset
-        else:
-            seq_lens_topk = self.get_seqlens_expanded()
         return self.topk_backend.topk_transform(
             logits=logits,
             lengths=seq_lens_topk,
@@ -193,6 +211,7 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
             row_starts=ks,
             batch_idx_list=batch_idx_list,
             force_unfused_topk=self.force_unfused_topk,
+            **({"glm_top2048": True, "glm_v3": self.glm_v3, "paged_rows": paged_rows} if use_glm else {}),
         )
 
     def topk_transform_sparse_mask(
