@@ -54,14 +54,14 @@ class IndexTopKShareState:
     def update(self, topk_indices: Optional[torch.Tensor]) -> None:
         if topk_indices is not None and self.should_publish:
             if is_cp_active(self._forward_batch):
-                topk_indices = cp_gather_after_forward(
-                    topk_indices, self._forward_batch
-                )
+                if self.enabled or getattr(self._forward_batch, "draft_prefill_rows", None) is None:
+                    topk_indices = cp_gather_after_forward(
+                        topk_indices, self._forward_batch
+                    )
             elif getattr(self._forward_batch, "npu_indexer_topk_is_local", False):
                 shard = getattr(self._forward_batch, "npu_indexer_query_shard", None)
                 if shard is not None:
                     topk_indices = shard.gather(topk_indices, shard.total)
-
         self._topk_indices = topk_indices
 
     def publish(self) -> None:
@@ -106,11 +106,24 @@ def write_mtp_seed(
     offsets) into what the next draft decode consumes.
     """
     select = forward_batch.spec_info.dsa_seed_topk_select
-    src = topk_indices[: seed_buf.shape[0]] if select is None else topk_indices[select]
+    rows = getattr(forward_batch, "draft_prefill_rows", None)
+    if rows is not None:
+        if not rows.width:
+            return
+        src = rows.select(topk_indices)
+    else:
+        src = (
+            topk_indices[: seed_buf.shape[0]]
+            if select is None
+            else topk_indices[select]
+        )
     backend = get_attn_backend().resolve(forward_batch.forward_mode)
     prepare_seed = getattr(backend, "prepare_mtp_seed_indices", None)
     if prepare_seed is not None:
         src = prepare_seed(src, forward_batch.forward_mode)
+    if rows is not None:
+        # Resolve ragged offsets against the owner's page table before exchange.
+        src = rows.gather(rows.pad(src))
     seed_buf[: src.shape[0]].copy_(src)
 
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -17,8 +18,6 @@ import os
 from itertools import accumulate
 from sglang.srt.layers.attention.dsa_backend import (
     AttentionBackend,
-    DSAFlashMLAMetadata,
-    DSATopKBackend,
     DcpPageTableCache,
     DeepseekSparseAttnBackendKPoolMixin,
     Dict,
@@ -30,7 +29,6 @@ from sglang.srt.layers.attention.dsa_backend import (
     List,
     Literal,
     Optional,
-    TopkTransformMethod,
     TorchMemorySaverAdapter,
     Tuple,
     _IS_GFX95,
@@ -91,6 +89,35 @@ from sglang.srt.layers.attention.dsa_backend import (
     should_use_dsa_fused_topk,
     torch,
 )
+from sglang.kernels.ops.attention.fixup_zero_kv import fixup_zero_kv_rows
+from sglang.kernels.ops.attention.dsa.triton_kernel import get_valid_kv_indices
+from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+from hcu_sglang.layers.attention.current_dsa.dsa_topk_backend import DSATopKBackend, TopkTransformMethod
+from hcu_sglang import glm54
+
+from hcu_sglang.glm54.topk import GlmTopKWorkspace
+from hcu_sglang.layers.attention.current_dsa.glm_topk import GlmTopKWorkspace as LegacyTopKWorkspace
+from hcu_sglang.layers.attention.current_dsa.mqa_schedule import resolve_paged_mqa_logits_metadata_fn
+from hcu_sglang.layers.attention.current_dsa.paged_mqa_logits_backend import use_native_paged_mqa_schedule
+from hcu_sglang.utils.detection import is_hcu
+from hcu_sglang.layers.attention.current_dsa.flashmla_backend import DSAFlashMLAMetadata, can_fuse_flashmla_metadata, get_flashmla_op, refresh_flashmla_metadata, wrap_flashmla_metadata_result
+from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import (
+    effective_forward_mode,
+    get_flashmla_kv_valid_rows,
+    get_glm_graph_valid_rows,
+)
+from hcu_sglang.layers.attention.current_dsa.dsa_backend_mtp_precompute import DeepseekSparseAttnBackendMTPPrecomputeMixin, PrecomputedMetadata, fill_decode_page_table_gpu
+from hcu_sglang.layers.attention.current_dsa.page_fusion import try_gather_repeat
+from hcu_sglang.layers.attention.current_dsa.dcp import _validate_dsa_dcp_launch
+from hcu_sglang.layers.attention.current_dsa.dcp_page_table import transform_index_page_table_decode, transform_index_page_table_prefill
+from hcu_sglang.layers.attention.current_dsa.dsa_metadata_manager import DSAMetadataManagementMixin
+from hcu_sglang.layers.attention.current_dsa.dsa_indexer_metadata import DSAIndexerMetadata
+from sglang.srt.layers.dcp import is_dsa_dcp_gathered_prefill
+from hcu_sglang.models.deepseek.current_v4.hcu_backend.hcu_cp_utils import cp_all_gather_rerange_output, cp_split_and_rebuild_position
+from hcu_sglang.layers.attention.current_dsa.concat import concat_mla_absorb_q_general
+from hcu_sglang.dsa_utils import pad_dsa_cache_seqlens
+from hcu_sglang.layers.attention.current_dsa.cp_helpers import can_dsa_prefill_cp_round_robin_split, dsa_cp_round_robin_split_data, dsa_cp_round_robin_split_q_seqs
+
 # Optional/renamed symbols across sglang v0.5.22 / v0.5.23 / v1.0.0
 _DSA_IMPL_T = getattr(native, "_DSA_IMPL_T", object)
 _restore_trtllm_decode_dp_padding = getattr(native, "_restore_trtllm_decode_dp_padding", None)
@@ -103,29 +130,9 @@ gather_dequant_requant_fp8_paged = getattr(native, "gather_dequant_requant_fp8_p
 get_schedule = getattr(native, "get_schedule", None)
 if get_schedule is None:
     from sglang.srt.runtime_context import get_schedule
-from sglang.kernels.ops.attention.fixup_zero_kv import fixup_zero_kv_rows
-from sglang.kernels.ops.attention.dsa.triton_kernel import get_valid_kv_indices
-from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
-from hcu_sglang.layers.attention.current_dsa.dsa_topk_backend import DSATopKBackend, TopkTransformMethod
-from hcu_sglang.layers.attention.current_dsa.mqa_schedule import resolve_paged_mqa_logits_metadata_fn
-from hcu_sglang.layers.attention.current_dsa.paged_mqa_logits_backend import use_native_paged_mqa_schedule
-from hcu_sglang.utils.detection import is_hcu
 _is_hcu = is_hcu()
 if _is_hcu:
     from hcu_sglang.layers.attention.current_dsa.dequant_k_cache import dequantize_k_cache_paged
-from hcu_sglang.layers.attention.current_dsa.flashmla_backend import DSAFlashMLAMetadata, can_fuse_flashmla_metadata, get_flashmla_op, refresh_flashmla_metadata, wrap_flashmla_metadata_result
-from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import effective_forward_mode, get_flashmla_kv_valid_rows
-from hcu_sglang.layers.attention.current_dsa.dsa_backend_mtp_precompute import DeepseekSparseAttnBackendMTPPrecomputeMixin, PrecomputedMetadata, fill_decode_page_table_gpu
-from hcu_sglang.layers.attention.current_dsa.page_fusion import try_gather_repeat
-from hcu_sglang.layers.attention.current_dsa.dcp import _validate_dsa_dcp_launch
-from hcu_sglang.layers.attention.current_dsa.dcp_page_table import transform_index_page_table_decode, transform_index_page_table_prefill
-from hcu_sglang.layers.attention.current_dsa.dsa_metadata_manager import DSAMetadataManagementMixin
-from hcu_sglang.layers.attention.current_dsa.dsa_indexer_metadata import DSAIndexerMetadata
-from sglang.srt.layers.dcp import is_dsa_dcp_gathered_prefill
-from hcu_sglang.models.deepseek.current_v4.hcu_backend.hcu_cp_utils import cp_all_gather_rerange_output, cp_split_and_rebuild_position
-from hcu_sglang.layers.attention.current_dsa.concat import concat_mla_absorb_q_general
-from hcu_sglang.dsa_utils import pad_dsa_cache_seqlens
-from hcu_sglang.layers.attention.current_dsa.cp_helpers import can_dsa_prefill_cp_round_robin_split, dsa_cp_round_robin_split_data, dsa_cp_round_robin_split_q_seqs
 try:
     from aiter import get_mla_metadata_info_v1, get_mla_metadata_v1
     from aiter.mla import mla_decode_fwd
@@ -252,6 +259,9 @@ class DSAMetadata:
     dcp_gathered_prefill: bool = False
     shard_q_bounds: Optional[List[int]] = None
     shard_q_bounds_gpu: Optional[torch.Tensor] = None
+    glm_workspace: Optional[GlmTopKWorkspace] = None
+    glm_padding: Optional[torch.Tensor] = None
+    glm_full_context_topk: bool = False
 
 class DeepseekSparseAttnBackend(
     DSAMetadataManagementMixin,
@@ -538,7 +548,9 @@ class DeepseekSparseAttnBackend(
         self.runner_ids = model_runner.runner_ids
 
         self.use_mha: bool = False
-        self.supports_mha_one_shot: bool = self.dcp_size == 1
+        self.supports_mha_one_shot: bool = self.dcp_size == 1 and getattr(
+            text_config, "model_type", None
+        ) not in ("glm_loop", "glm_loop_text")
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
         if (
@@ -556,6 +568,40 @@ class DeepseekSparseAttnBackend(
             deterministic=get_exec().deterministic.enable_deterministic_inference,
         )
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
+        self._glm54_g128 = (
+            _is_hcu
+            and getattr(text_config, "model_type", None) in ("glm_loop", "glm_loop_text")
+            and self.dsa_prefill_impl == "flashmla_sparse"
+            and self.dsa_decode_impl == "flashmla_kv"
+            and self.token_to_kv_pool.dtype == torch.float8_e4m3fn
+        )
+        if self._glm54_g128 and not (
+            glm54.gfx938(self.device) and self.kv_cache_dim == 656
+            and self.dsa_kv_cache_store_fp8
+            and all(
+                pool.dtype == torch.float8_e4m3fn
+                and pool.dsa_kv_cache_store_fp8
+                and pool.kv_cache_dim == 656
+                and not getattr(pool, "kv_scale_ue8m0", False)
+                for pool in (
+                    getattr(self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool),
+                    getattr(self.token_to_kv_pool, "swa_kv_pool", self.token_to_kv_pool),
+                )
+            )
+            and (self.kv_lora_rank, self.qk_rope_head_dim) == (512, 64)
+        ):
+            raise ValueError("GLM Loop requires gfx938 OCP E4M3FN G128 Full/SWA pools")
+        self._glm_top2048 = (
+            _is_hcu and getattr(text_config, "model_type", None) in ("glm_loop", "glm_loop_text")
+            and (self._glm54_g128 or self.dsa_topk_backend.should_use_topk_v2())
+            and self.dsa_index_topk == 2048
+            and self.dsa_index_kpool <= 1 and not self.dcp_enabled
+            and self.dsa_topk_backend.is_sgl_kernel()
+        )
+        self._glm_window = getattr(text_config, "loop_swa_window", None)
+        self._glm_graph_workspaces = []
+        self._glm54_slots = {}
+        self._glm54_graphs = []
         model_architectures = (
             getattr(model_runner.model_config.hf_config, "architectures", None) or []
         )
@@ -741,6 +787,11 @@ class DeepseekSparseAttnBackend(
             device_sm_major=self.device_sm_major,
             kv_lora_rank=self.kv_lora_rank,
             hisparse_enabled=self.hisparse_coordinator is not None,
+            **(
+                {"kv_lora_rank": self.kv_lora_rank}
+                if _accepts_keyword(_validate_flashmla_sparse_q8_backend, "kv_lora_rank")
+                else {}
+            ),
         )
 
         if self.dsa_prefill_impl == "triton_sparse_mla":
@@ -1042,7 +1093,7 @@ class DeepseekSparseAttnBackend(
         # / draft-extend, and packed PAGED extend, whose expanded row count is what
         # v2 sees -- otherwise the helper's plan-present assertion fires. None only
         # when the SGL v2 path is disabled; such metadata is never dispatched to v2.
-        if not self.dsa_topk_backend.should_use_topk_v2_paged():
+        if getattr(self, "_glm_top2048", False) or not self.dsa_topk_backend.should_use_topk_v2_paged():
             return None
         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
@@ -1228,11 +1279,8 @@ class DeepseekSparseAttnBackend(
             # the metadata object captured for this batch-size bucket.
             bs = forward_batch.batch_size
             if bs not in self.decode_cuda_graph_metadata:
-                seq_lens_cpu = (
-                    forward_batch.seq_lens.cpu()
-                    if in_capture
-                    else forward_batch.seq_lens_cpu
-                )
+                # Static HCU metadata uses table width and device lengths.
+                seq_lens_cpu = forward_batch.seq_lens_cpu
                 self._build_forward_metadata_cuda_graph(
                     bs=bs,
                     num_tokens=None,
@@ -1249,6 +1297,84 @@ class DeepseekSparseAttnBackend(
             else:
                 self.set_dsa_prefill_impl(forward_batch=None)
                 self.forward_metadata = self.decode_cuda_graph_metadata[bs]
+            if (
+                in_capture
+                and self._glm_top2048
+                and (self._glm54_g128 or self.dsa_topk_backend.should_use_topk_v2_paged())
+                and self.use_fused_topk
+            ):
+                meta = self.forward_metadata
+                workspace_cls = GlmTopKWorkspace if self._glm54_g128 else LegacyTopKWorkspace
+                workspace = workspace_cls.reserve(
+                    meta.real_page_table.device,
+                    max(self._glm54_max_rows, meta.dsa_seqlens_expanded.shape[0])
+                    if self._glm54_g128 else meta.dsa_seqlens_expanded.shape[0],
+                    meta.real_page_table.shape[1] * meta.page_size,
+                    get_parallel().attn_tp_size,
+                )
+                key = ("glm", bs, forward_batch.seq_lens.data_ptr())
+                previous = self.decode_cuda_graph_metadata.get(key)
+                if previous is None:
+                    padding = torch.zeros_like(meta.dsa_seqlens_expanded, dtype=torch.bool)
+                else:
+                    padding = previous.glm_padding
+                    padding.zero_()
+                cache = meta.cache_seqlens_int32.clone()
+                wide = meta.page_table_1
+                if (
+                    (is_cuda() or _is_hip) and meta.page_size > 1
+                    and self.hisparse_coordinator is None
+                    and not envs.SGLANG_DSA_HCU_LIGHTOP_MASK_TOPK.get()
+                ):
+                    wide = None
+                elif wide is not None:
+                    wide = torch.empty_like(wide)
+                self.forward_metadata = replace(
+                    meta,
+                    glm_workspace=workspace,
+                    glm_padding=padding,
+                    page_table_1=wide,
+                    real_page_table=wide if meta.page_size == 1 else meta.real_page_table.clone(),
+                    cache_seqlens_int32=cache,
+                    dsa_seqlens_expanded=(
+                        cache if meta.dsa_seqlens_expanded is meta.cache_seqlens_int32
+                        else meta.dsa_seqlens_expanded.clone()
+                    ),
+                    **{
+                        name: tensor.clone()
+                        for name in (
+                            "cu_seqlens_k", "dsa_cache_seqlens_int32", "dsa_cu_seqlens_k",
+                            "paged_mqa_schedule_metadata", "paged_mqa_ctx_lens_2d",
+                        )
+                        if (tensor := getattr(meta, name)) is not None
+                    },
+                )
+                self._glm_graph_workspaces.append(self.forward_metadata)
+                self.decode_cuda_graph_metadata[key] = self.forward_metadata
+                self.decode_cuda_graph_metadata[bs] = self.forward_metadata
+            elif bs and self.forward_metadata.glm_padding is not None:
+                key = ("glm", bs, forward_batch.seq_lens.data_ptr())
+                if (
+                    self.speculative_num_steps
+                    and effective_forward_mode(forward_batch).is_decode()
+                    and not getattr(forward_batch, "num_padding", 0)
+                    and key not in self.decode_cuda_graph_metadata
+                ):
+                    key = bs
+                self.forward_metadata = self.decode_cuda_graph_metadata[key]
+                padding = self.forward_metadata.glm_padding
+                valid = get_glm_graph_valid_rows(forward_batch, padding.numel())
+                padding[:valid].fill_(False)
+                padding[valid:].fill_(True)
+            if in_capture and self._glm54_g128:
+                from hcu_sglang.glm54.attention import reserve_graph
+
+                self._glm54_slots = reserve_graph(
+                    self.forward_metadata.dsa_seqlens_expanded, self.num_q_heads,
+                    self._glm54_max_rows,
+                )
+                self._glm54_graphs.append(self._glm54_slots)
+
             return
 
         seq_lens_cpu = (
@@ -1284,9 +1410,27 @@ class DeepseekSparseAttnBackend(
             actual_forward_mode=getattr(forward_batch, "actual_forward_mode", None),
         )
 
+        if self.forward_metadata.glm_workspace is not None and torch.cuda.is_current_stream_capturing():
+            current = getattr(torch.cuda.CUDAGraph, "get_currently_capturing_graph", None)
+            graph = current() if current is not None else None
+            if hasattr(graph, "retain_object"):
+                graph.retain_object(self.forward_metadata, synchronize_before_release=True)
+                if self._glm_graph_workspaces and self._glm_graph_workspaces[-1] is self.forward_metadata:
+                    self._glm_graph_workspaces.pop()
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
         self._clear_physical_kv_compact_plan()
+        if self._glm54_g128:
+            from hcu_sglang.glm54.pages import configure
+
+            configure(
+                self, forward_batch,
+                forward_batch.forward_mode == ForwardMode.EXTEND
+                and effective_forward_mode(forward_batch) == ForwardMode.EXTEND
+                and self.dcp_size == 1 and self.dsa_index_kpool == 1
+                and not torch.cuda.is_current_stream_capturing(),
+            )
         if forward_batch.batch_size == 0:
             empty = forward_batch.seq_lens.to(torch.int32)
             if empty.numel():
@@ -1330,6 +1474,16 @@ class DeepseekSparseAttnBackend(
         cu_seqlens_k = compute_cu_seqlens(cache_seqlens_int32)
         max_seqlen_k = _eager_max_seqlen_k(
             forward_batch, draft_token_num, self.max_kv_len
+        )
+        # Decide before CP sharding. When no selection is needed, preserve the
+        # unfused index order used by the reference prefill path. V3 emits
+        # columns in ascending order, which changes BF16 reduction order.
+        glm_full_context_topk = (
+            self._glm54_g128
+            and self._glm_top2048
+            and getattr(self.token_to_kv_pool, "layer_shard_enabled", False)
+            and forward_mode.is_extend_without_speculative()
+            and max_seqlen_k <= self.dsa_index_topk
         )
         # [b, max_seqlen_k]
         page_table = self.req_to_token_pool.req_to_token[
@@ -1477,8 +1631,12 @@ class DeepseekSparseAttnBackend(
                 )
                 kpool_inputs.full_seqlens_expanded = seqlens_expanded
 
-            if can_dsa_prefill_cp_round_robin_split(
-                forward_batch, allow_legacy_uneven=self._legacy_cp_uneven_model
+            if (
+                is_cp_active(forward_batch)
+                if self._glm54_g128
+                else can_dsa_prefill_cp_round_robin_split(
+                    forward_batch, allow_legacy_uneven=self._legacy_cp_uneven_model
+                )
             ):
                 if is_cp_active(forward_batch):
                     strategy = get_cp_strategy()
@@ -1578,6 +1736,12 @@ class DeepseekSparseAttnBackend(
         indexer_k_start_end, token_to_batch_idx, indexer_k_start_cpu = (
             self._cal_indexer_k_start_end(forward_batch, bs_idx_cpu)
         )
+        if self._glm54_g128 and bs_idx_cpu is not None and indexer_k_start_end is not None:
+            rows = seqlens_expanded.numel()
+            if sum(extend_seq_lens_cpu) != rows or any(
+                t.numel() != rows for t in (*indexer_k_start_end, token_to_batch_idx)
+            ):
+                raise RuntimeError("GLM Loop CP query and indexer shard lengths disagree")
         # 1D, expanded seqlens (1D means cheap to compute, so always compute it)
         dsa_cache_seqlens_int32 = compute_dsa_seqlens(
             original_seq_lens=seqlens_expanded,
@@ -1672,6 +1836,7 @@ class DeepseekSparseAttnBackend(
             indexer_seq_lens_cpu=indexer_seq_lens_cpu,
             indexer_seq_lens=indexer_seq_lens,
             token_to_batch_idx=token_to_batch_idx,
+            glm_full_context_topk=glm_full_context_topk,
             topk_v2_plan=self._build_topk_v2_plan(seqlens_expanded),
             dcp_gathered_prefill=dcp_gathered_prefill,
         )
@@ -1785,8 +1950,12 @@ class DeepseekSparseAttnBackend(
         ke = torch.cat(ke_list, dim=0)
         token_to_batch_idx = torch.cat(token_to_batch_idx, dim=0)
         if bs_idx is not None:
-            assert can_dsa_prefill_cp_round_robin_split(
-                forward_batch, allow_legacy_uneven=self._legacy_cp_uneven_model
+            assert (
+                is_cp_active(forward_batch)
+                if getattr(self, "_glm54_g128", False)
+                else can_dsa_prefill_cp_round_robin_split(
+                    forward_batch, allow_legacy_uneven=self._legacy_cp_uneven_model
+                )
             )
             split_per_token = (
                 get_cp_strategy().shard_local_tokens
@@ -1808,6 +1977,13 @@ class DeepseekSparseAttnBackend(
         to avoid memory allocations.
         """
         self._clear_physical_kv_compact_plan()
+        self._glm54_max_rows = max_num_tokens
+        self._glm54_graphs.clear()
+        self._glm54_slots = {}
+        if self._glm_top2048:
+            self._glm_graph_workspaces.clear()
+            self.decode_cuda_graph_metadata = {}
+            self.forward_metadata = None
         # Whether we can skip the wide [max_num_tokens, max_kv_len] page_size=1
         # page table in the decode CUDA graph. It is dead weight there only when the
         # decode top-k routes to the fused v2 kernel: attention reads topk_indices
@@ -2011,27 +2187,9 @@ class DeepseekSparseAttnBackend(
                 device=self.device,
             )
 
-            extend_seq_lens_cpu = [self.speculative_num_draft_tokens] * bs
-
-            seqlens_int32_cpu = [
-                self.speculative_num_draft_tokens + kv_len
-                for kv_len in seq_lens.tolist()
-            ]
-            seqlens_expanded = torch.cat(
-                [
-                    torch.arange(
-                        kv_len - qo_len + 1,
-                        kv_len + 1,
-                        dtype=torch.int32,
-                        device=self.device,
-                    )
-                    for qo_len, kv_len in zip(
-                        extend_seq_lens_cpu,
-                        seqlens_int32_cpu,
-                        strict=True,
-                    )
-                ]
-            )
+            width = self.speculative_num_draft_tokens
+            steps = torch.arange(1, width + 1, dtype=torch.int32, device=self.device)
+            seqlens_expanded = (seq_lens.to(torch.int32)[:, None] + steps).flatten()
             dsa_cache_seqlens_int32 = compute_dsa_seqlens(
                 seqlens_expanded,
                 dsa_index_topk=self.dsa_index_topk,
@@ -2546,6 +2704,75 @@ class DeepseekSparseAttnBackend(
             return output.squeeze(1), lse
         return output
 
+    def _store_mla_kv(self, layer, batch, k, k_rope):
+        if getattr(layer, "loop_force_mla", False):
+            from sglang.srt.layers.attention.dsa import dsa_loop
+            from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+
+            loc = KVWriteLoc.for_layer(batch, layer)
+            if getattr(layer, "loop_prefix_layer_id", None) is not None:
+                loc = dsa_loop.kv_write_loc(self, layer, loc)
+            if self._glm54_g128 or layer.loop_prefix_layer_id is not None:
+                from hcu_sglang.glm54.attention import store
+
+                if store(
+                    self, layer, loc, k, k_rope,
+                    prefill=self._glm54_g128
+                    and effective_forward_mode(batch).is_context_parallel_extend(),
+                ):
+                    return
+            self.kv_layers.layer(layer.layer_id).store_mla(layer, loc, k, k_rope)
+            return
+        loc = (
+            batch.encoder_out_cache_loc if layer.is_cross_attention else batch.out_cache_loc
+        )
+        self.token_to_kv_pool.set_mla_kv_buffer(layer, loc, k, k_rope)
+
+    def _forward_loop_mla(self, layer, batch, q_nope, q_rope, page_table):
+        from sglang.srt.layers.attention.dsa import dsa_loop
+
+        mode = effective_forward_mode(batch)
+        if mode != batch.forward_mode:
+            from copy import copy
+
+            batch = copy(batch)
+            batch.forward_mode = mode
+        if self._glm54_g128:
+            from hcu_sglang.glm54.attention import forward
+
+            result = forward(self, layer, batch, q_nope, q_rope, page_table)
+            if result is not None:
+                return result
+        current = self.kv_layers.read(layer.layer_id)
+        if getattr(current.view, "layer_owners", None) is None:
+            return dsa_loop.forward_loop_mla(
+                self, layer, batch, q_nope, q_rope, current.key(), page_table
+            )
+
+        source = layer.loop_prefix_layer_id
+        full = current if source is None else self.kv_layers.read(source)
+        if source is not None:
+            full.view.invalidate_remote_kv_buffer_for_layer(full.view_layer_id)
+        bank0 = full.key()
+        bank1 = current.key() if source is not None else None
+        count = q_nope.shape[0]
+        if count == 0:
+            return q_nope.new_empty(q_nope.shape)
+
+        valid = dsa_loop._query_field(batch, batch.out_cache_loc, count) > 0
+        slots = page_table.masked_fill(~valid[:, None] | (page_table <= 0), -1)
+        prefix = full.view.translate_main_kv_loc_to_compact(slots)
+        first = dsa_loop.sparse_bank(q_nope, q_rope, bank0, prefix, layer.scaling)
+        if source is None:
+            out = first[0]
+            valid = valid & (prefix >= 0).any(-1)
+        else:
+            window = dsa_loop.build_window_slots(self, layer, batch, count, valid)
+            window = current.view.translate_main_kv_loc_to_compact(window)
+            second = dsa_loop.sparse_bank(q_nope, q_rope, bank1, window, layer.scaling)
+            out = dsa_loop.merge_attn_banks(first, second)
+        return out.masked_fill(~valid[:, None, None], 0).to(q_nope.dtype)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2639,17 +2866,7 @@ class DeepseekSparseAttnBackend(
         if k is not None:
             assert v is not None
             if save_kv_cache:
-                cache_loc = (
-                    forward_batch.out_cache_loc
-                    if not layer.is_cross_attention
-                    else forward_batch.encoder_out_cache_loc
-                )
-                self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
-                    layer,
-                    cache_loc,
-                    k,
-                    k_rope,
-                )
+                self._store_mla_kv(layer, forward_batch, k, k_rope)
 
         # Use MHA kernel if in MHA_ONE_SHOT mode
         if self.use_mha:
@@ -2668,7 +2885,9 @@ class DeepseekSparseAttnBackend(
             )
 
         # Do absorbed multi-latent attention (MLA path)
-        kv_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        loop_mla = getattr(layer, "loop_force_mla", False)
+        if not loop_mla:
+            kv_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
         dcp_gathered = metadata.dcp_gathered_prefill
 
         if q_rope is not None:
@@ -2703,7 +2922,7 @@ class DeepseekSparseAttnBackend(
 
         # NOTE(dark): here, we use page size = 1
 
-        if self.use_fused_topk:
+        if self.use_fused_topk and not getattr(metadata, "glm_full_context_topk", False):
             if topk_indices is not None:
                 topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
 
@@ -2776,6 +2995,11 @@ class DeepseekSparseAttnBackend(
                 page_table_1 = self.token_to_kv_pool.translate_loc_to_hisparse_device(
                     page_table_1
                 ).to(torch.int32)
+
+        if loop_mla:
+            return self._forward_loop_mla(
+                layer, forward_batch, q_nope, q_rope, page_table_1
+            )
 
         # Index-K keeps physical metadata. Translate only the final Main-KV
         # consumer locations into this batch's compact scratch layout.
@@ -3118,20 +3342,12 @@ class DeepseekSparseAttnBackend(
         if k is not None:
             assert v is not None
             if save_kv_cache:
-                cache_loc = (
-                    forward_batch.out_cache_loc
-                    if not layer.is_cross_attention
-                    else forward_batch.encoder_out_cache_loc
-                )
-                self.token_to_kv_pool.set_mla_kv_buffer(  # type: ignore
-                    layer,
-                    cache_loc,
-                    k,
-                    k_rope,
-                )
+                self._store_mla_kv(layer, forward_batch, k, k_rope)
 
         # Do absorbed multi-latent attention
-        kv_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        loop_mla = getattr(layer, "loop_force_mla", False)
+        if not loop_mla:
+            kv_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
         if q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             q_rope = q_rope.view(
@@ -3186,6 +3402,11 @@ class DeepseekSparseAttnBackend(
                 page_size=1,
                 dcp_size=self.dcp_size,
                 dcp_rank=self.dcp_rank,
+            )
+
+        if loop_mla:
+            return self._forward_loop_mla(
+                layer, forward_batch, q_nope, q_rope, page_table_1
             )
 
         if self._hy4_flash and dsa_impl == "flashmla_sparse":
@@ -4946,6 +5167,8 @@ class DeepseekSparseAttnBackend(
         SGLANG_DSA_FUSE_TOPK controls whether to fuse the topk transform into the topk kernel.
         This method is used to select the topk transform method which can be fused or unfused.
         """
+        if getattr(self, "_glm54_g128", False):
+            return TopkTransformMethod.PAGED
         if (
             # disable for MTP
             (
@@ -4971,6 +5194,7 @@ class DeepseekSparseAttnBackend(
         forward_mode = effective_forward_mode(forward_batch)
         force_unfused = (
             not self.use_fused_topk
+            or getattr(self.forward_metadata, "glm_full_context_topk", False)
             or (
                 self.hisparse_coordinator is not None
                 and (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
@@ -4985,6 +5209,14 @@ class DeepseekSparseAttnBackend(
             paged_mqa_schedule_metadata=self.forward_metadata.paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=self.forward_metadata.paged_mqa_ctx_lens_2d,
             force_unfused_topk=force_unfused,
+            glm_v3=self._glm54_g128,
+            glm_top2048=(
+                self._glm_top2048
+                and (self._glm54_g128 or forward_mode.is_extend_without_speculative()
+                     or self.dsa_topk_backend.should_use_topk_v2_paged())
+                and not force_unfused
+                and envs.SGLANG_DSA_FUSE_TOPK.get()
+            ),
         )
 
     def _flashmla_kv_target_q_heads_for_mode(self, forward_mode: ForwardMode) -> int:
@@ -5081,6 +5313,7 @@ class DeepseekSparseAttnMultiStepBackend:
                 bs=forward_batch.batch_size,
                 forward_mode=ForwardMode.DECODE,
             )
+            inner_fb.num_padding = getattr(forward_batch, "num_padding", 0)
             for i in range(self.speculative_num_steps - 1):
                 self.attn_backends[i].init_forward_metadata_out_graph(
                     inner_fb, in_capture=in_capture

@@ -25,6 +25,8 @@ from hcu_sglang.layers.moe.minimax_m31_prefill_overlap import _shared_down, _sha
 
 
 _LOG = logging.getLogger(__name__)
+_IN_FLIGHT = object()
+_RECOVER_LL = object()
 
 
 def _selected(config):
@@ -41,21 +43,32 @@ def _destroy_group(original, group):
         for engine in reversed(resources.values()):
             engine.close()
         resources.clear()
+        if hasattr(group, "_hcu_glm_ll_checked"):
+            group._hcu_glm_ll_checked = False
     return original(group)
 
 
-def _engine(config):
+def _explicit_glm_split():
+    return os.getenv("MOE_A2A_BACKEND") == "mori-ll" and os.getenv("HCU_MORI_SPLIT_LL") == "1"
+
+
+def _engine(config, *, glm_loop=False):
     from hcu_adapter.kernels.mori_ep import EpShape, MoriLowLatency, MoriNormal
 
     group = get_parallel().moe_ep_group
     size = group.world_size
     if config.num_fused_shared_experts or size * config.num_local_experts != config.num_experts:
         raise ValueError("Mori requires evenly sharded routed experts and a replicated shared MLP")
-    if is_sbo_enabled() or is_tbo_enabled():
-        raise ValueError("HCU Mori does not support SBO or TBO")
+    overlap = is_sbo_enabled() or is_tbo_enabled()
     normal = get_deepep_mode().is_normal()
     if not normal and not get_deepep_mode().is_low_latency():
         raise ValueError("Use --deepep-mode normal or low_latency for HCU Mori")
+    split_requested = os.getenv("HCU_MORI_SPLIT_LL", "0") == "1"
+    if glm_loop and normal and split_requested:
+        raise ValueError("GLM Loop HCU_MORI_SPLIT_LL=1 requires --deepep-mode low_latency")
+    if glm_loop and not normal and "HCU_MORI_SPLIT_LL" not in os.environ:
+        split_requested = True
+    split = split_requested and not normal
     capacity = envs.SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
     if normal and get_disagg().disaggregation_mode == "prefill":
         cap = int(os.getenv("HCU_MORI_PREFILL_CAPACITY", str(capacity)))
@@ -63,13 +76,35 @@ def _engine(config):
             raise ValueError(f"HCU_MORI_PREFILL_CAPACITY must be in [1,{capacity}], got {cap}")
         capacity = cap
     shape = EpShape(config.hidden_size, config.top_k, config.num_experts, capacity)
-    split = not normal and os.getenv("HCU_MORI_SPLIT_LL", "0") == "1"
     key = torch.cuda.current_device(), shape, normal, split
     if not hasattr(group, "_hcu_mori_resources"):
         group._hcu_mori_resources = {}
     engines = group._hcu_mori_resources
+    if glm_loop and not normal:
+        if (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            and (key not in engines or not getattr(group, "_hcu_glm_ll_checked", False))
+        ):
+            raise RuntimeError("Initialize the GLM Mori LL engine before graph capture")
+        cpu_group = getattr(group, "cpu_group", None)
+        if (
+            size > 1 and torch.distributed.is_initialized() and cpu_group is not None
+            and not getattr(group, "_hcu_glm_ll_checked", False)
+        ):
+            settings = (
+                config.hidden_size, config.top_k, config.num_experts, capacity,
+                split, _explicit_glm_split(), overlap, key in engines,
+            )
+            proposals = [None] * size
+            torch.distributed.all_gather_object(proposals, settings, group=cpu_group)
+            if any(value != settings for value in proposals):
+                raise RuntimeError("Inconsistent GLM Mori LL settings across EP ranks")
+    if overlap:
+        raise ValueError("HCU Mori does not support SBO or TBO")
     if key not in engines:
         engines[key] = MoriNormal(group, shape) if normal else MoriLowLatency(group, shape, split=split)
+    if glm_loop and not normal:
+        group._hcu_glm_ll_checked = True
     return engines[key]
 
 
@@ -95,9 +130,9 @@ def _quantize(x):
 class MiniMaxMoriDispatcher(BaseDispatcher):
     hcu_mori_hipc = True
 
-    def __init__(self, config):
+    def __init__(self, config, *, glm_loop=False):
         super().__init__()
-        self.engine = _engine(config)
+        self.engine = _engine(config, glm_loop=glm_loop)
         role = get_disagg().disaggregation_mode
         self.decode = role == "decode"
         normal_prefill = self.engine.normal and role == "prefill"
@@ -122,17 +157,52 @@ class MiniMaxMoriDispatcher(BaseDispatcher):
         self.handle = None
         self.after_dispatch_send = None
         self.after_combine_send = None
+        self._ll_pending = None
+        self.glm_graph_split = (
+            glm_loop and not self.engine.normal and self.engine.split and _explicit_glm_split()
+            and (
+                not torch.distributed.is_initialized()
+                or get_parallel().moe_ep_group.world_size == 1
+                or getattr(get_parallel().moe_ep_group, "cpu_group", None) is not None
+            )
+        )
+        if glm_loop and not self.engine.normal and self.engine.split:
+            self._glm_callbacks = self._glm_gate_up, self._glm_down
+            self._glm_warmed = set()
+            self._clear_glm_overlap()
+
+    def _release_ll(self):
+        if self.engine._hcu_ll_state is self:
+            self._ll_pending = self.handle = self.engine._hcu_ll_state = None
+
+    def run_ll(self, fn, *args, **kwargs):
+        if self.handle is not None:
+            raise RuntimeError("Mori dispatch before the previous combine")
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if self._ll_pending is not None and self.engine._hcu_ll_state is self:
+                self._combine_ll(_RECOVER_LL)
 
     def dispatch(self, hidden_states, topk_output):
         if self.handle is not None:
             raise RuntimeError("Mori dispatch before the previous combine")
         if self.engine.normal:
             return self._dispatch_normal(hidden_states, topk_output)
+        if isinstance(getattr(self.engine, "_hcu_ll_state", None), MiniMaxMoriDispatcher):
+            raise RuntimeError("Mori engine dispatch before the previous combine")
         ids = topk_output.topk_ids.to(torch.int64).contiguous()
         weights = topk_output.topk_weights.float().contiguous()
-        (x, scales), counts, self.handle = self.engine.dispatch(
-            hidden_states.contiguous(), ids, weights, self.after_dispatch_send,
-        )
+        self.engine._hcu_ll_state = self
+        self.handle = _IN_FLIGHT
+        try:
+            (x, scales), counts, self.handle = self.engine.dispatch(
+                hidden_states.contiguous(), ids, weights, self.after_dispatch_send,
+            )
+        except BaseException:
+            self._release_ll()
+            raise
+        self._ll_pending = x, ids, weights
         get_global_expert_distribution_recorder().on_deepep_dispatch_low_latency(counts)
         expected = ids.numel() // self.local_experts + 1
         return DeepEPLLDispatchOutput(x, scales, ids, weights, counts, expected)
@@ -180,7 +250,7 @@ class MiniMaxMoriDispatcher(BaseDispatcher):
         )
 
     def combine(self, combine_input):
-        if self.handle is None:
+        if self.handle is None or self.handle is _IN_FLIGHT:
             raise RuntimeError("Mori combine without a matching dispatch")
         if self.engine.normal:
             routing, gather_index = self.handle
@@ -192,13 +262,91 @@ class MiniMaxMoriDispatcher(BaseDispatcher):
                 _ep_gather_with_optional_lightop(x.flatten(0, 1), ids, weights, gather_index, output)
                 x = output
             out = self.engine.combine(x, routing)
-        else:
-            out = self.engine.combine(
+            self.handle = None
+            return out
+        return self._combine_ll(combine_input)
+
+    def _combine_ll(self, combine_input):
+        handle, self.handle = self.handle, _IN_FLIGHT
+        pending, self._ll_pending = self._ll_pending, None
+        try:
+            if combine_input is _RECOVER_LL:
+                x, ids, weights = pending
+                zeros = x.new_zeros(x.shape, dtype=torch.bfloat16)
+                return self.engine.combine(zeros, ids, weights, handle, None)
+            return self.engine.combine(
                 combine_input.hidden_states, combine_input.topk_ids, combine_input.topk_weights,
-                self.handle, self.after_combine_send,
+                handle, self.after_combine_send,
             )
-        self.handle = None
-        return out
+        finally:
+            self._release_ll()
+
+    def _clear_glm_overlap(self):
+        self.after_dispatch_send = self.after_combine_send = None
+        self._glm_shared = self._glm_input = self._glm_gate = None
+        self._glm_output = self._glm_error = None
+
+    def _glm_gate_up(self):
+        if self._glm_error is not None:
+            return
+        try:
+            if self.handle is not _IN_FLIGHT or self._glm_gate is not None:
+                raise RuntimeError("Unexpected GLM Loop Mori dispatch callback")
+            self._glm_gate, _ = self._glm_shared.gate_up_proj(self._glm_input)
+        except BaseException as exc:
+            if self._glm_shared is None:
+                raise
+            self._glm_error = exc
+
+    def _glm_down(self):
+        if self._glm_error is not None:
+            return
+        try:
+            if self.handle is not _IN_FLIGHT or self._glm_gate is None or self._glm_output is not None:
+                raise RuntimeError("Unpaired GLM Loop Mori combine callback")
+            shared = self._glm_shared
+            self._glm_output, _ = shared.down_proj(shared.act_fn(self._glm_gate))
+        except BaseException as exc:
+            if self._glm_shared is None:
+                raise
+            self._glm_error = exc
+
+    def glm_shared_overlap(self, moe, hidden_states, topk_output, *, graph_mode=None):
+        if self.handle is not None or self.after_dispatch_send is not None or self.after_combine_send is not None:
+            raise RuntimeError("GLM Loop Mori overlap before the previous combine")
+        shared = moe.shared_experts
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing and (graph_mode is None or not self.glm_graph_split):
+            raise RuntimeError("GLM Mori overlap capture requires explicit split LL")
+        if graph_mode is not None:
+            key = (
+                id(self.engine), graph_mode, hidden_states.device, hidden_states.dtype,
+                hidden_states.shape, hidden_states.stride(), topk_output.topk_ids.shape,
+                shared.gate_up_proj.weight.data_ptr(), shared.down_proj.weight.data_ptr(),
+            )
+            if capturing and key not in self._glm_warmed:
+                raise RuntimeError("Warm up GLM Mori split callbacks for this shape before graph capture")
+            if not capturing:
+                self._glm_warmed.discard(key)
+        self._glm_shared, self._glm_input = shared, hidden_states
+        self.after_dispatch_send, self.after_combine_send = self._glm_callbacks
+        try:
+            routed = self.run_ll(moe.experts, hidden_states=hidden_states, topk_output=topk_output)
+            if self._glm_error is not None:
+                raise self._glm_error
+            if self._glm_output is None or self.handle is not None:
+                raise RuntimeError("GLM Loop Mori split did not complete both shared expert callbacks")
+            if graph_mode is not None and not capturing:
+                self._glm_warmed.add(key)
+            return routed, self._glm_output
+        finally:
+            self._clear_glm_overlap()
+
+
+def _create_glm_loop_dispatcher(original, moe_runner_config, quant_method):
+    if get_moe_a2a_backend().is_mori() and getattr(quant_method, "hcu_glm_loop_w4a8_ep", False):
+        return MiniMaxMoriDispatcher(moe_runner_config, glm_loop=True)
+    return original(moe_runner_config, quant_method=quant_method)
 
 
 def _create_dispatcher(original, moe_runner_config, quant_method):
@@ -368,7 +516,9 @@ def _forward(original, moe, hidden_states, forward_batch):
         and moe.shared_experts is not None
         and os.getenv("SGLANG_MINIMAX_DECODE_SHARED_OVERLAP", "1") == "1"
     ):
-        return moe.forward_deepep(hidden_states, forward_batch)
+        if dispatcher.engine.normal:
+            return moe.forward_deepep(hidden_states, forward_batch)
+        return dispatcher.run_ll(moe.forward_deepep, hidden_states, forward_batch)
 
     shared = moe.shared_experts
     quantize = _shared_quantizer(moe, hidden_states, forward_batch)
@@ -386,11 +536,24 @@ def _forward(original, moe, hidden_states, forward_batch):
     dispatcher.after_dispatch_send = project_gate_up
     dispatcher.after_combine_send = project_down
     try:
-        routed = moe.experts(hidden_states, topk)
+        routed = dispatcher.run_ll(moe.experts, hidden_states, topk)
         return routed + shared_output
     finally:
         dispatcher.after_dispatch_send = None
         dispatcher.after_combine_send = None
+
+
+def register_glm_loop_hooks():
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    HookRegistry.register(
+        "sglang.srt.layers.moe.fused_moe_triton.layer.create_moe_dispatcher",
+        _create_glm_loop_dispatcher, HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.distributed.parallel_state.GroupCoordinator.destroy",
+        _destroy_group, HookType.AROUND,
+    )
 
 
 def register_hooks():

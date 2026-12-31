@@ -134,7 +134,7 @@ def _set_nvshmem_qp_depth(num_max_dispatch_tokens_per_rank: int) -> None:
     )
 
 
-# The BW1100 DeepEP wheel exposes a vendor API where low-latency dispatch uses
+# The gfx938 DeepEP wheel exposes a vendor API where low-latency dispatch uses
 # ``topk_weight`` plus an integer ``quant_type``. Upstream DeepEP instead uses
 # ``use_fp8`` and does not require top-k weights during dispatch. Resolve the
 # ABI once at import time; signature inspection must not sit on the decode hot
@@ -197,7 +197,7 @@ def deepep_ll_dispatch_abi_error() -> Optional[str]:
         )
     return (
         "the imported deep_ep exposes the upstream use_fp8 dispatch ABI, not the "
-        f"BW1100 quant_type ABI (deep_ep {version} from {where}); install the "
+        f"gfx938 quant_type ABI (deep_ep {version} from {where}); install the "
         "vendor deep_ep wheel that accepts quant_type"
     )
 
@@ -227,7 +227,7 @@ def _low_latency_dispatch_compat(
     return_recv_hook: bool,
     **platform_kwargs,
 ):
-    """Call either upstream or BW1100-vendor DeepEP low-latency ABI."""
+    """Call either upstream or gfx938-vendor DeepEP low-latency ABI."""
     if _DEEPEP_LL_DISPATCH_USES_QUANT_TYPE:
         if use_nvfp4 or input_global_scale is not None:
             raise RuntimeError(
@@ -276,7 +276,7 @@ def _compute_enable_hcu_deepgemm():
     """Detect the DTK/HCU DeepGEMM runtime (``deepgemm``, no underscore).
 
     Upstream SGLang's CUDA backend is the unrelated ``deep_gemm`` package.
-    The BW1100 image ships ``deepgemm`` with gfx938 code objects and a
+    The gfx938 image ships ``deepgemm`` with gfx938 code objects and a
     different grouped-GEMM ABI.  Keep the two capability bits separate so an
     accidentally installed CUDA wheel can never be selected on HIP.
     """
@@ -330,7 +330,7 @@ def _deepep_precompile_tp_barrier() -> None:
         get_parallel().tp_group.barrier()
 
 
-class DeepEPPDispatchHooks(DispatcherBaseHooks):
+class _LocalDeepEPPDispatchHooks(DispatcherBaseHooks):
     def __call__(self, dispatcher: BaseDispatcher):
         for hook_fun in self.hook_dict.values():
             hook_fun(dispatcher)
@@ -463,7 +463,7 @@ assert isinstance(DeepEPNormalCombineInput, CombineInput)
 assert isinstance(DeepEPLLCombineInput, CombineInput)
 
 
-class DeepEPDispatchMode(IntEnum):
+class _LocalDeepEPDispatchMode(IntEnum):
     NORMAL = auto()
     LOW_LATENCY = auto()
 
@@ -782,20 +782,29 @@ class DeepEPBuffer:
             from hcu_sglang.layers.moe.deepep_rails import decode_rail_env
 
             if (
-                get_disagg().disaggregation_mode != "decode"
-                or not deepep_mode.enable_low_latency()
+                get_disagg().disaggregation_mode not in ("decode", "null")
+                or deepep_mode != DeepEPMode.LOW_LATENCY
                 or dispatch_mode == DeepEPMode.NORMAL
                 or group.size() != 16
                 or not Buffer.is_ll_layered_opt_enabled(group.size())
                 or Buffer.ll_layered_opt_token_nums_threshold() != 0
             ):
                 raise ValueError("DeepEP decode rails require EP16 layered low latency on every step")
-            rail_ctx = temp_set_env(**decode_rail_env(rails))
+            rail_env = decode_rail_env(rails)
+            # Match the peer's local GPU index across isolated RoCE subnets.
+            devices = rail_env["ROCSHMEM_ALLOWED_IBV_DEVICES"].split(",")
+            local_device = torch.cuda.current_device()
+            if len(devices) != torch.cuda.device_count():
+                raise ValueError("Provide one ordered HCA per visible device")
+            rail_env["ROCSHMEM_ALLOWED_IBV_DEVICES"] = devices[local_device]
+            rail_ctx = temp_set_env(**rail_env)
         with rail_ctx:
             state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
         state.rail_only = bool(rails)
         if rails:
-            logger.info("DeepEP decode rail-only transport initialized with %s", rails)
+            logger.info(
+                "DeepEP rail-only GPU %d on %s", local_device, devices[local_device]
+            )
         state.num_qps_per_rank = num_qps_per_rank
         if dispatch_mode is not None:
             cls.transition_dispatch_state(dispatch_mode, layout)
@@ -881,7 +890,7 @@ class DeepEPBuffer:
             events.append((op, mode, layout, route))
 
 
-class DeepEPConfig(BaseDispatcherConfig):
+class _LocalDeepEPConfig(BaseDispatcherConfig):
     _instance = None
 
     def __init__(self):

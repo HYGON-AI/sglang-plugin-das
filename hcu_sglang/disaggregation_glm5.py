@@ -1,4 +1,35 @@
+import ast
+from functools import lru_cache
+from inspect import getsource
+from types import FunctionType
+
 from hcu_sglang.utils.detection import is_hcu, sglang_has_kv_storage
+
+
+@lru_cache(maxsize=1)
+def adapt_loop_cp(original):
+    if original.__name__ != "handle_context_parallelism" or original.__closure__:
+        return original
+    tree = ast.parse(getsource(original))
+    guard = ast.parse(
+        'if cfg.enable_prefill_cp and get_platform().is_hip and model_arch != "DeepseekV4ForCausalLM":\n'
+        '    raise ValueError("Prefill CP on HIP is only supported for " '
+        'f"DeepseekV4ForCausalLM, got {model_arch!r}.")'
+    ).body[0]
+    matches = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.If) and ast.dump(node) == ast.dump(guard)
+    ]
+    if not matches:
+        return original
+    (matched,) = matches
+    matched.test.values.append(ast.parse(
+        'not (model_arch == "GlmLoopForConditionalGeneration" and model_config.is_hybrid_swa)',
+        mode="eval",
+    ).body)
+    scope = dict(original.__globals__)
+    exec(compile(ast.fix_missing_locations(tree), original.__code__.co_filename, "exec"), scope)
+    return FunctionType(scope[original.__name__].__code__, original.__globals__)
 
 
 def around_resolve_cp(original, server_args, model):

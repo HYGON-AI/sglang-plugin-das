@@ -76,7 +76,7 @@ def _register() -> None:
     from hcu_sglang.layers.attention.fla import l2norm
     from hcu_sglang.layers.attention.linear import gdn_backend
     from hcu_sglang.layers import norm_activation, quantization, linear_fusion, layer_boundary, rotary
-    from hcu_sglang.layers.moe import alignment, aiter_w4a8, lightop_runner, mega_moe, topk, standard_dispatcher
+    from hcu_sglang.layers.moe import alignment, aiter_w4a8, lightop_runner, mega_moe, topk, standard_dispatcher  # noqa: F401 - preserve plugin import order
     from hcu_sglang.mem_cache import allocation as mem_cache_allocation
     from hcu_sglang.mem_cache import (
         cp_hicache_write_ack,
@@ -173,7 +173,10 @@ def _register() -> None:
     cp_runtime.register_hooks()
     from hcu_sglang import dsa_utils
     dsa_utils.register_hooks()
-    forward_batch.register_hooks()
+    from sglang.srt.managers.tp_worker import TpModelWorker
+    native_sampling = hasattr(TpModelWorker, "_samples_behind_barrier")
+    if not native_sampling:
+        forward_batch.register_hooks()
     from hcu_sglang import mrope_delta
     mrope_delta.register_hooks()
     from hcu_sglang import prefill_output, prefill_graph_runner
@@ -189,7 +192,8 @@ def _register() -> None:
     decode_graph_sync.register_hooks()
     from hcu_sglang import encoder_swa_replay, encoder_swa_worker
     encoder_swa_replay.register_hooks()
-    encoder_swa_worker.register_hooks()
+    if not native_sampling:
+        encoder_swa_worker.register_hooks()
     from hcu_sglang import prefill_admission, prefill_memory_budget, prefill_request
     prefill_admission.register_hooks()
     prefill_memory_budget.register_hooks()
