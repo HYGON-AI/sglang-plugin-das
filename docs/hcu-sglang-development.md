@@ -8668,3 +8668,11 @@ export SGLANG_MINIMAX_H3_VAE_HUMMING=1
 - Block：`[1,1797,2048]` FP32 残差与 FP32 权重，复现 RMSNorm 的 FP32 归约及乘权顺序，仅将送入 QKV、w1 的结果转 FP16，残差不降精度。
 - QK：`[1,1797,32,192]` FP16 头内交织，跳过两次 contiguous，分别计算无权重 RMSNorm（两类 eps 均为 1e-5）。先舍入 FP16，再按 int64 positions 读取 `[1797,48]` FP16 cos/sin 表，NeoX 旋转前 48 维，后半使用 `v_fma_mixlo_f16` 对齐当前 Triton；尾 16 维只归一化。V 保持原视图，沿用原 attention 分发。
 - 验证：在 `26ed60854728` 镜像运行 `HCU_PLUGIN_RUN_GPU_TESTS=1 python3 -m pytest -q tests/test_minimax_h3_vae_{norm,humming,ownership}.py`，12 passed、1 skipped。原型额外使用随机输入与 36 层真实权重对比 ATen 和 sgl_kernel，72 次 Block 与 36 对 Q/K 输出 FP16 位模式一致。JIT 库 SHA256 `fa6bdcc65f0d5cea03f3ddf9a2f119a4c7957a6fa1c578a9d0ebdcb660d1167a`，基线 rotary.py SHA256 `e93cb5db86e74b1582245486d093f8fa1e6d6671db82f9aae55d1d5d88be9ab7`。更换编译器、Triton 或 ATen 后需重验。开关更名前，T2VA 单卡与八卡已验证 Humming 组合，每卡 36 个 block 命中，同卡数基线与优化输出 MP4 SHA256 一致。更名后未重跑 E2E，未验证图模式。
+
+## 2026-12-30 Kimi-K3.1 混合注意力的 DSA 索引缓存
+
+在 gfx936 使用 `--attention-backend dsa` 时，主 KV 可以是 `fp8_e4m3`，但 Index K 默认使用 BF16。此前 `HybridLinearKVPool` 没有透传内部池的 Index K 模式，索引器误选带缩放的 FP8 写入路径，在图捕获时报缺少 `get_index_k_with_scale_write_buffer`，仅转发写入接口仍会触发 `Scaled index K cache is not enabled`。
+
+Plugin 现在从内部池读取缓存模式。访问索引时先等待原始层就绪，再将模型层号映射到全注意力层号。带缩放的写入、位置转换和提交使用同一个内部池。保留上游已有接口，不改变 KV 数据类型校验。`tests/test_dsa_hicache.py` 覆盖非连续层号、跨页读写及无效层号。
+
+四机 32 卡 gfx936 在 SGLang 1.0.0 上使用调试副本验证 K3.1 Pro INT4：TP32、EP8、PP1，DSA 预填充和解码均为 `flashmla_kv`，Torch TopK，关闭 TopK V2 和融合 TopK，DSpark 块长 7。三次单轮、三轮连续对话和 2184 token 记忆测试通过，健康检查返回 200。仍使用加载超时和 FlashMLA 兼容副本。未验证 gfx938、PD 分离、完整数据集精度及 INT8 索引实机路径。
