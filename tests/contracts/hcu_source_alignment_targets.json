@@ -112,6 +112,8 @@
     "sglang.srt.models.minimax_m3_vl.MiniMaxM3SparseForConditionalGeneration.__init__",
     "sglang.srt.speculative.dspark_components.dspark_worker_v2.DSparkWorkerV2.__init__",
     "sglang.srt.models.dspark_minimax.DSparkMiniMaxAttention.kv_proj_only",
+    "sglang.srt.models.dspark.VanillaMarkov.project_bias",
+    "sglang.srt.models.dspark.project_through_lm_head",
     "sglang.srt.managers.overlap_utils.FutureMap.__init__",
     "sglang.srt.managers.overlap_utils.FutureMap.publish",
     "sglang.srt.managers.scheduler.Scheduler.run_batch",
