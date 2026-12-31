@@ -51,6 +51,9 @@ def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from hcu_sglang.layers.attention.current_dsa import backend, dcp, rotation, indexer
 
+    from hcu_sglang import glm54
+
+    glm54.register()
     eager_runner = "sglang.srt.model_executor.runner.eager_runner.EagerRunner"
     HookRegistry.register(
         f"{eager_runner}._resolve_decode_pdmux",

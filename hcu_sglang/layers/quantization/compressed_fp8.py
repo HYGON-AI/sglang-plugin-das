@@ -29,7 +29,7 @@ def apply_fp8_lightop_channelwise_linear(
 ) -> torch.Tensor:
     """Run dynamic-token/channel-weight FP8 GEMM through LightOp on ROCm.
 
-    LightOp's BW1100 channelwise kernels consume OCP E4M3 weights in ``[N, K]``
+    LightOp's gfx938 channelwise kernels consume OCP E4M3 weights in ``[N, K]``
     layout. This deliberately differs from the native gfx94/FNUZ path, which
     stores transposed FNUZ weights for ``torch._scaled_mm``/Triton.
     """
@@ -136,7 +136,7 @@ def process_weights_after_loading(self, layer) -> None:
         weight = layer.weight
 
         if _use_lightop_channel_fp8:
-            # LightOp BW1100 kernels use OCP E4M3 in [N,K] layout. Keep
+            # LightOp gfx938 kernels use OCP E4M3 in [N,K] layout. Keep
             # checkpoint weights intact instead of converting to FNUZ.
             weight_scale = layer.weight_scale.data
         elif Q.is_fp8_fnuz():
