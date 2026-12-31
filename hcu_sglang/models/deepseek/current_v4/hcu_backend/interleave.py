@@ -165,6 +165,8 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
     def shard_position_ids(self, positions: Any, forward_batch) -> Any:
         metadata = forward_batch.attn_cp_metadata
+        if isinstance(positions, torch.Tensor) and positions.ndim == 2 and positions.size(0) == 3:
+            return self.shard_hidden_states(positions.T, forward_batch).T.contiguous()
         local_positions = self._interleave_shard(positions[:metadata.total_seq_lens])
         return pad_local_rows(local_positions, metadata, dim=0)
 

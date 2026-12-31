@@ -15,6 +15,7 @@ from hcu_sglang.layers import qwen_rms_int8
 from hcu_sglang.models.qwen.gdn_int8 import GdnGatedInt8Input
 from hcu_sglang.utils.detection import is_hcu
 from hcu_sglang.layers.quantization import quant_ops as ops
+from hcu_sglang.layers.quantization import glm_loop_humming_w8a8 as glm_w8
 from hcu_sglang.layers.quantization.cache_config import W8a8GetCacheJSON
 from lightop.quant import per_token_quant_int8
 from hcu_sglang.layers.fused_rms_quant import Int8QuantizedInput
@@ -52,6 +53,8 @@ def _normalize_weight_scale(layer: torch.nn.Module) -> None:
         )
 
 def process_weights_after_loading(self, layer) -> None:
+    if glm_w8.prepare(layer):
+        return
     self._normalize_weight_scale(layer)
     n = layer.weight.shape[0]
     k = layer.weight.shape[1]
@@ -251,9 +254,14 @@ def apply_weights(
             qwen_rms_int8.take_prequantized_input(layer, x)
             if qwen_rms_int8.enabled else None
         )
+        if fused is None and hasattr(layer, "_glm_w8_plan"):
+            fused = glm_w8.take_qlora_input(layer, x)
         x_q, x_scale = fused if fused is not None else per_token_quant_int8(x)
 
-    # return quant_ops.custom_scaled_mm(x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=output_dtype, bias=bias)
+    if hasattr(layer, "_glm_w8_plan"):
+        return glm_w8.project(
+            layer, x_q, x_scale, output_dtype, bias, ops.triton_scaled_mm
+        )
 
     if self.w8a8_strategy == 1:
         m = x_q.shape[0]
@@ -381,6 +389,15 @@ def register_hooks():
     if not hasattr(cls, "_normalize_weight_scale"):
         cls._normalize_weight_scale = staticmethod(_normalize_weight_scale)
     cls._apply_weights_supported_kwargs = _SUPPORTED_ARGS
+    target = "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors."
+    HookRegistry.register(
+        target + "CompressedTensorsConfig.get_linear_scheme",
+        glm_w8.mark_projection, HookType.AFTER,
+    )
+    HookRegistry.register(
+        target + "CompressedTensorsLinearMethod.restore_weights_before_loading",
+        glm_w8.restore, HookType.AROUND,
+    )
     HookRegistry.register(
         "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors.CompressedTensorsLinearMethod.apply",
         around_linear_apply, HookType.AROUND,
