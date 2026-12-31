@@ -1772,6 +1772,20 @@ class DeepseekV4Model(NativeDeepseekV4Model):
             if _is_cuda:
                 residual_batch.start(forward_batch)
             use_fused = not _is_cuda and self.use_fused_mhc_post_pre
+            defer_ffn_post = (
+                _is_hcu
+                and not use_fused
+                and not use_prefill_cp
+                and not capture_dspark
+                and hidden_states.shape[0] >= 4096
+                and hidden_states.shape[1:] == (4, 7168)
+                and hidden_states.dtype == torch.bfloat16
+                and forward_batch.forward_mode.is_extend()
+                and not torch.is_grad_enabled()
+                and not torch.cuda.is_current_stream_capturing()
+                and not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+            )
+            post_kwargs = {"defer_ffn_post": True} if defer_ffn_post else {}
             prev_residual, prev_post, prev_comb = None, None, None
             last_layer = None
             for i in range(self.start_layer, self.end_layer):
@@ -1801,7 +1815,13 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                             prev_residual=prev_residual,
                             prev_post=prev_post,
                             prev_comb=prev_comb,
+                            **post_kwargs,
                         )
+                        if defer_ffn_post:
+                            hidden_states = layer.hc_post(
+                                hidden_states, prev_residual, prev_post, prev_comb
+                            )
+                            prev_residual, prev_post, prev_comb = None, None, None
                 if capture_dspark and i in dspark_layers_to_capture:
                     if _is_cuda:
                         completed = hc_boundary.materialize(
@@ -1958,11 +1978,18 @@ def _supports_v41_vision_topology() -> bool:
         if mode == "decode":
             return False
         if mode == "null" and backend.is_megamoe():
-            return (
-                envs.SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION.get()
-                and parallel.attn_cp_size == 1
-                and parallel.tp_size == parallel.attn_dp_size == parallel.moe_ep_size == 8
+            if not (
+                parallel.tp_size == parallel.moe_ep_size == 8
                 and envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower() == "deep_gemm"
+            ):
+                return False
+            if parallel.attn_dp_size == 8 and parallel.attn_cp_size == 1:
+                return envs.SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION.get()
+            return (
+                envs.SGLANG_HCU_DSV41_CP8_MEGAMOE_VISION.get()
+                and parallel.attn_dp_size == 1
+                and parallel.attn_cp_size == 8
+                and is_dsa_prefill_cp_round_robin_split()
             )
         if mode == "prefill":
             return (backend.is_none() or backend.is_deepep() or backend.is_megamoe()) and (
@@ -3245,8 +3272,11 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
             not is_nextn
             and _is_hcu
             and self.config.model_type == "deepseek_v41"
-            and not getattr(self, "_dp8_vision_weights_checked", False)
-            and envs.SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION.get()
+            and not getattr(self, "_megamoe_vision_weights_checked", False)
+            and (
+                envs.SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION.get()
+                or envs.SGLANG_HCU_DSV41_CP8_MEGAMOE_VISION.get()
+            )
             and get_disagg().disaggregation_mode == "null"
             and get_moe_a2a_backend().is_megamoe()
         ):
@@ -3257,10 +3287,10 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4ForCausalLM):
             )
             if self.vision is None or not self.supports_mm_embed or missing:
                 raise RuntimeError(
-                    f"V4.1 DP8 MegaMoE vision unavailable or incomplete: {missing[:8]}"
+                    f"V4.1 MegaMoE vision unavailable or incomplete: {missing[:8]}"
                 )
-            self._dp8_vision_weights_checked = True
-            log_info_on_rank0(logger, "V4.1 DP8 MegaMoE vision weights loaded")
+            self._megamoe_vision_weights_checked = True
+            log_info_on_rank0(logger, "V4.1 MegaMoE vision weights loaded")
 
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 

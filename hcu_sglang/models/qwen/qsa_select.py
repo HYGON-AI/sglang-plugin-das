@@ -152,6 +152,10 @@ def around_select_decode_tokens(
             rows_per_request=rows_per_request,
         )
 
+    from hcu_sglang.models.qwen import qwen38_qsa
+
+    if qwen38_qsa.prefer_low_index(indexer):
+        return qwen38_qsa.select(delegate)
     if defer_expansion or rows_per_request != 1 or not eligible(
         indexer, q, compressed_cache, compressed_page_table,
         compressed_lengths, query_positions, sequence_lengths, max_model_len,

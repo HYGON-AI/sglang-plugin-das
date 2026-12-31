@@ -16,6 +16,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from hcu_sglang.layers.moe import qwen4_verify
 from hcu_sglang.models.qwen.prefill_policy import compact_prefill_counts, pure_prefill_modes
+from hcu_sglang.models.qwen.qwen38_hc import scope_ordered_hc
 from hcu_sglang.utils.detection import is_hcu
 
 logger = logging.getLogger(__name__)
@@ -244,6 +245,7 @@ def around_mtp_load_weights(original, model, weights, *args, **kwargs):
     return around_load_weights(lambda m, w: original(m, w, *args, **kwargs), model, weights, mtp=True)
 
 
+@scope_ordered_hc
 def around_model_forward(original, model, input_ids, positions, forward_batch, *args, **kwargs):
     if not (is_hcu() and model.pp_group.is_last_rank
             and not forward_batch.forward_mode.is_idle()):
@@ -350,9 +352,10 @@ def register_hooks():
         return
     from hcu_sglang.models.qwen import ple, qsa, qsa_kv, qsa_prefill, qsa_select, qsa_tuning, qsa_tp_rows, qwen4_exp_mtp, fla_prefill, hc_mix, state_scatter
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-    from hcu_sglang.models.qwen import ple_activation, qsa_mtp_ring, qwen4_kv_fp4
+    from hcu_sglang.models.qwen import ple_activation, qsa_mtp_ring, qwen4_kv_fp4, qwen38_verify
     qsa_mtp_ring.register_hooks()
     qwen4_kv_fp4.register_hooks()
+    qwen38_verify.register_hooks()
     def register(target, fn, kind=HookType.AROUND):
         HookRegistry.register(target, fn, kind)
     if envs.SGLANG_QWEN4_PAD_LM_HEAD.get():
@@ -401,6 +404,8 @@ def register_hooks():
     register("sglang.srt.layers.attention.qsa.metadata.build_pending_ring_slots", qsa.around_pending_ring_slots)
     register("sglang.srt.layers.attention.qsa.qsa_indexer._qsa_prefill_row_chunk_size", qsa_tuning.around_row_chunk_size)
     register("sglang.srt.layers.attention.qsa.qsa_indexer.qsa_mqa_prefill", qsa_tuning.around_mqa_prefill)
+    from hcu_sglang.models.qwen import qwen38_qsa
+    qwen38_qsa.register_hooks()
     register("sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_prefill_tokens", qsa_tp_rows.around_select_prefill_tokens)
     register("sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.select_decode_tokens", qsa_select.around_select_decode_tokens)
     from hcu_sglang.models.qwen.qsa_order import around_expand_blocks

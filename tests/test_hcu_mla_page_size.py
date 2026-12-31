@@ -44,6 +44,8 @@ class Runner:
     def __init__(self, resolved, named=None):
         self.page_size = resolved
         self.server_args = NS(page_size=named)
+        # kept for chunked prefix cache reads (696bdca6); the constructor only stores it
+        self.runner_ids = None
 
     @property
     def model_config(self):

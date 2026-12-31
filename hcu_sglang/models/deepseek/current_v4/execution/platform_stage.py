@@ -241,6 +241,7 @@ class NonCudaDecoderMixin:
         prev_residual: Optional[torch.Tensor] = None,
         prev_post: Optional[torch.Tensor] = None,
         prev_comb: Optional[torch.Tensor] = None,
+        defer_ffn_post: bool = False,
     ) -> Tuple[
         torch.Tensor,
         Optional[torch.Tensor],
@@ -308,7 +309,7 @@ class NonCudaDecoderMixin:
                 x_quant=x_quant,
             )
 
-        del fused
+        del fused, x_quant
         residual, hidden_states, post, comb = _prepare_ffn_input(
             self, hidden_states, residual, post, comb, forward_batch
         )
@@ -319,6 +320,9 @@ class NonCudaDecoderMixin:
             input_ids=input_ids,
             input_ids_global=input_ids_global,
         )
+
+        if defer_ffn_post:
+            return hidden_states, residual, post, comb
 
         if not use_fused:
             hidden_states = self.hc_post(hidden_states, residual, post, comb)

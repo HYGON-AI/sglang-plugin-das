@@ -70,6 +70,10 @@ def block_inputs(monkeypatch, tp1):
             monkeypatch.setattr(owner, name, _wrap_fn(getattr(owner, name), hook, kind))
 
     modulation.register_hooks(Registry)
+    from sglang.srt.plugins.hook_registry import HookType
+    from hcu_sglang.multimodal_gen.minimax_h3 import around_apply_qk_norm
+
+    Registry.register("_apply_qk_norm", around_apply_qk_norm, HookType.AROUND)
     monkeypatch.setenv("SGLANG_MINIMAX_H3_QUANT_OPTIMIZE", "1")
     monkeypatch.delenv(FLAG, raising=False)
     arch = MiniMaxH3DiTArchConfig(
@@ -163,12 +167,12 @@ def test_dit_fc1_affine_handoff_is_exact(monkeypatch, block_inputs):
 def test_dit_preserves_existing_affine_consumers(monkeypatch, block_inputs, case):
     from hcu_sglang.multimodal_gen import minimax_h3_quant as quant
     from sglang.kernels.ops.diffusion.sites.minimax_h3_norm_modulate_site import (
-        mount_minimax_h3_norm_modulate,
+        MINIMAX_H3_NORM_MODULATE,
     )
 
     block, x, kwargs = block_inputs
     if case == "upstream_fused":
-        assert mount_minimax_h3_norm_modulate(block)
+        assert MINIMAX_H3_NORM_MODULATE.mount(block)
     else:
         block.mlp.fc1.register_forward_pre_hook(lambda *_: None)
     with torch.inference_mode():
@@ -243,7 +247,7 @@ def test_dit_swiglu_fc2_composes_with_affine_and_calls_fc1_once(monkeypatch, blo
         expected = block(x.clone(), **kwargs)
         for flag in (FLAG, GEMM_FLAG, WHOLE_FLAG, SWIGLU_FLAG):
             monkeypatch.setenv(flag, "1")
-        native_gemm = swiglu.try_lightop_gemm
+        native_gemm = swiglu.try_int8_gemm
 
         def exercise_gemm(*args, **kwargs):
             if declined:
@@ -255,7 +259,7 @@ def test_dit_swiglu_fc2_composes_with_affine_and_calls_fc1_once(monkeypatch, blo
         with (
             patch.object(block.mlp.fc1, "forward", wraps=block.mlp.fc1.forward) as fc1,
             patch.object(quant, "quant_affine_rows", wraps=quant.quant_affine_rows) as affine,
-            patch.object(swiglu, "try_lightop_gemm", side_effect=exercise_gemm) as gemm,
+            patch.object(swiglu, "try_int8_gemm", side_effect=exercise_gemm) as gemm,
         ):
             actual = block(x.clone(), **kwargs)
         fc1.assert_called_once()
@@ -273,3 +277,70 @@ def test_cold_swiglu_capture_does_not_publish_table(monkeypatch):
     with patch("torch.cuda.is_current_stream_capturing", return_value=True):
         assert swiglu.quant_swiglu_rows(hidden) is None
     assert swiglu._tables == {}
+
+
+@requires_gfx936
+def test_humming_dit_affine_and_swiglu(monkeypatch, block_inputs):
+    pytest.importorskip("humming")
+    from hcu_sglang.multimodal_gen import minimax_h3_int8_gemm as dispatch
+    from hcu_sglang.multimodal_gen import minimax_h3_quant as quant
+    from hcu_sglang.multimodal_gen import minimax_h3_swiglu_quant as swiglu
+
+    block, x, kwargs = block_inputs
+    monkeypatch.delenv(WHOLE_FLAG, raising=False)
+    for flag in (FLAG, SWIGLU_FLAG):
+        monkeypatch.setenv(flag, "1")
+    monkeypatch.setenv("SGLANG_MINIMAX_H3_INT8_GEMM_BACKEND", "humming")
+    monkeypatch.setenv(GEMM_FLAG, "0")
+    lib = dispatch._humming()
+
+    def reference(qx, qw, sx, sw, **kwargs):
+        acc = torch._int_mm(qx, qw.T)
+        return ((acc.float() * sx[:, None]) * sw).bfloat16()
+
+    with torch.inference_mode():
+        with patch.object(lib, "hip_w8a8_gemm", side_effect=reference):
+            expected = block(x.clone(), **kwargs)
+        with (
+            patch.object(lib, "hip_w8a8_gemm", wraps=lib.hip_w8a8_gemm) as op,
+            patch.object(quant, "quant_affine_rows", wraps=quant.quant_affine_rows) as affine,
+            patch.object(swiglu, "try_int8_gemm", wraps=swiglu.try_int8_gemm) as fc2,
+        ):
+            actual = block(x.clone(), **kwargs)
+        affine.assert_called_once()
+        fc2.assert_called_once()
+        assert op.call_count == 4
+        assert torch.equal(actual, expected)
+
+
+@requires_gfx936
+def test_humming_prepacked_block(monkeypatch, block_inputs):
+    pytest.importorskip("humming")
+    from hcu_sglang.multimodal_gen import minimax_h3_int8_gemm as dispatch
+    from hcu_sglang.multimodal_gen.minimax_h3_quant import MiniMaxH3Int8LinearMethod
+
+    block, x, kwargs = block_inputs
+    monkeypatch.delenv(WHOLE_FLAG, raising=False)
+    for flag in (FLAG, SWIGLU_FLAG):
+        monkeypatch.setenv(flag, "1")
+    monkeypatch.setenv("SGLANG_MINIMAX_H3_INT8_GEMM_BACKEND", "humming")
+    layers = [
+        layer for layer in block.modules()
+        if isinstance(getattr(layer, "quant_method", None), MiniMaxH3Int8LinearMethod)
+    ]
+    assert len(layers) == 4
+    lib = dispatch._humming()
+    with torch.inference_mode():
+        expected = [block(rows.clone(), **kwargs) for rows in (x, -x)]
+        with patch.object(lib, "pack_w8a8_n32", wraps=lib.pack_w8a8_n32) as pack:
+            for layer in layers:
+                layer.quant_method.process_weights_after_loading(layer)
+                assert dispatch.is_packed(layer.weight)
+            assert pack.call_count == 4
+            with patch.object(lib, "hip_w8a8_gemm", wraps=lib.hip_w8a8_gemm) as op:
+                for rows, ref in zip((x, -x), expected):
+                    assert torch.equal(block(rows.clone(), **kwargs), ref)
+                assert op.call_count == 8
+                assert all(c.kwargs["input_scale_first"] is True for c in op.call_args_list)
+                assert all(c.kwargs["weight_format"] == "mmac_n32" for c in op.call_args_list)
+            assert pack.call_count == 4

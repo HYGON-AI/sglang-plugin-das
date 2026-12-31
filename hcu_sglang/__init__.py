@@ -97,6 +97,10 @@ def _register() -> None:
     from hcu_sglang.models import hunyuan_v4 as hunyuan_v4_hooks
     from hcu_sglang.models import glm4_moe
     from hcu_sglang.models import minimax_m2
+    from hcu_sglang.models import minimax_m3_kv_scales
+    from hcu_sglang.models import minimax_m31_media_limits
+    from hcu_sglang.models import minimax_m31_reasoning_budget
+    from hcu_sglang.models import minimax_m31_request_policy
     from hcu_sglang.models import utils as model_utils
     from hcu_sglang.models.deepseek import register_hooks as register_deepseek
     from hcu_sglang.models.qwen import qwen2, qwen3, qwen3_5, qwen3_moe, silu_int8
@@ -184,6 +188,8 @@ def _register() -> None:
     prefill_graph_vote.register_hooks()
     from hcu_sglang import prefill_graph_sync
     prefill_graph_sync.register_hooks()
+    from hcu_sglang import decode_graph_sync
+    decode_graph_sync.register_hooks()
     from hcu_sglang import encoder_swa_replay, encoder_swa_worker
     encoder_swa_replay.register_hooks()
     if not native_sampling:
@@ -220,6 +226,9 @@ def _register() -> None:
     alignment.register_hooks()
     from hcu_sglang.utils.detection import is_hcu
     if is_hcu():
+        from hcu_sglang.layers.attention import minimax_m31_cp
+
+        minimax_m31_cp.register_cp_attention_hook()
         from hcu_sglang.layers.moe import deepep_current, deepep_fp8
         from sglang.srt.environ import envs
 
@@ -255,9 +264,21 @@ def _register() -> None:
     glm5_layer_split.register_hooks()
     hcu_host_pool.register_hooks()
     hcu_mha_pool.register_hooks()
-    from hcu_sglang.mem_cache import qwen_direct_linker
+    from hcu_sglang.mem_cache import (
+        mooncake_dfs_integration,
+        mooncake_load_back,
+        mooncake_metrics,
+        mooncake_prefetch,
+        mooncake_reads,
+        qwen_direct_linker,
+    )
 
+    mooncake_dfs_integration.register_hooks()
+    mooncake_load_back.register_hooks()
     qwen_direct_linker.register_hooks(register_mamba=False)
+    mooncake_reads.register_hooks()
+    mooncake_prefetch.register_hooks()
+    mooncake_metrics.register_hooks()
     mla.register_hooks()
     dsa.register_hooks()
     dsv4.register_hooks()
@@ -269,6 +290,10 @@ def _register() -> None:
     hunyuan_v4_hooks.register_hooks()
     glm4_moe.register_hooks()
     minimax_m2.register_hooks()
+    minimax_m3_kv_scales.register_hooks()
+    minimax_m31_media_limits.register_hooks()
+    minimax_m31_reasoning_budget.register_hooks()
+    minimax_m31_request_policy.register_hooks()
     from hcu_sglang.multimodal_gen import register_legacy
 
     register_legacy()

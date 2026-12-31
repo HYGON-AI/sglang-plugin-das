@@ -95,7 +95,7 @@ def _pack_prefill_pieces(meta, pieces):
 
 
 def _prefill_cp(original, self, q, k, v, layer, forward_batch, save_kv_cache=True,
-                *, idx_q, idx_k, idx_v, pack_prefill_segments=False, out_quant=""):
+                *, idx_q, idx_k, idx_v, out_quant="", pack_prefill_segments=False):
     from sglang.srt.layers.cp.utils import get_cp_strategy, is_cp_active
 
     if not is_cp_active(forward_batch):
@@ -221,6 +221,12 @@ def register_hooks():
         _install_multimodal_cp_inputs,
         HookType.AFTER,
     )
+    register_cp_attention_hook()
+
+
+def register_cp_attention_hook():
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
     # sglang v1.0.1: retargeted to the concrete backend that resolve_minimax_sparse_backend_cls
     # builds on HCU (the ROCm subclass inherits this forward_extend); see minimax_m31_sparse.py.
     HookRegistry.register(

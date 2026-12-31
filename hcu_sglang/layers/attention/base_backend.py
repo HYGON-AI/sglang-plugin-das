@@ -20,7 +20,7 @@ def around_forward(
     forward_batch = (
         args[4] if len(args) > 4 else kwargs.get("forward_batch")
     )
-    if is_hcu() and forward_batch.forward_mode.is_idle():
+    if is_hcu() and forward_batch is not None and forward_batch.forward_mode.is_idle():
         return query.new_empty(
             query.shape[0],
             layer.tp_q_head_num * layer.v_head_dim,

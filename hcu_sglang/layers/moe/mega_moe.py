@@ -671,6 +671,27 @@ def forward_mega_moe(
     return y
 
 
+def _skip_cp8_mega_moe_decode_padding(moe, forward_batch) -> bool:
+    if not (
+        envs.SGLANG_HCU_DSV41_CP8_SKIP_MEGA_MOE_DECODE_PADDING.get()
+        and forward_batch.forward_mode.is_decode()
+    ):
+        return False
+
+    parallel = get_parallel()
+    experts = moe.experts
+    return (
+        parallel.enable_prefill_cp
+        and parallel.attn_cp_size == parallel.tp_size == parallel.moe_ep_size == 8
+        and parallel.attn_dp_size == 1
+        and getattr(moe.config, "model_type", None) in ("deepseek_v41", "deepseek_v41_text")
+        and getattr(experts, "_mega_moe_hcu_w8a8_weights", False)
+        and getattr(experts, "_mega_moe_quant_mode", "fp8") == _MEGA_MOE_QUANT_MODE_FP8
+        and getattr(experts, "_mega_moe_hcu_runtime", None) == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM
+        and not get_exec().moe.enable_eplb
+    )
+
+
 def _run_mega_routed(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -716,6 +737,14 @@ def _run_mega_routed(
             )
         topk_ids = topk_output.topk_ids
         topk_weights = topk_output.topk_weights
+        if (
+            _is_hcu
+            and num_token_non_padded is not None
+            and _skip_cp8_mega_moe_decode_padding(moe, forward_batch)
+        ):
+            from hcu_sglang.layers.moe.topk_source import _mask_topk_ids_padded_region
+
+            _mask_topk_ids_padded_region(topk_ids, num_token_non_padded, fill_value=-1)
     else:
         if get_exec().moe.ep_dispatch_algorithm == "lp" and not getattr(
             moe.experts, "_skip_expert_location", False

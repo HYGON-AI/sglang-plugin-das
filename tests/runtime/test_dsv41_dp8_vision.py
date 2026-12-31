@@ -26,7 +26,10 @@ class Dp8VisionTest(unittest.TestCase):
                           tp_size=8, moe_ep_size=8)
         self.mode, self.backend, self.runtime = "null", "megamoe", "deep_gemm"
         self.opt_in = True
+        # The CP8 switch shares the admission check and the weight guard; it stays
+        # off here so every case below reads as the DP8 path (CP8: test_dsv41_megamoe_vision.py).
         envs = S(SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION=S(get=lambda: self.opt_in),
+                 SGLANG_HCU_DSV41_CP8_MEGAMOE_VISION=S(get=lambda: False),
                  SGLANG_HCU_MEGA_MOE_RUNTIME=S(get=lambda: self.runtime))
         self.ns = dict(
             envs=envs, _is_hcu=True, _is_cuda=False, get_parallel=lambda: self.parallel,

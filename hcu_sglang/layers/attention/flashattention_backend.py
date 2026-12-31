@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import sys
 import types
 
@@ -129,6 +130,13 @@ def around_init(original_fn, backend, *args, **kwargs):
     model_config = getattr(model_runner, "model_config", None)
     hf_config = getattr(model_config, "hf_config", None)
     architectures = getattr(hf_config, "architectures", None) or ()
+    backend._hcu_m3_fp8_varlen = (
+        get_gcn_arch().split(":", 1)[0] == "gfx938"
+        and any(name.startswith("MiniMaxM3") for name in architectures)
+        and getattr(backend, "fa_impl_ver", None) == 3
+        and getattr(backend, "kv_cache_dtype", None) == torch.float8_e4m3fn
+        and not getattr(backend, "use_mla", False)
+    )
     backend._hcu_bf16_fp8_kv_query = (
         get_gcn_arch().split(":", 1)[0] == "gfx936"
         and _layout_enabled()
@@ -233,10 +241,24 @@ def around_forward_extend(original_fn, *args, **kwargs):
 
     metadata = getattr(args[0], "forward_metadata", None) if args else None
     max_seq_len_k = getattr(metadata, "max_seq_len_k", None)
+    scalar_descales = None
+    if args and getattr(args[0], "_hcu_m3_fp8_varlen", False):
+        layer = args[4] if len(args) > 4 else kwargs.get("layer")
+        scalar_descales = (
+            getattr(layer, "k_scale_float", None),
+            getattr(layer, "v_scale_float", None),
+        )
+        if not all(
+            isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+            for value in scalar_descales
+        ):
+            raise RuntimeError("MiniMax-M3 FA3 requires calibrated static K/V scales")
     previous = flashattention_interface._set_current_max_seq_len_k(max_seq_len_k)
+    token = flashattention_interface._varlen_scalar_descales.set(scalar_descales)
     try:
         return _forward_with_activation_dtype(original_fn, *args, **kwargs)
     finally:
+        flashattention_interface._varlen_scalar_descales.reset(token)
         flashattention_interface._set_current_max_seq_len_k(previous)
 
 
@@ -302,6 +324,23 @@ def prepare_paged_mha_query(
     ``layer.k_scale``. The fa3 varlen entry requires q/k/v descales for an
     fp8 prefix decode, so fill the missing ones (1.0 when no scale is set).
     """
+    if (
+        is_prefill
+        and ver == 3
+        and self.use_mla
+        and self.kv_cache_dtype == torch.float8_e5m2
+        and q.dtype == torch.bfloat16
+        and q_rope is None
+        and k_rope is None
+        and layer.head_dim == 192
+        and layer.v_head_dim == 128
+        and is_hcu()
+    ):
+        from hcu_sglang.layers.attention.flashattention_interface import is_native_fp8
+
+        if not is_native_fp8(self.kv_cache_dtype):
+            return q, q_rope, k_rope, None, None
+
     out = wrapped(
         self,
         q,

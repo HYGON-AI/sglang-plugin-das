@@ -26,8 +26,9 @@ REMOVED_TARGETS = (
     "sglang.srt.speculative.dflash_worker_v2._verify_logits_unadjusted",
     "sglang.srt.speculative.dspark_components.dspark_draft."
     "_make_num_token_non_padded",
-    "sglang.srt.speculative.dspark_components.dspark_draft."
-    "DraftBlockProposer._fill_dp_moe_sync_metadata",
+    # DraftBlockProposer._fill_dp_moe_sync_metadata is left out: the penalty hook
+    # on it is gone, but hcu_sglang/decode_graph_sync.py re-declares the target for
+    # cross-DP decode-graph admission.
     "sglang.srt.speculative.dspark_components.dspark_verify."
     "verify_logits_adjustments_are_noop",
 )

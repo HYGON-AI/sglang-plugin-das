@@ -1033,6 +1033,9 @@ class UnifiedCacheLinkerWrapper:
         )
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
+        self._waiting_queue_prefetch_enabled = bool(
+            getattr(cache_linker, "_hcu_waiting_queue_prefetch_enabled", False)
+        )
         self.host_prefetch_hits: dict[str, ExternalCacheHitMarker] = {}
         self.pending_host_prefetch_submissions: dict[
             str, tuple[PreparedHostPrefetch, ExternalCacheHitMarker]
@@ -1048,26 +1051,6 @@ class UnifiedCacheLinkerWrapper:
 
         cache.tree_core.enable_external_cache_linker = True
         cache.write_through_threshold = 1
-
-class MooncakeGlue:
-    def _get_mooncake_client_http_port(dp_rank: Optional[int] = None) -> int:
-        """Return a metrics port unique to this physical scheduler process."""
-        base_port = envs.MOONCAKE_CLIENT_METRICS_PORT_BASE.get()
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            global_rank = torch.distributed.get_rank()
-            if dp_rank is not None:
-                global_rank += dp_rank * torch.distributed.get_world_size()
-            return base_port + global_rank
-        return base_port
-    def _get_mooncake_client_http_setup_kwargs(
-        enable_client_http_server: bool, dp_rank: Optional[int] = None
-    ) -> dict[str, Any]:
-        if not enable_client_http_server:
-            return {}
-        return {
-            "enable_client_http_server": True,
-            "client_http_port": _get_mooncake_client_http_port(dp_rank),
-        }
 
 class MooncakeStoreConfig:
     @staticmethod
@@ -1208,6 +1191,11 @@ class MooncakeStore:
         mem_pool: HostKVCache = None,
         enable_client_http_server: Optional[bool] = None,
     ):
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            DEFAULT_LOCAL_BUFFER_SIZE,
+        )
+        from hcu_sglang.mem_cache.mooncake_dfs_integration import configure_write_replicas
+
         MooncakeBaseStore.__init__(self)
         MooncakeDistributedStore = self._import_mooncake_store()
         self._replicate_config_cls, self._supports_group_ids = (
@@ -1222,6 +1210,7 @@ class MooncakeStore:
                 if storage_config
                 else None
             )
+            configure_write_replicas(self, extra_config or {})
             if enable_client_http_server is None:
                 enable_client_http_server = bool(
                     getattr(storage_config, "enable_storage_metrics", False)
@@ -1333,66 +1322,53 @@ class MooncakeStore:
                     client_hostname = self.config.local_hostname
                     transfer_engine = None
 
-                setup_kwargs = _get_mooncake_client_http_setup_kwargs(
-                    enable_client_http_server, getattr(storage_config, "dp_rank", None)
-                )
+                setup_kwargs = {}
+                if enable_client_http_server:
+                    setup_kwargs.update(enable_client_http_server=True, client_http_port=0)
                 if self.config.enable_ssd_offload:
                     setup_kwargs["enable_ssd_offload"] = True
                 if self.config.ssd_offload_path is not None:
-                    # Each rank embeds its own Mooncake client. Sharing one
+                    # Each rank embeds its own Mooncake client. Sharing one local
                     # offload directory corrupts silently: bucket ids are
                     # generated per process and resumed from the same startup
                     # scan after a restart, and bucket files are opened with
                     # O_CREAT|O_TRUNC, so a filename collision truncates
                     # another rank's bucket. Give every rank a private subdir.
-                    ssd_offload_path = self.config.ssd_offload_path
-                    if storage_config is not None:
-                        ssd_offload_path = os.path.join(
-                            ssd_offload_path,
-                            f"rank_{storage_config.dp_rank}"
-                            f"_{storage_config.tp_rank}_{storage_config.pp_rank}"
-                            f"_{storage_config.attn_cp_rank}",
-                        )
-                    os.makedirs(ssd_offload_path, exist_ok=True)
-                    setup_kwargs["ssd_offload_path"] = ssd_offload_path
+                    from hcu_sglang.mem_cache.mooncake_dfs_integration import resolve_ssd_offload_path
+
+                    setup_kwargs["ssd_offload_path"] = resolve_ssd_offload_path(
+                        self.config.ssd_offload_path, storage_config
+                    )
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
 
-                while True:
-                    try:
-                        ret_code = self.store.setup(
-                            client_hostname,
-                            self.config.metadata_server,
-                            per_rank_global_segment_size,
-                            DEFAULT_LOCAL_BUFFER_SIZE,  # Zero copy interface does not need local buffer
-                            self.config.protocol,
-                            device_name,
-                            self.config.master_server_address,
-                            transfer_engine,
-                            **setup_kwargs,
-                        )
-                        break
-                    except TypeError as e:
-                        unsupported_kwargs = [
-                            key for key in list(setup_kwargs) if key in str(e)
-                        ]
-                        if not unsupported_kwargs:
-                            raise
-                        if "tenant_id" in unsupported_kwargs:
-                            raise RuntimeError(
-                                "The installed Mooncake version does not support "
-                                "tenant_id in MooncakeDistributedStore.setup(). "
-                                "Please upgrade Mooncake to use non-default "
-                                "Mooncake tenants with SGLang."
-                            ) from e
-                        logger.warning(
-                            "The installed Mooncake version does not support the "
-                            f"{', '.join(unsupported_kwargs)} parameter(s) in setup(). "
-                            f"Retrying without {', '.join(unsupported_kwargs)}. "
-                            "Please upgrade Mooncake to enable SSD offload support."
-                        )
-                        for key in unsupported_kwargs:
-                            setup_kwargs.pop(key, None)
+                from sglang.srt.runtime_context import get_server_args
+                from hcu_sglang.mem_cache.mooncake_compat import setup_store
+                from hcu_sglang.mem_cache.mooncake_prefetch import prefetch_configured
+
+                try:
+                    server_args = get_server_args()
+                except ValueError:
+                    server_args = None
+                self._hcu_dfs_prefetch_requested = prefetch_configured(
+                    server_args,
+                    getattr(storage_config, "pp_size", getattr(server_args, "pp_size", 1)),
+                )
+                setup_kwargs["enable_dfs_prefetch"] = self._hcu_dfs_prefetch_requested
+                ret_code = setup_store(
+                    self.store,
+                    (
+                        client_hostname,
+                        self.config.metadata_server,
+                        per_rank_global_segment_size,
+                        DEFAULT_LOCAL_BUFFER_SIZE,
+                        self.config.protocol,
+                        device_name,
+                        self.config.master_server_address,
+                        transfer_engine,
+                    ),
+                    setup_kwargs,
+                )
             if ret_code:
                 raise RuntimeError(
                     f"Failed to setup Mooncake store, error code: {ret_code}"

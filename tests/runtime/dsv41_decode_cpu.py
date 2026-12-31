@@ -688,9 +688,12 @@ class DecodeContracts(unittest.TestCase):
         )
         observed_dispatch = Mock(return_value=torch.zeros(3, 16))
         routing = selected(
-            "hcu_sglang/layers/moe/mega_moe.py", ["_run_mega_routed"],
+            "hcu_sglang/layers/moe/mega_moe.py",
+            ["_run_mega_routed", "_skip_cp8_mega_moe_decode_padding"],
             ExpertLocationDispatchInfo=S(init_new=lambda layer_id: dispatch),
             run_mega_routed_experts=observed_dispatch, _is_hcu=True,
+            # the CP8 padding skip reads one switch; it stays off on this path
+            envs=S(SGLANG_HCU_DSV41_CP8_SKIP_MEGA_MOE_DECODE_PADDING=S(get=lambda: False)),
         )
         router_module = ModuleType("hcu_sglang.multimodal.dsv41.vl_routing")
         router_module.vision_topk = router.vision_topk

@@ -227,17 +227,34 @@ def probe(plugin, mode):
                 ["around_prepare_paged_mha_query", "prepare_paged_mha_query"],
             )
 
+    for target, kind in (
+        ("sglang.srt.layers.attention.qsa.qsa_indexer.QSAIndexer.__init__", registry.HookType.AFTER),
+        ("sglang.kernels.ops.attention.fast_topk.fast_topk", registry.HookType.AROUND),
+    ):
+        check.assertEqual(
+            [(ht, fn.__module__) for ht, fn, _ in hooks.get(target, ())],
+            [(kind, "hcu_sglang.models.qwen.qwen38_qsa")]
+            if plugin == HCU and mode != "day0" else [],
+        )
+
     expected = {
         # RMSNorm.forward_cuda and CompressedTensorsLinearMethod.apply carry one
         # HCU-gated hook each on top of the unconditional one; both are audited in
-        # hook_guard.SAFE_AROUND_PAIRS.
-        (HCU, "default"): 12,
-        (HCU, "options"): 17,
+        # hook_guard.SAFE_AROUND_PAIRS. So is FullCudaGraphBackend.capture_one,
+        # where the DeepEP graph-capture hook meets qwen4_verify's scratch scope.
+        (HCU, "default"): 13,
+        (HCU, "options"): 18,
         (HCU, "day0"): 0,
         (MINIMAX, "default"): 0,
         (MINIMAX, "options"): 2,
     }
     check.assertEqual(len(pairs), expected[plugin, mode], pairs)
+    target = "sglang.srt.models.qwen4_exp.Qwen4ExpAttentionDecoderLayer.self_attention"
+    check.assertEqual(
+        [(kind, fn.__module__) for kind, fn, _ in hooks.get(target, ())],
+        [(registry.HookType.AROUND, "hcu_sglang.models.qwen.qwen38_verify")]
+        if plugin == HCU and mode != "day0" else [],
+    )
     if plugin == HCU and mode != "day0":
         # Where the host's MambaComponent carries the checkpoint state itself (v1.0.0 does), the plugin's
         # copies of it stay off and the host's methods run alone.

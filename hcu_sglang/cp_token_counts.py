@@ -45,6 +45,23 @@ def is_hyv4_interleave() -> bool:
     )
 
 
+def is_minimax_m3_zigzag() -> bool:
+    if not isinstance(get_cp_strategy(), ZigzagCPStrategy):
+        return False
+
+    from sglang.srt.runtime_context import process_model_config
+
+    architectures = getattr(process_model_config().hf_config, "architectures", None) or ()
+    return bool(
+        architectures
+        and architectures[0] in (
+            "MiniMaxM3SparseForCausalLM",
+            "MiniMaxM3SparseForConditionalGeneration",
+        )
+        and get_parallel().enable_prefill_cp
+    )
+
+
 def enable_cp_v2() -> bool:
     """Return whether the strategy-based generic prefill CP path is available."""
     from sglang.srt.utils import is_musa, is_npu
@@ -67,6 +84,7 @@ def enable_cp_v2() -> bool:
             is_glm_loop_interleave
             or is_glm_dsa_interleave()
             or is_hyv4_interleave()
+            or is_minimax_m3_zigzag()
             or (previous is not None and bool(previous.get()))
         )
     return not (is_npu() or is_musa())

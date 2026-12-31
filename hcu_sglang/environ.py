@@ -296,6 +296,8 @@ _ENV_SPECS: dict[str, tuple[type, Any]] = {
     "SGLANG_FIX_MTP_HC_HIDDEN": (EnvBool, False),
     "SGLANG_HACK_SKIP_FP4_FP8_GEMM": (EnvBool, False),
     "SGLANG_HCU_MEGA_MOE_RUNTIME": (EnvStr, "deep_gemm"),
+    "SGLANG_HCU_DSV41_CP8_MEGAMOE_VISION": (EnvBool, False),
+    "SGLANG_HCU_DSV41_CP8_SKIP_MEGA_MOE_DECODE_PADDING": (EnvBool, False),
     "SGLANG_HCU_DSV41_DP8_MEGAMOE_VISION": (EnvBool, False),
     "SGLANG_HCU_DSV41_PREFILL_COMM_OVERLAP": (EnvBool, True),
     "SGLANG_HCU_PREFILL_JIT_TOPK_RAGGED": (EnvBool, False),
@@ -395,6 +397,11 @@ def _refused_by_sglang(name: str) -> bool:
     )
 
 
+def register_plugin_fields() -> None:
+    for name, (field_type, default) in _ENV_SPECS.items():
+        _install_field(name, field_type, default, replace=False)
+
+
 def register_envs() -> None:
     """Install fork-only fields and HCU-specific default overrides."""
     import os
@@ -421,8 +428,7 @@ def register_envs() -> None:
             field.name = name
             setattr(Envs, name, field)
 
-    for name, (field_type, default) in _ENV_SPECS.items():
-        _install_field(name, field_type, default, replace=False)
+    register_plugin_fields()
 
     if is_hcu():
         for name, (field_type, default) in _HCU_DEFAULT_OVERRIDES.items():

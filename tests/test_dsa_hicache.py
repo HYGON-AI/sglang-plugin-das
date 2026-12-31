@@ -465,6 +465,27 @@ class DSAHiCacheTests(unittest.TestCase):
             full_kv_pool=pool,
         )
 
+    def test_hybrid_index_cache_uses_full_attention_layer(self):
+        pool = self.pool(active=(0, 1), dtype=torch.bfloat16)
+        hybrid = self.hybrid(pool)
+        hybrid.full_attention_layer_id_mapping = {3: 0, 7: 1}
+        hybrid._wait_for_layer = Mock()
+        self.assertIs(hybrid.index_k_cache_mode, pool.index_k_cache_mode)
+        rows = torch.arange(256, dtype=torch.bfloat16).reshape(2, 1, 128)
+        hybrid.set_index_k_buffer(7, loc=torch.tensor([63, 64]), index_k=rows)
+        buffer = hybrid.get_index_k_buffer(7)
+        self.assertIs(buffer, pool.get_index_k_buffer(1))
+        self.assertTrue(torch.equal(buffer.reshape(-1, 1, 128)[63:65], rows))
+        for name in ("get_index_k_buffer", "set_index_k_buffer", "get_index_k_continuous",
+                     "get_index_k_scale_continuous", "set_index_k_int8_buffer",
+                     "dequantize_index_k_int8_paged"):
+            with self.subTest(name=name), patch.object(pool, name) as call:
+                self.assertIs(getattr(hybrid, name)(layer_id=7), call.return_value)
+                call.assert_called_once_with(1)
+                hybrid._wait_for_layer.assert_called_with(7)
+        with self.assertRaises(ValueError):
+            hybrid.get_index_k_buffer(5)
+
     def test_hybrid_layer_split_owned_key_rows(self):
         pool = self.pool(active=(0,), rank=0, dtype=torch.bfloat16)
         hybrid = self.hybrid(pool)

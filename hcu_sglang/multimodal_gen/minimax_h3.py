@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 import torch
 
+from hcu_sglang.config import minimax_h3_vae_norm_fusion_enabled
 from hcu_sglang.utils.detection import get_gcn_arch, is_hcu
 
 _HCU_ROPE_FP32 = getattr(torch.version, "__hcu_version__", None) is not None
@@ -33,7 +34,7 @@ def around_apply_qk_norm(
         q.is_cuda
         and q.dtype == k.dtype == torch.bfloat16
         and not torch.compiler.is_compiling()
-        and get_gcn_arch(q.device.index).partition(":")[0] == "gfx936"
+        and get_gcn_arch(q.device.index).partition(":")[0] in ("gfx936", "gfx92a")
     ):
         from sglang.kernels.ops.layernorm.norm import can_use_fused_inplace_qknorm
 
@@ -75,7 +76,39 @@ def after_dit_init(result, model, config, hf_config, quant_config=None, *args, *
 def after_post_load_weights(result: Any, model: Any) -> Any:
     if is_hcu():
         model._resolve_attention_backend_once()
+        from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
+
+        qkv = get_bool_env_var("SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_QKV_GEMM", "true")
+        fc1 = get_bool_env_var("SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FC1_GEMM", "true")
+        fc2 = get_bool_env_var("SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_FC2_GEMM", "true")
+        for block in model.blocks:
+            if qkv:
+                block.attn.qkv_proj._hcu_minimax_h3_gemm = "qkv"
+            if fc1:
+                block.mlp.fc1._hcu_minimax_h3_gemm = "fc1"
+            if fc2:
+                block.mlp.fc2._hcu_minimax_h3_gemm = "fc2"
+        if get_bool_env_var("SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_OUTPROJ_HIPBLASLT", "true"):
+            for block in model.blocks:
+                block.attn.out_proj._hcu_minimax_h3_outproj = True
     return result
+
+
+def around_unquantized_linear_apply(original, method, layer, x, bias=None):
+    projection = getattr(layer, "_hcu_minimax_h3_gemm", None)
+    if projection is not None:
+        from hcu_sglang.multimodal_gen.minimax_h3_gemm import try_gemm
+
+        output = try_gemm(projection, x, layer.weight, bias)
+        if output is not None:
+            return output
+    if getattr(layer, "_hcu_minimax_h3_outproj", False):
+        from hcu_sglang.multimodal_gen.minimax_h3_outproj import try_outproj
+
+        output = try_outproj(x, layer.weight, bias)
+        if output is not None:
+            return output
+    return original(method, layer, x, bias)
 
 
 def after_video_request_extra_fields(
@@ -100,9 +133,12 @@ def _run_denoising_full_loop(original, stage, batch, server_args):
     from sglang.multimodal_gen.runtime.layers.usp import _A2A_STAGING_BUFFERS
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
+    from hcu_sglang.multimodal_gen.minimax_h3_ipc import request_scope
+
     try:
         from .minimax_h3_runtime import run_video
-        return run_video(original, stage, batch, server_args)
+        with request_scope(stage):
+            return run_video(original, stage, batch, server_args)
     finally:
         if _A2A_STAGING_BUFFERS:
             import torch
@@ -150,6 +186,31 @@ def register_hooks(registry=None) -> None:
     from .minimax_h3_runtime import register_hooks as register_h3_video
     register_h3_video(HookRegistry, HookType.AROUND)
 
+    import os
+
+    if os.getenv("SGLANG_MINIMAX_H3_VAE_HUMMING") == "1":
+        from hcu_sglang.multimodal_gen.minimax_h3_vae_humming import after_vae_load
+
+        HookRegistry.register(
+            "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader.VAELoader.load_customized",
+            after_vae_load,
+            HookType.AFTER,
+        )
+
+    if minimax_h3_vae_norm_fusion_enabled():
+        from hcu_sglang.multimodal_gen.minimax_h3_vae_norm import after_vae_load as after_norm_load
+
+        HookRegistry.register(
+            "sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader.VAELoader.load_customized",
+            after_norm_load,
+            HookType.AFTER,
+        )
+
+    HookRegistry.register(
+        "sglang.multimodal_gen.runtime.layers.linear.UnquantizedLinearMethod.apply",
+        around_unquantized_linear_apply,
+        HookType.AROUND,
+    )
     HookRegistry.register(
         "sglang.multimodal_gen.configs.sample.minimax_h3."
         "MiniMaxH3SamplingParams.video_request_extra_fields",
@@ -166,6 +227,12 @@ def register_hooks(registry=None) -> None:
         "sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.processor."
         "VAEProcessor.convert_numpy_to_tensor",
         minimax_h3_vae.around_convert_numpy_to_tensor,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.base_module."
+        "try_fused_scaled_residual_add_exact",
+        minimax_h3_vae.around_scaled_residual_add,
         HookType.AROUND,
     )
     HookRegistry.register(
