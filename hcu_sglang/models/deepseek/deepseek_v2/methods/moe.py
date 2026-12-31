@@ -114,6 +114,7 @@ def __init__(
     self.alt_stream = alt_stream
     self.routed_quant_stream = routed_quant_stream
     self.is_nextn = is_nextn
+    self._glm54_glm = getattr(config, "model_type", None) in ("glm_loop", "glm_loop_text")
     self.is_deepseek_v4 = is_deepseek_v4
     n_hash_layers = getattr(config, "num_hash_layers", 0)
     self.is_hash = layer_id < n_hash_layers and not (is_deepseek_v4 and is_nextn)
@@ -540,6 +541,7 @@ def forward(
                 input_ids,
                 input_ids_global=input_ids_global,
                 skip_shared_experts=skip_shared_experts,
+                glm54_batch=forward_batch,
                 num_token_non_padded=num_token_non_padded,
                 use_vision_topk=use_vision_topk,
                 return_moe_output=return_moe_output,
@@ -588,6 +590,7 @@ def forward_normal(
     use_vision_topk: bool = False,
     return_moe_output: bool = False,
     leave_output_sum: bool = False,
+    glm54_batch=None,
 ) -> N0.Union[N0.torch.Tensor, N0.MoEOutput]:
     if hasattr(self, "shared_experts") and N0.use_intel_amx_backend(
         self.shared_experts.gate_up_proj
@@ -622,7 +625,16 @@ def forward_normal(
                 pre_quant_input=pre_quant_input,
             )
         # router_logits: (num_tokens, n_experts)
-        if N0._is_hip:
+
+        fused_topk_output = None
+        if getattr(self, "_glm54_glm", False) and not (self.is_hash or use_vision_topk):
+            from hcu_sglang.glm54.router import route
+
+            fused_topk_output = route(self, hidden_states, glm54_batch, dispatch_info)
+        if fused_topk_output is not None:
+            router_logits = fused_topk_output.router_logits
+            router_logits_partials = None
+        elif N0._is_hip:
             router_logits, router_logits_partials = N0._hip_moe.forward_gate(
                 self,
                 hidden_states,
@@ -639,7 +651,10 @@ def forward_normal(
         )
         if router_logits_partials is not None:
             topk_kwargs["router_logits_partials"] = router_logits_partials
-        if use_vision_topk:
+        if fused_topk_output is not None:
+            topk_output = fused_topk_output
+            self.topk.record_mega_gate_output(topk_output)
+        elif use_vision_topk:
             topk_output = vision_topk(
                 self,
                 router_logits,
@@ -680,7 +695,6 @@ def forward_normal(
         def _post_combine_hook(
             dispatcher: N0.BaseDispatcher, hidden_states: N0.torch.Tensor
         ):
-            nonlocal shared_output
             N0.torch.cuda.current_stream().wait_stream(self.alt_stream)
             post_combine_hook_handle.remove()
 
@@ -799,6 +813,58 @@ def _try_glm_prefill_shared_stream(moe, batch, hidden_states):
     return shared_stream
 
 
+def _glm_mori_decode_overlap(moe, batch, hidden_states):
+    from sglang.srt.layers.dp_attention import get_is_extend_in_batch
+    from sglang.srt.layers.moe.utils import is_sbo_enabled, is_tbo_enabled
+    from sglang.srt.runtime_context import get_disagg, get_forward
+
+    from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import (
+        effective_forward_mode,
+    )
+    from hcu_sglang.layers.moe.minimax_m31_mori import MiniMaxMoriDispatcher
+
+    dispatcher = moe.experts.dispatcher
+    shared = getattr(moe, "shared_experts", None)
+    if not (
+        isinstance(dispatcher, MiniMaxMoriDispatcher)
+        and dispatcher.engine.split
+        and not dispatcher.engine.normal
+        and get_disagg().disaggregation_mode in ("null", "decode")
+        and not moe.is_nextn
+        and batch is not None
+        and not get_is_extend_in_batch()
+        and not (is_sbo_enabled() or is_tbo_enabled() or batch.can_run_tbo)
+        and getattr(batch, "tbo_parent_token_range", None) is None
+        and not get_forward().sp_active
+        and shared is not None and shared.is_replicated and shared.swiglu_limit is None
+        and moe._shared_expert_input_quant_args is None
+        and getattr(hidden_states, "_hip_mxfp8_operand", None) is None
+        and not N0.torch.compiler.is_compiling()
+        and not N0.is_in_breakable_cuda_graph()
+        and not N0.is_in_tc_piecewise_cuda_graph()
+    ):
+        return False
+    if not (N0.get_is_capture_mode() or N0.torch.cuda.is_current_stream_capturing()):
+        return batch.forward_mode.is_decode()
+
+    mode = effective_forward_mode(batch)
+    return (
+        dispatcher.glm_graph_split
+        and (mode.is_decode() or mode.is_target_verify())
+        and N0.check_cuda_graph_backend(N0.Phase.DECODE, N0.Backend.FULL)
+        and getattr(moe, "_glm54_glm", False)
+        and is_shared_experts_fusion_disabled()
+        and moe.shared_experts_is_int8
+        and not getattr(shared, "_forward_hooks", None)
+        and not getattr(shared, "_forward_pre_hooks", None)
+        and all(
+            getattr(proj, "_glm_loop_w8a8", False)
+            and proj.weight.dtype == N0.torch.int8
+            for proj in (shared.gate_up_proj, shared.down_proj)
+        )
+    )
+
+
 def forward_deepep(
     self,
     hidden_states: N0.torch.Tensor,
@@ -820,6 +886,8 @@ def forward_deepep(
     shared_event = None
     prefill_stream = None
     prefill_dispatch_hooks = ()
+    glm_w4a8 = getattr(getattr(self.experts, "quant_method", None), "hcu_glm_loop_w4a8_ep", False)
+    mori_overlap = False
     sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
     sbo_overlap_dispatch_flag = (
         sbo_enabled_flag and N0.SboFlags.enable_dispatch_shared_one_stream_overlap()
@@ -834,31 +902,52 @@ def forward_deepep(
             ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
             if not self.is_nextn else None
         )
-        fused_topk_output = (
-            self.topk.forward_hcu_mega_gate(
-                hidden_states, self.gate.weight,
-                getattr(forward_batch, "hcu_moe_valid_token_mask", None),
-                expert_location_dispatch_info=expert_location_dispatch_info,
-                num_token_non_padded=forward_batch.moe_num_token_non_padded(),
+
+        fused_topk_output = None
+        if getattr(self, "_glm54_glm", False) and not (self.is_hash or use_vision_topk):
+            from hcu_sglang.glm54.router import route
+
+            fused_topk_output = route(
+                self, hidden_states, forward_batch, expert_location_dispatch_info
             )
-            if C._is_hcu and not self.is_hash and not self.is_nextn and not use_vision_topk
-            else None
-        )
+        if fused_topk_output is None:
+            fused_topk_output = (
+                self.topk.forward_hcu_mega_gate(
+                    hidden_states, self.gate.weight,
+                    getattr(forward_batch, "hcu_moe_valid_token_mask", None),
+                    expert_location_dispatch_info=expert_location_dispatch_info,
+                    num_token_non_padded=forward_batch.moe_num_token_non_padded(),
+                )
+                if C._is_hcu and not self.is_hash and not self.is_nextn and not use_vision_topk
+                else None
+            )
         router_logits = (
             fused_topk_output.router_logits if fused_topk_output is not None
             else self.gate(hidden_states, forward_batch=forward_batch)
         )
-        if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
+        if (
+            glm_w4a8 and not self._fuse_shared_experts_inside_sbo
+            and self.num_fused_shared_experts == 0 and N0.get_moe_a2a_backend().is_mori()
+        ):
+            mori_overlap = _glm_mori_decode_overlap(self, forward_batch, hidden_states)
+        if not sbo_enabled_flag and self.num_fused_shared_experts == 0 and not mori_overlap:
             if N0.envs.SGLANG_GLM_PREFILL_SHARED_OVERLAP.get():
                 prefill_stream = _try_glm_prefill_shared_stream(
                     self, forward_batch, hidden_states
                 )
             if prefill_stream is None and self.alt_stream is not None:
-                self.alt_stream.wait_stream(N0.torch.cuda.current_stream())
-                with N0.torch.cuda.stream(self.alt_stream):
+                main = N0.torch.cuda.current_stream()
+                shared_stream = self.alt_stream
+                mega = getattr(self.experts, "_hcu_humming_plan", None) is not None
+                shared_stream.wait_stream(main)
+                with N0.torch.cuda.stream(shared_stream):
+                    if mega:
+                        hidden_states.record_stream(shared_stream)
                     shared_output = self._forward_shared_experts(hidden_states)
-                    shared_output.record_stream(self.alt_stream)
-                    shared_event = self.alt_stream.record_event()
+                    shared_output.record_stream(shared_stream)
+                    if mega:
+                        shared_output.record_stream(main)
+                    shared_event = shared_stream.record_event()
                 if N0.is_in_breakable_cuda_graph():
                     # The MoE call below is an eager break, so record
                     # and wait must share one capture; joining here means
@@ -1063,11 +1152,29 @@ def forward_deepep(
         prefill_dispatch_hooks = self.experts.dispatcher.register_deepep_dispatch_hook(
             _launch_prefill_shared
         )
+    dispatcher = getattr(self.experts, "dispatcher", None)
     try:
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states,
-            topk_output=topk_output,
-        )
+        if mori_overlap:
+            from hcu_sglang.layers.attention.current_dsa.forward_batch_utils import (
+                effective_forward_mode,
+            )
+
+            graph_mode = (
+                effective_forward_mode(forward_batch)
+                if N0.get_is_capture_mode() or N0.torch.cuda.is_current_stream_capturing() else None
+            )
+            final_hidden_states, shared_output = dispatcher.glm_shared_overlap(
+                self, hidden_states, topk_output, graph_mode=graph_mode
+            )
+        elif getattr(dispatcher, "hcu_mori_hipc", False) and not dispatcher.engine.normal:
+            final_hidden_states = dispatcher.run_ll(
+                self.experts, hidden_states=hidden_states, topk_output=topk_output
+            )
+        else:
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states,
+                topk_output=topk_output,
+            )
     finally:
         for handle in prefill_dispatch_hooks:
             handle.remove()

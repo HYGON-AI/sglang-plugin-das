@@ -363,6 +363,9 @@ class ModelNextLinearAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
             reduce_results=reduce_results,
+            use_dp_attention_reduce=(
+                not is_dsa_enable_prefill_cp() and get_parallel().attn_dp_size > 1
+            ),
             parallel_group="attn_cp" if is_dsa_enable_prefill_cp() else "attn_tp",
         )
 
@@ -648,9 +651,9 @@ class ModelNextDecoderLayer(nn.Module):
             )
         else:
             if enable_moe_dense_fully_dp() or self.nsa_enable_prefill_cp:
-                mlp_tp_rank, mlp_tp_size = 0, 1
+                mlp_tp_size = 1
             else:
-                mlp_tp_rank, mlp_tp_size = None, None
+                mlp_tp_size = None
             self.mlp = ModelNextMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
