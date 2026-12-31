@@ -777,7 +777,7 @@ def register_hooks():
     if not is_hcu():
         return
     # Qwen4 KV storage mode (#304) runs the host's own request path.
-    if use_qwen4_kv_storage():
+    if use_qwen4_kv_storage() or N.Req.__module__ == "sglang.srt.managers.req":
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     HookRegistry.register("sglang.srt.managers.schedule_batch.Req", Req, HookType.REPLACE)

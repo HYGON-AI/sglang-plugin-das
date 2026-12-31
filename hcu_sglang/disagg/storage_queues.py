@@ -12,6 +12,7 @@ from functools import partial
 
 logger = logging.getLogger(__name__)
 _allocation = ContextVar("hcu_pd_allocation", default=None)
+_PP_COMMIT = -1
 
 
 def _groups(scheduler):
@@ -120,6 +121,12 @@ def _prefix(queue, req):
 def finalize_bootstrap(original, queue, req):
     if not req.pending_bootstrap:
         raise AssertionError("finalize_bootstrap is not idempotent")
+    store = _pp_store(queue) if queue.pp_size > 1 else None
+    if store is not None:
+        if _vote_key(req) in store:
+            return False
+        if hasattr(queue.scheduler, "move_bootstrapped_and_resolve_parked_pp"):
+            req.disagg_kv_sender._hcu_bootstrap_vote = (store, _vote_key(req))
     if not _reserve(queue, req):
         return False
     try:
@@ -131,9 +138,9 @@ def finalize_bootstrap(original, queue, req):
         logger.exception("PD bootstrap failed for %s", req.rid)
         ok = False
     ok = all_reduce_cpu_flags([int(ok)], _groups(queue.scheduler))[0]
-    if queue.pp_size > 1 and _pp_store(queue) is not None:
+    if store is not None:
         req.pending_bootstrap = True
-        _pp_store(queue)[_vote_key(req)] = req.disagg_decode_prefix_len if ok else -1
+        store[_vote_key(req)] = req.disagg_decode_prefix_len if ok else -1
         return False
     if ok:
         return True
@@ -152,6 +159,13 @@ def _abort_bootstrap(queue, req):
 def pending_bootstrap(original, scheduler, req, poll):
     from sglang.srt.disaggregation import prefill as p
 
+    if poll == _PP_COMMIT:
+        _finish_pp_vote(scheduler.disagg_prefill_bootstrap_queue, req, True)
+        scheduler.checkpoint_disagg_prefill(req)
+        return True
+    if poll == p.KVPoll.Failed and _has_vote(req.disagg_kv_sender):
+        _finish_pp_vote(scheduler.disagg_prefill_bootstrap_queue, req, False)
+        return False
     if poll != p.KVPoll.WaitingForInput:
         return original(scheduler, req, poll)
     if all_reduce_cpu_flags(
@@ -192,6 +206,85 @@ def waiting_bootstrap(original, scheduler):
 def _pp_store(queue):
     store = getattr(queue.kv_manager, "request_status", None)
     return store if hasattr(store, "collect") else None
+
+
+def _has_vote(sender):
+    return isinstance(getattr(sender, "_hcu_bootstrap_vote", None), tuple)
+
+
+def poll_prefill_pp0(original, pollers, attn_cp_cpu_group, attn_tp_cpu_group):
+    from sglang.srt.disaggregation.base.conn import KVPoll
+
+    polls = original(pollers, attn_cp_cpu_group, attn_tp_cpu_group)
+    voting = [
+        i for i, poll in enumerate(polls) if poll == KVPoll.WaitingForInput
+    ]
+    if not voting:
+        return polls
+    decisions = []
+    for i in voting:
+        if not _has_vote(pollers[i]):
+            decisions.append(1)
+            continue
+        store, key = pollers[i]._hcu_bootstrap_vote
+        votes = store.collect(key)
+        ready = {value for value in votes if value is not None}
+        failed = -1 in ready or len(ready) > 1
+        decisions.append(2 if failed else int(None in votes))
+    decisions = all_reduce_cpu_flags(
+        decisions, (attn_tp_cpu_group, attn_cp_cpu_group), maximum=True
+    )
+    result = list(polls)
+    for i, decision in zip(voting, decisions, strict=True):
+        if decision == 2:
+            result[i] = KVPoll.Failed
+        elif not decision:
+            result[i] = _PP_COMMIT
+    return result
+
+
+def _finish_pp_vote(queue, req, success):
+    store = _pp_store(queue)
+    vote = store.pop(_vote_key(req), None)
+    req.disagg_kv_sender._hcu_bootstrap_vote = None
+    if not success:
+        _abort_bootstrap(queue, req)
+    elif vote is None or vote < 0 or vote != req.disagg_decode_prefix_len:
+        raise RuntimeError(f"Missing PP bootstrap vote for {_key(req)}")
+    else:
+        req.pending_bootstrap = False
+
+
+def _synced_pp_bootstrap(queue, polls):
+    from sglang.srt.disaggregation import prefill as p
+
+    if polls is None:
+        queue.admit_room_waiters()
+        if not queue.queue:
+            return
+        polls = p.poll_and_all_reduce_prefill_pp(
+            [req.disagg_kv_sender for req in queue.queue],
+            queue.scheduler.attn_cp_cpu_group, queue.scheduler.attn_tp_cpu_group,
+            queue.scheduler.pp_group, queue.pp_rank, queue.pp_size,
+            queue.pp_poll_send_window, p.P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
+        )
+    for req, poll in zip(list(queue.queue), polls, strict=True):
+        if poll == _PP_COMMIT:
+            _finish_pp_vote(queue, req, True)
+            yield req, p.KVPoll.WaitingForInput
+        elif poll == p.KVPoll.WaitingForInput and not p.should_force_retry(req):
+            queue.finalize_bootstrap(req)
+        elif _has_vote(req.disagg_kv_sender):
+            if poll != p.KVPoll.Bootstrapping:
+                _finish_pp_vote(queue, req, False)
+        elif poll == p.KVPoll.WaitingForInput:
+            if _reserve(queue, req):
+                req.prefill_attempt_count += 1
+                yield req, poll
+        elif poll == p.KVPoll.Bootstrapping:
+            yield req, poll
+        else:
+            yield req, p.KVPoll.Failed
 
 
 def _pp_bootstrap(queue, reqs):
@@ -384,6 +477,8 @@ def pp_get_rids(original, scheduler, req_queue, is_send, *poll_statuses_group):
 
 
 def prefill_transfers(original, scheduler, rids_to_check=None):
+    if rids_to_check is None and hasattr(scheduler, "move_bootstrapped_and_resolve_parked_pp"):
+        return original(scheduler)
     if not _align(scheduler.disagg_prefill_transfer_queue, _groups(scheduler)):
         return []
     return original(scheduler, rids_to_check)
@@ -533,8 +628,14 @@ class PreallocError(RuntimeError):
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    from sglang.srt.disaggregation import utils
+
     from . import admission
 
+    if hasattr(utils, "_poll_prefill_pp0"):
+        HookRegistry.register(
+            "sglang.srt.disaggregation.utils._poll_prefill_pp0", poll_prefill_pp0, HookType.AROUND
+        )
     decode = "sglang.srt.disaggregation.decode."
     prealloc = decode + "DecodePreallocQueue."
     transfer = decode + "DecodeTransferQueue."
