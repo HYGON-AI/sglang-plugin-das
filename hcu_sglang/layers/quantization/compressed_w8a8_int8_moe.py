@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import torch
 from compressed_tensors.quantization import QuantizationStrategy
@@ -12,12 +12,18 @@ install_aiter_compat()
 
 from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
-from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_a2a_backend, get_moe_runner_backend
-from hcu_sglang.layers.moe.backend_selection import will_use_aiter_moe
+from sglang.srt.layers.moe.utils import (
+    MoeRunnerBackend,
+    get_moe_a2a_backend,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
 )
 from sglang.srt.utils import get_bool_env_var
+
+from hcu_sglang.layers.moe.backend_selection import will_use_aiter_moe
+
 try:
     from sglang.srt.layers.utils import set_weight_attrs
 except ImportError:
@@ -159,9 +165,15 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
         """Cast non-fp32 scales to fp32. Kernels require fp32; some INT8
         checkpoints (Qwen3.8-Flash-Next) store bf16. fp32 checkpoints are a no-op.
         """
+        from sglang.srt.environ import envs
+
+        keep_loader = envs.SGLANG_HCU_GLM54_EPLB_MAP.get()
         for name in ("w13_weight_scale", "w2_weight_scale"):
             scale = getattr(layer, name)
-            if scale.dtype != torch.float32:
+            if keep_loader:
+                if scale.dtype != torch.float32:
+                    scale.data = scale.data.float()
+            elif scale.dtype != torch.float32:
                 setattr(
                     layer,
                     name,
@@ -176,7 +188,7 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
 
     def _int8_moe_lookup_shape(
         self, layer: torch.nn.Module
-    ) -> Optional[tuple[int, int, int, int, int]]:
+    ) -> tuple[int, int, int, int, int] | None:
         w13 = getattr(layer, "w13_weight", None)
         w2 = getattr(layer, "w2_weight", None)
         if w13 is None or w2 is None or w13.ndim != 3 or w2.ndim != 3:
@@ -222,20 +234,20 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
         try:
             from aiter.moe import MoeQuantType, MoeSolutionType, get_aiter_moe_config
 
-            kwargs = dict(
-                M=1,
-                E=E,
-                N1=N1,
-                N2=N2,
-                K=K,
-                top_k=top_k,
-                block_size=0,
-                dtype=torch.bfloat16,
-                quant_type=MoeQuantType.W8A8,
-                activation="silu",
-                spec_sol_type=MoeSolutionType.ASM,
-                use_shuffle=0,
-            )
+            kwargs = {
+                "M": 1,
+                "E": E,
+                "N1": N1,
+                "N2": N2,
+                "K": K,
+                "top_k": top_k,
+                "block_size": 0,
+                "dtype": torch.bfloat16,
+                "quant_type": MoeQuantType.W8A8,
+                "activation": "silu",
+                "spec_sol_type": MoeSolutionType.ASM,
+                "use_shuffle": 0,
+            }
             try:
                 status, config = get_aiter_moe_config(**kwargs)
             except TypeError:
@@ -318,7 +330,12 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
             or getattr(layer, "use_int8_w8a8_deepgemm", False)
         ):
             return False
-        from sglang.srt.runtime_context import get_lora, get_parallel, process_model_config
+        from sglang.srt.runtime_context import (
+            get_lora,
+            get_parallel,
+            process_model_config,
+        )
+
         from hcu_sglang.utils.detection import get_gcn_arch
 
         parallel = get_parallel()
@@ -378,6 +395,11 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
         layer._aiter_w8a8_int8_moe_c_weight_layout = packed
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "_w8a8_int8_deepgemm_repacked", False):
+            from sglang.srt.environ import envs
+
+            if envs.SGLANG_HCU_GLM54_EPLB_MAP.get():
+                raise RuntimeError("Packed DeepGEMM W8A8 discarded checkpoint parameters, restart to reload")
         if self._qwen4_moe_c:
             self._set_moe_c_layout(layer, False)
 
@@ -445,14 +467,14 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
         self,
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
-        bias: Optional[torch.Tensor] = None,
-        i_q: Optional[torch.Tensor] = None,
-        i_s: Optional[torch.Tensor] = None,
+        bias: torch.Tensor | None = None,
+        i_q: torch.Tensor | None = None,
+        i_s: torch.Tensor | None = None,
     ) -> CombineInput:
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         x = dispatch_output.hidden_states
-        topk_weights, topk_ids, router_logits = dispatch_output.topk_output
+        topk_weights, topk_ids, _router_logits = dispatch_output.topk_output
 
         if (
             (self._qwen4_moe_c or self._should_use_hcu_aiter_int8_noshuffle(layer))
@@ -476,7 +498,7 @@ class CompressedTensorsW8A8Int8MoE(CompressedTensorsMoEScheme):
 
         # Shuffled aiter_moe is the wrong HCU fallback; Triton is below.
         if _use_aiter_moe and not _is_hcu:
-            from aiter.moe import get_aiter_moe_config, aiter_moe, MoeQuantType
+            from aiter.moe import MoeQuantType, aiter_moe, get_aiter_moe_config
 
             E = layer.w13_weight.size(0)
             K = x.size(-1)
