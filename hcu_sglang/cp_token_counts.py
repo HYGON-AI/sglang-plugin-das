@@ -51,12 +51,23 @@ def enable_cp_v2() -> bool:
     from hcu_sglang.utils.detection import is_hcu as is_hcu
 
     if is_hcu():
+        from sglang.srt.configs.glm_loop import is_glm_loop_config
         from sglang.srt.environ import envs
+        from sglang.srt.runtime_context import process_model_config
 
+        parallel = get_parallel()
+        is_glm_loop_interleave = (
+            parallel.enable_prefill_cp
+            and parallel.attn_cp_size > 1
+            and parallel.cp_strategy == "interleave"
+            and is_glm_loop_config(process_model_config().hf_config)
+        )
+        previous = getattr(envs, "SGLANG_ENABLE_CP_V2", None)
         return (
-            is_glm_dsa_interleave()
+            is_glm_loop_interleave
+            or is_glm_dsa_interleave()
             or is_hyv4_interleave()
-            or bool(envs.SGLANG_ENABLE_CP_V2.get())
+            or (previous is not None and bool(previous.get()))
         )
     return not (is_npu() or is_musa())
 

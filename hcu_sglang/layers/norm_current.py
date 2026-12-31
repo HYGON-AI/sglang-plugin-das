@@ -27,6 +27,7 @@ from sglang.srt.layers import layernorm as N
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils.common import get_bool_env_var
 from hcu_sglang.layers import qwen_rms_fp8, qwen_rms_int8
+from hcu_sglang.layers.quantization import glm_loop_humming_w8a8 as glm_w8
 from hcu_sglang.utils.detection import is_hcu
 
 _is_hcu = is_hcu()
@@ -121,6 +122,11 @@ def rms_forward_hip(
             self.weight.data,
             self.variance_epsilon,
         )
+
+    if _is_hcu and residual is None and post_residual_addition is None and quant_linear is None:
+        normalized = glm_w8.try_qlora_norm(self, x)
+        if normalized is not None:
+            return normalized
 
     if not x.is_contiguous():
         x = x.contiguous()
