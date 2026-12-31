@@ -264,9 +264,21 @@ def _register() -> None:
     glm5_layer_split.register_hooks()
     hcu_host_pool.register_hooks()
     hcu_mha_pool.register_hooks()
-    from hcu_sglang.mem_cache import qwen_direct_linker
+    from hcu_sglang.mem_cache import (
+        mooncake_dfs_integration,
+        mooncake_load_back,
+        mooncake_metrics,
+        mooncake_prefetch,
+        mooncake_reads,
+        qwen_direct_linker,
+    )
 
+    mooncake_dfs_integration.register_hooks()
+    mooncake_load_back.register_hooks()
     qwen_direct_linker.register_hooks(register_mamba=False)
+    mooncake_reads.register_hooks()
+    mooncake_prefetch.register_hooks()
+    mooncake_metrics.register_hooks()
     mla.register_hooks()
     dsa.register_hooks()
     dsv4.register_hooks()

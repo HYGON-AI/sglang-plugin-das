@@ -14,6 +14,7 @@ class CacheInitParams(NativeCacheInitParams):
     swa_gates_prefix_match: bool = True
     decoder_swa_bounded_replay: bool = False
     draft_swa_window: int = 0
+    sidecar_draft_device_pools: tuple[object, ...] = ()
 
     @property
     def swa_retain_window(self):
