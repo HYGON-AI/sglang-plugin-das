@@ -34,12 +34,13 @@ import logging
 import os
 import weakref
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
+from hcu_sglang.glm54.pages import ActivePages
 from hcu_sglang.mem_cache.dsa_index_cache_mode import (
     IndexKCacheMode,
     quantize_and_store_index_k_int8,
@@ -49,6 +50,7 @@ from hcu_sglang.mem_cache.dsa_index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.memory_pool import (
     GPU_MEMORY_TYPE_KV_CACHE,
     DSATokenToKVPool,
+    MLATokenToKVPool,
     RadixAttention,
     get_tensor_size_bytes,
     maybe_detect_oob,
@@ -182,6 +184,15 @@ def build_main_kv_page_plan(
 
 
 class LayerSplitIndexKeyCache(IndexKeyCache):
+    def _supports_linear_pages(self, pool):
+        # GLM Loop's LightOp writer stores 64 x 128 K bytes followed by
+        # 64 fp32 scales. A page broadcast never preshuffles those bytes.
+        return (
+            pool.layer_owners is not None
+            and pool.kv_cache_dim == 656
+            and pool.page_size == pool.index_page_size
+        )
+
     def __init__(self, pool: LayerSplitDSATokenToKVPool, index_buf_size: int):
         num_pages = (index_buf_size + pool.page_size + 1) // pool.page_size
         if pool.index_k_cache_mode is IndexKCacheMode.BF16:
@@ -313,7 +324,12 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
             return
 
         loc = loc.reshape(-1)
-        loc = loc[loc >= 0].to(torch.long)
+        if getattr(self, "_hcu_linear_fp8_index_cache", False):
+            # The G128 allocator reserves physical page zero. Mirror its own
+            # bytes for padded positions, keeping even the fallback shape fixed.
+            loc = loc.clamp_min(0).long()
+        else:
+            loc = loc[loc >= 0].to(torch.long)
         if loc.numel() == 0:
             return
 
@@ -359,6 +375,18 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
     ):
         buf = self.get_buffer(layer_id)
         self.pool.prefetch_kv_buffer(layer_id)
+        if getattr(self, "_hcu_linear_fp8_index_cache", False):
+            if (
+                page_indices.ndim != 2
+                or page_indices.size(0) != seq_len_tensor.numel()
+                or max_seq_len > page_indices.size(1) * self.pool.index_page_size
+            ):
+                raise ValueError("Invalid linear Index-K page table")
+            columns = torch.arange(page_indices.size(1), device=buf.device)
+            live = columns * self.pool.index_page_size < seq_len_tensor.reshape(-1, 1)
+            valid = (page_indices > 0) & (page_indices < buf.size(0))
+            torch._assert_async((valid | ~live).all(), "Unmapped live Index-K page")
+            page_indices = page_indices.masked_fill(~valid, 0).contiguous()
         return self._k_and_scale_reader()(
             self.pool,
             buf,
@@ -564,11 +592,8 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
             self.remote_layer_id = layer_id
             return
 
-        current_stream = self.pool.device_module.current_stream()
-        broadcast_stream = self.pool._get_layer_prefetch_stream()
-        if broadcast_stream != current_stream:
-            broadcast_stream.wait_stream(current_stream)
-        with self.pool.device_module.stream(broadcast_stream):
+        self.remote_layer_id = None
+        with self.pool._ordered_broadcast(self.pending_event):
             if transfer_counter is not None:
                 transfer_counter.wait_until(transfer_idx)
             with torch.profiler.record_function(
@@ -576,8 +601,6 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
                 f"layer={layer_id} bytes={self.remote_buffer.nbytes}"
             ):
                 self._broadcast(layer_id, src_tensor)
-            self.pending_event.record()
-        self.remote_layer_id = None
         self.pending_layer_id = layer_id
         self.pending_broadcast = True
 
@@ -663,8 +686,8 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         torch.cuda.synchronize()
 
 
-class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
-    """DSA KV pool that shards layers across CP ranks with owner-broadcast reads."""
+class _LayerSplitMLA:
+    index_key_cache = None
 
     def __init__(
         self,
@@ -673,12 +696,20 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         layer_shard_size: int,
         layer_shard_rank_offset: int = 0,
         layer_split_scratch_source: Optional[LayerSplitDSATokenToKVPool] = None,
-        indexer_prefetch_layer_ids: Optional[Sequence[int]] = None,
+        layer_owners: Optional[Sequence[int]] = None,
         **kwargs,
     ):
-        assert layer_shard_rank is not None and layer_shard_size > 1, (
-            "LayerSplitDSATokenToKVPool requires layer_shard_size > 1"
-        )
+        if (
+            layer_shard_rank is None
+            or layer_shard_size <= 1
+            or not 0 <= layer_shard_rank < layer_shard_size
+        ):
+            raise ValueError("LayerSplit requires a valid CP rank and shard size > 1")
+        self.layer_owners = None if layer_owners is None else tuple(layer_owners)
+        if self.layer_owners is not None and (
+            layer_shard_rank_offset or layer_split_scratch_source is not None
+        ):
+            raise ValueError("Explicit CP owners require independent bank scratch and no rank offset")
         self.layer_shard_rank = layer_shard_rank
         self.layer_shard_size = layer_shard_size
         if not 0 <= layer_shard_rank_offset < layer_shard_size:
@@ -693,14 +724,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self._compact_index_k_enabled = False
         self.layer_shard_enabled = True
         self.layer_broadcast_comm = None
-        self.indexer_prefetch_layer_ids = (
-            frozenset(indexer_prefetch_layer_ids)
-            if indexer_prefetch_layer_ids is not None
-            else None
-        )
         super().__init__(*args, **kwargs)
-        if self.indexer_prefetch_layer_ids is None:
-            self.indexer_prefetch_layer_ids = frozenset(self.indexer_layer_ids)
+        if self.layer_owners is not None:
+            return
         # First global layer index owned by this rank (used by PD transfer to
         # label the contiguous owned-buffer range).
         my_start, _ = self._owned_local_layer_range()
@@ -712,6 +738,8 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         return layer_id - self.start_layer
 
     def _owned_local_layer_range(self) -> tuple[int, int]:
+        if self.layer_owners is not None:
+            raise ValueError("Explicit CP owners have no contiguous layer range")
         return get_layer_shard_range(
             (self.layer_shard_rank - self.layer_shard_rank_offset)
             % self.layer_shard_size,
@@ -720,17 +748,27 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         )
 
     def _is_layer_owned(self, layer_id: int) -> bool:
+        if self.layer_owners is not None:
+            return self._get_layer_owner_rank(layer_id) == self.layer_shard_rank
         local_idx = self._local_layer_idx(layer_id)
         owned_start, owned_end = self._owned_local_layer_range()
         return owned_start <= local_idx < owned_end
 
     def _get_layer_owner_rank(self, layer_id: int) -> int:
+        if self.layer_owners is not None:
+            local_idx = self._local_layer_idx(layer_id)
+            if not 0 <= local_idx < self.layer_num:
+                raise ValueError(f"Invalid pool layer {layer_id}")
+            return self.layer_owners[local_idx]
         logical_owner = get_layer_owner(
             self._local_layer_idx(layer_id), self.layer_shard_size, self.layer_num
         )
         return (logical_owner + self.layer_shard_rank_offset) % self.layer_shard_size
 
     def _log_layer_shard_plan(self) -> None:
+        if self.layer_owners is not None:
+            logger.debug("Layer shard owners: %s", self.layer_owners)
+            return
         partitions = []
         for rank in range(self.layer_shard_size):
             logical_rank = (rank - self.layer_shard_rank_offset) % self.layer_shard_size
@@ -750,8 +788,16 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
     # ---- broadcast plumbing -----------------------------------------------
 
     def _init_layer_broadcast_comm(self) -> None:
+        # With explicit GLM owners the synchronous path already orders both
+        # banks on the forward stream and uses the available CP communicator.
+        if self.layer_owners is not None and self.kv_cache_dim == 656 and self._sync_prefetch:
+            return
+        if self.layer_owners is not None and self.kv_cache_dim != 656:
+            return
         cp_group = get_parallel().attn_cp_group
         if cp_group.world_size <= 1 or cp_group.pynccl_comm is None:
+            return
+        if self.layer_owners is not None and cp_group.get_available_pynccl_comm() is None:
             return
 
         from sglang.srt.distributed.device_communicators.pynccl import (
@@ -762,6 +808,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             group=cp_group.cpu_group,
             device=cp_group.device,
         )
+        if not self.layer_broadcast_comm.available:
+            self.layer_broadcast_comm = None
+            return
         logger.info(
             "Initialized dedicated layer-shard broadcast NCCL communicator: "
             f"rank={cp_group.rank_in_group}, world_size={cp_group.world_size}"
@@ -778,7 +827,8 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         index_cache = getattr(self, "index_key_cache", None)
         page_plan = getattr(self, "_active_main_kv_page_plan", None)
         if (
-            os.environ.get("SGLANG_HCU_COMPACT_INDEX_BROADCAST", "1") == "1"
+            self.layer_owners is None
+            and os.environ.get("SGLANG_HCU_COMPACT_INDEX_BROADCAST", "1") == "1"
             and index_cache is not None
             and tensor is index_cache.remote_buffer
             and page_plan is not None
@@ -832,11 +882,12 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                 tensor.copy_(src_tensor)
 
         cp_group = get_parallel().attn_cp_group
-        comm = (
-            self.layer_broadcast_comm
-            if use_layer_broadcast_comm and self.layer_broadcast_comm is not None
-            else cp_group.pynccl_comm
-        )
+        if use_layer_broadcast_comm and self.layer_broadcast_comm is not None:
+            comm = self.layer_broadcast_comm
+        elif self.layer_owners is not None:
+            comm = cp_group.get_available_pynccl_comm()
+        else:
+            comm = cp_group.pynccl_comm
         if comm is not None:
             # PyNcclCommunicator defaults to disabled=True (it is only enabled
             # inside CUDA-graph capture via change_state). Without re-enabling it
@@ -863,6 +914,8 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             raise ValueError(
                 "Draft LayerSplit requires a distinct target LayerSplit pool"
             )
+        if source.layer_owners is not None and not hasattr(source, "hcu_loop_transfer"):
+            raise ValueError("Only the GLM Loop Full bank can supply draft scratch")
         if self.layer_num != 1 or source.shares_layer_split_scratch:
             raise ValueError(
                 "Only a single draft layer may share target Main-KV scratch"
@@ -892,10 +945,13 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             or not buffer.is_contiguous()
         ):
             raise ValueError("Incompatible target Main-KV scratch tensor geometry")
+        source._has_draft_scratch_user = True
         return buffer
 
     def _acquire_main_kv_scratch(self) -> None:
         """Order target/draft scratch reuse and invalidate the previous contents."""
+        if self.layer_owners is not None and not getattr(self, "_has_draft_scratch_user", False):
+            return
         root = self.layer_split_scratch_source or self
         current_stream = self.device_module.current_stream()
         previous = (
@@ -919,7 +975,17 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             root._main_kv_scratch_user = weakref.ref(self)
         root._main_kv_scratch_stream = current_stream
 
+    def layer_buffer_rows(self, layer_index: int) -> int:
+        if not self._is_layer_owned(self.start_layer + layer_index):
+            return 0
+        return super().layer_buffer_rows(layer_index)
+
     def _create_buffers(self):
+        if self.layer_owners is not None and (
+            len(self.layer_owners) != self.layer_num
+            or any(not 0 <= owner < self.layer_shard_size for owner in self.layer_owners)
+        ):
+            raise ValueError("Invalid CP owner table for local KV pool")
         self._log_layer_shard_plan()
         shared_main_kv = self._get_shared_main_kv_scratch()
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
@@ -933,11 +999,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                 self.kv_buffer = [
                     torch.zeros(
                         (
-                            (
-                                (self.size + self.page_size)
-                                if self._is_layer_owned(self.start_layer + i)
-                                else 0
-                            ),
+                            self.layer_buffer_rows(i),
                             1,
                             self.kv_cache_dim,
                         ),
@@ -955,11 +1017,13 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                         device=self.device,
                     )
                 )
-                # Physical page 0 is translated to compact page 0 and may be
-                # read for padded/dummy entries. Compact broadcasts start at
-                # page 1, so initialize this page once instead of exposing the
-                # uninitialized contents of the scratch allocation.
-                self.remote_kv_buffer[: self.page_size].zero_()
+                # Fixed-shape G128 unpack also visits the unfilled tail of
+                # a partially written page. Initialize scratch once, never
+                # clear the whole pool on each layer or batch.
+                if self.layer_owners is not None and self.kv_cache_dim == 656:
+                    self.remote_kv_buffer.zero_()
+                else:
+                    self.remote_kv_buffer[: self.page_size].zero_()
                 if (self.size + self.page_size) % self.page_size != 0:
                     raise ValueError(
                         "LayerSplit MLA KV buffer must contain whole pages: "
@@ -984,7 +1048,12 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                 )
                 self.remote_kv_layer_id: Optional[int] = None
                 self.device_module = torch.get_device_module(self.device)
-                self.kv_broadcast_stream = self.device_module.Stream()
+                self._sync_prefetch = self.shares_layer_split_scratch or (
+                    os.environ.get("SGLANG_HCU_LAYER_SPLIT_SYNC_PREFETCH", "0") == "1"
+                )
+                self.kv_broadcast_stream = (
+                    None if self._sync_prefetch else self.device_module.Stream()
+                )
                 self.pending_remote_kv_event = self.device_module.Event()
                 self.pending_remote_kv_layer_id: Optional[int] = None
                 self.pending_remote_kv_broadcast = False
@@ -998,19 +1067,6 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                 self.layer_shard_rank,
             )
 
-    def _create_index_key_cache(self) -> IndexKeyCache:
-        cache = LayerSplitIndexKeyCache(self, self.index_buf_size)
-        self.index_k_buffer = (
-            cache.buffer if self.index_k_cache_mode is IndexKCacheMode.BF16 else None
-        )
-        return cache
-
-    @property
-    def index_k_with_scale_buffer(self):
-        if not self.use_scaled_index_k_cache:
-            return None
-        return self.index_key_cache.buffer
-
     def _clear_buffers(self):
         del self.kv_buffer
         del self.remote_kv_buffer
@@ -1019,7 +1075,6 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self._active_main_kv_page_plan = None
         self._active_main_kv_batch_marker = None
         self._compact_index_k_enabled = False
-        self._clear_index_k_buffers()
 
     # ---- MLA latent KV: owned-only writes, owner-broadcast reads ----------
 
@@ -1027,11 +1082,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         kv_size_bytes = 0
         for kv_cache in self.kv_buffer:
             kv_size_bytes += get_tensor_size_bytes(kv_cache)
-        for index_k_cache in self.index_key_cache.buffer:
-            kv_size_bytes += get_tensor_size_bytes(index_k_cache)
-        if self.use_int8_index_k_cache:
-            kv_size_bytes += get_tensor_size_bytes(self.index_k_dequant_workspace)
-            kv_size_bytes += get_tensor_size_bytes(self.index_k_page_claims)
+        if self.layer_owners is not None:
+            kv_size_bytes += self.remote_kv_buffer.nbytes + self.data_ptrs.nbytes
+            kv_size_bytes += self.physical_to_compact_main_kv_page.nbytes
         return kv_size_bytes
 
     def get_contiguous_buf_infos(self):
@@ -1040,7 +1093,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         owned_layer_ids = [
             i
             for i in range(self.layer_num)
-            if self._is_layer_owned(self.start_layer + i)
+            if self.kv_buffer[i].shape[0]
         ]
         kv_data_ptrs = [self.kv_buffer[i].data_ptr() for i in owned_layer_ids]
         kv_data_lens = [self.kv_buffer[i].nbytes for i in owned_layer_ids]
@@ -1052,17 +1105,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
     def get_kv_layer_ids(self):
         """Global layer ids aligned with the owned-only KV transfer buffers."""
         return [
-            self.start_layer + i
+            self.model_layer_ids[i]
             for i in range(self.layer_num)
-            if self._is_layer_owned(self.start_layer + i)
-        ]
-
-    def get_state_layer_ids(self):
-        """Global layer ids aligned with the owned-only Index-K buffers."""
-        return [
-            layer_id
-            for layer_id in self.indexer_layer_ids
-            if self._is_layer_owned(layer_id)
+            if self.kv_buffer[i].shape[0]
         ]
 
     def get_key_buffer(self, layer_id: int):
@@ -1089,10 +1134,11 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         loc_info,
         cache_k: torch.Tensor,
         cache_v: torch.Tensor,
+        layer_id_override: Optional[int] = None,
     ):
         loc, _, _ = unwrap_write_loc(loc_info)
         maybe_detect_oob(loc, 0, self.size + self.page_size, "set_kv_buffer (MLA)")
-        layer_id = layer.layer_id
+        layer_id = layer.layer_id if layer_id_override is None else layer_id_override
         assert not self.dsa_kv_cache_store_fp8
         # A write invalidates any cached remote copy for this layer.
         if self.pending_remote_kv_layer_id == layer_id:
@@ -1110,19 +1156,46 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         else:
             self.kv_buffer[layer_id - self.start_layer][loc] = cache_k
 
+    def _write_mla_kv_buffer(self, dst_buffer, loc, cache_k_nope, cache_k_rope):
+        if not getattr(self, "_glm54_g128", False):
+            return super()._write_mla_kv_buffer(dst_buffer, loc, cache_k_nope, cache_k_rope)
+        from hcu_sglang.glm54.ops import rope
+
+        if (
+            self.dtype != torch.float8_e4m3fn
+            or dst_buffer.shape[-1] != 656
+            or not dst_buffer.is_contiguous()
+        ):
+            raise ValueError("GLM54 split requires OCP E4M3FN 656B")
+        if loc.numel():
+            if cache_k_rope is None:
+                cache_k_nope, cache_k_rope = cache_k_nope.split((512, 64), dim=-1)
+            # Compact slot zero can be a real token. Mask reserved physical
+            # zero before translation in set_mla_kv_buffer.
+            rope(
+                loc, cache_k_nope, cache_k_rope,
+                dst_buffer.view(torch.uint8).view(-1, 656), 128,
+                strided=isinstance(self._active_main_kv_page_plan, ActivePages),
+            )
+
     def set_mla_kv_buffer(
         self,
         layer: RadixAttention,
         loc_info,
         cache_k_nope: torch.Tensor,
         cache_k_rope: torch.Tensor,
+        layer_id_override: Optional[int] = None,
     ):
         self._acquire_main_kv_scratch()
         loc, _, _ = unwrap_write_loc(loc_info)
         maybe_detect_oob(loc, 0, self.size + self.page_size, "set_mla_kv_buffer (MLA)")
-        layer_id = layer.layer_id
+        layer_id = layer.layer_id if layer_id_override is None else layer_id_override
         if self.pending_remote_kv_layer_id == layer_id:
             self._finalize_pending_kv_broadcast(set_remote_layer_id=True)
+        if self.layer_owners is not None and self._active_main_kv_page_plan is None:
+            self.invalidate_remote_kv_buffer_for_layer(layer_id)
+        if getattr(self, "_glm54_g128", False):
+            loc = loc.masked_fill(loc <= 0, -1)
         remote_kv_updatable = self.remote_kv_layer_id == layer_id
         if remote_kv_updatable:
             remote_loc = self.translate_main_kv_loc_to_compact(loc)
@@ -1142,7 +1215,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
 
     def configure_main_kv_page_plan(
         self,
-        page_plan: Optional[MainKVPagePlan],
+        page_plan: Optional[MainKVPagePlan | ActivePages],
         batch_marker: Any,
         *,
         compact_index_k: bool = False,
@@ -1160,6 +1233,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         compact_index_k_enabled = (
             compact_index_k
             and page_plan is not None
+            and self.index_key_cache is not None
             and self.index_page_size == self.page_size
             and self.index_kpool == 1
             and os.environ.get("SGLANG_HCU_COMPACT_INDEX_BROADCAST", "1") == "1"
@@ -1179,7 +1253,8 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             discard_index=True,
             discard_main=True,
         )
-        self.index_key_cache.remote_layer_id = None
+        if self.index_key_cache is not None:
+            self.index_key_cache.remote_layer_id = None
         self.remote_kv_layer_id = None
         self.physical_to_compact_main_kv_page.fill_(-1)
         # Keep this device-side to avoid a synchronous scalar H2D.
@@ -1191,6 +1266,20 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             0, dtype=torch.long, device=self.device
         )
         if page_plan is None:
+            self._active_main_kv_batch_marker = weakref.ref(batch_marker)
+            return
+
+        if isinstance(page_plan, ActivePages):
+            if (
+                page_plan.inverse.shape != (self.num_pool_pages,)
+                or page_plan.page_size != self.page_size
+                or page_plan.ids.numel() > self.num_pool_pages
+            ):
+                raise ValueError("Mismatched GLM Loop page geometry")
+            self.physical_to_compact_main_kv_page.copy_(page_plan.inverse)
+            self._active_main_kv_compact_page_ids = page_plan.all_page_ids
+            self._active_main_kv_page_plan = page_plan
+            self._compact_index_k_enabled = compact_index_k_enabled
             self._active_main_kv_batch_marker = weakref.ref(batch_marker)
             return
 
@@ -1252,40 +1341,14 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         self._compact_index_k_enabled = compact_index_k_enabled
         self._active_main_kv_batch_marker = weakref.ref(batch_marker)
 
-    def translate_index_k_read_page_table(
-        self, layer_id: int, page_table: torch.Tensor
-    ) -> torch.Tensor:
-        """Map only non-owner Index-K reads; TopK metadata stays physical."""
-        if not self._compact_index_k_enabled or self._is_layer_owned(layer_id):
-            return page_table
-
-        valid = (page_table >= 0) & (page_table < self.num_pool_pages)
-        safe_pages = page_table.clamp(0, self.num_pool_pages - 1).to(torch.long)
-        compact_pages = self.physical_to_compact_main_kv_page.index_select(
-            0, safe_pages.reshape(-1)
-        ).reshape(page_table.shape)
-        return torch.where(
-            valid,
-            compact_pages.to(page_table.dtype),
-            torch.full_like(page_table, -1),
-        )
-
-    def translate_index_k_write_loc(
-        self, layer_id: int, loc: torch.Tensor
-    ) -> torch.Tensor:
-        """Keep owner stores physical and write non-owner K into compact slots."""
-        if not self._compact_index_k_enabled or self._is_layer_owned(layer_id):
-            return loc
-        return self.translate_main_kv_loc_to_compact(loc)
-
     def translate_main_kv_loc_to_compact(self, loc: torch.Tensor) -> torch.Tensor:
         """Translate physical token locations for the active compact buffer."""
 
         if self._active_main_kv_page_plan is None:
             return loc
 
-        valid = loc >= 0
-        safe_loc = loc.clamp_min(0)
+        valid = (loc >= 0) & (loc < self.num_pool_pages * self.page_size)
+        safe_loc = loc.masked_fill(~valid, 0)
         physical_page = torch.div(safe_loc, self.page_size, rounding_mode="floor").to(
             torch.long
         )
@@ -1309,15 +1372,15 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
     ) -> None:
         page_plan = self._active_main_kv_page_plan
         assert page_plan is not None
-        num_pages = (
-            self._active_main_kv_compact_page_ids.numel()
-            if include_current
-            else page_plan.history_page_ids.numel()
-        )
+        page_ids = self._active_main_kv_compact_page_ids
+        if not include_current:
+            if isinstance(page_plan, ActivePages):
+                page_ids = page_plan.history_page_ids
+            else:
+                page_ids = page_ids[: page_plan.history_page_ids.numel()]
+        num_pages = page_ids.numel()
         if num_pages == 0:
             return
-
-        page_ids = self._active_main_kv_compact_page_ids[:num_pages]
         remote_pages = self.remote_kv_buffer.view(
             self.num_pool_pages,
             self.page_size,
@@ -1375,31 +1438,33 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
     ) -> None:
         """Order synchronous fallbacks after side-stream collectives."""
 
-        self.index_key_cache.finalize_pending(set_remote_layer_id=not discard_index)
+        if self.index_key_cache is not None:
+            self.index_key_cache.finalize_pending(set_remote_layer_id=not discard_index)
         self._finalize_pending_kv_broadcast(set_remote_layer_id=not discard_main)
 
-    def prefetch_index_buffer(
-        self,
-        layer_id: int,
-        layer_transfer_counter: Optional[LayerDoneCounter] = None,
-        layer_transfer_idx: Optional[int] = None,
-        has_history: bool = True,
-    ) -> None:
-        self.index_key_cache.prefetch(
-            layer_id,
-            layer_transfer_counter=layer_transfer_counter,
-            layer_transfer_idx=layer_transfer_idx,
-            has_history=has_history,
-        )
+    @contextmanager
+    def _ordered_broadcast(self, event):
+        current = self.device_module.current_stream()
+        side = self._get_layer_prefetch_stream()
+        if side != current:
+            side.wait_stream(current)
+        try:
+            with self.device_module.stream(side):
+                yield
+                event.record()
+        except BaseException:
+            # A failed pack/launch may still leave writes queued on side.
+            # Fence their lifetime before allowing reuse or unwinding.
+            if side != current:
+                current.wait_stream(side)
+            raise
 
     def _get_layer_prefetch_stream(self):
         # HCU draft broadcasts use a separate communicator and can stall on
         # a side stream after HiCache reload. Match the GLM5-Next path: keep
         # both draft Main-KV and Index-K on the forward stream, while target
         # layers use the configured prefetch stream.
-        if self.shares_layer_split_scratch or os.environ.get(
-            "SGLANG_HCU_LAYER_SPLIT_SYNC_PREFETCH", "1"
-        ) == "1":
+        if self._sync_prefetch:
             return self.device_module.current_stream()
         return self.kv_broadcast_stream
 
@@ -1409,6 +1474,8 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         layer_transfer_counter: Optional[LayerDoneCounter] = None,
         layer_transfer_idx: Optional[int] = None,
         has_history: bool = True,
+        *,
+        include_current: bool = False,
     ) -> None:
         """Kick off an async owner-broadcast of ``layer_id``'s latent KV.
 
@@ -1416,6 +1483,8 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         ready by the time a non-owner rank reads it (see the prefetch wiring in
         ``DeepseekV2DecoderLayer``).
         """
+        if self.layer_owners is not None and self._active_main_kv_page_plan is None:
+            return
         self._acquire_main_kv_scratch()
         if self.remote_kv_layer_id == layer_id:
             return
@@ -1428,7 +1497,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             self._active_main_kv_page_plan is not None
             and self._active_main_kv_page_plan.history_page_ids.numel() == 0
         )
-        if compact_history_is_empty or (
+        if (compact_history_is_empty and not include_current) or (
             self._active_main_kv_page_plan is None and not has_history
         ):
             # The gathered K will populate this scratch directly. Broadcasting
@@ -1448,7 +1517,9 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             if transfer_counter is not None:
                 transfer_counter.wait_until(transfer_idx)
             if self._active_main_kv_page_plan is not None:
-                self._broadcast_compact_main_kv_pages(layer_id, src_tensor)
+                self._broadcast_compact_main_kv_pages(
+                    layer_id, src_tensor, include_current=include_current
+                )
             else:
                 self._broadcast_tensor_from_owner(
                     self.remote_kv_buffer,
@@ -1459,15 +1530,14 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             self.remote_kv_layer_id = layer_id
             return
 
-        current_stream = self.device_module.current_stream()
-        broadcast_stream = self._get_layer_prefetch_stream()
-        if broadcast_stream != current_stream:
-            broadcast_stream.wait_stream(current_stream)
-        with self.device_module.stream(broadcast_stream):
+        self.remote_kv_layer_id = None
+        with self._ordered_broadcast(self.pending_remote_kv_event):
             if transfer_counter is not None:
                 transfer_counter.wait_until(transfer_idx)
             if self._active_main_kv_page_plan is not None:
-                self._broadcast_compact_main_kv_pages(layer_id, src_tensor)
+                self._broadcast_compact_main_kv_pages(
+                    layer_id, src_tensor, include_current=include_current
+                )
             else:
                 self._broadcast_tensor_from_owner(
                     self.remote_kv_buffer,
@@ -1475,7 +1545,6 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
                     src_tensor=src_tensor,
                     use_layer_broadcast_comm=True,
                 )
-            self.pending_remote_kv_event.record()
         self.pending_remote_kv_layer_id = layer_id
         self.pending_remote_kv_broadcast = True
 
@@ -1522,11 +1591,13 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         layer: RadixAttention,
         loc: torch.Tensor,
         dst_dtype: Optional[torch.dtype] = None,
+        layer_id_override: Optional[int] = None,
     ):
         return super().get_mla_kv_buffer(
             layer,
             self.translate_main_kv_loc_to_compact(loc),
             dst_dtype,
+            layer_id_override=layer_id_override,
         )
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
@@ -1541,7 +1612,8 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             discard_index=True,
             discard_main=True,
         )
-        self.index_key_cache.remote_layer_id = None
+        if self.index_key_cache is not None:
+            self.index_key_cache.remote_layer_id = None
         self.remote_kv_layer_id = None
         tgt_loc_flat = tgt_loc.view(-1).long()
         src_loc_flat = src_loc.view(-1).long()
@@ -1549,7 +1621,150 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             if kv_cache.shape[0] == 0:
                 continue
             kv_cache[tgt_loc_flat] = kv_cache[src_loc_flat]
-        self.index_key_cache.move(tgt_loc, src_loc)
+        if self.index_key_cache is not None:
+            self.index_key_cache.move(tgt_loc, src_loc)
+
+
+class LayerSplitMLATokenToKVPool(_LayerSplitMLA, MLATokenToKVPool):
+    pass
+
+
+class LayerSplitDSATokenToKVPool(_LayerSplitMLA, DSATokenToKVPool):
+    """DSA KV pool that shards layers across CP ranks with owner-broadcast reads."""
+
+    def __init__(
+        self, *args, indexer_prefetch_layer_ids: Optional[Sequence[int]] = None, **kwargs
+    ):
+        self.indexer_prefetch_layer_ids = (
+            frozenset(indexer_prefetch_layer_ids)
+            if indexer_prefetch_layer_ids is not None
+            else None
+        )
+        super().__init__(*args, **kwargs)
+        if self.indexer_prefetch_layer_ids is None:
+            self.indexer_prefetch_layer_ids = frozenset(self.indexer_layer_ids)
+
+    def _should_allocate_index_layer(self, local_layer_idx: int) -> bool:
+        return super()._should_allocate_index_layer(local_layer_idx) and (
+            self.layer_owners is None or self._is_layer_owned(self.start_layer + local_layer_idx)
+        )
+
+    def _create_index_key_cache(self) -> IndexKeyCache:
+        cache = LayerSplitIndexKeyCache(self, self.index_buf_size)
+        self.index_k_buffer = (
+            cache.buffer if self.index_k_cache_mode is IndexKCacheMode.BF16 else None
+        )
+        return cache
+
+    @property
+    def index_k_with_scale_buffer(self):
+        if not self.use_scaled_index_k_cache:
+            return None
+        return self.index_key_cache.buffer
+
+    def _clear_buffers(self):
+        super()._clear_buffers()
+        self._clear_index_k_buffers()
+
+    def get_kv_size_bytes(self):
+        kv_size_bytes = super().get_kv_size_bytes()
+        if self.layer_owners is not None:
+            kv_size_bytes += self.index_key_cache.remote_buffer.nbytes
+        for index_k_cache in self.index_key_cache.buffer:
+            kv_size_bytes += get_tensor_size_bytes(index_k_cache)
+        if self.use_int8_index_k_cache:
+            kv_size_bytes += get_tensor_size_bytes(self.index_k_dequant_workspace)
+            kv_size_bytes += get_tensor_size_bytes(self.index_k_page_claims)
+        return kv_size_bytes
+
+    def get_state_layer_ids(self):
+        """Global layer ids aligned with the owned-only Index-K buffers."""
+        return [
+            self.model_layer_ids[self._local_layer_idx(layer_id)]
+            for layer_id in self.indexer_layer_ids
+            if self._is_layer_owned(layer_id)
+        ]
+
+    def get_device_pool_infos(self):
+        if self.layer_owners is None:
+            return super().get_device_pool_infos()
+
+        from sglang.srt.mem_cache.device_pool_info import (
+            DevicePoolInfo, IndexKeyBufferInfo, IndexKeyLayout,
+        )
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        kv = MLATokenToKVPool.get_device_pool_infos(self)
+        ids = tuple(self.get_state_layer_ids())
+        if not ids:
+            return kv
+        buffers = tuple(b for b in self.index_key_cache.buffer if b.shape[0])
+        ratio = self.index_kpool
+        if self.use_fp8_index_k_cache:
+            layout = IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES
+        else:
+            layout = IndexKeyLayout.KEY_ROWS
+            if self.use_int8_index_k_cache:
+                ratio = self.page_size
+                buffers = tuple(b.unsqueeze(1) for b in buffers)
+            else:
+                buffers = tuple(b.flatten(0, 1) for b in buffers)
+        info = IndexKeyBufferInfo(
+            page_size=self.page_size,
+            compress_ratio=ratio,
+            kernel_page_size=self.index_page_size if self.use_fp8_index_k_cache else None,
+            buffers=buffers,
+            key_layout=layout,
+        )
+        index = DevicePoolInfo(
+            pool_name=PoolName.INDEXER,
+            indices_from_pool=PoolName.KV,
+            layer_ids=ids,
+            buffer_info=info,
+        )
+        return (*kv, index)
+
+    def translate_index_k_read_page_table(
+        self, layer_id: int, page_table: torch.Tensor
+    ) -> torch.Tensor:
+        """Map only non-owner Index-K reads; TopK metadata stays physical."""
+        if not self._compact_index_k_enabled or self._is_layer_owned(layer_id):
+            return page_table
+
+        valid = (page_table >= 0) & (page_table < self.num_pool_pages)
+        safe_pages = page_table.clamp(0, self.num_pool_pages - 1).to(torch.long)
+        compact_pages = self.physical_to_compact_main_kv_page.index_select(
+            0, safe_pages.reshape(-1)
+        ).reshape(page_table.shape)
+        return torch.where(
+            valid,
+            compact_pages.to(page_table.dtype),
+            torch.full_like(page_table, -1),
+        )
+
+    def translate_index_k_write_loc(
+        self, layer_id: int, loc: torch.Tensor
+    ) -> torch.Tensor:
+        """Keep owner stores physical and write non-owner K into compact slots."""
+        if not self._compact_index_k_enabled or self._is_layer_owned(layer_id):
+            return loc
+        return self.translate_main_kv_loc_to_compact(loc)
+
+    def prefetch_index_buffer(
+        self,
+        layer_id: int,
+        layer_transfer_counter: Optional[LayerDoneCounter] = None,
+        layer_transfer_idx: Optional[int] = None,
+        has_history: bool = True,
+    ) -> None:
+        if self.layer_owners is not None and not self._compact_index_k_enabled:
+            return
+        self.index_key_cache.prefetch(
+            layer_id,
+            layer_transfer_counter=layer_transfer_counter,
+            layer_transfer_idx=layer_transfer_idx,
+            has_history=has_history,
+        )
 
     # ---- DSA indexer buffer: owned-only writes, owner-broadcast reads -----
 
@@ -1662,4 +1877,10 @@ def register_hooks():
     native.build_main_kv_page_plan = build_main_kv_page_plan
     native._build_unique_physical_pages = _build_unique_physical_pages
     HookRegistry.register('sglang.srt.mem_cache.dsa_cache_layer_split.LayerSplitIndexKeyCache', LayerSplitIndexKeyCache, HookType.REPLACE)
+    if hasattr(native, "LayerSplitMLATokenToKVPool"):
+        HookRegistry.register(
+            "sglang.srt.mem_cache.dsa_cache_layer_split.LayerSplitMLATokenToKVPool",
+            LayerSplitMLATokenToKVPool,
+            HookType.REPLACE,
+        )
     HookRegistry.register('sglang.srt.mem_cache.dsa_cache_layer_split.LayerSplitDSATokenToKVPool', LayerSplitDSATokenToKVPool, HookType.REPLACE)

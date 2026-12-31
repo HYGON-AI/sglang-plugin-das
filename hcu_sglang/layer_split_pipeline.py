@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 from functools import lru_cache
+from inspect import getsource
 import logging
 
 
@@ -34,6 +35,34 @@ def validate_pipeline(view):
         )
 
 
+@lru_cache(maxsize=1)
+def has_legacy_glm_loop_limits(original):
+    if (
+        getattr(original, "__module__", None) != "sglang.srt.arg_groups.glm_loop_hook"
+        or getattr(original, "__name__", None) != "validate_glm_loop_server_args"
+        or getattr(original, "__wrapped__", None) is not None
+        or original.__closure__
+    ):
+        return False
+    definition = ast.parse(getsource(original)).body[0]
+    legacy = {
+        ("(key, allowed)", "('pp_size', (1,))"),
+        ("(key, allowed)", "('disaggregation_mode', ('null',))"),
+        ("field", "'enable_dsa_cache_layer_split'"),
+    }
+    checks = {
+        (ast.unparse(loop.target), ast.unparse(item))
+        for loop in definition.body
+        if isinstance(loop, ast.For) and isinstance(loop.iter, ast.Tuple)
+        for item in loop.iter.elts
+    }
+    fields = {"pp_size", "disaggregation_mode", "enable_dsa_cache_layer_split"}
+    return legacy <= checks and not any(
+        isinstance(node, ast.Attribute) and node.attr in fields
+        for node in ast.walk(definition)
+    )
+
+
 @lru_cache(maxsize=None)
 def adapt_model_adjustments(original):
     from hcu_sglang.utils.adapter_modules import adapter_module
@@ -52,9 +81,26 @@ def _replace_pipeline_guard(tree):
     definition = tree.body[0]
     if definition.name != "handle_model_specific_adjustments":
         raise RuntimeError("Unsupported official model-resolution function")
-    expected = ast.dump(_UPSTREAM_GUARD, include_attributes=False)
-    matches = [node for node in ast.walk(definition)
-               if isinstance(node, ast.If) and ast.dump(node, include_attributes=False) == expected]
+    expected = {ast.dump(_UPSTREAM_GUARD, include_attributes=False)}
+    for condition in (
+        "not get_platform().is_npu",
+        'not get_platform().is_npu and not (model_arch == "GlmLoopForConditionalGeneration" '
+        "and model_config.is_hybrid_swa)",
+    ):
+        inner = ast.If(
+            test=ast.parse(condition, mode="eval").body, body=_UPSTREAM_GUARD.body, orelse=[]
+        )
+        expected.add(
+            ast.dump(
+                ast.If(test=_UPSTREAM_GUARD.test, body=[inner], orelse=[]),
+                include_attributes=False,
+            )
+        )
+    matches = [
+        node
+        for node in ast.walk(definition)
+        if isinstance(node, ast.If) and ast.dump(node, include_attributes=False) in expected
+    ]
     if len(matches) != 1:
         raise RuntimeError(
             "Official DSA pipeline validation changed: expected exactly one inline PP guard, "
