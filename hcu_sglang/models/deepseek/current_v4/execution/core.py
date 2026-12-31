@@ -1700,6 +1700,20 @@ class DeepseekV4Model(NativeDeepseekV4Model):
             if _is_cuda:
                 residual_batch.start(forward_batch)
             use_fused = not _is_cuda and self.use_fused_mhc_post_pre
+            defer_ffn_post = (
+                _is_hcu
+                and not use_fused
+                and not use_prefill_cp
+                and not capture_dspark
+                and hidden_states.shape[0] >= 4096
+                and hidden_states.shape[1:] == (4, 7168)
+                and hidden_states.dtype == torch.bfloat16
+                and forward_batch.forward_mode.is_extend()
+                and not torch.is_grad_enabled()
+                and not torch.cuda.is_current_stream_capturing()
+                and not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+            )
+            post_kwargs = {"defer_ffn_post": True} if defer_ffn_post else {}
             prev_residual, prev_post, prev_comb = None, None, None
             last_layer = None
             for i in range(self.start_layer, self.end_layer):
@@ -1729,7 +1743,13 @@ class DeepseekV4Model(NativeDeepseekV4Model):
                             prev_residual=prev_residual,
                             prev_post=prev_post,
                             prev_comb=prev_comb,
+                            **post_kwargs,
                         )
+                        if defer_ffn_post:
+                            hidden_states = layer.hc_post(
+                                hidden_states, prev_residual, prev_post, prev_comb
+                            )
+                            prev_residual, prev_post, prev_comb = None, None, None
                 if capture_dspark and i in dspark_layers_to_capture:
                     if _is_cuda:
                         completed = hc_boundary.materialize(
