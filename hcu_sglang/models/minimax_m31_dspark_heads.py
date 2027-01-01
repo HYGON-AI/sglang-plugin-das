@@ -1,12 +1,14 @@
 import logging
+import os
 from weakref import ref
 
 logger = logging.getLogger(__name__)
 
 
 class _PackedProjection:
-    def __init__(self, rows, width, schedule):
-        self.rows = rows
+    def __init__(self, rows, width, schedule, extra_rows=()):
+        self.shapes = frozenset((n, width) for n in (rows, *extra_rows))
+        self.pending = set(self.shapes)
         self.width = width
         self.schedule = schedule
         self.packed = None
@@ -16,12 +18,14 @@ class _PackedProjection:
         self.key = None
         self.disabled = False
 
+    def supports(self, x):
+        return not self.disabled and x.shape in self.shapes
+
     def __call__(self, x, weight):
         import torch
 
         if (
-            self.disabled
-            or x.shape != (self.rows, self.width)
+            not self.supports(x)
             or not x.is_cuda
             or x.dtype != torch.bfloat16
             or not x.is_contiguous()
@@ -46,11 +50,18 @@ class _PackedProjection:
         if stream != self.stream:
             stream.wait_event(self.ready)
             self.packed.record_stream(stream)
-        return hip_w16a16_gemm(
+        result = hip_w16a16_gemm(
             x, self.packed, gemm_type="dense", logical_n=200064,
             weight_dtype=torch.bfloat16, output_dtype=torch.bfloat16,
             schedule_id=self.schedule,
         )
+        if self.pending and x.shape in self.pending:
+            self.pending.remove(x.shape)
+            logger.info(
+                "MiniMax DSpark W16A16 dispatched M=%d N=200064 K=%d schedule=%d",
+                x.shape[0], self.width, self.schedule,
+            )
+        return result
 
     def _pack(self, weight, key, stream):
         import torch
@@ -82,8 +93,8 @@ class _PackedProjection:
         self.source = ref(weight)
         self.key = key
         logger.info(
-            "MiniMax DSpark W16A16 packed M=%d N=200064 K=%d schedule=%d bytes=%d",
-            self.rows, self.width, self.schedule, self.packed.nbytes,
+            "MiniMax DSpark W16A16 packed N=200064 K=%d schedule=%d bytes=%d",
+            self.width, self.schedule, self.packed.nbytes,
         )
         return True
 
@@ -100,14 +111,15 @@ def bind_heads(model):
         or getattr(markov, "_w2_rows", None) is not None
     ):
         return
+    expand = os.getenv("SGLANG_M31_BF16_DSPARK_EXPAND") == "1"
     if getattr(markov, "markov_rank", None) == 256:
-        markov._m31_w16_bias = _PackedProjection(9, 256, 7)
-    head._m31_w16_draft = _PackedProjection(63, 6144, 12)
+        markov._m31_w16_bias = _PackedProjection(9, 256, 7, (6, 7, 8) if expand else ())
+    head._m31_w16_draft = _PackedProjection(63, 6144, 12, (35, 42, 49, 56) if expand else ())
 
 
 def project_bias(original, self, latent_states):
     projection = getattr(self, "_m31_w16_bias", None)
-    if projection is not None and latent_states.shape == (9, 256):
+    if projection is not None and projection.supports(latent_states):
         import torch
 
         linear = self.markov_w2
@@ -120,7 +132,7 @@ def project_bias(original, self, latent_states):
 
 def project_lm_head(original, hidden, lm_head):
     projection = getattr(lm_head, "_m31_w16_draft", None)
-    if projection is not None and hidden.shape == (63, 6144):
+    if projection is not None and projection.supports(hidden):
         from sglang.srt.models import dspark
 
         if (

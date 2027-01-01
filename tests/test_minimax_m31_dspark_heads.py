@@ -127,6 +127,44 @@ class TestDraftHeads(unittest.TestCase):
             self.assertIsNone(projection(x, weight))
             self.assertEqual(backend.hip_w16a16_gemm.call_count, 3)
 
+    def test_expanded_sizes_are_opt_in_and_bounded(self):
+        for mode in ("0", "1"):
+            model = self.draft()
+            with patch.dict(os.environ, {"SGLANG_M31_BF16_DSPARK_EXPAND": mode}):
+                heads.bind_heads(model)
+            bias = model.markov_head._m31_w16_bias
+            head = model.lm_head._m31_w16_draft
+            for b in range(12):
+                self.assertEqual(
+                    bias.supports(SimpleNamespace(shape=torch.Size((b, 256)))),
+                    b == 9 or (mode == "1" and 6 <= b <= 8),
+                )
+                self.assertEqual(
+                    head.supports(SimpleNamespace(shape=torch.Size((b * 7, 6144)))),
+                    b == 9 or (mode == "1" and 5 <= b <= 8),
+                )
+            self.assertFalse(head.supports(SimpleNamespace(shape=(61, 6144))))
+            self.assertFalse(bias.supports(SimpleNamespace(shape=(7, 128))))
+
+    def test_one_pack_for_multiple_batches(self):
+        item = heads._PackedProjection(9, 256, 7, (6, 7, 8))
+        weight = Mock(shape=(200064, 256), device="cuda:0", dtype=torch.bfloat16)
+        weight.is_inference.return_value = True
+        backend = Mock()
+        backend.pack_w16a16_n32.return_value.nbytes = weight.nbytes = 102432768
+        props = SimpleNamespace(gcnArchName="gfx938", multi_processor_count=64)
+        with patch.dict(sys.modules, {"humming.ops.hip_w16a16": backend}), torch.no_grad(), patch.object(
+            torch.cuda, "get_device_properties", return_value=props
+        ), patch.object(torch.cuda, "mem_get_info", return_value=(6 << 30, 96 << 30)), patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ), patch.object(torch.cuda, "current_stream"), patch.object(torch.cuda, "Event"):
+            for m in (6, 7, 8, 9, 7):
+                x = Mock(shape=torch.Size((m, 256)), is_cuda=True, dtype=weight.dtype, device=weight.device)
+                self.assertIs(item(x, weight), backend.hip_w16a16_gemm.return_value)
+            self.assertEqual(backend.hip_w16a16_gemm.call_count, 5)
+            backend.pack_w16a16_n32.assert_called_once_with(weight)
+            self.assertFalse(item.pending)
+
     def test_opt_in_hooks_only(self):
         for mode in ("0", "1"):
             backend = SimpleNamespace(
