@@ -131,6 +131,13 @@ def _scope_verify_hidden_commit(_result, worker, *args, **kwargs):
             return commit_hidden(**commit_kwargs)
 
     executor.commit_hidden = commit_in_draft_scope
+    if (
+        os.getenv("SGLANG_M31_BF16_DSPARK") == "1"
+        and get_disagg().disaggregation_mode == "decode"
+    ):
+        from .minimax_m31_dspark_heads import bind_heads
+
+        bind_heads(worker.draft_model)
 
 
 def _draft_int8_kv_only(original, attention, hidden_states):
@@ -225,6 +232,20 @@ def _warmup_accept_output(_result, worker):
 
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    if os.getenv("SGLANG_M31_BF16_DSPARK") == "1":
+        from .minimax_m31_dspark_heads import project_bias, project_lm_head
+
+        HookRegistry.register(
+            "sglang.srt.models.dspark.VanillaMarkov.project_bias",
+            project_bias,
+            HookType.AROUND,
+        )
+        HookRegistry.register(
+            "sglang.srt.models.dspark.project_through_lm_head",
+            project_lm_head,
+            HookType.AROUND,
+        )
 
     HookRegistry.register(
         "sglang.srt.arg_groups.speculative_hook._handle_dspark",
